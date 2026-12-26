@@ -1,0 +1,38 @@
+//===- a_match_whose_arms_are_tensors.vx - Vx Compiler --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An arm whose value is `Tensor<T, [..]>::fill(v)` yields the dynamic memref of the fill, while
+// the merge block takes the static type from the annotation. The two describe one buffer, so the
+// arm casts instead of failing. An arm whose value is an array literal names the tensor type it
+// lowers to, which lets an outer index read the match.
+//
+// EXPECT: 3 3
+
+import core::option;
+
+fn main() -> i32 {
+  let v: Tensor<i64, [2]> = match Option<bool>::None {
+    Option<bool>::Some(b) => {
+      Tensor<i64, [2]>::fill(1i64)
+    }
+    Option<bool>::None => {
+      Tensor<i64, [2]>::fill(3i64)
+    }
+  };
+  let a: i64 = (match Option<bool>::None {
+    Option<bool>::Some(b) => {
+      [1i64, 2i64]
+    }
+    Option<bool>::None => {
+      [3i64, 4i64]
+    }
+  })[0];
+  print(v[0]);
+  print!(" ");
+  print(a);
+  return 0i32;
+}

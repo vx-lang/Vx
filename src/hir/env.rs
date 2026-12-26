@@ -22,7 +22,7 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
-use crate::hir::borrow_cx::{insert_shared, remove_shared, retain_shared};
+use crate::hir::borrow_cx::{insert_shared, retain_shared, MovedMarks};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1071,13 +1071,15 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// The `let`s with no type whose value is a bare number literal, by name, one set per
-    /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
+    /// The `let`s with no type whose value is a bare number literal, by variable ID, one set
+    /// per scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
-    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<String>>>,
-    /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
-    /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
-    pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
+    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<crate::syntax::LocalId>>>,
+    /// The `let`s with no `mut` whose value is a string literal, by variable ID, with the length
+    /// of the text, one map per scope in step with `scopes`. `==` on such a variable compares the
+    /// text.
+    pub(crate) string_literal_lets:
+        Vec<Rc<std::collections::HashMap<crate::syntax::LocalId, usize>>>,
     /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
@@ -1316,9 +1318,6 @@ impl<'a> TypeChecker<'a> {
         self.scopes.push(Rc::default());
         self.literal_typed_lets.push(Rc::default());
         self.string_literal_lets.push(Rc::default());
-        self.borrow.moved_vars.push(Rc::default());
-        self.borrow.mutable_vars.push(Rc::default());
-        self.borrow.bound_behind_ref.push(Rc::default());
         self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
@@ -1347,13 +1346,11 @@ impl<'a> TypeChecker<'a> {
         // Pop every per-scope table together before `pointer_facts_end_scope`: its `drops_glue`
         // call can instantiate and check a generic `Drop::drop` through `check_function`.
         let popped = self.scopes.pop();
-        self.borrow.moved_vars.pop();
-        self.borrow.mutable_vars.pop();
-        self.borrow.bound_behind_ref.pop();
         self.borrow.views.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.pop();
         self.string_literal_lets.pop();
+        self.assert_scope_tables_in_step();
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
@@ -1417,21 +1414,6 @@ impl<'a> TypeChecker<'a> {
             self.consteval.env.len(),
             depth,
             "the compile-time values lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.moved_vars.len(),
-            depth,
-            "the moved marks lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.mutable_vars.len(),
-            depth,
-            "the `mut` bindings lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.bound_behind_ref.len(),
-            depth,
-            "the names bound behind a reference lost step with the scopes"
         );
         assert_eq!(
             self.borrow.views.len(),
@@ -1732,7 +1714,17 @@ impl<'a> TypeChecker<'a> {
     /// The variable `name` here, for the prover.
     /// Whether the local `l` is a variable of an open scope, also a hidden one.
     pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
-        (self.scopes.iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
+        self.is_a_local_of_the_first_scopes(l, self.scopes.len())
+    }
+
+    /// Whether the local `l` is a variable of one of the first `depth` scopes, also a hidden
+    /// one.
+    pub(crate) fn is_a_local_of_the_first_scopes(
+        &self,
+        l: crate::syntax::LocalId,
+        depth: usize,
+    ) -> bool {
+        (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
     }
 
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
@@ -1783,14 +1775,15 @@ impl<'a> TypeChecker<'a> {
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
-        // A new variable of this name: a move of the old one, or of its fields, says nothing
-        // about it.
-        if let Some(moved) = self.borrow.moved_vars.last_mut() {
-            let prefix = format!("{name}.");
-            retain_shared(moved, |place| *place != name && !place.starts_with(&prefix));
-        }
-        if let Some(bound) = self.borrow.bound_behind_ref.last_mut() {
-            remove_shared(bound, &name);
+        // A second check of a binder, as in a loop body, starts its variable with no facts. A
+        // variable that this one hides keeps its entries.
+        self.borrow.ref_provenance.remove(&local);
+        self.borrow.current_params.remove(&local);
+        self.borrow.store_targets.remove(&local);
+        self.borrow.foreign_views.remove(&local);
+        retain_shared(&mut self.borrow.moved_vars, |(l, _)| *l != local);
+        if self.borrow.bound_behind_ref.contains(&local) {
+            Rc::make_mut(&mut self.borrow.bound_behind_ref).remove(&local);
         }
         if let Some(views) = self.borrow.views.last_mut() {
             views.remove(name.as_str());
@@ -2081,116 +2074,244 @@ impl<'a> TypeChecker<'a> {
     /// closed. What was left was a name that was neither defined nor moved, reported as an
     /// undefined variable two lines after its own declaration.
     pub fn consume(&mut self, name: &str) {
-        let Some(scope) = self.scope_of(name) else {
+        self.consume_use(&IdentifierExpr::new(name.into(), Span::default()));
+    }
+
+    /// The move of the variable that the use `id` names, found by its ID. The set of moved
+    /// variables of its scope still holds names.
+    pub(crate) fn consume_use(&mut self, id: &IdentifierExpr) {
+        let name = id.name.as_ref();
+        let Some(local) = self.local_of_use(id) else {
             return;
         };
-        self.drops_note_move(name, false);
-        self.pointer_facts_move_out(name);
+        self.drops_note_move_of(name, local, false);
+        self.pointer_facts_move_out(crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: Some(local),
+        });
         // A closure runs where it is called, so its moves end no tile here.
         if !self.speculating && self.traffic.closure_depth == 0 {
-            if let Some(local) = self.local_of(name) {
-                let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
-                self.traffic.moved_out.push((local, at.0, at.1));
-            }
+            let at = (self.traffic.scope_chain.clone(), self.tasks.task_chain());
+            self.traffic.moved_out.push((local, at.0, at.1));
         }
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, name);
-        }
+        insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
     }
 
     /// Mark `name` as moved for the checks of later uses, but keep its drop at the end of its
     /// scope, because the variable still owns its value.
     pub(crate) fn mark_used_keep_drop(&mut self, name: &str) {
-        if let Some(moved) = self
-            .scope_of(name)
-            .and_then(|scope| self.borrow.moved_vars.get_mut(scope))
-        {
-            insert_shared(moved, name);
+        if let Some(local) = self.local_of(name) {
+            insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
         }
     }
 
-    /// Undo a move, because the variable has been given a value again.
-    pub fn unconsume(&mut self, name: &str) {
-        let Some(scope) = self.scope_of(name) else {
+    /// Undo a move of the variable that the use `id` names, because the variable has been given
+    /// a value again.
+    pub(crate) fn unconsume(&mut self, id: &IdentifierExpr) {
+        let name = id.name.as_ref();
+        let Some(local) = self.local_of_use(id) else {
             return;
         };
-        self.drops_note_move(name, true);
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            // A whole new value: none of its fields is moved out any more.
-            let prefix = format!("{name}.");
-            retain_shared(moved, |place| place != name && !place.starts_with(&prefix));
-        }
+        self.drops_note_move_of(name, local, true);
+        // A whole new value: none of its fields is moved out any more.
+        let prefix = format!("{name}.");
+        retain_shared(&mut self.borrow.moved_vars, |(l, place)| {
+            *l != local || (place != name && !place.starts_with(&prefix))
+        });
     }
 
     /// The moved marks as they stand, for putting back after a branch whose moves do not
     /// reach the code that follows it.
-    pub fn moved_snapshot(&self) -> Vec<Rc<std::collections::HashSet<String>>> {
+    pub fn moved_snapshot(&self) -> MovedMarks {
         self.borrow.moved_vars.clone()
     }
 
-    /// Put the marks back as they were. Restores scope by scope rather than wholesale, so a
-    /// mismatch in depth cannot silently resize the stack.
-    pub fn restore_moved(&mut self, snapshot: Vec<Rc<std::collections::HashSet<String>>>) {
-        for (scope, marks) in snapshot.into_iter().enumerate() {
-            if let Some(current) = self.borrow.moved_vars.get_mut(scope) {
-                *current = marks;
-            }
-        }
+    /// Put the marks back as they were.
+    pub fn restore_moved(&mut self, snapshot: MovedMarks) {
+        self.borrow.moved_vars = snapshot;
     }
 
     /// The moves of two paths joined: moved if either path moved it.
-    pub fn union_moved(
-        mut a: Vec<Rc<std::collections::HashSet<String>>>,
-        b: Vec<Rc<std::collections::HashSet<String>>>,
-    ) -> Vec<Rc<std::collections::HashSet<String>>> {
-        for (scope, marks) in a.iter_mut().zip(b) {
-            if Rc::ptr_eq(scope, &marks) || marks.is_empty() {
-                continue;
-            }
-            if scope.is_empty() {
-                *scope = marks;
-            } else {
-                Rc::make_mut(scope).extend(marks.iter().cloned());
-            }
+    pub fn union_moved(mut a: MovedMarks, b: MovedMarks) -> MovedMarks {
+        if Rc::ptr_eq(&a, &b) || b.is_empty() {
+            return a;
         }
+        if a.is_empty() {
+            return b;
+        }
+        Rc::make_mut(&mut a).extend(b.iter().cloned());
         a
     }
 
-    /// Record whether the binding of `name` now in scope was declared `mut`.
-    pub(crate) fn set_mutable(&mut self, name: &str, is_mut: bool) {
-        let Some(scope) = self.scope_of(name) else {
-            return;
-        };
-        if let Some(set) = self.borrow.mutable_vars.get_mut(scope) {
+    /// Record whether the program declares the variable `local` with `mut`.
+    pub(crate) fn set_mutable(&mut self, local: crate::syntax::LocalId, is_mut: bool) {
+        if is_mut != self.borrow.mutable_vars.contains(&local) {
+            let set = Rc::make_mut(&mut self.borrow.mutable_vars);
             if is_mut {
-                insert_shared(set, name);
+                set.insert(local);
             } else {
-                remove_shared(set, name);
+                set.remove(&local);
             }
         }
     }
 
-    /// Whether the binding of `name` in scope was declared `mut`. A name with no binding here
+    /// Whether the variable of `name` in scope was declared `mut`. A name with no variable here
     /// is not this check's business, so it answers yes.
     pub(crate) fn is_mutable(&self, name: &str) -> bool {
-        match self.scope_of(name) {
-            Some(scope) => self.borrow.mutable_vars[scope].contains(name),
+        match self.local_of(name) {
+            Some(local) => self.borrow.mutable_vars.contains(&local),
             None => true,
         }
     }
 
-    /// Whether the binding of `name` in scope comes from a `match` on a reference.
-    pub(crate) fn is_bound_behind_ref(&self, name: &str) -> bool {
-        self.scope_of(name)
-            .is_some_and(|scope| self.borrow.bound_behind_ref[scope].contains(name))
+    /// Whether the program declares the variable of the use `id` with `mut`. This finds the
+    /// variable by its ID.
+    pub(crate) fn is_mutable_use(&self, id: &IdentifierExpr) -> bool {
+        match self.local_of_use(id) {
+            Some(local) => self.borrow.mutable_vars.contains(&local),
+            None => true,
+        }
     }
 
-    /// The innermost scope binding `name`. `moved_vars` is pushed and popped alongside
-    /// `scopes`, so the index means the same thing in both.
+    /// Whether the program declares the variable `local` with `mut`.
+    pub(crate) fn is_mutable_local(&self, local: crate::syntax::LocalId) -> bool {
+        self.borrow.mutable_vars.contains(&local)
+    }
+
+    /// Whether a `match` on a reference bound the variable of the use `id`. This finds the
+    /// variable by its ID.
+    pub(crate) fn is_bound_behind_ref(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id)
+            .is_some_and(|local| self.borrow.bound_behind_ref.contains(&local))
+    }
+
+    /// The innermost scope binding `name`. The tables that keep one entry per scope use the same
+    /// index.
     pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
+    }
+
+    /// Records the parameter `local` of the function or closure whose scope is open now.
+    pub(crate) fn record_param(&mut self, local: crate::syntax::LocalId, ty: Type) {
+        self.borrow.current_params.insert(local, ty);
+    }
+
+    /// The type of the parameter that `name` names here. `None` when `name` names a local
+    /// variable, also one that hides a parameter.
+    pub(crate) fn current_param(&self, name: &str) -> Option<&Type> {
+        self.borrow.current_params.get(&self.local_of(name)?)
+    }
+
+    /// The type of the parameter that the use `id` names. `None` when `id` names a local
+    /// variable. This finds the variable by its ID.
+    pub(crate) fn current_param_use(&self, id: &IdentifierExpr) -> Option<&Type> {
+        self.borrow.current_params.get(&self.local_of_use(id)?)
+    }
+
+    /// Where the reference in the variable that `name` names here points. A reference
+    /// parameter points at memory of the caller until an assignment gives it a new value.
+    pub(crate) fn binding_ref_provenance(&self, name: &str) -> Option<RefProvenance> {
+        let local = self.local_of(name)?;
+        if let Some(provenance) = self.borrow.ref_provenance.get(&local) {
+            return Some(*provenance);
+        }
+        (self.borrow.current_params.get(&local))
+            .filter(|ty| Self::is_ref_type(ty))
+            .map(|_| RefProvenance::External)
+    }
+
+    /// Where the reference parameter that `name` names here points. `None` when `name` names a
+    /// local variable or a parameter that is not a reference.
+    pub(crate) fn ref_param_provenance(&self, name: &str) -> Option<RefProvenance> {
+        let local = self.local_of(name)?;
+        let ty = self.borrow.current_params.get(&local)?;
+        Self::is_ref_type(ty).then(|| {
+            let assigned = self.borrow.ref_provenance.get(&local);
+            assigned.copied().unwrap_or(RefProvenance::External)
+        })
+    }
+
+    /// Sets where the variable that `name` names here points. `None` forgets it.
+    pub(crate) fn set_binding_ref_provenance(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        provenance: Option<RefProvenance>,
+    ) {
+        // An assignment to an undeclared name reaches this with a name in no scope.
+        if let Some(local) = self.local_of(name) {
+            self.set_ref_provenance_of(local, provenance);
+        }
+    }
+
+    /// Sets where the reference in the variable `local` points. `None` forgets it.
+    pub(crate) fn set_ref_provenance_of(
+        &mut self,
+        local: crate::syntax::LocalId,
+        provenance: Option<RefProvenance>,
+    ) {
+        match provenance {
+            Some(p) => self.borrow.ref_provenance.insert(local, p),
+            None => self.borrow.ref_provenance.remove(&local),
+        };
+    }
+
+    /// Where a write through the `&mut` that the variable `name` names here holds lands. See
+    /// `BorrowCx::store_targets`.
+    pub(crate) fn binding_store_target(&self, name: &str) -> Option<RefProvenance> {
+        let local = self.local_of(name)?;
+        self.borrow.store_targets.get(&local).copied()
+    }
+
+    /// Sets where a write through the variable that `name` names here lands. `None` forgets it.
+    pub(crate) fn set_binding_store_target(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        target: Option<RefProvenance>,
+    ) {
+        // An assignment or `&mut` call argument naming an undeclared variable reaches this with
+        // a name in no scope.
+        if let Some(local) = self.local_of(name) {
+            self.set_store_target_of(local, target);
+        }
+    }
+
+    /// Sets where a write through the variable `local` lands. `None` forgets it.
+    pub(crate) fn set_store_target_of(
+        &mut self,
+        local: crate::syntax::LocalId,
+        target: Option<RefProvenance>,
+    ) {
+        match target {
+            Some(t) => self.borrow.store_targets.insert(local, t),
+            None => self.borrow.store_targets.remove(&local),
+        };
+    }
+
+    /// Where the pointer points that the view `name` names here was made from, when `name` is a
+    /// view of memory from a raw pointer. See `BorrowCx::foreign_views`.
+    pub(crate) fn foreign_view_provenance(&self, name: &str) -> Option<Option<RefProvenance>> {
+        let local = self.local_of(name)?;
+        self.borrow.foreign_views.get(&local).copied()
+    }
+
+    /// Whether the variable that `name` names here is a view of memory from a raw pointer.
+    pub(crate) fn is_foreign_view_var(&self, name: &str) -> bool {
+        self.foreign_view_provenance(name).is_some()
+    }
+
+    /// Records whether the variable `local` is a view of memory from a raw pointer, and where
+    /// that pointer points.
+    pub(crate) fn set_foreign_view(
+        &mut self,
+        local: crate::syntax::LocalId,
+        view: Option<Option<RefProvenance>>,
+    ) {
+        match view {
+            Some(provenance) => self.borrow.foreign_views.insert(local, provenance),
+            None => self.borrow.foreign_views.remove(&local),
+        };
     }
 
     /// `root.path` as a moved place is written: `p.a.c`.
@@ -2204,11 +2325,13 @@ impl<'a> TypeChecker<'a> {
     /// The moved field of `root` that `root.path` is, or is inside: `p.a` for `p.a.c` after
     /// `let x = p.a`. With an empty `path`, any moved field of `root`.
     pub(crate) fn moved_field(&self, root: &str, path: &[String]) -> Option<String> {
-        let scope = self.scope_of(root)?;
+        let local = self.local_of(root)?;
         let place = Self::field_place(root, path);
-        self.borrow.moved_vars[scope]
+        self.borrow
+            .moved_vars
             .iter()
-            .filter(|m| m.contains('.'))
+            .filter(|(l, m)| *l == local && m.contains('.'))
+            .map(|(_, m)| m)
             .find(|m| {
                 if path.is_empty() {
                     m.starts_with(&format!("{root}."))
@@ -2222,10 +2345,9 @@ impl<'a> TypeChecker<'a> {
     /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
     /// the drop bookkeeping: `notes_drops` is false for it.
     pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return;
         };
-        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
         if notes_drops {
             self.drops_note_field_move(root, path, false);
@@ -2237,24 +2359,24 @@ impl<'a> TypeChecker<'a> {
                 .moved_without_a_drop_note
                 .insert((local, place.clone()));
         }
-        self.pointer_facts_move_out(root);
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            insert_shared(moved, &place);
-        }
+        self.pointer_facts_move_out(crate::hir::prover::Var {
+            name: root.into(),
+            local: Some(local),
+        });
+        insert_shared(&mut self.borrow.moved_vars, (local, place));
     }
 
     /// `root.path` was given a value again: `p.a = v` after `let x = p.a`.
     pub(crate) fn unconsume_field(&mut self, root: &str, path: &[String]) {
-        let Some(scope) = self.scope_of(root) else {
+        let Some(local) = self.local_of(root) else {
             return;
         };
-        let local = self.scopes[scope][root].local;
         let place = Self::field_place(root, path);
         let inside = format!("{place}.");
-        let moved: Vec<String> = self.borrow.moved_vars[scope]
-            .iter()
-            .filter(|m| **m == place || m.starts_with(&inside))
-            .cloned()
+        let is_inside = |m: &String| *m == place || m.starts_with(&inside);
+        let moved: Vec<String> = (self.borrow.moved_vars.iter())
+            .filter(|(l, m)| *l == local && is_inside(m))
+            .map(|(_, m)| m.clone())
             .collect();
         if moved.is_empty() {
             return;
@@ -2271,18 +2393,21 @@ impl<'a> TypeChecker<'a> {
         if noted {
             self.drops_note_field_move(root, path, true);
         }
-        if let Some(moved) = self.borrow.moved_vars.get_mut(scope) {
-            retain_shared(moved, |m| *m != place && !m.starts_with(&inside));
-        }
+        retain_shared(&mut self.borrow.moved_vars, |(l, m)| {
+            *l != local || !is_inside(m)
+        });
     }
 
+    /// Whether the variable that `name` finds here is moved.
     pub fn is_moved(&self, name: &str) -> bool {
-        // Only the binding that is actually in scope. A `let` of the same name in an inner
-        // block is a different variable, and an outer one's mark says nothing about it.
-        match self.scope_of(name) {
-            Some(scope) => self.borrow.moved_vars[scope].contains(name),
-            None => false,
-        }
+        self.local_of(name)
+            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, name.to_string())))
+    }
+
+    /// Whether the variable that the use `id` names is moved. This finds the variable by its ID.
+    pub(crate) fn is_moved_use(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id)
+            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, id.name.to_string())))
     }
 
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
@@ -2303,14 +2428,37 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// The ID, the type and the index of the scope of the variable that the use `id` names,
+    /// also when a nearer variable of its name hides it. A use with no ID finds the nearest
+    /// variable of its name. `None` when no open scope has the variable.
+    pub(crate) fn local_with_depth(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<(crate::syntax::LocalId, &Type, usize)> {
+        (self.scopes.iter().enumerate().rev()).find_map(|(i, scope)| {
+            let var = scope.get(&id.name)?;
+            match id.local {
+                None => Some((var.local, &var.ty.0, i)),
+                Some(l) => var.of_local(l).map(|(ty, _)| (l, ty, i)),
+            }
+        })
+    }
+
     pub fn unify_types(
         &mut self,
         generic_ty: &Type,
         concrete_ty: &Type,
         mapping: &mut std::collections::HashMap<crate::symbol::Symbol, Type>,
     ) -> bool {
+        // `Memory::HBM` and the topology that owns it are one place, so they also bind one type.
+        let generic_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(generic_ty);
+        let concrete_ty = self
+            .transfer_cost_graph
+            .with_complete_placements(concrete_ty);
         let mut temp_mapping = mapping.clone();
-        if self.unify_types_internal(generic_ty, concrete_ty, &mut temp_mapping) {
+        if self.unify_types_internal(&generic_ty, &concrete_ty, &mut temp_mapping) {
             *mapping = temp_mapping;
             true
         } else {
@@ -2333,6 +2481,28 @@ impl<'a> TypeChecker<'a> {
             return true;
         }
         e1 == e2
+    }
+
+    /// What a dimension of an argument that names `id` gives a `const` dimension of a generic
+    /// function. A name that is not a variable, such as a const generic of the caller, stays a
+    /// name. A variable gives its value, because the body has no copy of it to read. A variable
+    /// that can change or whose value is not known gives nothing. So does a use with no ID, or
+    /// one whose variable a later `let` hid: then the value here is not the extent.
+    pub(crate) fn extent_of_a_named_dimension(
+        &self,
+        dim: &Expr,
+        id: &crate::syntax::IdentifierExpr,
+    ) -> Option<Type> {
+        let Some(local) = self.local_of(&id.name) else {
+            return Some(Type::Generic(id.name.clone(), None));
+        };
+        if id.local != Some(local) || self.is_mutable_use(id) {
+            return None;
+        }
+        match self.eval_with_known_values(dim) {
+            Some(Value::Int(v)) => Some(Type::Generic(v.to_string().into(), None)),
+            _ => None,
+        }
     }
 
     /// Bind a dimension name in a pattern (the `N` of `Tensor<f32, [N]>`) to the extent the
@@ -2413,8 +2583,13 @@ impl<'a> TypeChecker<'a> {
                                 return false;
                             }
                         }
-                        (Dim::Static(Expr::Identifier(id)), Dim::Static(Expr::Identifier(id2))) => {
-                            let extent = Type::Generic(id2.name.clone(), None);
+                        (
+                            Dim::Static(Expr::Identifier(id)),
+                            Dim::Static(e2 @ Expr::Identifier(id2)),
+                        ) => {
+                            let Some(extent) = self.extent_of_a_named_dimension(e2, id2) else {
+                                return false;
+                            };
                             if !Self::bind_dim(&id.name, extent, mapping) {
                                 return false;
                             }
@@ -3034,11 +3209,15 @@ impl<'a> TypeChecker<'a> {
         // A generic body is checked at its first call, inside the caller's scopes. The body must
         // not see the caller's variables, so only the base scope stays.
         let outer_scopes = self.scopes.split_off(1);
-        let outer_moved = self.borrow.moved_vars.split_off(1);
+        let outer_moved = std::mem::take(&mut self.borrow.moved_vars);
         // The body's scopes reuse the numbers of the caller's scopes.
         let outer_no_drop_note = std::mem::take(&mut self.borrow.moved_without_a_drop_note);
-        let outer_mutable = self.borrow.mutable_vars.split_off(1);
-        let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_mutable = std::mem::take(&mut self.borrow.mutable_vars);
+        let outer_bound = std::mem::take(&mut self.borrow.bound_behind_ref);
+        let outer_provenance = std::mem::take(&mut self.borrow.ref_provenance);
+        let outer_params = std::mem::take(&mut self.borrow.current_params);
+        let outer_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        let outer_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let outer_views = self.borrow.views.split_off(1);
         let outer_consteval = self.consteval.env.split_off(1);
         // A `let` is only in a function body, so the base scope holds none to show the body.
@@ -3087,18 +3266,14 @@ impl<'a> TypeChecker<'a> {
         let prev_top = self.active_topology.clone();
         self.set_active_topology(func.topology.clone());
 
-        // Record the parameter set and clear per-function provenance state for the
-        // return-escape analysis (#243). Saved/restored so nested checks (closures) don't
-        // clobber the enclosing function's view.
-        let prev_params = std::mem::take(&mut self.borrow.current_params);
-        let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
-        let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        // Clear the per-function provenance state for the return-escape analysis.
+        // Saved/restored so nested checks (closures) don't clobber the enclosing function's view.
+        let prev_block_values = std::mem::take(&mut self.borrow.block_value_provenances);
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
         let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_field_values = std::mem::take(&mut self.borrow.field_values);
         let prev_expr_tails = std::mem::take(&mut self.borrow.expr_tails);
-        let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
         let prev_refs_to_broadcasts = std::mem::take(&mut self.borrow.refs_to_broadcasts);
         let prev_view_owners = std::mem::take(&mut self.borrow.view_owners_by_let);
@@ -3145,13 +3320,12 @@ impl<'a> TypeChecker<'a> {
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
             self.note_token_let(name, func.span);
-            self.borrow.current_params.insert(name.clone(), ty.clone());
-            self.set_mutable(name.as_ref(), func.mut_params.contains(name));
+            self.record_param(local, ty.clone());
+            self.set_mutable(local, func.mut_params.contains(name));
         }
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.
         let outer_locals = std::mem::replace(&mut self.locals, std::mem::take(&mut func.locals));
-        let first_new_local = self.locals.len();
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -3266,7 +3440,11 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // W1001: Unused variable bindings
+        // W1001: Unused variable bindings. A type can read a variable as the extent of a
+        // dimension, as `n` in `Tensor<f32, [n, n]>`.
+        for local in crate::syntax::locals::locals_that_types_name(func) {
+            self.used_vars.insert(local);
+        }
         for (var_name, var_span, local) in std::mem::take(&mut self.declared_vars) {
             let name_str: &str = var_name.as_ref();
             if !name_str.starts_with('_') && !self.used_vars.contains(&local) {
@@ -3337,7 +3515,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
         self.assert_scope_tables_in_step();
         func.locals = std::mem::replace(&mut self.locals, outer_locals);
-        crate::syntax::locals::give_new_ids(func, first_new_local);
+        crate::syntax::locals::give_new_ids(func);
         crate::syntax::locals::check_locals(func);
         // A lowering's body is part of a `transfer`, not a step of the program. The graph is
         // built also inside a probe, because a generic instance made there is not checked again.
@@ -3347,10 +3525,14 @@ impl<'a> TypeChecker<'a> {
         }
         self.traffic.placed_locals = prev_placed_locals;
         self.scopes.extend(outer_scopes);
-        self.borrow.moved_vars.extend(outer_moved);
+        self.borrow.moved_vars = outer_moved;
         self.borrow.moved_without_a_drop_note = outer_no_drop_note;
-        self.borrow.mutable_vars.extend(outer_mutable);
-        self.borrow.bound_behind_ref.extend(outer_bound);
+        self.borrow.mutable_vars = outer_mutable;
+        self.borrow.bound_behind_ref = outer_bound;
+        self.borrow.ref_provenance = outer_provenance;
+        self.borrow.current_params = outer_params;
+        self.borrow.store_targets = outer_store_targets;
+        self.borrow.foreign_views = outer_foreign_views;
         self.borrow.views.extend(outer_views);
         self.consteval.env.extend(outer_consteval);
         self.literal_typed_lets.extend(outer_literal_typed);
@@ -3381,15 +3563,12 @@ impl<'a> TypeChecker<'a> {
         self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
-        self.borrow.current_params = prev_params;
-        self.borrow.ref_provenance = prev_provenance;
-        self.borrow.store_targets = prev_store_targets;
+        self.borrow.block_value_provenances = prev_block_values;
         self.borrow.held_until_return = prev_held_until_return;
         self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.field_values = prev_field_values;
         self.borrow.expr_tails = prev_expr_tails;
-        self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
         self.borrow.refs_to_broadcasts = prev_refs_to_broadcasts;
         self.borrow.view_owners_by_let = prev_view_owners;

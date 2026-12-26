@@ -180,8 +180,8 @@ impl TypeChecker<'_> {
 
     /// Whether `call` calls the method `method` of the `Vec` of the standard library.
     fn calls_a_vec_method(&self, call: &FunctionCallExpr, method: &str) -> bool {
-        // A parameter or a `let` of this name hides the function.
-        if self.lookup(call.name.as_ref()).is_some() {
+        // A parameter or a `let` of this name hides the function. Such a call holds that variable.
+        if call.local.is_some() {
             return false;
         }
         let callee = (self.env.syntax_functions.get(call.name.as_ref()).copied()).or_else(|| {

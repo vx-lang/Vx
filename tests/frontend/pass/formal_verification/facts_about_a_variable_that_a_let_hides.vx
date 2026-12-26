@@ -6,11 +6,11 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: 5 7 2 5 6 2 7 8
+// CHECK: 5 7 2 5 6 2 7 8 45
 //
 // A `let`, a `for` loop or a closure parameter in a block can make a variable with the name of
 // an outer variable. The new variable hides the outer one until the block ends, and the outer one
-// keeps its facts. So the compiler proves each `need_positive(x)` below.
+// keeps its facts. So the compiler proves each `need_positive(x)` and `take(i)` below.
 // `facts_about_a_hidden_variable_that_do_not_hold.vx` has the proofs that it must refuse.
 
 fn need_positive(n : i32) -> i32
@@ -98,9 +98,30 @@ fn a_loop_that_writes_its_own_variable() -> i32 {
   return need_positive(x);
 }
 
+fn take(i : i32) -> i32
+requires 0 <= i && i < 10 {
+  return i;
+}
+
+// A `let mut i` in the loop body hides the loop variable. A write to it does not end the range
+// of the loop variable, so the compiler proves `take(i)`.
+fn a_loop_variable_that_a_let_hides() -> i32 {
+  let mut s = 0;
+  for i in 0..10 {
+    if s > 1000 {
+      let mut i = 0;
+      i = i + 1;
+      s = s + i;
+    }
+    s = s + take(i);
+  }
+  return s;
+}
+
 fn main() -> i32 {
-  println!("{} {} {} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
+  println!("{} {} {} {} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
     a_mut_variable_with_a_new_value(true), after_a_closure(), a_mut_parameter(2, true),
-    a_call_that_changes_the_new_variable(true), a_loop_that_writes_its_own_variable());
+    a_call_that_changes_the_new_variable(true), a_loop_that_writes_its_own_variable(),
+    a_loop_variable_that_a_let_hides());
   return 0;
 }

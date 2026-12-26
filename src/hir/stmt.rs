@@ -16,9 +16,7 @@ use std::rc::Rc;
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{
-    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
-};
+use crate::hir::borrow_cx::{BlockUses, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -97,7 +95,7 @@ pub(crate) enum ValuesBeforeALoop {
 
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
-    moved: Vec<Rc<HashSet<String>>>,
+    moved: crate::hir::borrow_cx::MovedMarks,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
@@ -575,8 +573,11 @@ impl<'a> TypeChecker<'a> {
         let mut state_at_end = None;
         let mut declared = HashMap::new();
         if is_function_body {
-            for name in self.borrow.current_params.keys() {
-                declared.insert(name.clone(), true);
+            let scope = self.scopes.last().expect("the function's scope is open");
+            for (name, var) in scope.iter() {
+                if self.borrow.current_params.contains_key(&var.local) {
+                    declared.insert(name.clone(), true);
+                }
             }
         }
         #[allow(clippy::needless_range_loop)]
@@ -1140,6 +1141,13 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
+        // Where the value points, read before the new variable hides a variable of the same
+        // name: `let p = p` keeps what the old `p` points at.
+        let value_provenance = self
+            .type_can_hold_reference(ty_ann.as_ref().unwrap_or(&ty))
+            .then(|| (self.ref_provenance_of(expr), self.store_target_of(expr)));
+        let foreign_view_provenance =
+            Self::foreign_view_pointer(expr).map(|p| self.ref_provenance_of(p));
         // The value reads each name before this `let` declares its own: in `let y = y + 1`, the
         // `y` on the right is the old `y`.
         let read = self.with_local_ids(crate::syntax::bare_unsafe_value(expr).clone());
@@ -1229,10 +1237,8 @@ impl<'a> TypeChecker<'a> {
                 .literal_typed_lets
                 .last_mut()
                 .expect("a `let` is in a scope");
-            if from_literal {
-                insert_shared(here, name.as_ref());
-            } else {
-                remove_shared(here, name.as_ref());
+            if from_literal && !here.contains(&local) {
+                Rc::make_mut(here).insert(local);
             }
             ty
         };
@@ -1245,9 +1251,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            insert_map_shared(here, name.as_ref(), len);
-        } else {
-            remove_map_shared(here, name.as_ref());
+            if here.get(&declared) != Some(&len) {
+                Rc::make_mut(here).insert(declared, len);
+            }
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a
@@ -1271,14 +1277,9 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.const_views.remove(name);
         }
-        if let Some(p) = Self::foreign_view_pointer(expr) {
-            let provenance = self.ref_provenance_of(p);
-            self.borrow.foreign_views.insert(name.clone(), provenance);
-        } else {
-            self.borrow.foreign_views.remove(name);
-            if !self.speculating {
-                self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
-            }
+        self.set_foreign_view(declared, foreign_view_provenance);
+        if foreign_view_provenance.is_none() && !self.speculating {
+            self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
         }
         // `let r = if c { a } else { b }` holds what `a` and `b` hold.
         if !self.speculating {
@@ -1293,27 +1294,15 @@ impl<'a> TypeChecker<'a> {
         // escape (#243): a reference, or any value that can hold one -- a `View { r : &x }`
         // or a closure that uses a local. A binding whose provenance we can't determine is
         // left unrecorded rather than assumed safe-or-unsafe.
-        if self.type_can_hold_reference(&binding_ty) {
-            if let Some(prov) = self.ref_provenance_of(expr) {
-                // `let r = if c { let t = 1; &t } else { .. }`: `t`'s block has ended.
-                if let crate::hir::env::RefProvenance::Local(depth) = prov {
-                    if depth > self.current_scope_depth() && !self.speculating {
-                        self.report_block_escape(name.as_ref(), depth, span);
-                    }
-                }
-                self.borrow.ref_provenance.insert(name.clone(), prov);
-            } else {
-                // A new binding of the name holds something else now.
-                self.borrow.ref_provenance.remove(name.as_ref());
-            }
-            match self.store_target_of(expr) {
-                Some(target) => {
-                    self.borrow.store_targets.insert(name.clone(), target);
-                }
-                None => {
-                    self.borrow.store_targets.remove(name.as_ref());
+        if let Some((provenance, store_target)) = value_provenance {
+            // `let r = if c { let t = 1; &t } else { .. }`: `t`'s block has ended.
+            if let Some(crate::hir::env::RefProvenance::Local(depth)) = provenance {
+                if depth > self.current_scope_depth() && !self.speculating {
+                    self.report_block_escape(name.as_ref(), depth, span);
                 }
             }
+            self.set_ref_provenance_of(declared, provenance);
+            self.set_store_target_of(declared, store_target);
         }
         self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
         // A `&mut` bound before this line points at the earlier variable of this name.
@@ -1325,7 +1314,7 @@ impl<'a> TypeChecker<'a> {
 
         // A variable that this one hides keeps its pointer facts. A fact about this local can stay
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
-        self.set_mutable(name.as_ref(), *_is_mut);
+        self.set_mutable(declared, *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
         let var = crate::hir::prover::Var {
             name: name.clone(),
@@ -2136,6 +2125,7 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         let local = self.local_of_binder(local, iter, crate::syntax::LocalKind::For);
+        let var_ty = iter_ty.clone();
         self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
         let from_a_raw_pointer =
             self.may_give_a_reference_from_a_raw_pointer(iterable, &Default::default());
@@ -2166,7 +2156,7 @@ impl<'a> TypeChecker<'a> {
             name: iter.clone().into(),
             span: Span::default(),
         });
-        let range = range.map(|(lo, hi)| (lo, self.name_the_end_of_a_range(hi, iter)));
+        let range = range.map(|(lo, hi)| (lo, self.name_the_end_of_a_range(hi, &var_ty)));
         // The facts of the loop sit above this length, so the truncation after the loop drops
         // them. The fact that names the end stays, for the facts after the loop.
         let prev_constraints_len = self.consteval.constraints.len();
@@ -2299,7 +2289,7 @@ impl<'a> TypeChecker<'a> {
         let at_the_end = self.pointer_facts.clone();
         // The value of `i` where the loop ends gets a new name, so that a fact about it stays
         // after the end of the scope of `i`.
-        let exit = self.exit_value_of(iter);
+        let exit = self.exit_value_of(&var_ty);
         let renamed = exit.as_ref().map(|e| (iter.as_str(), e));
         self.pointer_facts_after_a_loop(Some(pointers_at_head), renamed);
         if let Some(c) = self.unroll_candidates.pop().filter(|c| c.used) {
@@ -2340,7 +2330,7 @@ impl<'a> TypeChecker<'a> {
     /// variable is moved if any path out of it moved it.
     fn settle_loop_moves(
         &mut self,
-        marks_before: Vec<Rc<std::collections::HashSet<String>>>,
+        marks_before: crate::hir::borrow_cx::MovedMarks,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
@@ -2360,13 +2350,14 @@ impl<'a> TypeChecker<'a> {
             .flatten()
             .reduce(Self::union_moved);
         if let Some(next_pass) = next_pass {
-            let mut moved: Vec<String> = next_pass
-                .iter()
-                .zip(&marks_before)
-                .take(outer_depth)
-                .filter(|(after, before)| !Rc::ptr_eq(after, before))
-                .flat_map(|(after, before)| after.difference(before).cloned())
-                .collect();
+            // Only a variable from outside the loop is there on the next pass.
+            let mut moved: Vec<String> = Vec::new();
+            if !Rc::ptr_eq(&next_pass, &marks_before) {
+                moved = (next_pass.difference(&marks_before))
+                    .filter(|(local, _)| self.is_a_local_of_the_first_scopes(*local, outer_depth))
+                    .map(|(_, place)| place.clone())
+                    .collect();
+            }
             moved.sort();
             for name in moved {
                 if !self.speculating {
@@ -2790,12 +2781,12 @@ impl<'a> TypeChecker<'a> {
     /// A new name `$end_N` for the end `b` of `for var in a..b`. The loop reads `b` once, and the
     /// name has the range of the type of `var`, so `i < b` keeps `i + 1` from wrapping also when
     /// `b` is a call or a `let` with no range fact. `$end_N == b` is a fact as a `let` would give.
-    fn name_the_end_of_a_range(&mut self, end: Expr, var: &str) -> Expr {
+    fn name_the_end_of_a_range(&mut self, end: Expr, var_ty: &Type) -> Expr {
         if matches!(end, Expr::Number(_)) {
             return end;
         }
-        let int = match self.lookup(var).map(|(t, _)| t.clone()) {
-            Some(Type::Scalar(e)) if e.int_bits().is_some() && e != ElementType::Bool => e,
+        let int = match var_ty {
+            Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e.clone(),
             _ => return end,
         };
         let name: crate::symbol::Symbol = format!("$end_{}", self.end_values.len()).into();
@@ -2820,10 +2811,11 @@ impl<'a> TypeChecker<'a> {
         named
     }
 
-    /// A new name for the value of the integer variable `var` where its loop ends.
-    fn exit_value_of(&mut self, var: &str) -> Option<Expr> {
-        let int = match self.lookup(var)?.0.clone() {
-            Type::Scalar(e) if e.int_bits().is_some() && e != ElementType::Bool => e,
+    /// A new name for the value of the integer loop variable, of type `var_ty`, where its loop
+    /// ends.
+    fn exit_value_of(&mut self, var_ty: &Type) -> Option<Expr> {
+        let int = match var_ty {
+            Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e.clone(),
             _ => return None,
         };
         let name = format!("$exit_{}", self.exit_values.len());
@@ -2896,9 +2888,7 @@ impl<'a> TypeChecker<'a> {
             let view_of = match declared.and_then(|l| self.borrow.declared_views.get(&l)) {
                 Some(owner) => Some(format!("A `let` made `{name}` a view of `{owner}`")),
                 None => self
-                    .borrow
-                    .foreign_views
-                    .contains_key(name)
+                    .is_foreign_view_var(name)
                     .then(|| format!("`{name}` is a view of memory from a pointer")),
             };
             if let Some(view_of) = view_of {
@@ -3052,8 +3042,8 @@ impl<'a> TypeChecker<'a> {
             let base = match place {
                 Expr::Identifier(id) => {
                     return through_shared
-                        && self.borrow.current_params.contains_key(&id.name)
-                        && !self.is_mutable(id.name.as_ref());
+                        && self.current_param_use(id).is_some()
+                        && !self.is_mutable_use(id);
                 }
                 Expr::MemberAccess(m) => &*m.base,
                 Expr::IndexAccess(i) => &*i.base,
@@ -3287,18 +3277,21 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
-        let Some((root, path)) = Self::extract_base_and_path(lhs) else {
+        let (Some((root, path)), Some(root_use)) = (
+            Self::extract_base_and_path(lhs),
+            crate::hir::places::root_use(lhs),
+        ) else {
             return;
         };
         if root != target
             || matches!(
-                self.lookup(&root).map(|(t, _)| t),
+                self.lookup_local(root_use).map(|(t, _)| t),
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             )
         {
             return;
         }
-        let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
+        let root_ty = self.lookup_local(root_use).map(|(t, _)| t.clone());
         // `c.cur = advance(c.cur)` passes on what the field `cur` points at. The checker records
         // that reborrow on `c` at `[cur]` too, but the value does not point into `c`.
         let held = self
@@ -3469,7 +3462,7 @@ impl<'a> TypeChecker<'a> {
             if let Expr::Identifier(id) = lhs {
                 owner_before = self.drops_owner_state(id.name.as_ref());
                 holds_its_buffer = self.holds_its_buffer(id.name.as_ref());
-                self.unconsume(id.name.as_ref());
+                self.unconsume(id);
             }
             // `p.a = v` after `p.a` was moved out gives the field a value again.
             if let Expr::MemberAccess(_) = lhs {
@@ -3726,7 +3719,7 @@ impl<'a> TypeChecker<'a> {
             if let Expr::Identifier(id) = lhs {
                 in_place = holds_its_buffer && self.writes_in_place(id.name.as_ref(), rhs);
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
-                self.unconsume(id.name.as_ref());
+                self.unconsume(id);
                 self.remove_view(id.name.as_ref());
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
@@ -3903,21 +3896,21 @@ impl<'a> TypeChecker<'a> {
         // For a reference `b`, a read `b[i]` names an element of `b`, so `*b = a` gives `b == a`
         // too, and the value `*a` is `a`. The name of a raw pointer is its address, so a write
         // through one gives no fact.
-        let reference_to_a_tensor = |name: &str| {
-            matches!(self.lookup(name),
+        let reference_to_a_tensor = |id: &IdentifierExpr| {
+            matches!(self.lookup_local(id),
                 Some((Type::Borrow { inner, .. }, _)) if matches!(**inner, Type::Tensor(..)))
         };
         let copied_to = match (op, &*lhs) {
             (None, Expr::Identifier(id)) if matches!(lhs_ty, Type::Tensor(..)) => Some(id),
             (None, Expr::Dereference(d)) => match &*d.expr {
-                Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => Some(id),
+                Expr::Identifier(id) if reference_to_a_tensor(id) => Some(id),
                 _ => None,
             },
             _ => None,
         };
         let copied = match &*rhs {
             Expr::Dereference(d) => match &*d.expr {
-                a @ Expr::Identifier(id) if reference_to_a_tensor(id.name.as_ref()) => a,
+                a @ Expr::Identifier(id) if reference_to_a_tensor(id) => a,
                 _ => &*rhs,
             },
             _ => &*rhs,
@@ -3942,23 +3935,15 @@ impl<'a> TypeChecker<'a> {
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
-        fn assigned_root(place: &Expr) -> Option<&crate::symbol::Symbol> {
-            match place {
-                Expr::Identifier(id) => Some(&id.name),
-                Expr::IndexAccess(access) => assigned_root(&access.base),
-                Expr::MemberAccess(access) => assigned_root(&access.base),
-                Expr::Dereference(deref) => assigned_root(&deref.expr),
-                _ => None,
-            }
-        }
         let pointer = match lhs {
             Expr::Identifier(id) => self.pointer_value_for(id.name.as_ref(), rhs),
             _ => None,
         };
-        if let Some(root) = assigned_root(lhs) {
+        if let Some(root_use) = crate::hir::places::root_use(lhs) {
+            let root = &root_use.name;
             // A write through a raw pointer changes the memory, but the pointer keeps its value.
             let through_a_pointer = !matches!(lhs, Expr::Identifier(_))
-                && matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)));
+                && matches!(self.lookup_local(root_use), Some((Type::Pointer(..), _)));
             if through_a_pointer {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
@@ -6922,10 +6907,7 @@ mod proof_cache_tests {
             checker.push_scope();
             let x = checker.new_local("x", crate::syntax::LocalKind::Param);
             checker.insert_local("x".into(), Type::Scalar(ElementType::U8), x);
-            checker
-                .borrow
-                .current_params
-                .insert("x".into(), Type::Scalar(ElementType::U8));
+            checker.record_param(x, Type::Scalar(ElementType::U8));
             let fact = Expr::RelationalOp(RelationalOpExpr::new(
                 Box::new(condition("x")),
                 RelationalOp::Ge,
@@ -7629,6 +7611,148 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(type_of(use_of("k", None)), None);
         assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
         assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+        // With the index of its scope, which tells whether a closure captures it.
+        let at = |id| (checker.local_with_depth(&id)).map(|(l, ty, d)| (l, ty.clone(), d));
+        let inner = checker.scopes.len() - 1;
+        assert_eq!(
+            at(use_of("n", Some(first))),
+            Some((first, Type::Scalar(ElementType::I32), inner))
+        );
+        assert_eq!(
+            at(use_of("n", None)),
+            Some((second, Type::Scalar(ElementType::I64), inner))
+        );
+        assert_eq!(
+            at(use_of("m", Some(m))),
+            Some((m, Type::Scalar(ElementType::Bool), inner - 1))
+        );
+        assert_eq!(at(use_of("n", Some(m))), None);
+    }
+
+    /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds
+    /// the later `n`, which is not.
+    #[test]
+    fn a_hidden_variable_keeps_its_mut() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (mut checker, first, second, _) = a_checker_with_a_hidden_n(&env, &mut worker);
+        checker.set_mutable(first, true);
+        checker.set_mutable(second, false);
+        assert!(checker.is_mutable_use(&use_of("n", Some(first))));
+        assert!(checker.is_mutable_local(first));
+        assert!(!checker.is_mutable_use(&use_of("n", Some(second))));
+        assert!(!checker.is_mutable_local(second));
+        assert!(!checker.is_mutable("n"));
+    }
+
+    /// A `match` on a reference binds `n`, and a later `let n = ..;` in the same scope hides it.
+    /// The hidden `n` keeps its mark, and the later `n` gets none.
+    #[test]
+    fn a_hidden_variable_stays_bound_behind_a_reference() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), first);
+        Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(first);
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), second);
+        assert!(checker.is_bound_behind_ref(&use_of("n", Some(first))));
+        assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
+        assert!(!checker.is_bound_behind_ref(&use_of("n", None)));
+        // A second check of a binder, as in a loop body, starts its variable with no mark.
+        Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(second);
+        checker.insert_local("n".into(), i32_ty, second);
+        assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
+    }
+
+    /// `n` is moved, and a later `let n = ..;` in the same scope hides it. The move of the hidden
+    /// `n` keeps its mark, and the later `n` is not moved.
+    #[test]
+    fn a_hidden_variable_keeps_its_move() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), first);
+        checker.mark_used_keep_drop("n");
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), second);
+        assert!(checker
+            .borrow
+            .moved_vars
+            .contains(&(first, "n".to_string())));
+        assert!(!checker.is_moved("n"));
+        let first_use = use_of("n", Some(first));
+        assert!(checker.is_moved_use(&first_use));
+        assert!(!checker.is_moved_use(&use_of("n", Some(second))));
+        // A second check of a binder, as in a loop body, starts its variable with no moves.
+        checker.mark_used_keep_drop("n");
+        assert!(checker.is_moved("n"));
+        checker.insert_local("n".into(), i32_ty, second);
+        assert!(!checker.is_moved("n"));
+        // A new value for the hidden `n` ends only its own move.
+        checker.mark_used_keep_drop("n");
+        checker.unconsume(&first_use);
+        assert!(!checker.is_moved_use(&first_use));
+        assert!(checker.is_moved("n"));
+    }
+
+    /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the
+    /// later `p`, which has no entries. The hidden parameter keeps its entries by its ID.
+    #[test]
+    fn a_hidden_parameter_keeps_its_borrow_entries() {
+        use crate::hir::env::RefProvenance;
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        let set_all = |checker: &mut TypeChecker<'_>, local| {
+            checker.set_ref_provenance_of(local, Some(RefProvenance::External));
+            checker.set_store_target_of(local, Some(RefProvenance::External));
+            checker.set_foreign_view(local, Some(None));
+        };
+        checker.push_scope();
+        let param = checker.new_local("p", crate::syntax::LocalKind::Param);
+        checker.insert_local("p".into(), i32_ty.clone(), param);
+        checker.record_param(param, i32_ty.clone());
+        set_all(&mut checker, param);
+        assert_eq!(checker.current_param("p"), Some(&i32_ty));
+        let later = checker.new_local("p", crate::syntax::LocalKind::Let);
+        checker.insert_local("p".into(), i32_ty.clone(), later);
+        assert_eq!(checker.current_param("p"), None);
+        assert_eq!(
+            checker.current_param_use(&use_of("p", Some(param))),
+            Some(&i32_ty)
+        );
+        assert_eq!(checker.current_param_use(&use_of("p", Some(later))), None);
+        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(checker.binding_store_target("p"), None);
+        assert!(!checker.is_foreign_view_var("p"));
+        let b = &checker.borrow;
+        assert!(b.current_params.contains_key(&param));
+        assert!(b.ref_provenance.contains_key(&param));
+        assert!(b.store_targets.contains_key(&param));
+        assert!(b.foreign_views.contains_key(&param));
+        // A second check of a binder, as in a loop body, starts its variable with no entries.
+        set_all(&mut checker, later);
+        assert!(checker.is_foreign_view_var("p"));
+        checker.insert_local("p".into(), i32_ty, later);
+        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(checker.binding_store_target("p"), None);
+        assert!(!checker.is_foreign_view_var("p"));
     }
 
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.

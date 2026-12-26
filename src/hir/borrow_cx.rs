@@ -17,6 +17,15 @@ use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+/// The value of a block, found while the block's variables are in scope: where its named parts
+/// point, and whether a part has no name, such as `&5`. A part with no name lives in the code
+/// that uses the value of the block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockValue {
+    pub(crate) provenance: Option<RefProvenance>,
+    pub(crate) unnamed: bool,
+}
+
 /// The active borrow table plus the NLL liveness that keeps it honest, and the rest of the frontend's
 /// borrow/move-checking state (moves, reference provenance, current parameters). See the module docs.
 #[derive(Clone)]
@@ -35,38 +44,35 @@ pub(crate) struct BorrowCx {
     /// Whether borrow-conflict checks are suppressed (e.g. while typing a member-access receiver,
     /// which must not itself trip the borrow rules it is only being read to resolve).
     pub(crate) skip_borrow_check: bool,
-    /// Moved/consumed linear locals, one `HashSet` per lexical scope, kept in lock-step with
-    /// `TypeChecker::scopes` (pushed/popped together). Innermost is `.last()`; starts with one scope
-    /// so a top-level `consume` always has a slot to mark.
-    /// Each set is shared with the copies that a loop check or an exit keeps, and a change
-    /// makes it its own first.
-    pub(crate) moved_vars: Vec<Rc<HashSet<String>>>,
+    /// The variables and fields that the current function moved. See [`MovedMarks`].
+    pub(crate) moved_vars: MovedMarks,
     /// The fields in `moved_vars`, with the local of their variable, that moved with no note
     /// to the drop bookkeeping: a field with nothing to drop. A new value for one needs no note.
     pub(crate) moved_without_a_drop_note: HashSet<(LocalId, String)>,
     /// True while the checker reads the field that a `match` tests and no arm binds a name.
     /// The `match` then only reads the field, so a field with nothing to drop stays.
     pub(crate) scrutinee_binds_nothing: bool,
-    /// The bindings declared `mut`, one set per lexical scope, kept in step with `moved_vars`.
-    /// Every other binding is read-only.
-    pub(crate) mutable_vars: Vec<Rc<HashSet<String>>>,
-    /// The names that a `match` on a reference bound to a part of the value behind it, one set
-    /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
-    pub(crate) bound_behind_ref: Vec<Rc<HashSet<String>>>,
-    /// Provenance of each reference-typed *local* binding (#243): does it root in caller memory
-    /// (`External`) or a function-local slot (`Local`)? Reset per function.
-    pub(crate) ref_provenance: HashMap<Symbol, RefProvenance>,
-    /// For each local that holds a `&mut` to something that can hold a reference: where a
-    /// write through it lands. `Local(depth)` is the block of the variable it points at, and
-    /// `External` is memory the caller owns. Reset per function.
-    pub(crate) store_targets: HashMap<Symbol, RefProvenance>,
+    /// The variables that the current function declares `mut`, by variable ID. The checker
+    /// refuses a change to any other variable.
+    pub(crate) mutable_vars: Rc<HashSet<LocalId>>,
+    /// The variables, by variable ID, that a `match` on a reference bound to a part of the value
+    /// behind it. They do not own their values.
+    pub(crate) bound_behind_ref: Rc<HashSet<LocalId>>,
+    /// Provenance of each variable that can hold a reference, and of each reference
+    /// parameter that an assignment gave a new value, by variable ID: does it root in caller
+    /// memory (`External`) or a function-local slot (`Local`)?
+    pub(crate) ref_provenance: HashMap<LocalId, RefProvenance>,
+    /// For each variable, by ID, that holds a `&mut` to something that can hold a reference:
+    /// where a write through it lands. `Local(depth)` is the block of the variable it points
+    /// at, and `External` is memory the caller owns.
+    pub(crate) store_targets: HashMap<LocalId, RefProvenance>,
     /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
     /// A store through the local is then a store into `v`. Reset per function.
     pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
-    /// Parameters (name -> declared type) of the function currently being checked (#243). Reset per
-    /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
-    /// local binding of the same reference type.
-    pub(crate) current_params: HashMap<Symbol, Type>,
+    /// The declared type of each parameter of the function and the closures being checked, by
+    /// variable ID. Lets the return-escape analysis tell a caller-owned reference parameter
+    /// apart from a variable of the same reference type.
+    pub(crate) current_params: HashMap<LocalId, Type>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// The log of each loop body being checked, innermost last. See `check/loop_borrows.rs`.
@@ -99,22 +105,29 @@ pub(crate) struct BorrowCx {
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
     /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
-    /// with `moved_vars`.
+    /// with `TypeChecker::scopes`.
     pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
     /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
     /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
     /// scopes. Reset per function.
     pub(crate) expr_tails: HashMap<crate::syntax::Span, crate::hir::check::views::ExprTailSummary>,
-    /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
-    /// `tensor_view_2d`), with where
-    /// that pointer points. Reset per function.
-    pub(crate) foreign_views: HashMap<Symbol, Option<crate::hir::env::RefProvenance>>,
+    /// The variables, by ID, bound to a view of memory from a raw pointer (`tensor_view_1d`,
+    /// `tensor_view_2d`), with where that pointer points.
+    pub(crate) foreign_views: HashMap<LocalId, Option<crate::hir::env::RefProvenance>>,
     /// The variables bound to a view of memory from a `*const` pointer. Nothing can write
     /// through them. Reset per function.
     pub(crate) const_views: HashSet<Symbol>,
     /// The `if`, `match` and `unsafe` blocks, by position, whose value points into one of their
     /// own blocks. That block ends before any code uses the value.
     pub(crate) values_into_their_own_blocks: HashSet<crate::syntax::Span>,
+    /// The value of each `if`, `match`, `unsafe`, `tasks` and `spawn` block, by position. It is
+    /// found before the block's variables go out of scope. Copied tuple-`match` arms share a
+    /// position, which relies on reading each block's value right after checking it. Reset per
+    /// function.
+    pub(crate) block_value_provenances: HashMap<crate::syntax::Span, BlockValue>,
+    /// `Some` while the value of a block is found before the block's scope ends. It is true once
+    /// a value with no name, such as `&5` or a closure literal, was found in it.
+    pub(crate) finding_block_value: Option<bool>,
     /// Each `&` variable that may point to a broadcast, or to a view made from one: `r` after
     /// `let r = &b`. Reset per function.
     pub(crate) refs_to_broadcasts: HashSet<LocalId>,
@@ -303,47 +316,27 @@ impl BlockUses {
     }
 }
 
-/// Adds `name` to a set that copies of the checker state can share. The set is made unshared
+/// The moved variables and fields, each as the ID of its variable and the place as written:
+/// `p` or `p.a.c`. A move of a variable that a later `let` hides keeps its mark. The copies that
+/// a loop check or an exit keeps share the set, and a change makes it its own first.
+pub(crate) type MovedMarks = Rc<HashSet<(LocalId, String)>>;
+
+/// Adds `item` to a set that copies of the checker state can share. The set is made unshared
 /// only when it changes.
-pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if !set.contains(name) {
-        Rc::make_mut(set).insert(name.to_string());
+pub(crate) fn insert_shared<T: Eq + std::hash::Hash + Clone>(set: &mut Rc<HashSet<T>>, item: T) {
+    if !set.contains(&item) {
+        Rc::make_mut(set).insert(item);
     }
 }
 
-/// Removes `name` from a set that copies of the checker state can share. The set is made
-/// unshared only when it changes.
-pub(crate) fn remove_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if set.contains(name) {
-        Rc::make_mut(set).remove(name);
-    }
-}
-
-/// Maps `name` to `value` in a map that copies of the checker state can share. The map is made
-/// unshared only when it changes.
-pub(crate) fn insert_map_shared<V: PartialEq + Clone>(
-    map: &mut Rc<HashMap<String, V>>,
-    name: &str,
-    value: V,
-) {
-    if map.get(name) != Some(&value) {
-        Rc::make_mut(map).insert(name.to_string(), value);
-    }
-}
-
-/// Removes `name` from a map that copies of the checker state can share. The map is made
-/// unshared only when it changes.
-pub(crate) fn remove_map_shared<V: Clone>(map: &mut Rc<HashMap<String, V>>, name: &str) {
-    if map.contains_key(name) {
-        Rc::make_mut(map).remove(name);
-    }
-}
-
-/// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
+/// Keeps only the items of a shared set that `keep` accepts. The set is made unshared only when
 /// it changes.
-pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {
+pub(crate) fn retain_shared<T: Eq + std::hash::Hash + Clone>(
+    set: &mut Rc<HashSet<T>>,
+    keep: impl Fn(&T) -> bool,
+) {
     if !set.iter().all(&keep) {
-        Rc::make_mut(set).retain(|name| keep(name));
+        Rc::make_mut(set).retain(|item| keep(item));
     }
 }
 
@@ -351,7 +344,7 @@ pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String
 /// moved marks, joined over every such statement.
 #[derive(Default, Clone)]
 pub(crate) struct LoopExits {
-    pub(crate) at_break: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_break: Option<MovedMarks>,
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
@@ -359,7 +352,7 @@ pub(crate) struct LoopExits {
     pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
-    pub(crate) at_continue: Option<Vec<Rc<HashSet<String>>>>,
+    pub(crate) at_continue: Option<MovedMarks>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
     pub(crate) changed_before: Rc<HashSet<crate::syntax::LocalId>>,
@@ -390,12 +383,11 @@ impl Default for BorrowCx {
             field_values: Vec::new(),
             current_stmt_idx: Vec::new(),
             skip_borrow_check: false,
-            // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
-            moved_vars: vec![Rc::default()],
+            moved_vars: Rc::default(),
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
-            mutable_vars: vec![Rc::default()],
-            bound_behind_ref: vec![Rc::default()],
+            mutable_vars: Rc::default(),
+            bound_behind_ref: Rc::default(),
             ref_provenance: HashMap::new(),
             store_targets: HashMap::new(),
             store_target_vars: HashMap::new(),
@@ -409,6 +401,8 @@ impl Default for BorrowCx {
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             values_into_their_own_blocks: HashSet::new(),
+            block_value_provenances: HashMap::new(),
+            finding_block_value: None,
             refs_to_broadcasts: HashSet::new(),
             view_owners_by_let: HashMap::new(),
             declared_views: HashMap::new(),

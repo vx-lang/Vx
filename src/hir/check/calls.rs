@@ -1897,7 +1897,7 @@ impl<'a> TypeChecker<'a> {
                         // A call uses up a closure that runs once.
                         let once = self.mono.closures_that_run_once.get(&struct_name).cloned();
                         if let (Some(moved), false) = (once, self.speculating) {
-                            if self.is_moved(&resolved_name) {
+                            if self.is_moved_use(&callee_var) {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4001,
                                     format!(
@@ -1907,7 +1907,7 @@ impl<'a> TypeChecker<'a> {
                                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                                 );
                             } else {
-                                self.consume(&resolved_name);
+                                self.consume_use(&callee_var);
                             }
                         }
                         let call_name = format!("{}_call", struct_name);
@@ -2738,7 +2738,11 @@ impl<'a> TypeChecker<'a> {
                 if let (Type::Pointer(p_inner, p_place, _), Type::Pointer(a_inner, a_place, _)) =
                     (param_ty, &arg_ty)
                 {
-                    if p_place != a_place && self.is_assignable(p_inner, a_inner) {
+                    if !self
+                        .transfer_cost_graph
+                        .is_same_pointer_place(p_place, a_place)
+                        && self.is_assignable(p_inner, a_inner)
+                    {
                         let memory = |place: &Option<crate::syntax::Placement>| match place {
                             Some(p) => p.as_written(),
                             None => "host memory".to_string(),
@@ -3658,7 +3662,10 @@ impl<'a> TypeChecker<'a> {
         } else {
             for (i, param) in generic_func.generics.iter().enumerate() {
                 if i < explicit_generic_args.len() {
-                    mapping.insert(param.name().into(), explicit_generic_args[i].clone());
+                    let written = self
+                        .transfer_cost_graph
+                        .with_complete_placements(&explicit_generic_args[i]);
+                    mapping.insert(param.name().into(), written.into_owned());
                 }
             }
             // Which argument first bound each generic name, so a later conflict can say where
@@ -3696,7 +3703,7 @@ impl<'a> TypeChecker<'a> {
                                 name,
                                 param_ty,
                                 arg_ty,
-                                Self::const_extent_note(param_ty, &arg_ty),
+                                self.const_extent_note(param_ty, &arg_ty),
                                 Self::dim_conflict_note(param_ty, &arg_ty, &mapping, &bound_by, i + 1)
                             ),
                             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
@@ -5531,9 +5538,9 @@ impl<'a> TypeChecker<'a> {
                     {
                         match &**obj {
                             Expr::Identifier(id)
-                                if !self.refuse_move_behind_ref(&id.name, &id.name, &id.span) =>
+                                if !self.refuse_move_behind_ref(id, &id.name, &id.span) =>
                             {
-                                self.consume(&id.name);
+                                self.consume_use(id);
                             }
                             // `p.a.take()` moves `p.a` out of `p`, as `take(p.a)` does.
                             Expr::MemberAccess(_) => self.move_field_out(obj, &base_ty),

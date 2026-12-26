@@ -163,14 +163,14 @@ pub extern "C" fn vx_build_tokenizer(filepath: *const c_char, vocab_size: i32) -
 
 #[no_mangle]
 pub extern "C" fn vx_decode_token(
-    tokenizer_ptr: *mut c_void,
+    tokenizer_ptr: *const c_void,
     prev_token: i32,
     token: i32,
 ) -> *mut c_char {
     if tokenizer_ptr.is_null() {
         return ptr::null_mut();
     }
-    let t = unsafe { &*(tokenizer_ptr as *mut Tokenizer) };
+    let t = unsafe { &*(tokenizer_ptr as *const Tokenizer) };
     if token < 0 || token >= t.vocab_size {
         return ptr::null_mut();
     }

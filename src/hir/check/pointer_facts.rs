@@ -302,6 +302,19 @@ const ADDRESS_FUNCTIONS: [&str; 11] = [
     "null_mut",
 ];
 
+/// `e`, or the value in it when it is an `unsafe` block with only a value, as
+/// `unsafe { p as *mut T }`. Such a block has the value of that expression.
+fn through_a_value_only_unsafe_block(e: &Expr) -> &Expr {
+    match e {
+        Expr::UnsafeBlock(UnsafeBlockExpr {
+            stmts,
+            ret: Some(r),
+            ..
+        }) if stmts.is_empty() => through_a_value_only_unsafe_block(r),
+        e => e,
+    }
+}
+
 /// The name of the function that the call `name` calls, without its module path and type
 /// arguments. An instance of a generic function is named `offset$i64`.
 /// Whether `e` can name the local `var`. A name with no ID can be any variable of its name.
@@ -872,6 +885,12 @@ impl<'a> TypeChecker<'a> {
                 _ => fresh(self),
             },
             Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee, b.is_mut),
+            // An `unsafe` block with only a value, as `unsafe { p as *mut T }`.
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => self.pointer_value(r, pointee),
             _ => fresh(self),
         }
     }
@@ -900,6 +919,11 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) => element_of(&self.lookup_local(id)?.0),
             Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
             Expr::AsCast(c) => element_of(&c.target_ty),
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => self.element_type_of(r),
             _ => None,
         }
     }
@@ -1185,6 +1209,7 @@ impl<'a> TypeChecker<'a> {
         if self.pointer_function.ensures.is_empty() || self.speculating {
             return;
         }
+        let value = value.map(through_a_value_only_unsafe_block);
         let returned = match value {
             Some(v) if matches!(self.check_expr_type_probe(v), Type::Pointer(..)) => {
                 let value = self.pointer_value(v, None);
@@ -1397,10 +1422,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A move took the value out of the local variable `var`, or out of a field of it.
-    pub(crate) fn pointer_facts_move_out(&mut self, name: &str) {
-        let var = self.pointer_var(name);
+    pub(crate) fn pointer_facts_move_out(&mut self, var: Var) {
         if self.pointer_facts.has_local(&var) {
-            let why = self.in_branch(format!("the move out of `{name}`"));
+            let why = self.in_branch(format!("the move out of `{}`", var.name));
             let at = self.errors.at;
             self.pointer_facts.end_init_of_local(&var, at, &why);
         }
@@ -2471,7 +2495,7 @@ impl<'a> TypeChecker<'a> {
             return Some(Vec::new());
         }
         let a_caller_reference = |c: &Self, name: &str| {
-            c.borrow.current_params.contains_key(name)
+            c.current_param(name).is_some()
                 && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
                 && !c.pointer_function.params_changed.contains(name)
                 && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))

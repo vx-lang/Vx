@@ -244,10 +244,7 @@ impl<'a> TypeChecker<'a> {
         }
         let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
         if root_ty.as_ref().is_some_and(Self::is_ref_type) {
-            let provenance = match self.borrow.current_params.get(root.as_str()) {
-                Some(_) => Some(RefProvenance::External),
-                None => self.borrow.ref_provenance.get(root.as_str()).copied(),
-            };
+            let provenance = self.binding_ref_provenance(&root);
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
             let repeats = self.refers_to_a_broadcast(&root);
@@ -450,13 +447,41 @@ impl<'a> TypeChecker<'a> {
                 },
             ) => {
                 let owner = view.owner();
-                self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E4005,
+                let message = if self
+                    .lookup(owner)
+                    .is_some_and(|(t, _)| Self::is_ref_type(t))
+                {
+                    let mut owned: Vec<&str> = view
+                        .behind
+                        .iter()
+                        .map(|(o, _)| o.as_str())
+                        .filter(|o| self.lookup(o).is_some_and(|(t, _)| !Self::is_ref_type(t)))
+                        .collect();
+                    owned.dedup();
+                    match owned.as_slice() {
+                        [target] => format!(
+                            "this returns a view through `{owner}` into `{target}`, a tensor this \
+                             function owns, which is gone once the function returns. Take \
+                             `{target}` by reference (`&`) and return the view as a reference, or \
+                             return `.clone()` to give the caller a copy"
+                        ),
+                        _ => format!(
+                            "this returns a view through `{owner}` into a tensor this function \
+                             owns, which is gone once the function returns. Take that tensor by \
+                             reference (`&`) and return the view as a reference, or return \
+                             `.clone()` to give the caller a copy"
+                        ),
+                    }
+                } else {
                     format!(
                         "this returns a view of `{owner}`, a tensor this function owns, which is \
                          gone once the function returns. Take `{owner}` by reference (`&`), and \
                          return the view as a reference, so it points into the caller's tensor"
-                    ),
+                    )
+                };
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E4005,
+                    message,
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
                 return;
@@ -484,7 +509,7 @@ impl<'a> TypeChecker<'a> {
     /// `tensor_view_1d(..)` or `tensor_view_2d(..)`, or a variable bound to one.
     fn is_foreign_view(&self, expr: &Expr) -> bool {
         match crate::syntax::expr::bare_unsafe_value(expr) {
-            Expr::Identifier(id) => self.borrow.foreign_views.contains_key(&id.name),
+            Expr::Identifier(id) => self.is_foreign_view_var(&id.name),
             e => Self::views_foreign_memory(e),
         }
     }
