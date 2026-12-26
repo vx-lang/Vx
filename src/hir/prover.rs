@@ -1896,6 +1896,7 @@ fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Ex
         Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: c.owner_type_args.clone(),
             name: c.name.clone(),
+            local: c.local,
             type_args: c.type_args.clone(),
             args: c.args.iter().map(|a| *sub(a)).collect(),
             span: c.span,

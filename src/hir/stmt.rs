@@ -717,6 +717,24 @@ impl<'a> TypeChecker<'a> {
                 declared_from.entry(l.name.clone()).or_insert(i + 1);
             }
         }
+        // A call by a name may call a local closure, so its name counts as a use with no local.
+        let mut use_locals: HashMap<crate::symbol::Symbol, HashSet<_>> = HashMap::new();
+        let mut note_use = |e: &Expr| match e {
+            Expr::Identifier(id) => {
+                use_locals
+                    .entry(id.name.clone())
+                    .or_default()
+                    .insert(id.local);
+            }
+            Expr::FunctionCall(c) => {
+                use_locals.entry(c.name.clone()).or_default().insert(None);
+            }
+            _ => {}
+        };
+        syntax::expr::visit_exprs(body, &mut note_use);
+        if let Some(tail) = tail {
+            syntax::expr::visit_expr(tail, &mut note_use);
+        }
         let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
             body.iter().map(Self::reads_and_assigns).unzip();
         let one = std::slice::from_ref;
@@ -749,6 +767,7 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(bare_block.len(), reads.len());
         let mut uses = BlockUses {
             last_use,
+            use_locals,
             declared_from,
             header_reads: HashSet::new(),
             is_loop: false,
@@ -1007,11 +1026,17 @@ impl<'a> TypeChecker<'a> {
         self.errors.at = prev_statement_span;
     }
 
-    /// The tiles of the value of `let name`. A tensor that the initializer moved, as in
-    /// `let b = id(a)`, is gone before them.
-    fn place_for_let(&mut self, name: &str, ty: &Type, context: &str, span: &Span) {
+    /// The tiles of the value of a `let`, held by its local `holder`. A tensor that the
+    /// initializer moved, as in `let b = id(a)`, is gone before them.
+    fn place_for_let(
+        &mut self,
+        holder: crate::syntax::LocalId,
+        ty: &Type,
+        context: &str,
+        span: &Span,
+    ) {
         self.end_moved_tiles();
-        let prev = self.traffic.tile_holder.replace(name.to_string());
+        let prev = self.traffic.tile_holder.replace(holder);
         self.check_type_placement(ty, context, span);
         self.traffic.tile_holder = prev;
     }
@@ -1031,7 +1056,7 @@ impl<'a> TypeChecker<'a> {
         let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
         self.declared_vars.push((name.clone(), *span, declared));
         self.declared_names.insert(name.clone());
-        if *_is_mut {
+        if *_is_mut && !self.task_copies.contains_key(&declared) {
             self.declared_mut_vars.push((name.clone(), *span, declared));
         }
 
@@ -1046,6 +1071,7 @@ impl<'a> TypeChecker<'a> {
             self.fold_extents(ann);
         }
         let target_depth = self.scopes.len();
+        let prev_let_local = self.current_let_local.replace((name.clone(), declared));
         self.current_assignment_target = if ty_ann
             .as_ref()
             .is_some_and(|ann| matches!(ann, Type::Scalar(_)))
@@ -1077,7 +1103,7 @@ impl<'a> TypeChecker<'a> {
         self.let_closure = matches!(&*expr, Expr::Closure(_)).then_some(*span);
         let prev_holder = self.traffic.tile_holder.take();
         if matches!(&*expr, Expr::Transfer(_)) {
-            self.traffic.tile_holder = Some(name.to_string());
+            self.traffic.tile_holder = Some(declared);
         }
         // The parser's `let` for the sum in `let r = (v + w)[1]` holds what was the base of an
         // index. Reading an index does not move its base, so `v` and `w` stay usable.
@@ -1090,6 +1116,7 @@ impl<'a> TypeChecker<'a> {
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, ty_ann.as_ref());
         self.expected_type = prev_expected;
         self.current_assignment_target = AssignmentTarget::None;
+        self.current_let_local = prev_let_local;
         self.borrow.end_let();
 
         // The value is the new variable's, by its ID. A `let` that hides another variable of the
@@ -1165,7 +1192,7 @@ impl<'a> TypeChecker<'a> {
             }
             // Capacity: a placed tensor annotation must fit its memory space.
             if !memory_already_recorded {
-                self.place_for_let(name, ann, &context, span);
+                self.place_for_let(declared, ann, &context, span);
             }
             self.shadow_borrows(name);
             let local = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
@@ -1177,7 +1204,7 @@ impl<'a> TypeChecker<'a> {
             // only in the initializer -- the ordinary spelling -- escaped capacity admission,
             // element-type admission, and the working set.
             if !memory_already_recorded {
-                self.place_for_let(name, &ty, &context, span);
+                self.place_for_let(declared, &ty, &context, span);
             }
             self.shadow_borrows(name);
             // A reference is valid no longer than the variable that holds it. So `alias` in
@@ -1250,7 +1277,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             self.borrow.foreign_views.remove(name);
             if !self.speculating {
-                self.drops_note_owner(name.as_ref(), &binding_ty, *_is_mut);
+                self.drops_note_owner(name.as_ref(), declared, &binding_ty, *_is_mut);
             }
         }
         // `let r = if c { a } else { b }` holds what `a` and `b` hold.
@@ -1300,9 +1327,12 @@ impl<'a> TypeChecker<'a> {
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(name.as_ref(), *_is_mut);
         let pointer = self.pointer_value_for(name.as_ref(), expr);
-        let var = self.pointer_var(name.as_ref());
+        let var = crate::hir::prover::Var {
+            name: name.clone(),
+            local: Some(declared),
+        };
         self.pointer_facts.forget_var(&var);
-        self.note_pointer_value(name.as_ref(), pointer);
+        self.note_pointer_value(var, pointer);
         self.pointer_facts_name_the_result(name.as_ref(), expr);
         self.pointer_facts_note_an_owner(name.as_ref(), expr);
         // `raw::extent(t)` folds to its literal element count first: the prover cannot
@@ -1917,7 +1947,7 @@ impl<'a> TypeChecker<'a> {
         let defers_consume = consume
             && match &**iterable {
                 Expr::Identifier(id) => matches!(
-                    self.lookup(id.name.as_ref()).map(|(t, _)| t),
+                    self.lookup_local(id).map(|(t, _)| t),
                     Some(Type::GenericInstance(..)) | Some(Type::Struct(..))
                 ),
                 _ => false,
@@ -2117,7 +2147,10 @@ impl<'a> TypeChecker<'a> {
         // prove false things. The facts sit above `prev_constraints_len`, so the
         // truncation below drops them at loop exit with the invariants.
         // A pointer fact about this local can stay from an earlier check of an outer loop body.
-        let var = self.pointer_var(iter);
+        let var = crate::hir::prover::Var {
+            name: iter.as_str().into(),
+            local: Some(local),
+        };
         self.pointer_facts.forget_var(&var);
         // Only facts the prover can lower are recorded; an unlowerable bound
         // (a call) would make every later proof in the function warn.
@@ -3399,6 +3432,21 @@ impl<'a> TypeChecker<'a> {
         consume: bool,
         operand_ty: Option<&mut Option<crate::syntax::ElementType>>,
     ) -> bool {
+        // An assignment in the value of a `let` writes another variable than that `let`.
+        let prev_let_local = self.current_let_local.take();
+        let in_place = self.check_assign_stmt_in(lhs, op, rhs, consume, operand_ty);
+        self.current_let_local = prev_let_local;
+        in_place
+    }
+
+    fn check_assign_stmt_in(
+        &mut self,
+        lhs: &mut Expr,
+        op: Option<&BinaryOp>,
+        rhs: &mut Expr,
+        consume: bool,
+        operand_ty: Option<&mut Option<crate::syntax::ElementType>>,
+    ) -> bool {
         self.strip_tensor_deref_at_root(lhs);
         // Assigning to a moved variable gives it a value again. A write does not read what
         // was there, so the move stops being in the way -- and the mark has to go before the
@@ -3928,7 +3976,8 @@ impl<'a> TypeChecker<'a> {
             self.keep_call_result_ensures(&name, &value);
         }
         if let Expr::Identifier(id) = lhs {
-            self.note_pointer_value(id.name.as_ref(), pointer);
+            let var = self.pointer_var_of(id);
+            self.note_pointer_value(var, pointer);
         }
         // The old value of a type with a drop is dropped, which can free memory.
         if !self.drops_glue(&lhs_ty).is_empty() {
@@ -7503,6 +7552,89 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(checker.const_value_of("n"), None);
     }
 
+    /// A checker with `let n : i32 = ..; let n : i64 = ..;` in one scope, inside a scope with
+    /// `let m : bool`. It gives the locals of the two `n` and the local of `m`.
+    fn a_checker_with_a_hidden_n<'a>(
+        env: &'a GlobalAstEnv<'a>,
+        worker: &'a mut crate::session::LocalWorkerState,
+    ) -> (
+        TypeChecker<'a>,
+        crate::syntax::LocalId,
+        crate::syntax::LocalId,
+        crate::syntax::LocalId,
+    ) {
+        let mut checker = TypeChecker::new(env, worker);
+        let current = crate::syntax::types::Topology::Current;
+        checker.push_scope();
+        let m = checker.new_local("m", crate::syntax::LocalKind::Let);
+        let outer = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[outer]).insert(
+            "m".into(),
+            crate::hir::env::ScopeVar {
+                ty: (Type::Scalar(ElementType::Bool), current.clone()),
+                local: m,
+                hides: Vec::new(),
+            },
+        );
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let inner = checker.scopes.len() - 1;
+        Rc::make_mut(&mut checker.scopes[inner]).insert(
+            "n".into(),
+            crate::hir::env::ScopeVar {
+                ty: (Type::Scalar(ElementType::I64), current.clone()),
+                local: second,
+                hides: vec![(first, (Type::Scalar(ElementType::I32), current))],
+            },
+        );
+        (checker, first, second, m)
+    }
+
+    fn use_of(name: &str, local: Option<crate::syntax::LocalId>) -> IdentifierExpr {
+        IdentifierExpr {
+            local,
+            name: name.into(),
+            span: Span::default(),
+        }
+    }
+
+    /// A use with a local finds that local, also the hidden `n`. A use with no local finds the
+    /// nearest variable of its name.
+    #[test]
+    fn a_use_finds_the_variable_of_its_local() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (checker, first, second, m) = a_checker_with_a_hidden_n(&env, &mut worker);
+        let type_of = |id: IdentifierExpr| checker.lookup_local(&id).map(|(t, _)| t.clone());
+        let i32_type = Some(Type::Scalar(ElementType::I32));
+        let i64_type = Some(Type::Scalar(ElementType::I64));
+        assert_eq!(type_of(use_of("n", Some(first))), i32_type);
+        assert_eq!(type_of(use_of("n", Some(second))), i64_type);
+        assert_eq!(type_of(use_of("n", None)), i64_type);
+        assert_eq!(
+            type_of(use_of("m", Some(m))),
+            Some(Type::Scalar(ElementType::Bool))
+        );
+        assert_eq!(type_of(use_of("k", None)), None);
+        assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
+        assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+    }
+
+    /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.
+    #[test]
+    #[should_panic(expected = "which no open scope declares")]
+    fn a_use_with_a_local_that_no_scope_declares_stops_the_compiler() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (checker, _, _, m) = a_checker_with_a_hidden_n(&env, &mut worker);
+        let _ = checker.lookup_local(&use_of("n", Some(m)));
+    }
+
     /// `let n = 5; let n = 6;` in one scope. The name reads the second `n`. A use that holds the
     /// ID of the first `n`, as the compiler writes for a hidden variable, reads 5.
     #[test]
@@ -7524,7 +7656,13 @@ fn main() -> i32 { return f(9); }";
                     crate::syntax::types::Topology::Current,
                 ),
                 local: second,
-                hides: vec![(first, Type::Scalar(ElementType::I32))],
+                hides: vec![(
+                    first,
+                    (
+                        Type::Scalar(ElementType::I32),
+                        crate::syntax::types::Topology::Current,
+                    ),
+                )],
             },
         );
         let values = checker.consteval.scope_values_mut(scope);

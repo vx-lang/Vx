@@ -5697,9 +5697,17 @@ impl<'r> Lowerer<'r> {
         ix: &crate::syntax::IndexAccessExpr,
         locals: &InferLocals,
     ) -> Option<ElementType> {
+        // `a[0..3]` is a view, also when it has one index for each dimension of `a`.
+        let is_a_range = |e: &Expr| matches!(e, Expr::Range(_));
+        if is_a_range(&ix.index) {
+            return None;
+        }
         let mut indices = 1;
         let mut root = &*ix.base;
         while let Expr::IndexAccess(inner) = root {
+            if is_a_range(&inner.index) {
+                return None;
+            }
             indices += 1;
             root = &*inner.base;
         }
@@ -5915,6 +5923,11 @@ impl<'r> Lowerer<'r> {
         // The facts of the loops around the site are about locals of this function.
         let saved_ranges = std::mem::take(&mut self.range_loops);
         let saved_clauses = std::mem::take(&mut self.overlap_clauses);
+        let saved_lane = self.across.lane_element.take();
+        let saved_row = self
+            .across
+            .subgroup_row
+            .take_if(|row| matches!(row, across::SubgroupRow::Index(_)));
         let depth = self.open_block();
         let mut lowered = Ok(());
         for (i, ((name, ty), val)) in body.params.iter().zip([src, dst]).enumerate() {
@@ -5942,6 +5955,10 @@ impl<'r> Lowerer<'r> {
         self.place_bindings = saved_places;
         self.range_loops = saved_ranges;
         self.overlap_clauses = saved_clauses;
+        self.across.lane_element = saved_lane;
+        if saved_row.is_some() {
+            self.across.subgroup_row = saved_row;
+        }
         lowered
     }
 
@@ -9611,50 +9628,6 @@ fn overlap_clauses(
             (p != q).then_some((p, q, n))
         })
         .collect()
-}
-
-/// Whether `stmts` bind `name` anywhere: with `let`, as a `for` variable, or in a `match` pattern.
-pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
-    fn in_pattern(p: &crate::syntax::Pattern, name: &Symbol) -> bool {
-        match p {
-            crate::syntax::Pattern::Identifier(n, _) => n == name,
-            crate::syntax::Pattern::EnumVariant {
-                payload: Some(parts),
-                ..
-            } => parts.iter().any(|p| in_pattern(p, name)),
-            _ => false,
-        }
-    }
-    // The statements of one block and of its loops. It does not look into expressions:
-    // `visit_exprs` below reaches each nested block once.
-    fn statements(stmts: &[Statement], name: &Symbol) -> bool {
-        stmts.iter().any(|s| match s {
-            Statement::LetDecl(l) => &l.name == name,
-            Statement::ForLoop(f) => f.iter.as_str() == name.as_ref() || statements(&f.body, name),
-            Statement::Loop(l) => statements(&l.body, name),
-            _ => false,
-        })
-    }
-    let direct = statements(stmts, name);
-    let mut nested = false;
-    crate::syntax::visit_exprs(stmts, &mut |e| {
-        nested |= match e {
-            Expr::If(i) => {
-                statements(&i.then_block, name)
-                    || i.else_block.as_ref().is_some_and(|b| statements(b, name))
-            }
-            Expr::Match(m) => m
-                .arms
-                .iter()
-                .any(|a| in_pattern(&a.pattern, name) || statements(&a.body, name)),
-            Expr::UnsafeBlock(b) => statements(&b.stmts, name),
-            Expr::ComptimeBlock(b) => statements(&b.stmts, name),
-            Expr::TaskBlock(b) => statements(&b.stmts, name),
-            Expr::SpawnOn(b) => statements(&b.stmts, name),
-            _ => false,
-        }
-    });
-    direct || nested
 }
 
 /// Index of the `(root, path)` key in `keys`, or `None` if absent — the group-id lookup for the alias

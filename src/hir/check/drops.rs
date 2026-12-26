@@ -606,6 +606,7 @@ fn drop_stmt(name: &str, local: Option<LocalId>, flag: Option<&str>) -> Statemen
         limit: None,
         expr: None,
         flag: flag.map(Into::into),
+        flag_local: None,
         after_value: false,
         ends_lifetime: false,
         span: Span::default(),
@@ -624,6 +625,7 @@ fn lifetime_end(name: &str, local: Option<LocalId>) -> Statement {
         limit: None,
         expr: None,
         flag: None,
+        flag_local: None,
         after_value: false,
         ends_lifetime: true,
         span: Span::default(),
@@ -1020,6 +1022,7 @@ fn glue_drops_at(
                     limit: None,
                     expr: Some(Box::new(payload_match(name, place, payload))),
                     flag: flag.map(Into::into),
+                    flag_local: None,
                     after_value: false,
                     ends_lifetime: false,
                     span: Span::default(),
@@ -1070,6 +1073,7 @@ fn glue_drops_at(
                 limit,
                 expr: expr.map(Box::new),
                 flag: flag.map(Into::into),
+                flag_local: None,
                 after_value: false,
                 ends_lifetime: false,
                 span: Span::default(),
@@ -1430,13 +1434,18 @@ impl<'a> TypeChecker<'a> {
         Some(name.into())
     }
 
-    /// A function or closure body begins. `params` are its parameters taken by value.
-    pub(crate) fn drops_enter_function(&mut self, params: Vec<(String, Type)>, body: &[Statement]) {
+    /// A function or closure body begins. `params` are its parameters taken by value, each with
+    /// its local.
+    pub(crate) fn drops_enter_function(
+        &mut self,
+        params: Vec<(String, Type, crate::syntax::LocalId)>,
+        body: &[Statement],
+    ) {
         let scope = self.scopes.len() - 1;
         let params: Vec<GivenOwner> = params
             .into_iter()
-            .map(|(name, ty)| GivenOwner {
-                local: self.local_of(&name).expect("a parameter is in scope"),
+            .map(|(name, ty, local)| GivenOwner {
+                local,
                 scope,
                 glue: self.drops_glue(&ty),
                 drop_reads_borrows: self.drop_reads_a_reference(&ty),
@@ -1462,13 +1471,14 @@ impl<'a> TypeChecker<'a> {
 
     /// A `match` arm takes the value it matched: the names it binds own their parts of it, and
     /// the arm's block drops them, as a function body drops its parameters.
-    pub(crate) fn drops_bind_arm(&mut self, names: &[crate::symbol::Symbol]) {
+    pub(crate) fn drops_bind_arm(&mut self, binders: &[crate::syntax::IdentifierExpr]) {
         let scope = self.scopes.len() - 1;
         let mut pending = Vec::new();
-        for name in names {
+        for binder in binders {
+            let name = &binder.name;
             let (Some(ty), Some(local)) = (
-                self.lookup(name).map(|(t, _)| t.clone()),
-                self.local_of(name),
+                self.lookup_local(binder).map(|(t, _)| t.clone()),
+                self.local_of_use(binder),
             ) else {
                 continue;
             };
@@ -1672,12 +1682,18 @@ impl<'a> TypeChecker<'a> {
     /// of what the program means; one that only frees memory is freed after its last use.
     /// A struct or enum with nothing to drop is an owner too, so that its stack slot's
     /// lifetime ends after its last use.
-    pub(crate) fn drops_note_owner(&mut self, name: &str, ty: &Type, is_mut: bool) {
+    pub(crate) fn drops_note_owner(
+        &mut self,
+        name: &str,
+        local: crate::syntax::LocalId,
+        ty: &Type,
+        is_mut: bool,
+    ) {
         // An owner of this name in this block keeps its drop, also when the new variable owns
         // nothing.
         self.drops_hide_owner(name);
         if self.view_for(name).is_some() {
-            self.drops_note_view_that_can_own(name, ty, is_mut);
+            self.drops_note_view_that_can_own(name, local, ty, is_mut);
             return;
         }
         // `let (a, b) = e` holds `e` in a `$tuple` local and moves each part out of it, so the
@@ -1692,7 +1708,6 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let scope = self.scopes.len() - 1;
-        let local = self.local_of(name).expect("a `let` declared the owner");
         let drop_reads_borrows = self.drop_reads_a_reference(ty);
         if let Some(block) = self
             .borrow
@@ -1726,7 +1741,13 @@ impl<'a> TypeChecker<'a> {
     /// `v += ..` gives `v` a tensor of its own, which nothing else frees. So such a `v` is an
     /// owner whose moved flag starts true, as after a move: the flag guards each drop of `v`,
     /// and each assignment clears it.
-    fn drops_note_view_that_can_own(&mut self, name: &str, ty: &Type, is_mut: bool) {
+    fn drops_note_view_that_can_own(
+        &mut self,
+        name: &str,
+        local: crate::syntax::LocalId,
+        ty: &Type,
+        is_mut: bool,
+    ) {
         let assigned_later = match self.borrow.drops.frames.last() {
             Some(FrameKind::Block(block)) => block.uses.assigned_after(name, block.stmt),
             _ => false,
@@ -1741,7 +1762,6 @@ impl<'a> TypeChecker<'a> {
         let flag = self.drops_fresh("moved");
         let declare = let_stmt(&flag, true, Type::Scalar(ElementType::Bool), ident("true"));
         let scope = self.scopes.len() - 1;
-        let local = self.local_of(name).expect("a `let` declared the owner");
         if let Some(BlockFrame {
             owners,
             stmt,
@@ -2678,7 +2698,7 @@ impl<'a> TypeChecker<'a> {
         let mut after = Vec::new();
         for &(e, ty) in operands {
             let Expr::Identifier(id) = e else { continue };
-            let Some(local) = self.local_of(id.name.as_ref()) else {
+            let Some(local) = self.local_of_use(id) else {
                 continue;
             };
             if !matches!(ty, Type::Tensor(..))
@@ -2995,7 +3015,7 @@ impl<'a> TypeChecker<'a> {
             // when it ends. The loop advances a variable of its own, made here, in memory.
             if let Statement::ForLoop(f) = stmt {
                 if let (Some(_), Expr::Identifier(id)) = (&f.next_fn, &*f.iterable) {
-                    let ty = self.lookup(id.name.as_ref()).map(|(t, _)| t.clone());
+                    let ty = self.lookup_local(id).map(|(t, _)| t.clone());
                     let glue = ty.as_ref().map(|t| self.drops_glue(t)).unwrap_or_default();
                     if let (Some(ty), false) = (ty, glue.is_empty()) {
                         let name = self.drops_fresh("temp");

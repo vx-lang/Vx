@@ -50,9 +50,7 @@ impl Drop for Noisy {
 }
 
 fn noisy(id : i32) -> Option<Noisy> {
-  return Option<Noisy>::Some(Noisy {
-    id: id
-  });
+  return Option<Noisy>::Some(Noisy { id: id });
 }
 
 fn show(label : *const i8, n : i32) -> void {

@@ -443,3 +443,41 @@ pub fn borrows_all_of_it(o : &mut Tensor<f32, [?, 32], Memory::HBM>, n : i32) ->
   }
   return;
 }
+
+// A name in a `match` pattern holds a value of the pass. Here `v` is `0 - b`, so every pass
+// writes `out[0]`.
+pub fn a_match_pattern_variable(out : &mut Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      match 0 - b {
+        v => {
+          // CHECK: Error[E6032] at {{.*}}across_loops_whose_passes_race.vx:[[# @LINE + 1]]:{{.*}}two passes of this block loop may write the same element of `out`: an index of the write must fix `b`
+          out[b + v] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+enum Step {
+  Back(i32),
+  Stay,
+}
+
+// The same with a name in the payload of an enum pattern.
+pub fn an_enum_pattern_variable(out : &mut Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      let s = Step::Back(0 - b);
+      match s {
+        Step::Back(v) => {
+          // CHECK: Error[E6032] at {{.*}}across_loops_whose_passes_race.vx:[[# @LINE + 1]]:{{.*}}two passes of this block loop may write the same element of `out`: an index of the write must fix `b`
+          out[b + v] = 1.0;
+        }
+        Step::Stay => {}
+      }
+    }
+  }
+  return;
+}

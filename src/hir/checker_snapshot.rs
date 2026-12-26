@@ -230,8 +230,12 @@ struct TrafficSnapshot {
     closure_depth: u32,
     call_sites: HashMap<String, CallSite>,
     channel_rooms: Vec<Span>,
-    tile_holder: Option<String>,
-    moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
+    tile_holder: Option<crate::syntax::LocalId>,
+    moved_out: Vec<(
+        crate::syntax::LocalId,
+        Vec<u32>,
+        Vec<crate::hir::check::tasks::TaskLevel>,
+    )>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
     build_program_graphs: bool,
     program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
@@ -280,7 +284,7 @@ impl TrafficSnapshot {
             closure_depth: *closure_depth,
             call_sites: call_sites.clone(),
             channel_rooms: channel_rooms.clone(),
-            tile_holder: tile_holder.clone(),
+            tile_holder: *tile_holder,
             moved_out: moved_out.clone(),
             capacity_summaries: ListSnapshot::capture(
                 capacity_summaries,
@@ -407,7 +411,7 @@ pub(crate) struct CheckerSnapshot {
     )>,
     literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
     string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
-    changed_vars: std::collections::HashSet<String>,
+    changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
@@ -461,6 +465,10 @@ impl<'a> TypeChecker<'a> {
             scopes,
             // An ID that a probe gave stays taken, so that no two variables get one ID.
             locals: _,
+            // Each `let` puts it back as it found it, so a probe changes it only for a while.
+            current_let_local: _,
+            // So a copy that a probe made keeps its entry, and the entry names no other variable.
+            task_copies: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -979,8 +987,9 @@ mod tests {
         Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
         insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
         insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
+        let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: Rc::new(["outer".to_string()].into_iter().collect()),
+            changed_before: Rc::new([outer_local].into_iter().collect()),
             ..Default::default()
         });
         // The scope of the loop body.
@@ -1048,8 +1057,8 @@ mod tests {
         assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
         // It changes a set of the outer scope, which the snapshots keep as it was.
         insert_shared(&mut c.borrow.mutable_vars[outer], "second");
-        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
+        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert(second);
         Rc::make_mut(&mut c.scopes[outer]).insert(
             "second".into(),
             crate::hir::env::ScopeVar {
@@ -1062,9 +1071,7 @@ mod tests {
         insert(&mut c, "s", i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
         assert!(!before.borrow.mutable_vars[outer].contains("second"));
-        assert!(!before.borrow.loop_exits[0]
-            .changed_before
-            .contains("second"));
+        assert!(!before.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(!before.scopes[outer].contains_key("second"));
 
         // Back to the state after the first pass.
@@ -1073,7 +1080,7 @@ mod tests {
         assert!(!c.scopes[outer].contains_key("second"));
         assert!(c.borrow.mutable_vars[outer].contains("outer"));
         assert!(!c.borrow.mutable_vars[outer].contains("second"));
-        assert!(!c.borrow.loop_exits[0].changed_before.contains("second"));
+        assert!(!c.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(c.borrow.moved_vars[inner].contains("first"));
         assert_eq!(
             c.declared_vars

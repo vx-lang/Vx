@@ -40,14 +40,25 @@ enum ComptimeFold {
 
 /// The names that `pattern` binds, in order.
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
+    let mut binders = Vec::new();
+    pattern_binders(pattern, &mut binders);
+    out.extend(binders.into_iter().map(|b| b.name));
+}
+
+/// The variables that `pattern` binds, in order, each as a use with its local.
+pub(crate) fn pattern_binders(pattern: &Pattern, out: &mut Vec<IdentifierExpr>) {
     match pattern {
-        Pattern::Identifier(n, _) => out.push(n.clone()),
+        Pattern::Identifier(name, local) => out.push(IdentifierExpr {
+            local: *local,
+            name: name.clone(),
+            span: crate::syntax::Span::default(),
+        }),
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
         } => {
             for part in parts {
-                pattern_names(part, out);
+                pattern_binders(part, out);
             }
         }
         _ => {}
@@ -2181,10 +2192,10 @@ impl<'a> TypeChecker<'a> {
                             self.name_the_parts_to_drop(&mut arm.pattern, &expr_ty);
                         }
                         let mut bound = Vec::new();
-                        pattern_names(&arm.pattern, &mut bound);
+                        pattern_binders(&arm.pattern, &mut bound);
                         // Listed first, the parts with no name drop last. In Rust too, the end
                         // of a `match` drops the rest of the value that it took.
-                        bound.sort_by_key(|n| !n.starts_with("__vx_rest_"));
+                        bound.sort_by_key(|b| !b.name.starts_with("__vx_rest_"));
                         self.drops_bind_arm(&bound);
                     }
                     if let Some(value) = &matched_number {
@@ -2603,6 +2614,16 @@ impl<'a> TypeChecker<'a> {
                     captured_vars_map.into_iter().collect();
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
                 self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
+                // The captures that the body changes. A variable that the body declares is
+                // another local, also when it has the name of a capture.
+                let changed_captures: std::collections::HashSet<crate::symbol::Symbol> =
+                    (captured_vars.iter())
+                        .filter(|(name, _)| {
+                            self.local_of(name)
+                                .is_some_and(|l| changed_in_body.contains(&l))
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
@@ -2634,7 +2655,7 @@ impl<'a> TypeChecker<'a> {
                     .filter_map(|(name, ty)| {
                         if self.is_moved(name.as_ref()) {
                             None
-                        } else if changed_in_body.contains(name.as_ref()) {
+                        } else if changed_captures.contains(name) {
                             Some((name.clone(), true))
                         } else if matches!(ty, Type::Tensor(..))
                             || (is_struct_like(ty) && !self.is_copy(ty))
@@ -2647,7 +2668,7 @@ impl<'a> TypeChecker<'a> {
                     .collect();
                 if let Some((changed, _)) = captured_vars
                     .iter()
-                    .find(|(name, _)| changed_in_body.contains(name.as_ref()))
+                    .find(|(name, _)| changed_captures.contains(name))
                 {
                     self.mono
                         .closures_that_change_captures
@@ -2781,7 +2802,7 @@ impl<'a> TypeChecker<'a> {
                         local: None,
                         name: cap_name.clone(),
                         is_mut: !borrows.contains_key(cap_name)
-                            && (changed_in_body.contains(cap_name.as_ref()) || tensor_reference),
+                            && (changed_captures.contains(cap_name) || tensor_reference),
                         ty_ann: Some(cap_ty.clone()),
                         expr: env_access,
                         span: e.span,

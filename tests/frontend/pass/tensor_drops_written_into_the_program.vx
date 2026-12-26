@@ -206,10 +206,10 @@ fn main() -> i32 {
 // CHECK-NEXT: Return
 
 // CHECK-LABEL: Function: leaving_a_loop
-// CHECK: ForLoop{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, after_value: false{{.*}}Continue{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, after_value: false{{.*}}Break
+// CHECK: ForLoop{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, flag_local: None, after_value: false{{.*}}Continue{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, flag_local: None, after_value: false{{.*}}Break
 
 // CHECK-LABEL: Function: arm_value
-// CHECK: then_block: [LetDecl{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, after_value: true{{.*}}ExprStmt{{.*}}name: "a"{{.*}}else_block
+// CHECK: then_block: [LetDecl{{.*}}Drop(DropStmt { name: "a", local: Some(LocalId({{[0-9]+}})), path: [], call: None, expr: None, flag: None, flag_local: None, after_value: true{{.*}}ExprStmt{{.*}}name: "a"{{.*}}else_block
 
 // CHECK-LABEL: Function: returned_verified
 // CHECK-NOT:  Drop

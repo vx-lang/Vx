@@ -620,10 +620,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable that `id` names.
-    fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
+    pub(crate) fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
         Var {
             name: id.name.clone(),
-            local: id.local.or_else(|| self.local_of(&id.name)),
+            local: self.local_of_use(id),
         }
     }
 
@@ -700,7 +700,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The facts at the start of the body of `func`: each raw pointer parameter has a base of
     /// its own, and each pointer `requires` is a fact. `valid(p, n)` also says that `n >= 0`.
-    pub(crate) fn start_pointer_facts(&mut self, func: &Function) {
+    /// `param_locals` holds the local of each parameter of `func`.
+    pub(crate) fn start_pointer_facts(
+        &mut self,
+        func: &Function,
+        param_locals: &[crate::syntax::LocalId],
+    ) {
         self.pointer_facts = PointerFacts::default();
         let well_formed = |e: &&Expr| {
             read_clause(e).is_some()
@@ -726,14 +731,17 @@ impl<'a> TypeChecker<'a> {
                 .chain([("return".into(), func.return_type.clone())])
                 .collect(),
         });
-        for (name, ty) in &func.params {
+        for ((name, ty), local) in func.params.iter().zip(param_locals) {
             if matches!(ty, Type::Pointer(..)) {
                 let base = self.new_base(Memory::Other);
                 let entry = PointerValue {
                     base,
                     offset: Vec::new(),
                 };
-                let var = self.pointer_var(name);
+                let var = Var {
+                    name: name.clone(),
+                    local: Some(*local),
+                };
                 self.pointer_facts.entries.insert(var, entry);
             }
         }
@@ -808,7 +816,7 @@ impl<'a> TypeChecker<'a> {
                     return v.clone();
                 }
                 let v = fresh(self);
-                if self.lookup(id.name.as_ref()).is_some() {
+                if self.lookup_local(id).is_some() {
                     self.pointer_facts.entries.insert(var, v.clone());
                 }
                 v
@@ -889,7 +897,7 @@ impl<'a> TypeChecker<'a> {
                     None => None,
                 }
             }
-            Expr::Identifier(id) => element_of(&self.lookup(id.name.as_ref())?.0),
+            Expr::Identifier(id) => element_of(&self.lookup_local(id)?.0),
             Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
             Expr::AsCast(c) => element_of(&c.target_ty),
             _ => None,
@@ -932,7 +940,7 @@ impl<'a> TypeChecker<'a> {
         }
         let place_ty = self.check_expr_type_probe(place);
         let local = root(place).filter(|r| {
-            self.lookup(r.name.as_ref()).is_some_and(|(t, _)| {
+            self.lookup_local(r).is_some_and(|(t, _)| {
                 !matches!(t, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             })
         });
@@ -942,7 +950,7 @@ impl<'a> TypeChecker<'a> {
                 offset: Vec::new(),
             };
         };
-        let var_ty = self.lookup(id.name.as_ref()).map(|(t, _)| t.clone());
+        let var_ty = self.lookup_local(id).map(|(t, _)| t.clone());
         let drops = var_ty
             .is_none_or(|t| matches!(t, Type::Generic(..)) || !self.drops_glue(&t).is_empty());
         let memory = Memory::Local {
@@ -958,10 +966,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `let name = init` or `name = init` gave `name` a new value.
-    pub(crate) fn note_pointer_value(&mut self, name: &str, value: Option<PointerValue>) {
+    /// `let name = init` or `name = init` gave the variable `var` a new value.
+    pub(crate) fn note_pointer_value(&mut self, var: Var, value: Option<PointerValue>) {
         if let Some(v) = value {
-            let var = self.pointer_var(name);
             self.pointer_facts.entries.insert(var, v);
         }
     }
@@ -1413,7 +1420,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if !self.fact_change_frames.is_empty()
-            || !matches!(self.lookup(p.name.as_ref()), Some((Type::Pointer(..), _)))
+            || !matches!(self.lookup_local(p), Some((Type::Pointer(..), _)))
             || index.is_some_and(|k| !crate::hir::prover::is_modelled(k))
         {
             return;
