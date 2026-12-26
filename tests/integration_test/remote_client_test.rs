@@ -105,6 +105,51 @@ fn ffi_flags() -> Vec<String> {
     flags
 }
 
+/// Waits until the worker listens on `port`, in place of a fixed sleep.
+///
+/// A worker is started and then driven over TCP, so the test has to know that
+/// its listening socket is up. A sleep only guesses:
+/// `a_host_stops_with_an_error_when_its_worker_dies` failed on a loaded
+/// machine because 300 ms was not enough, the host could not connect, and it
+/// printed nothing. A connection that succeeds is the thing the test actually
+/// needs to be true.
+///
+/// The probe connects and closes at once. The worker serves up to 16 hosts and
+/// drops one the moment it reads end-of-file from it, so the probe leaves no
+/// slot taken and one line, "host connected", in the worker's log.
+///
+/// A worker that exits instead of listening, after rejecting an argument for
+/// example, is reported as that rather than as a timeout. A port that another
+/// process already listens on is not such a case: the worker sets
+/// `SO_REUSEADDR` (`runtime/vx_worker_main.cpp:666`), so the probe connects to
+/// that other socket and the wait returns.
+fn wait_until_listening(worker: &mut Worker, port: u16) {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let waited = std::time::Duration::from_millis(200);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match TcpStream::connect_timeout(&address, waited) {
+            Ok(probe) => {
+                drop(probe);
+                return;
+            }
+            Err(why) => {
+                if let Ok(Some(status)) = worker.0.try_wait() {
+                    panic!(
+                        "the worker on port {port} exited with {status} before it listened: {why}"
+                    );
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the worker is not listening on {port} after 10 s: {why}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_dispatch_reaches_a_worker_process_over_tcp() {
     let root = repo_root();
@@ -149,9 +194,7 @@ fn a_dispatch_reaches_a_worker_process_over_tcp() {
             .expect("failed to start the worker"),
     );
 
-    // The listen call happens before the first accept, but the process still
-    // has to get there.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     // The client does not free its two input buffers. The worker must free them
     // when the first client disconnects, before it accepts the second client.
@@ -226,7 +269,9 @@ fn two_hosts_that_use_two_workers_in_opposite_order_both_finish() {
                 .expect("failed to start a worker"),
         ));
     }
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    for (worker, port) in workers.iter_mut().zip([port_1, port_2]) {
+        wait_until_listening(worker, port);
+    }
 
     // Each host makes its file when it holds its first worker.
     let file_a = tmp.join("two-hosts-a-ready");
@@ -326,7 +371,7 @@ fn a_stuck_host_does_not_stop_the_worker(mode: &str, logged: &str) {
             .spawn()
             .expect("failed to start the worker"),
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     let mut stuck = Worker(
         Command::new(&stuck_bin)
@@ -421,7 +466,7 @@ fn a_host_stops_with_an_error_when_its_worker_dies() {
             .spawn()
             .expect("failed to start the worker"),
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     let mut host = Worker(
         Command::new(&client_bin)
@@ -437,7 +482,17 @@ fn a_host_stops_with_an_error_when_its_worker_dies() {
     std::io::BufReader::new(host.0.stdout.take().expect("the host has no stdout"))
         .read_line(&mut said)
         .expect("the host did not connect");
-    assert_eq!(said, "connected\n");
+    if said != "connected\n" {
+        // The host's stderr is piped, so a failure here said nothing about why.
+        // Kill it first: reading to end-of-file on a live host would hang.
+        let _ = host.0.kill();
+        let _ = host.0.wait();
+        let mut why = String::new();
+        if let Some(mut err) = host.0.stderr.take() {
+            let _ = err.read_to_string(&mut why);
+        }
+        panic!("the host printed {said:?} rather than `connected`; its log was:\n{why}");
+    }
 
     // Stop the worker, so that the host surely waits when the worker dies.
     let pid = worker.0.id().to_string();
@@ -524,7 +579,7 @@ fn two_hosts_on_one_worker_each_get_their_own_buffers() {
             }
         }
     });
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     let mut host = Worker(
         Command::new(&client_bin)
@@ -674,7 +729,7 @@ fn main() -> i32 {
     std::fs::write(&manifest, format!("GPU[0]  127.0.0.1  {port}\n"))
         .expect("failed to write the manifest");
 
-    let worker = Worker(
+    let mut worker = Worker(
         Command::new(&worker_bin)
             .args([
                 "--port",
@@ -687,7 +742,7 @@ fn main() -> i32 {
             .spawn()
             .expect("failed to start the worker"),
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     // VX_FLEET_STRICT, so a placement the manifest does not name is an error
     // rather than a quiet local run -- without it this test would still pass
@@ -853,7 +908,9 @@ fn main() -> i32 {
                 .expect("failed to start a worker"),
         ));
     }
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    for (worker, port) in workers.iter_mut().zip([port_a, port_b]) {
+        wait_until_listening(worker, port);
+    }
 
     let remote = run_bounded(
         Command::new(vxc)
