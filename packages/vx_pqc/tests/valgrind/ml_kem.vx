@@ -1,0 +1,105 @@
+// Checks that ML-KEM has no branch and no memory address that depends on a secret. run.sh runs
+// this program under Valgrind, which reports each one.
+//
+// The program marks each secret input for Valgrind: the seeds d and z of a key pair, and the
+// message m of an encapsulation. The decapsulation key holds s and z from the key pair, which
+// stay secret, and ek and H(ek), which are public. The program marks each output as public
+// before it compares it, because a comparison branches on its bytes.
+
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_pqc::ml_kem;
+import vx_pqc::sha3;
+
+// Bytes that are the same in each run, so that a run repeats the one before.
+fn secret_seed(n : i32, start : i32) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(n);
+  for i in 0..n {
+    out.push(secret(((start + 7 * i) % 256) as u8));
+  }
+  mark_secret_for_valgrind(&out.slice(0, n));
+  return out;
+}
+
+// A public copy of secret bytes. The copy does not branch on them.
+fn made_public(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  mark_public_for_valgrind(&out.slice(0, out.len()));
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn print_name(set : i32) -> void {
+  if set == 1 {
+    print!("ML-KEM-512");
+  } else if set == 2 {
+    print!("ML-KEM-768");
+  } else {
+    print!("ML-KEM-1024");
+  }
+}
+
+fn check(p : &MlKem, set : i32) -> void {
+  let d = secret_seed(32, 1 + set);
+  let z = secret_seed(32, 50 + set);
+  let (ek, dk) = p.keygen_internal(&d.slice(0, 32), &z.slice(0, 32));
+  mark_public_for_valgrind(&ek.slice(0, ek.len()));
+
+  // dk is s || ek || H(ek) || z. Take s and z from dk, and ek and H(ek) from public bytes.
+  let s_bytes = dk.len() - ek.len() - 64;
+  let h = sha3_256(&ek.slice(0, ek.len()));
+  let mut key = Vec<Secret<u8>>::with_capacity(dk.len());
+  for i in 0..s_bytes {
+    key.push(dk[i]);
+  }
+  for i in 0..ek.len() {
+    key.push(secret(ek[i]));
+  }
+  for i in 0..32 {
+    key.push(secret(h[i]));
+  }
+  for i in 0..32 {
+    key.push(dk[dk.len() - 32 + i]);
+  }
+
+  let m = secret_seed(32, 99 + set);
+  let (shared, c) = p.encaps_internal(&ek.slice(0, ek.len()), &m.slice(0, 32));
+  mark_public_for_valgrind(&c.slice(0, c.len()));
+  let back = p.decaps_internal(&key.slice(0, key.len()), &c.slice(0, c.len()));
+
+  // A changed ciphertext gives the hash of z and the ciphertext (implicit rejection).
+  let mut changed = Vec<u8>::with_capacity(c.len());
+  for i in 0..c.len() {
+    changed.push(c[i]);
+  }
+  changed.set(0, c[0] ^ 1u8);
+  let rejected = p.decaps_internal(&key.slice(0, key.len()), &changed.slice(0, changed.len()));
+
+  let shared_bytes = made_public(&shared);
+  print_name(set);
+  println!(": same secret: {}, changed ciphertext gives another secret: {}",
+    same(&shared_bytes, &made_public(&back)), !same(&shared_bytes, &made_public(&rejected)));
+}
+
+fn main() -> i32 {
+  check(&MlKem::ml_kem_512(), 1);
+  check(&MlKem::ml_kem_768(), 2);
+  check(&MlKem::ml_kem_1024(), 3);
+  return 0;
+}

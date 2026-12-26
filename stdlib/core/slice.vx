@@ -86,6 +86,11 @@ impl<T> Slice<T> {
     return self.len == 0;
   }
 
+  /// A raw pointer to the first value, as `as_ptr` of a `Vec` gives.
+  pub fn as_ptr(self : &Slice<T>) -> *const T {
+    return self.ptr;
+  }
+
   /// The values from `from` to `to`, without `to`, as `&s[from..to]` in Rust.
   ///
   /// # Panics
