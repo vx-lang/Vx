@@ -16,9 +16,7 @@ use std::rc::Rc;
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{
-    insert_map_shared, insert_shared, remove_map_shared, remove_shared, BlockUses, StoreHolder,
-};
+use crate::hir::borrow_cx::{BlockUses, StoreHolder};
 use crate::hir::env::{AssignmentTarget, BorrowRecord};
 
 /// The constant values and the scope of each, read before a statement that is a call.
@@ -1229,10 +1227,8 @@ impl<'a> TypeChecker<'a> {
                 .literal_typed_lets
                 .last_mut()
                 .expect("a `let` is in a scope");
-            if from_literal {
-                insert_shared(here, name.as_ref());
-            } else {
-                remove_shared(here, name.as_ref());
+            if from_literal && !here.contains(&local) {
+                Rc::make_mut(here).insert(local);
             }
             ty
         };
@@ -1245,9 +1241,9 @@ impl<'a> TypeChecker<'a> {
             .last_mut()
             .expect("a `let` is in a scope");
         if let Some(len) = text_len {
-            insert_map_shared(here, name.as_ref(), len);
-        } else {
-            remove_map_shared(here, name.as_ref());
+            if here.get(&declared) != Some(&len) {
+                Rc::make_mut(here).insert(declared, len);
+            }
         }
 
         // The region's device has to represent what the body builds. A type annotation, or a

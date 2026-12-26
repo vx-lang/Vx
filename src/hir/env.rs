@@ -1071,13 +1071,15 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// The `let`s with no type whose value is a bare number literal, by name, one set per
-    /// scope in step with `scopes`. Such a variable gets the literal's default type, and a type
+    /// The `let`s with no type whose value is a bare number literal, by variable ID, one set
+    /// per scope in step with `scopes`. Such a variable gets the literal's default type, and a type
     /// error on it says to write the type.
-    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<String>>>,
-    /// The `let`s with no `mut` whose value is a string literal, by name, with the length of
-    /// the text, one map per scope in step with `scopes`. `==` on such a name compares the text.
-    pub(crate) string_literal_lets: Vec<Rc<std::collections::HashMap<String, usize>>>,
+    pub(crate) literal_typed_lets: Vec<Rc<std::collections::HashSet<crate::syntax::LocalId>>>,
+    /// The `let`s with no `mut` whose value is a string literal, by variable ID, with the length
+    /// of the text, one map per scope in step with `scopes`. `==` on such a variable compares the
+    /// text.
+    pub(crate) string_literal_lets:
+        Vec<Rc<std::collections::HashMap<crate::syntax::LocalId, usize>>>,
     /// The locals the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<crate::syntax::LocalId>,

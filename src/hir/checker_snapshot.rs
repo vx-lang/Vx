@@ -409,8 +409,8 @@ pub(crate) struct CheckerSnapshot {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
-    string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
+    literal_typed_lets: Vec<std::rc::Rc<HashSet<crate::syntax::LocalId>>>,
+    string_literal_lets: Vec<std::rc::Rc<HashMap<crate::syntax::LocalId, usize>>>,
     changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
@@ -978,13 +978,13 @@ mod tests {
         c.push_scope();
         let outer = c.scopes.len() - 1;
         let outer_id = insert(&mut c, "outer", i32_ty.clone());
-        insert(&mut c, "s", i32_ty.clone());
+        let outer_s = insert(&mut c, "s", i32_ty.clone());
         c.declared_vars
             .push(("outer".into(), Span::default(), outer_id));
         c.declared_names.insert("outer".into());
         c.used_vars.insert(outer_id);
-        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert("outer".into());
-        Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
+        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert(outer_id);
+        Rc::make_mut(&mut c.string_literal_lets[outer]).insert(outer_s, 2);
         insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
         insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
         let outer_local = c.local_of("outer").expect("declared above");
@@ -1000,9 +1000,9 @@ mod tests {
         assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
         assert!(Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
         assert!(Rc::ptr_eq(&before.pointer_function, &c.pointer_function));
-        let shared = |a: &Vec<Rc<HashSet<String>>>, b: &Vec<Rc<HashSet<String>>>| {
+        fn shared<T>(a: &[Rc<T>], b: &[Rc<T>]) -> bool {
             a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
-        };
+        }
         assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
         assert!(shared(&before.borrow.mutable_vars, &c.borrow.mutable_vars));
         assert!(shared(
@@ -1017,15 +1017,15 @@ mod tests {
 
         // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
         let first_id = insert(&mut c, "first", i32_ty.clone());
-        insert(&mut c, "s", i32_ty.clone());
+        let first_s = insert(&mut c, "s", i32_ty.clone());
         c.declared_vars
             .push(("first".into(), Span::default(), first_id));
         c.declared_mut_vars
             .push(("first".into(), Span::default(), first_id));
         c.declared_names.insert("first".into());
         c.used_vars.insert(first_id);
-        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert("first".into());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 5);
+        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert(first_id);
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert(first_s, 5);
         insert_shared(&mut c.borrow.moved_vars[inner], "first");
         assert_eq!(
             c.text_len(&name("s")),
@@ -1068,8 +1068,8 @@ mod tests {
             },
         );
         c.declared_names.insert("second".into());
-        insert(&mut c, "s", i32_ty.clone());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
+        let second_s = insert(&mut c, "s", i32_ty.clone());
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert(second_s, 9);
         assert!(!before.borrow.mutable_vars[outer].contains("second"));
         assert!(!before.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(!before.scopes[outer].contains_key("second"));
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(c.declared_names.contains("first"));
         assert!(!c.declared_names.contains("second"));
         assert!(c.used_vars.contains(&first_id));
-        assert!(c.literal_typed_lets[inner].contains("first"));
+        assert!(c.literal_typed_lets[inner].contains(&first_id));
         assert!(c
             .literal_default_note(&name("first"), &i32_ty, &i64_ty)
             .is_some());
@@ -1104,6 +1104,6 @@ mod tests {
         assert_eq!(c.literal_typed_lets.len(), c.scopes.len());
         assert_eq!(c.string_literal_lets.len(), c.scopes.len());
         assert_eq!(c.text_len(&name("s")), Some(2));
-        assert!(c.literal_typed_lets[outer].contains("outer"));
+        assert!(c.literal_typed_lets[outer].contains(&outer_id));
     }
 }
