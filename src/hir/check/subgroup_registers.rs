@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use crate::arch::LevelKind;
 use crate::diagnostic::{DiagnosticCode, SourceSpan};
 use crate::syntax::expr::Expr;
-use crate::syntax::{ElementType, Span, Statement, Type};
+use crate::syntax::{ElementType, LocalId, Span, Statement, Type};
 
 /// The most f32 registers of a lane that the sums of one row of a subgroup take: a tile of 64 x
 /// 64 (`laneMatmulFragmentRegisters` in src/dialect/VxLowering.cpp).
@@ -459,7 +459,7 @@ impl Walk<'_> {
     fn stmts(
         &self,
         stmts: &[Statement],
-        row: Option<&str>,
+        row: Option<LocalId>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
@@ -500,7 +500,7 @@ impl Walk<'_> {
 
     /// The index of the subgroup loop `f` when each subgroup gets one pass at most, as
     /// `one_pass_each` decides for the lowering.
-    fn subgroup_row<'f>(&self, f: &'f crate::syntax::ForLoopStmt) -> Option<&'f str> {
+    fn subgroup_row(&self, f: &crate::syntax::ForLoopStmt) -> Option<LocalId> {
         let from_zero = matches!(&*f.iterable,
             Expr::Range(r) if matches!(&*r.start, Expr::Number(n) if &*n.value == "0"));
         let width = crate::hir::flatten::across::across_width(f)?;
@@ -508,8 +508,7 @@ impl Walk<'_> {
         let once = from_zero
             && width > 1
             && crate::hir::flatten::across::one_pass_each(f, width, lanes, self.block_lanes);
-        let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
-        (once && !rebound).then_some(f.iter.as_str())
+        once.then(|| f.local.expect("a `for` variable has an ID"))
     }
 
     /// Each tile that `e` names has a use that the lowering does not take.
@@ -526,13 +525,13 @@ impl Walk<'_> {
     }
 
     /// The tile of which `e` is the row of the subgroup, `t[row]`.
-    fn row_of<'e>(&self, e: &'e Expr, row: Option<&str>) -> Option<&'e str> {
+    fn row_of<'e>(&self, e: &'e Expr, row: Option<LocalId>) -> Option<&'e str> {
         let (Expr::IndexAccess(ix), Some(row)) = (e, row) else {
             return None;
         };
         match (&*ix.base, &*ix.index) {
             (Expr::Identifier(t), Expr::Identifier(i))
-                if i.name.as_ref() == row && self.tiles.contains_key(t.name.as_ref()) =>
+                if i.local == Some(row) && self.tiles.contains_key(t.name.as_ref()) =>
             {
                 Some(t.name.as_ref())
             }
@@ -545,7 +544,7 @@ impl Walk<'_> {
     fn lane_call(
         &self,
         fc: &crate::syntax::expr::FunctionCallExpr,
-        row: Option<&str>,
+        row: Option<LocalId>,
         uses: &mut Uses,
     ) {
         use crate::hir::check::lanes::{lane_routine, LaneOp};
@@ -588,7 +587,7 @@ impl Walk<'_> {
     fn matmul(
         &self,
         m: &crate::hir::check::lanes::LaneMatmul,
-        row: Option<&str>,
+        row: Option<LocalId>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
