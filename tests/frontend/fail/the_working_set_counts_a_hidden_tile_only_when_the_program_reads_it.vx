@@ -1,0 +1,53 @@
+//===- the_working_set_counts_a_hidden_tile_only_when_the_program_reads_it.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The code generators free a tile that the program never reads right after they make it, so the
+// working set does not count it. That holds also when a later `let` of its name hides it: the
+// compiler used to count the hidden tile, because the program reads the later `a`. A tile that
+// an assignment in the value of a `let` makes still counts.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+Memory CPU_DRAM {}
+Memory W {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, managed: explicit, scope: device
+}
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::W,
+  visible: [Memory::W],
+  transfer Memory::CPU_DRAM -> Memory::W : 10,
+  transfer Memory::W -> Memory::CPU_DRAM : 10
+}
+
+fn an_unused_tile_that_a_later_let_hides() -> f32 {
+  let a = transfer(Tensor<f32, [512]>::fill(1.0), Memory::W);
+  let a = transfer(Tensor<f32, [768]>::fill(2.0), Memory::W);
+  let c = transfer(a, Memory::CPU_DRAM);
+  return c[0];
+}
+
+// CHECK: Error[E6010] at {{.*}}.vx:[[@LINE+1]]:4: the working set placed in memory space 'W' (3 tiles) sums to 5120 bytes
+fn an_assignment_in_the_value_of_a_let(go : bool) -> f32 {
+  let mut a = transfer(Tensor<f32, [384]>::fill(1.0), Memory::W);
+  let a = if go {
+    a = transfer(Tensor<f32, [384]>::fill(3.0), Memory::W);
+    let b = transfer(Tensor<f32, [512]>::fill(4.0), Memory::W);
+    let c = transfer(a, Memory::CPU_DRAM);
+    let d = transfer(b, Memory::CPU_DRAM);
+    c[0] + d[0]
+  } else {
+    0.0
+  };
+  return 0.0;
+}
+
+fn main() -> i32 {
+  let x = an_unused_tile_that_a_later_let_hides();
+  let y = an_assignment_in_the_value_of_a_let(true);
+  return (x + y) as i32;
+}

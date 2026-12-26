@@ -1049,6 +1049,9 @@ pub struct TypeChecker<'a> {
     /// `current_function`.
     pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: AssignmentTarget,
+    /// The name and the local of the `let` whose value the checker checks now. A tile that the
+    /// value places counts as never read when the block reads only other variables of the name.
+    pub(crate) current_let_local: Option<(crate::symbol::Symbol, crate::syntax::LocalId)>,
     /// The locals that the current function reads, by ID. A read of a variable does not count
     /// for another variable of its name.
     pub(crate) used_vars: crate::hir::check_state::TrackedSet<crate::syntax::LocalId>,
@@ -1250,6 +1253,7 @@ impl<'a> TypeChecker<'a> {
             current_function: String::new(),
             current_package: None,
             current_assignment_target: AssignmentTarget::None,
+            current_let_local: None,
             used_vars: Default::default(),
             declared_vars: Vec::new(),
             declared_names: Default::default(),
