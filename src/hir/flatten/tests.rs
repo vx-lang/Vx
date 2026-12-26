@@ -1266,11 +1266,15 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
 }
 
 #[rstest::rstest]
-#[case::without_payload("enum Color { Red, Blue }", 4)]
-#[case::with_payload("enum Color { Red, Blue(i64) }", 16)]
-fn sizeof_an_enum_is_its_stored_size(#[case] declaration: &str, #[case] size: u64) {
+#[case::enum_without_payload("enum Color { Red, Blue }", "Color", 4)]
+#[case::generic_enum_without_payload("enum Color<T> { Red, Blue }", "Color<u8>", 4)]
+#[case::enum_with_payload("enum Color { Red, Blue(i64) }", "Color", 16)]
+#[case::struct_named_token("struct Token<T> { data: *const T }", "Token<u8>", 8)]
+#[case::enum_named_token("enum Token<T> { A, B }", "Token<i64>", 8)]
+#[case::verified_reference("", "Verified<Ref<i32, Memory::CPU_DRAM>>", 8)]
+fn sizeof_is_the_stored_size(#[case] declaration: &str, #[case] ty: &str, #[case] size: u64) {
     let (ok, worker) = lower_with_registry(
-        &format!("{declaration} fn size() -> i64 {{ return sizeof<Color>(); }}"),
+        &format!("{declaration} fn size() -> i64 {{ return sizeof<{ty}>(); }}"),
         "size",
     );
     assert!(ok);

@@ -6,15 +6,20 @@
 //
 //===----------------------------------------------------------------------===//
 // An enum without a payload holds only an `i32`, so `sizeof` gives 4. The alignment is 4 too.
-// An enum with an `i64` payload takes 16 bytes.
+// A generic enum without a payload also has size 4. An enum with an `i64` payload takes 16 bytes.
 //
-// `core::ptr` multiplies a count by `sizeof` to get bytes. So `offset` by 1 must read the same
-// element as the index 1, and a copy of 2 elements must not change the elements after them.
+// `Token` is also the name of a built-in type. A struct with that name keeps its own size. This
+// `Token` holds one pointer, so its size is the size of a pointer.
+//
+// `core::ptr` multiplies a count by `sizeof` to get bytes. So `offset` by 1 must give the address
+// of the element at index 1. A copy of 2 elements must not change the elements after them.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}size 4, from a generic function 4, alignment 4{{$}}
+// CHECK-NEXT: {{^}}generic enum without a payload 4{{$}}
 // CHECK-NEXT: {{^}}size with an i64 payload 16{{$}}
+// CHECK-NEXT: {{^}}struct named Token 8, pointer 8{{$}}
 // CHECK-NEXT: {{^}}element 1 by offset 1, by index 1{{$}}
 // CHECK-NEXT: {{^}}after a copy of 2 elements: 0 1 2 2{{$}}
 
@@ -33,6 +38,15 @@ impl Copy for Color {}
 enum Shape {
   Empty,
   Square(i64),
+}
+
+enum Tag<T> {
+  First,
+  Second,
+}
+
+struct Token<T> {
+  data : *const T,
 }
 
 /// One byte, then a `Color`. The `Color` starts at its alignment.
@@ -60,7 +74,9 @@ fn main() -> i32 {
     "size {}, from a generic function {}, alignment {}", sizeof<Color>(), size_of<Color>(),
     sizeof<ByteThenColor>() - sizeof<Color>()
   );
+  println!("generic enum without a payload {}", sizeof<Tag<u8>>());
   println!("size with an i64 payload {}", sizeof<Shape>());
+  println!("struct named Token {}, pointer {}", sizeof<Token<u8>>(), sizeof<*const u8>());
 
   let mut source = Vec<Color>::new();
   source.push(Color::Red);
