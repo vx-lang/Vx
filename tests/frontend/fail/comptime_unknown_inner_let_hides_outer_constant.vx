@@ -1,0 +1,53 @@
+//===- comptime_unknown_inner_let_hides_outer_constant.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An inner `let` whose value is only known at run time hides an outer constant with the same name.
+// A `comptime` block reading that name must report E3033 instead of folding to the hidden outer
+// value (#5435).
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn same_scope(v : i32) -> i32 {
+  let n = 5;
+  let n = v;
+  // CHECK: Error[E3033] at {{.*}}comptime_unknown_inner_let_hides_outer_constant.vx:[[@LINE+2]]:{{[0-9]+}}: this `comptime` block cannot be evaluated
+  return comptime {
+    n
+  };
+}
+
+fn inner_if(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    // CHECK: Error[E3033] at {{.*}}comptime_unknown_inner_let_hides_outer_constant.vx:[[@LINE+2]]:{{[0-9]+}}: this `comptime` block cannot be evaluated
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+fn after_shadowing_loop(v : i32) -> i32 {
+  let n = 5;
+  if v > 0 {
+    let n = v;
+    for i in 0..2 {
+      let n = 1;
+      let _u = i + n;
+    }
+    // CHECK: Error[E3033] at {{.*}}comptime_unknown_inner_let_hides_outer_constant.vx:[[@LINE+2]]:{{[0-9]+}}: this `comptime` block cannot be evaluated
+    return comptime {
+      n
+    };
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  return same_scope(9) + inner_if(9) + after_shadowing_loop(9);
+}

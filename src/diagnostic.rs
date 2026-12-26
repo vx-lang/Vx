@@ -507,9 +507,10 @@ pub enum DiagnosticCode {
     /// body is not inside a loop around the closure, because the closure can run after the loop
     /// ends.
     E3064,
-    /// A range index `q[a..b]` with ends that are not literal numbers, or with no rows
-    /// (`q[2..2]`, `q[3..1]`). The number of rows, `b - a`, is part of the type of the range, so
-    /// it must be known while compiling. A range past the last row is E8003.
+    /// A range index `q[a..b]` with ends that are not integers, or with literal ends and no rows
+    /// (`q[2..2]`, `q[3..1]`). With literal ends, the number of rows, `b - a`, is part of the
+    /// type of the range. With other ends, the type has `?` rows. A range past the last row is
+    /// E8003.
     E3065,
     /// An `impl` in the wrong file, or with the wrong `extern`. Only the file that declares a
     /// struct or an enum writes a plain `impl` of it. `core` and `std` declare the built-in types,
@@ -704,10 +705,14 @@ pub enum DiagnosticCode {
     /// A read or a change of a field from code that the level of the field does not reach. A
     /// field with no level is private to its file. `pub len` lets each file read and change
     /// it. `pub get len` lets each file read it, and only its own file change it. An assignment,
-    /// a `&mut`, a method that takes `&mut self` and a struct literal each change a field. A
-    /// program that links a library through its `.vxlib` is another package, so it can use a
-    /// field of the library only where the level is `pub`.
+    /// a `&mut`, a method that takes `&mut self`, a struct literal and an `mlir!` block that
+    /// makes a value each change a field. A program that links a library through its `.vxlib`
+    /// is another package, so it can use a field of the library only where the level is `pub`.
     E5007,
+    /// An impl of a sealed trait outside the package of the trait. Each file can use a
+    /// `pub sealed trait`, but only its own package can implement it. So the package knows each
+    /// impl of the trait, and it can add a method to the trait without breaking other packages.
+    E5008,
     /// A use of a `pkg impl` outside its package. A call of a method of the impl uses it. So do an
     /// operator that the impl gives and a call of a generic function whose bound the impl
     /// satisfies. An impl with no level has the level of its trait. A `pkg impl Show for Plan`
@@ -1003,9 +1008,9 @@ pub enum DiagnosticCode {
     /// such as a call without `!frees` for that parameter, a store or an `mlir!` block.
     E8012,
     /// A type invariant that is not well formed. An `invariant` comes after the last field of a
-    /// struct, inside its braces. It can use the fields of the struct at any depth, numbers,
-    /// operators, `as` and the pointer clauses `valid`, `initialized` and `overlaps`. It calls
-    /// no other function, and it names no constant.
+    /// struct, inside its braces. It can use the fields of the struct at any depth, the integer
+    /// const parameters of the struct, numbers, operators, `as` and the pointer clauses `valid`,
+    /// `initialized` and `overlaps`. It calls no other function, and it names no constant.
     E8013,
     /// Code outside the module of a type with an invariant changes a field of the type. Only
     /// the module (the `.vx` file) that declares the type can write a field, take a `&mut` to a
@@ -1014,10 +1019,13 @@ pub enum DiagnosticCode {
     /// function of the module to change a value of the type. Then the invariant holds for each
     /// value of the type outside its module.
     E8014,
-    /// A `safe` extern function that returns a value of a type with an invariant, or takes a
-    /// `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a
-    /// `safe` function needs no `unsafe`. So C code could return or change such a value with no
-    /// mark in the program. Remove `safe`, so that each call is in an `unsafe` block.
+    /// A `safe` extern function through which C code makes or changes a value of a type with an
+    /// invariant. The function returns such a value, or a function that returns one. Or it
+    /// takes a `&mut` or a `*mut` to one, or a function that C code can call with one. C code
+    /// does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code
+    /// could make or change such a value with no mark in the program. The same holds for a value
+    /// with a field that the file of the function cannot change. Remove `safe`, so that each
+    /// call is in an `unsafe` block.
     E8015,
     /// An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler
     /// verifies a block whose operations are on a list of `arith` and `math` operations that give

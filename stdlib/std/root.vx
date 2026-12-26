@@ -45,7 +45,6 @@ pub struct Root {
   pub get stderr : Stderr,
   // The right to read random bytes from the operating system.
   pub get entropy : Entropy,
-  invariant true,
 }
 
 /// The `Root` of the program. The compiler calls it once, for a `main` that takes a `Root`.

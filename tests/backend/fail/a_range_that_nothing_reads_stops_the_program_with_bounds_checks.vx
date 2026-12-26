@@ -1,0 +1,35 @@
+//===- a_range_that_nothing_reads_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `make_view(&q, a, b)` makes the view `q[a..b]`, rows `a` to `b - 1` of `q`, and reads nothing
+// from it. `q` has 6 rows, so `q[1..4]` is inside `q` and `q[4..8]` goes past the last row.
+//
+// With `-fbounds-checks`, `q[4..8]` stops the program with an error, at -O0 and at -O2, as a view
+// that the program reads does.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}made q[1..4]{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: made q[4..8]
+
+fn make_view(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> void {
+  let _r = q[a..b];
+}
+
+fn main() -> i32 {
+  let q = Tensor<i32, [6, 2]>::fill(5);
+  make_view(&q, 1, 4);
+  println!("made q[1..4]");
+  make_view(&q, 4, 8);
+  println!("made q[4..8]");
+  return 0;
+}

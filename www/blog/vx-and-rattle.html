@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="Anthropic open-sourced Rattle on 17 December 2026. Vx and Rattle share eight structural bets on Rust-like systems code, requires/ensures contracts, and parallel compilation for AI agents, while taking opposite paths on proofs, GPUs, LLVM, and capabilities.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="Vx and Anthropic's Rattle: eight shared bets, four opposite paths">
+<meta property="og:description" content="How Vx compares with Anthropic's Rattle across proof ergonomics, GPU placement, backend verification, and supply-chain capabilities.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-21T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/vx-and-rattle.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-vx-and-rattle.png">
+<meta property="og:image:alt" content="Vx and Anthropic's Rattle: eight shared bets on contracts and parallel builds, and four opposite paths on proofs, GPUs, backends, and capabilities.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-vx-and-rattle.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</h1>
+<p class="post-meta">Aditya Kumar · 21 December 2026</p>
+
+<blockquote class="tldr"><strong>In short</strong> — On 17 December 2026, Anthropic open-sourced
+<a href="https://github.com/anthropics/rattle">Rattle</a> as an Apache 2.0 research preview. Vx and
+Rattle arrived separately at eight of the same architectural choices: Rust-like ownership,
+<code>requires</code> and <code>ensures</code> contracts on declarations, opaque module boundaries
+for parallel compilation, in-process proof checking instead of external <code>z3</code> calls, flat
+lifetime lists, Lean 4 translation bridges, fast debug builds for coding agents, and repository-level
+<code>AGENTS.md</code> workflows. Then they diverged sharply. Rattle pairs dependent cubical tactics
+(AnTT) with a self-hosted <code>-O3</code> backend proved down to <code>x86-64</code> Linux ELF
+bytes. Vx pairs push-button machine-integer proofs with lifetime-free declarations, OS capabilities,
+constant-time <code>Secret&lt;T&gt;</code>, and typed placement across CPUs and three GPU
+architectures.</blockquote>
+
+<p class="lede">Several readers wrote to ask how Vx relates to Anthropic's Rattle. Looking at both
+compilers side by side shows two teams reading the same shift in software engineering and splitting
+cleanly on what to optimize next.</p>
+
+<h2 id="eight-shared-bets"><a href="#eight-shared-bets">1. Eight design choices both compilers share</a></h2>
+
+<p>Both projects respond to one change in systems programming. AI coding agents now write code much
+faster than humans can review it line by line. Unit tests sample only a few inputs, so mathematical
+contracts must move inside the compiler and stop a bad build:</p>
+
+<ol>
+<li><strong>A Rust-derived systems core.</strong> Both languages keep Rust's value semantics,
+<code>struct</code> and <code>enum</code> types, traits, generics, single ownership, and
+<code>&amp;</code> / <code>&amp;mut</code> references without garbage collection.</li>
+<li><strong><code>requires</code> and <code>ensures</code> on declarations.</strong> Both attach
+preconditions and postconditions directly to function declarations instead of maintaining separate
+specification files.</li>
+<li><strong>Opaque module boundaries for parallel checking.</strong> Vx enforces eight grammar and
+module rules in
+<a href="https://github.com/vx-lang/Vx/blob/main/docs/language_rules_for_a_parallel_compiler.md"><code>docs/language_rules_for_a_parallel_compiler.md</code></a>
+so <code>vxc -j</code> checks function bodies in parallel with zero locks
+(<a href="/blog/build-order-should-not-change-a-program.html">Build order should not change a program</a>).
+Rattle's companion proof assistant (<strong>AnTT</strong>) keeps definitions opaque by default so
+bodies do not unfold across boundaries, enabling declaration-level parallelism and proof
+caching.</li>
+<li><strong>Moving off external C++ SMT processes.</strong> Spawning external <code>z3</code>
+processes adds latency and places a large C++ codebase inside the trusted base
+(<a href="/blog/what-compiling-against-z3-taught-us-about-trusting-provers.html">What compiling against z3 taught us</a>).
+Vx compiles its own SAT and SMT solvers in Vx (<code>std::algo::sat</code> and
+<code>std::algo::smt</code>, including integer congruence lemmas in
+<a href="https://github.com/vx-lang/Vx/pull/5582">#5582</a>) and checks their LRAT and Farkas
+certificates in Rust. Rattle avoids external <code>z3</code> and <code>cvc5</code> processes by
+running built-in linear arithmetic (<code>omega</code>) and congruence-closure (<code>grind</code>,
+<code>grind_qf</code>) tactics inside AnTT.</li>
+<li><strong>Flat lifetime subtyping.</strong> Vx packs four 16-bit <code>(variance, region)</code>
+slots into one 64-bit word of a 256-bit <code>TypeId</code> and checks subtyping with branch-free
+SIMD (<a href="/blog/can-the-borrow-checker-be-auto-vectorized.html">auto-vectorized borrow check</a>).
+Rattle stores lifetimes on each type as an ordered flat list in
+<code>rattle/compiler/borrowck/</code> so subtyping becomes a fast list zip.</li>
+<li><strong>Direct Lean 4 bridges.</strong> Vx ships <code>vxlc</code> to translate Lean 4
+functions into Vx and checks its own memory model across 61 Lean 4 files. Rattle translated roughly
+230,000 theorems from Lean's Mathlib into AnTT and wrote its processor model in both Lean and
+AnTT.</li>
+<li><strong>Fast debug builds for agent feedback loops.</strong> Rattle targets debug builds ten
+times faster than <code>rustc</code> and sub-100 ms incremental edit-to-ELF builds. Vx pursues the
+same tight loop through <code>vxc -j</code>, direct <code>-O0</code> code emission
+(<a href="https://github.com/vx-lang/Vx/issues/5517">#5517</a>), and a persistent
+<code>vxc --daemon</code> mode (<a href="https://github.com/vx-lang/Vx/issues/5546">#5546</a>).</li>
+<li><strong>First-class agent instructions in the repository.</strong> Both trees ship
+<code>AGENTS.md</code> and drop-in agent skills in <code>.claude/skills/</code> so coding agents
+follow compiler and proof rules directly.</li>
+</ol>
+
+<h2 id="side-by-side-matrix"><a href="#side-by-side-matrix">2. Side-by-side comparison</a></h2>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th>Dimension</th><th>Vx (<code>v0.0.7</code>)</th><th>Anthropic Rattle (Dec 2026 preview)</th></tr></thead>
+<tbody>
+<tr><td>Primary target</td><td>Heterogeneous CPU + GPU systems programs</td><td>Verified systems code on <code>x86-64</code> Linux</td></tr>
+<tr><td>Lifetime syntax</td><td>No <code>'a</code> markers in declarations</td><td>Explicit Rust <code>&amp;'a T</code> and <code>for&lt;'a&gt;</code></td></tr>
+<tr><td>Borrow checker trust</td><td>Trusted Rust pass, differential-fuzzed with <code>rustc</code></td><td>Untrusted Polonius pass re-checked by AnTT</td></tr>
+<tr><td>Contract logic</td><td>Machine bit-vectors and integers, zero user tactics</td><td>Dependent cubical type theory (AnTT) and tactics</td></tr>
+<tr><td>Proof checker</td><td>Rust LRAT + Farkas checkers (<code>z3</code> fallback in <code>prover.rs</code>)</td><td>AnTT cubical kernel (<code>omega</code>, <code>simp</code>, <code>cc</code>, <code>grind</code>)</td></tr>
+<tr><td>Hardware backends</td><td><code>x86_64</code>, <code>aarch64</code>, <code>riscv64</code>, <code>wasm32</code>, NVIDIA PTX, Apple Metal, Intel SPIR-V</td><td><code>x86-64-v3</code> Linux ELF (<code>musl</code>) only</td></tr>
+<tr><td>Memory placement</td><td>Typed <code>Placement { topology, space }</code> and peak VRAM checks</td><td>Flat single-CPU virtual memory</td></tr>
+<tr><td>Concurrency</td><td>Colorless <code>tasks { spawn }</code>, deadlock watcher, TLA+ and GenMC</td><td>Rust <code>async</code> and separation-logic thread handoffs</td></tr>
+<tr><td>Backend trust</td><td>35-op <code>vx</code> MLIR dialect on unverified LLVM 22</td><td>Self-hosted <code>-O3</code> backend proved against <code>x86-model/</code></td></tr>
+<tr><td>Supply-chain &amp; crypto</td><td>Private-field capabilities (<code>Root</code>, <code>Folder</code>) and <code>Secret&lt;T&gt;</code></td><td>No OS capability types or constant-time <code>Secret&lt;T&gt;</code></td></tr>
+<tr><td>Repository state</td><td>Active project, zero-<code>sorry</code> Lean 4 proofs (<code>--wfail</code>)</td><td>Unmaintained preview, closed PRs, documented checker holes</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="four-opposite-paths"><a href="#four-opposite-paths">3. Four places where Vx and Rattle took opposite paths</a></h2>
+
+<h3 id="proof-burden"><a href="#proof-burden">A. Push-button machine integers vs. cubical proof scripts</a></h3>
+
+<p>Rattle embeds dependent cubical terms and separation-logic assertions inside
+<code>requires { ... }</code> and <code>ensures { ... }</code> blocks, alongside explicit lifetime
+parameters:</p>
+
+<!-- vx-doctest: skip (Rattle, not Vx) -->
+<pre><code>#[total]
+<span class="k">pub fn</span> <span class="f">at</span>&lt;'a, <span class="t">T</span>&gt;(xs: &amp;'a [<span class="t">T</span>], index: <span class="t">usize</span>) -&gt; &amp;'a <span class="t">T</span>
+    <span class="k">requires</span> { index &lt; length xs.now }
+{
+    &amp;xs[index]
+}</code></pre>
+
+<p>Simple obligations in Rattle close under <code>omega</code> or <code>grind</code>. Harder
+properties take explicit lemmas and tactic steps written by a human or an AI agent. That expressive
+power let Anthropic prove three <code>zlib</code> decoders (including hand-written AVX-512 assembly)
+against a 500-line RFC specification and prove a multithreaded ray tracer from real-number integrals
+down to floats. The price is build weight: checking a full verified build from scratch can take
+hours.</p>
+
+<p>Vx optimizes for zero proof scripts in source files and removes <code>'a</code> markers from
+declarations (<a href="/blog/let-vx-handle-lean-proofs-for-you.html">Let Vx handle Lean proofs for you</a>):</p>
+
+<pre><code><span class="k">pub fn</span> <span class="f">read_slot</span>(xs : &amp;<span class="t">Vec</span>&lt;<span class="t">i64</span>&gt;, index : <span class="t">i64</span>) -&gt; <span class="t">i64</span>
+  <span class="k">requires</span> <span class="n">0</span> &lt;= index &amp;&amp; index &lt; xs.<span class="f">len</span>()
+{
+  <span class="k">return</span> xs[index];
+}</code></pre>
+
+<p>A programmer states only the contract on the program's actual <code>i64</code> or <code>i32</code>
+types, and the compiler proves it automatically. On the seven transfer-seam obligations of
+<code>src/hir/seam.rs</code>, Vx's in-process solver at <code>vxc -O2</code> solves and checks LRAT
+certificates in <strong>3.6–9.9 µs</strong> against <strong>45.7–127.5 µs</strong> for external
+<code>z3 4.15.4</code> on an Apple M4 (0.05×–0.13×, median of 3 rounds,
+<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/smt_solver/results/2026-11-30-m4-after-the-speedups"><code>benchmarks/smt_solver</code></a>).
+On harder search benchmarks, Vx's standalone SAT solver at <code>vxc -O2</code> solves 7 of 20 SAT
+Competition 2025 files within 60 s on one M4 core against 12 of 20 for CaDiCaL 3.1.0
+(<a href="https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver/results/2026-12-12-m4-solvers"><code>benchmarks/sat_solver</code></a>).
+What Vx trades away today is higher-order mathematical expressiveness, tracked in
+<a href="https://github.com/vx-lang/Vx/issues/5223">#5223</a>.</p>
+
+<h3 id="hardware-worldview"><a href="#hardware-worldview">B. Heterogeneous GPU fleets vs. one CPU ISA</a></h3>
+
+<p>Rattle models one <code>x86-64-v3</code> Linux process over flat virtual memory. It emits no ARM64,
+macOS, RISC-V, WebAssembly, or GPU code, and its types carry no notion of device memory or transfer
+bandwidth.</p>
+
+<p>Vx puts the machine hierarchy inside the type system. Seventeen machine and host files in
+<a href="https://github.com/vx-lang/Vx/tree/main/fleet"><code>fleet/</code></a> let <code>vxc</code>
+reject illegal cross-device reads (<code>E6003</code>), missing transfer routes (<code>E6002</code>),
+unsupported data types (<code>E6027</code>), and peak live VRAM overflows (<code>E6009</code>,
+<code>E6010</code>) at compile time. One <code>across blocks</code> and <code>across lanes</code>
+loop nest compiles through MLIR to host CPUs, NVIDIA PTX, Apple Metal, and Intel Arc binary SPIR-V
+while rejecting data races (<code>E6032</code>):</p>
+
+<pre><code><span class="k">Memory</span> CPU_DRAM {}
+<span class="k">Memory</span> HBM {
+  within: <span class="k">Memory</span>::CPU_DRAM, capacity: <span class="n">80</span> GiB, bandwidth: <span class="n">2039</span> GB/s, managed: explicit
+}
+<span class="k">Topology</span> Device {
+  arch: nvptx64,
+  chip: sm_80,
+  memory: <span class="k">Memory</span>::HBM,
+  visible: [<span class="k">Memory</span>::HBM],
+  <span class="k">transfer</span> <span class="k">Memory</span>::CPU_DRAM -&gt; <span class="k">Memory</span>::HBM : <span class="n">31.5</span> GB/s
+}
+
+<span class="k">pub fn</span> <span class="f">double_grid</span>(grid : &amp;<span class="k">mut</span> <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">1024</span>, <span class="n">1024</span>], <span class="k">Memory</span>::HBM&gt;) -&gt; <span class="t">void</span> {
+  <span class="k">spawn on</span>(<span class="k">Topology</span>::Device) {
+    <span class="k">for</span> row <span class="k">in</span> <span class="n">0</span>..<span class="n">1024</span> <span class="k">across blocks</span> {
+      <span class="k">for</span> col <span class="k">in</span> <span class="n">0</span>..<span class="n">1024</span> <span class="k">across lanes</span>(<span class="n">256</span>) {
+        grid[row][col] = grid[row][col] * <span class="n">2.0</span>;
+      }
+    }
+  }
+  <span class="k">return</span>;
+}</code></pre>
+
+<h3 id="backend-trust"><a href="#backend-trust">C. LLVM 22 leverage vs. proved ELF bytes</a></h3>
+
+<p>Rattle's biggest technical leap sits in its backend. Vx checks types, borrows, and contracts on
+HIR, then lowers through C++ MLIR passes (<code>src/dialect/VxLowering.cpp</code>) into LLVM 22,
+<code>ptxas</code>, Metal, or SPIR-V. A bug in <code>VxLowering.cpp</code> or LLVM can miscompile a
+proved Vx function.</p>
+
+<p>Rattle wrote a self-hosted <code>-O3</code> compiler in Rattle and proved semantic preservation
+from Rattle MIR down to raw <code>x86-64</code> ELF bytes against <code>x86-model/</code> (an
+executable Lean and AnTT model of <code>x86-64-v3</code> and Linux 6.18 that boots Linux to a shell).
+Even Rattle leaves an unproved seam at the front: its parser and surface-to-MIR lowering lack formal
+semantics, and Anthropic's README notes known holes in both the frontend and AnTT.</p>
+
+<h3 id="capabilities-and-tasks"><a href="#capabilities-and-tasks">D. Colorless tasks, OS capabilities, and constant-time types</a></h3>
+
+<p>Rattle keeps Rust's <code>async</code> functions and low-level thread handoffs in separation
+logic, and its threat model notes that it does not prove deadlock or starvation freedom. Vx drops
+<code>async fn</code> in favor of colorless structured <code>tasks { spawn { ... } }</code> blocks
+backed by a runtime deadlock watcher, TLA+ models, and GenMC checks
+(<a href="/blog/checking-the-deadlock-watcher.html">Checking the deadlock watcher</a>).</p>
+
+<p>Vx also enforces supply-chain and cryptographic boundaries in the type checker. Untrusted packages
+run zero host code at build time, receive OS rights only when callers pass capabilities narrowed from
+<code>Root</code> (<a href="/blog/supply-chain-safety-in-the-compiler.html">Supply-chain safety in the compiler</a>,
+now protected by a single private field in
+<a href="/blog/a-private-field-is-all-a-capability-needs.html">#5515</a>), and cannot branch,
+divide, or index on <code>Secret&lt;T&gt;</code> values
+(<a href="/blog/why-we-want-post-quantum-cryptography-in-vx.html">post-quantum cryptography in Vx</a>).</p>
+
+<h2 id="four-ideas-to-borrow"><a href="#four-ideas-to-borrow">4. Four ideas Vx can take from Rattle</a></h2>
+
+<p>Reading Rattle reinforces four concrete items on Vx's open roadmap:</p>
+
+<ol>
+<li><strong>Check borrow-checker derivations in a tiny kernel
+(<a href="https://github.com/vx-lang/Vx/issues/5233">#5233</a>,
+<a href="https://github.com/vx-lang/Vx/issues/5524">#5524</a>).</strong> Rattle does not trust its
+Polonius borrow checker. Instead, the borrow pass emits derivations that AnTT re-checks. Vx already
+checks <code>libvx_solver</code> answers with <code>lrat.rs</code> and <code>farkas.rs</code>.
+Emitting checkable borrow and HIR-to-SMT witnesses removes <code>src/borrow.rs</code> from Vx's
+trusted base.</li>
+<li><strong>Turn proved preconditions into elided checks and spec-proved kernels
+(<a href="https://github.com/vx-lang/Vx/issues/5528">#5528</a>,
+<a href="https://github.com/vx-lang/Vx/issues/5538">#5538</a>).</strong> In Anthropic's preliminary
+AMD Zen 5 benchmark in the Rattle README, Rattle's verified <code>zlib</code> decompressed files
+about 1.5× as fast as <code>libdeflate</code> because proved <code>requires</code> clauses omitted
+bounds checks and proved inline AVX-512 blocks against an RFC spec. Vx can apply that same pairing to
+GPUs: prove an <code>mlir!</code> or swizzled <code>Tile</code> kernel against a sequential
+<code>across</code> loop, omit proved bounds checks, and emit LLVM <code>!noalias</code>
+metadata.</li>
+<li><strong>Run fast arithmetic and congruence tactics ahead of bit-blasting
+(<a href="https://github.com/vx-lang/Vx/issues/5228">#5228</a>,
+<a href="https://github.com/vx-lang/Vx/issues/5231">#5231</a>,
+<a href="https://github.com/vx-lang/Vx/issues/5542">#5542</a>).</strong> Rattle discharges routine
+goals in microseconds with built-in <code>omega</code> and union-find congruence closure
+(<code>grind_qf</code>). Extending Vx's new congruence lemmas
+(<a href="https://github.com/vx-lang/Vx/pull/5582">#5582</a>,
+<a href="https://github.com/vx-lang/Vx/pull/5584">#5584</a>) and polynomial normal forms ahead of
+CDCL bit-blasting will let <code>vxc</code> retire its <code>z3</code> fallback in
+<code>prover.rs</code>.</li>
+<li><strong>Seal opaque package interfaces for instant build cutoff
+(<a href="https://github.com/vx-lang/Vx/issues/5523">#5523</a>,
+<a href="https://github.com/vx-lang/Vx/issues/5525">#5525</a>).</strong> AnTT checked 230,000
+Mathlib theorems in minutes because definitions stay opaque across boundaries. Splitting body-free
+<code>.vxi</code> interfaces from <code>.vxir</code> body caches gives Vx the same parallel cache
+cutoff across multi-package workspaces.</li>
+</ol>
+
+<p class="post-foot">Vx is Apache 2.0 with the LLVM exception —
+<a href="/docs/getting-started.html">install it</a>, explore the
+<a href="https://github.com/vx-lang/Vx">source</a>, or join the discussion on
+<a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

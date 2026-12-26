@@ -69,7 +69,7 @@ fn declared_names(p: &Program) -> impl Iterator<Item = &Symbol> {
 
 /// The renamed spelling: the declaring module, then the name. It is still one identifier.
 /// A program file's module name is its path, so only the file name without its extension is used.
-fn renamed(module: &Symbol, name: &Symbol) -> String {
+pub(crate) fn renamed(module: &Symbol, name: &Symbol) -> String {
     let module = module.as_ref().replace("::", "_");
     let stem = std::path::Path::new(&module)
         .file_stem()

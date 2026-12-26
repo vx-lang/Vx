@@ -10,8 +10,11 @@
 // each bit (bit-blasting), and solves the clauses with `std::algo::sat`. Each integer comparison
 // is one Boolean variable, and `std::algo::simplex` checks the comparisons that the SAT solver
 // sets. A product of two unknown integers is one more variable of the simplex. When the simplex
-// gives it a wrong value, a lemma of the product makes that value false. Section 3.2 of
-// docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the design.
+// gives it a wrong value, a lemma of the product makes that value false. A function, with Int
+// parameters and an Int value (QF_UFLIA and QF_UFNIA), gives one more variable for each
+// application. When two applications have equal arguments and two values, a congruence lemma
+// makes the values equal. Section 3.2 of docs/discussions/a_solver_written_in_vx_that_replaces_z3.md
+// gives the design.
 //
 // vxc checks an `unsat` answer with its own bit-blaster, against the LRAT proof of
 // `(get-proof)`. So both must make the same clauses, with the same numbers, by these rules:
@@ -103,6 +106,15 @@
 //   `p - u*v*q`, its literals are `(D <= -1) (D >= 1) (F <= -1) (F >= 1)`, and then `(G <= 0)`
 //   for form 1 or `(G >= 0)` for form 2. The clause has no literal that is the constant false.
 //   It holds, because `p` is `u*v*q` when `D` and `F` are 0. It is a product lemma too.
+// - `(declare-fun f (Int ... Int) Int)` declares a *function* `f`. An *application* `(f a ...)`
+//   has the sums of its arguments, made left to right, and then one integer variable `v`, new
+//   when first met. Two applications of `f` with the same sums have one variable.
+// - A *congruence lemma* of two applications of one function, `v` of the sums `a_i` and `w` of
+//   the sums `b_i`, has a form of 1 or 2. With `D_i` for `a_i - b_i` and `G` for `v - w`, its
+//   literals are `(D_i <= -1) (D_i >= 1)` for each argument, first to last, and then `(G <= 0)`
+//   for form 1 or `(G >= 0)` for form 2. The clause has no literal that is the constant false. It
+//   holds, because a function gives equal values for equal arguments. It is a clause after the
+//   clauses of the assertions, as a lemma of the simplex is.
 //===----------------------------------------------------------------------===//
 
 import core::option;
@@ -177,6 +189,13 @@ const T_PROD : i32 = 36;
 const T_BVSHL : i32 = 37;
 const T_BVLSHR : i32 = 38;
 const T_BVASHR : i32 = 39;
+// A declared function, with `q` Int parameters and an Int value.
+const T_FUN : i32 = 40;
+// An application of the function `p`, with `q` arguments. The first argument is argument 0, and
+// argument 1 is a T_ARGS node with the rest, or -1.
+const T_APPLY : i32 = 41;
+// An argument of an application, and a T_ARGS node with the arguments after it, or -1.
+const T_ARGS : i32 = 42;
 // Operators that the reader writes with the core ones.
 const O_DISTINCT : i32 = 100;
 const O_BVNAND : i32 = 101;
@@ -209,8 +228,9 @@ const FIXED_FALSE : i32 = -3;
 const SCOPE : i32 = 6;
 
 /// Reads SMT-LIB commands and answers them, as `z3 -in` does. It knows the commands
-/// `declare-const`, `declare-fun` with no parameters, `define-fun` with no parameters,
-/// `assert`, `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`,
+/// `declare-const`, `declare-fun` (a function needs Int parameters and an Int value),
+/// `define-fun` with no parameters, `assert`, `push`, `pop`, `check-sat`, `get-value` of names
+/// and of applications of functions, `get-proof`, `set-logic`,
 /// `set-option`, `set-info`, `echo` and `exit`. `(get-info :steps)` gives the steps of the last
 /// `check-sat` as `(:steps n)`: the steps that the step limit `:rlimit` counts. The terms are those of QF_BV, without division
 /// and remainder.
@@ -251,7 +271,7 @@ pub struct Session {
   step_limit : i64,
   // The steps of the last `check-sat`, as the step limit counts them: the conflicts and the
   // propagations of the SAT solver, the pivots, branches and cuts of the simplex, and the product
-  // lemmas.
+  // and congruence lemmas.
   last_steps : i64,
   exited : bool,
   // The clauses of the last `check-sat`: the SAT solver, the AND and XOR gates by their inputs,
@@ -324,7 +344,15 @@ pub struct Session {
   prod_a : Vec<i32>,
   prod_b : Vec<i32>,
   prod_table : HashMap<String, i32>,
-  // The product lemmas of the last `check-sat`, by a text key of the product, point and form.
+  // The applications of functions: the simplex variable of each, its function, and the place of
+  // its first sum in `app_sums`. `app_table` gives the application of a function to some sums by
+  // a text key of the function and the sums.
+  app_var : Vec<i32>,
+  app_fun : Vec<i32>,
+  app_first : Vec<i32>,
+  app_sums : Vec<i32>,
+  app_table : HashMap<String, i32>,
+  // The product and congruence lemmas of the last `check-sat`, by a text key of each.
   tangents : HashMap<String, i32>,
   // The values of the terms with the values of the names: whether each term has one yet, and the
   // value of each Int term and of each Bool term. `eval_failed` is true after a term with no value.
@@ -390,6 +418,17 @@ fn put_int(out : &mut Vec<u8>, v : i32) -> void {
     put_decimal(out, -v);
   } else {
     put_decimal(out, v);
+  }
+}
+
+// Appends the Int `v` as `get-value` writes it: `(- n)` when it is below zero.
+fn put_value(out : &mut Vec<u8>, v : &BigInt) -> void {
+  if v.is_negative() {
+    put(out, "(- ");
+    put_string(out, &v.negate().to_string());
+    out.push(41u8);
+  } else {
+    put_string(out, &v.to_string());
   }
 }
 
@@ -617,6 +656,11 @@ impl Session {
       prod_a : Vec<i32>::new(),
       prod_b : Vec<i32>::new(),
       prod_table : HashMap<String, i32>::new(),
+      app_var : Vec<i32>::new(),
+      app_fun : Vec<i32>::new(),
+      app_first : Vec<i32>::new(),
+      app_sums : Vec<i32>::new(),
+      app_table : HashMap<String, i32>::new(),
       tangents : HashMap<String, i32>::new(),
       eval_done : Vec<bool>::new(),
       eval_ints : Vec<BigInt>::new(),
@@ -651,7 +695,7 @@ impl Session {
     self.text.clear();
     if text.len() > 0 {
       let _copied = unsafe {
-        self.text.extend_from_raw(text.as_mut_ptr() as *const u8, text.len())
+        self.text.extend_from_raw(text.as_ptr(), text.len())
       };
     }
     self.run_input(out);
@@ -1119,7 +1163,12 @@ impl Session {
     }
     let e = self.find_symbol(self.tok_start, self.tok_end);
     if e >= 0 {
-      return self.sym_term.get(e);
+      let t = self.sym_term.get(e);
+      if self.kind(t) == T_FUN {
+        self.fail_at_atom("a function needs arguments:");
+        return -1;
+      }
+      return t;
     }
     self.fail_at_atom("unknown name");
     return -1;
@@ -1541,6 +1590,11 @@ impl Session {
     if self.is("let") {
       return self.let_term();
     }
+    // A declared function comes before an operator of the same name.
+    let e = self.find_symbol(self.tok_start, self.tok_end);
+    if e >= 0 && self.kind(self.sym_term.get(e)) == T_FUN {
+      return self.function_application(self.sym_term.get(e));
+    }
     let op = self.operator();
     if op < 0 {
       self.fail_at_atom("unknown operator");
@@ -1554,6 +1608,37 @@ impl Session {
     let t = self.apply(op, base, self.argstack.len() - base, 0, 0);
     self.argstack.truncate(base);
     return t;
+  }
+
+  // Reads the arguments of an application of the function `f`, after its name.
+  fn function_application(self : &mut Session, f : i32) -> i32 {
+    let base = self.argstack.len();
+    let n = self.param(f, 1);
+    if !self.arguments() || !self.count_is(self.argstack.len() - base, n) || !self.all_have_sort(base, n, INT) {
+      self.argstack.truncate(base);
+      return -1;
+    }
+    let mut rest = -1;
+    let mut i = n - 1;
+    while i >= 1 {
+      rest = self.node(T_ARGS, 0, self.argstack.get(base + i), rest, -1, 0, 0);
+      i -= 1;
+    }
+    let t = self.node(T_APPLY, INT, self.argstack.get(base), rest, -1, f, n);
+    self.argstack.truncate(base);
+    return t;
+  }
+
+  // The arguments of the application `t`, first to last.
+  fn applied_args(self : &Session, t : i32) -> Vec<i32> {
+    let mut args = Vec<i32>::new();
+    args.push(self.arg(t, 0));
+    let mut rest = self.arg(t, 1);
+    while rest >= 0 {
+      args.push(self.arg(rest, 0));
+      rest = self.arg(rest, 1);
+    }
+    return args;
   }
 
   // Reads `(let ((x t) ...) body)` after its `let`. Each `t` is read before any `x` is in scope.
@@ -1970,18 +2055,39 @@ impl Session {
       }
       let name_start = self.tok_start;
       let name_end = self.tok_end;
+      let mut params = 0;
       if fun {
         if !self.open() {
           return;
         }
-        if self.peek() != 41u8 {
-          self.fail("declare-fun with parameters is not supported");
-          return;
+        while self.peek() != 41u8 {
+          let p = self.sort();
+          if p == NO_SORT {
+            return;
+          }
+          if p != INT {
+            self.fail("a function needs Int parameters");
+            return;
+          }
+          params += 1;
         }
         self.pos += 1;
       }
       let w = self.sort();
       if w == NO_SORT || !self.close() {
+        return;
+      }
+      if params > 0 {
+        if w != INT {
+          self.fail("a function needs an Int value");
+          return;
+        }
+        let f = self.node(T_FUN, INT, -1, -1, -1, 0, params);
+        self.tok_start = name_start;
+        self.tok_end = name_end;
+        let _bound = self.bind(f);
+        self.model_ok = false;
+        self.proof_ok = false;
         return;
       }
       let t = self.node(T_NAME, w, -1, -1, -1, self.name_term.len(), 0);
@@ -2068,14 +2174,25 @@ impl Session {
       if !self.open() {
         return;
       }
-      let base = self.argstack.len();
-      let read = self.arguments() && self.close();
+      // The terms, and where the text of each starts and ends.
       let mut terms = Vec<i32>::new();
-      for i in base..self.argstack.len() {
-        terms.push(self.argstack.get(i));
+      let mut starts = Vec<i32>::new();
+      let mut ends = Vec<i32>::new();
+      while self.peek() != 41u8 {
+        if self.peek() == 0u8 {
+          self.fail("a ( has no closing )");
+          return;
+        }
+        starts.push(self.pos);
+        let t = self.term();
+        if t < 0 {
+          return;
+        }
+        terms.push(t);
+        ends.push(self.pos);
       }
-      self.argstack.truncate(base);
-      if !read {
+      self.pos += 1;
+      if !self.close() {
         return;
       }
       if !self.model_ok {
@@ -2083,12 +2200,13 @@ impl Session {
         return;
       }
       for i in 0..terms.len() {
-        if self.kind(terms.get(i)) != T_NAME {
-          self.fail("get-value supports declared names only");
+        let k = self.kind(terms.get(i));
+        if k != T_NAME && k != T_APPLY {
+          self.fail("get-value supports declared names and applications of functions only");
           return;
         }
       }
-      self.write_values(&terms, out);
+      self.write_values(&terms, &starts, &ends, out);
     } else if self.is("get-info") {
       if !self.atom() {
         return;
@@ -2123,7 +2241,7 @@ impl Session {
       if !self.atom() {
         return;
       }
-      if !self.is("QF_BV") && !self.is("QF_LIA") && !self.is("QF_NIA") {
+      if !self.is("QF_BV") && !self.is("QF_LIA") && !self.is("QF_NIA") && !self.is("QF_UFLIA") && !self.is("QF_UFNIA") {
         self.fail_at_atom("unsupported logic");
         return;
       }
@@ -2243,6 +2361,11 @@ impl Session {
     self.prod_a.clear();
     self.prod_b.clear();
     self.prod_table = HashMap<String, i32>::new();
+    self.app_var.clear();
+    self.app_fun.clear();
+    self.app_first.clear();
+    self.app_sums.clear();
+    self.app_table = HashMap<String, i32>::new();
     self.tangents = HashMap<String, i32>::new();
     self.lemmas.clear();
     self.asserted.clear();
@@ -2302,10 +2425,12 @@ impl Session {
   // over the rationals: a true atom `s <= b` is that bound, and a false one is `s >= b + 1`. A
   // conflict comes back at once as a lemma, the negation of the atoms in its certificate. Else each
   // atom with no value that a bound of its sum decides gets the value from a lemma of two atoms.
-  // When each atom has a value, the simplex checks them over the integers, and values that give a
-  // product a wrong value come back as product lemmas, and each counts as a step. The loop ends
-  // when the simplex finds values that give each product its value, when the SAT solver answers
-  // `Unsat`, or when the two together reach the step limit.
+  // When each atom has a value, the simplex checks them over the integers. Two applications of a
+  // function with equal arguments and two values come back as congruence lemmas. Else values that
+  // give a product a wrong value come back as product lemmas. Each lemma counts as a step. The loop
+  // ends when the simplex finds values that give each product its value and each function one value
+  // for each list of arguments, when the SAT solver answers `Unsat`, or when the two together reach
+  // the step limit.
   fn solve_clauses(self : &mut Session) -> Answer {
     self.last_steps = 0i64;
     if self.atom_var.len() == 0 {
@@ -2351,7 +2476,10 @@ impl Session {
       match found {
         Answer::Sat => {
           if full {
-            let added = self.add_product_lemmas();
+            let mut added = self.add_congruence_lemmas();
+            if added == 0 {
+              added = self.add_product_lemmas();
+            }
             if added == 0 {
               self.sat.finish();
               self.lia_model_ok = true;
@@ -2752,6 +2880,14 @@ impl Session {
       });
     } else if k == T_ITE {
       s = self.int_ite(t);
+    } else if k == T_APPLY {
+      let args = self.applied_args(t);
+      let mut sums = Vec<i32>::new();
+      for i in 0..args.len() {
+        sums.push(self.linear(args.get(i)));
+      }
+      let v = self.application_var(self.param(t, 0), &sums);
+      s = self.var_sum(v);
     } else {
       panic("Session::linear: not an Int term. This is a bug in std::algo::smt.");
     }
@@ -2890,6 +3026,163 @@ impl Session {
     self.prod_a.push(a);
     self.prod_b.push(b);
     return p;
+  }
+
+  // The variable of the application of the function `f` to the sums `sums`. Two applications of
+  // `f` to the same sums have one variable.
+  fn application_var(self : &mut Session, f : i32, sums : &Vec<i32>) -> i32 {
+    let mut key = String::new();
+    f.append_to(&mut key);
+    for i in 0..sums.len() {
+      key.push_ascii(40u8);
+      key.push_str(&self.full_key(sums.get(i)));
+    }
+    let found : i32 = match self.app_table.get(&key) {
+      Option<&i32>::Some(i) => {
+        *i
+      },
+      Option<&i32>::None() => {
+        -1
+      }
+    };
+    if found >= 0 {
+      return self.app_var.get(found);
+    }
+    let v = self.lia.new_int_var();
+    self.app_table.insert(key, self.app_var.len());
+    self.app_var.push(v);
+    self.app_fun.push(f);
+    self.app_first.push(self.app_sums.len());
+    for i in 0..sums.len() {
+      self.app_sums.push(sums.get(i));
+    }
+    return v;
+  }
+
+  // After a `Sat` of the simplex over the integers: adds both forms of the congruence lemma of each
+  // two applications of one function whose arguments have equal values, and which have two
+  // values. Returns the number of new lemmas. 0 means that each function has one value for each
+  // list of argument values.
+  fn add_congruence_lemmas(self : &mut Session) -> i32 {
+    // The first application of each function at each list of argument values, by a text key.
+    let mut first = HashMap<String, i32>::new();
+    // The pairs come first, because a lemma adds atoms, rows and variables to the simplex.
+    let mut pairs = Vec<i32>::new();
+    for i in 0..self.app_var.len() {
+      let f = self.app_fun.get(i);
+      let mut key = String::new();
+      f.append_to(&mut key);
+      let from = self.app_first.get(i);
+      for k in from..(from + self.param(f, 1)) {
+        key.push_ascii(58u8);
+        key.push_str(&self.sum_value(self.app_sums.get(k)).to_string());
+      }
+      let found : i32 = match first.get(&key) {
+        Option<&i32>::Some(j) => {
+          *j
+        },
+        Option<&i32>::None() => {
+          -1
+        }
+      };
+      if found < 0 {
+        first.insert(key, i);
+      } else {
+        let a = self.lia.value(self.app_var.get(found)).numerator();
+        if a.cmp(&self.lia.value(self.app_var.get(i)).numerator()) != Ordering::Equal {
+          pairs.push(found);
+          pairs.push(i);
+        }
+      }
+    }
+    let mut added = 0;
+    let mut k = 0;
+    while k < pairs.len() {
+      for form in 1..3 {
+        if self.add_congruence(pairs.get(k), pairs.get(k + 1), form) {
+          added += 1;
+        }
+      }
+      k += 2;
+    }
+    // A lemma that the SAT solver has is true with the values of the simplex.
+    if pairs.len() > 0 && added == 0 {
+      panic("Session::add_congruence_lemmas: no new lemma for two applications with two values. This is a bug in std::algo::smt.");
+    }
+    return added;
+  }
+
+  // Adds the congruence lemma of form `form` of the applications `i` and `j`, by the rules at the
+  // top of this file. Returns false when the lemma is not new.
+  fn add_congruence(self : &mut Session, i : i32, j : i32, form : i32) -> bool {
+    // The `f` at the start keeps the keys apart from those of `add_tangent` and `add_equality`.
+    let mut key = String::new();
+    key.push_ascii(102u8);
+    i.append_to(&mut key);
+    key.push_ascii(58u8);
+    j.append_to(&mut key);
+    key.push_ascii(58u8);
+    form.append_to(&mut key);
+    let seen : bool = match self.tangents.get(&key) {
+      Option<&i32>::Some(_x) => {
+        true
+      },
+      Option<&i32>::None() => {
+        false
+      }
+    };
+    if seen {
+      return false;
+    }
+    self.tangents.insert(key, 1);
+    let one = BigInt::from_i64(1i64);
+    let minus_one = one.negate();
+    let zero = BigInt::zero();
+    let mut lits = Vec<i32>::new();
+    let fi = self.app_first.get(i);
+    let fj = self.app_first.get(j);
+    for k in 0..self.param(self.app_fun.get(i), 1) {
+      let d = self.combine(self.app_sums.get(fi + k), &one, self.app_sums.get(fj + k), &minus_one);
+      lits.push(self.le_literal(d, &minus_one));
+      lits.push(-self.le_literal(d, &zero));
+    }
+    let p = self.app_var.get(i);
+    let q = self.app_var.get(j);
+    let sp = self.var_sum(p);
+    let sq = self.var_sum(q);
+    let g = self.combine(sp, &one, sq, &minus_one);
+    if form == 1 {
+      lits.push(self.le_literal(g, &zero));
+    } else {
+      lits.push(-self.le_literal(g, &minus_one));
+    }
+    let mut clause = Vec<i32>::new();
+    for k in 0..lits.len() {
+      if lits.get(k) != FALSE_LIT {
+        clause.push(lits.get(k));
+      }
+    }
+    if self.produce_proofs {
+      let mut out = Vec<u8>::new();
+      put(&mut out, "(congruence ");
+      put_decimal(&mut out, self.sat.num_input_clauses() + 1);
+      for k in 0..clause.len() {
+        out.push(32u8);
+        put_int(&mut out, clause.get(k));
+      }
+      put(&mut out, "\n (apply ");
+      put_decimal(&mut out, p);
+      out.push(32u8);
+      put_decimal(&mut out, q);
+      out.push(32u8);
+      put_decimal(&mut out, form);
+      put(&mut out, "))\n");
+      for k in 0..out.len() {
+        self.lemmas.push(out.get(k));
+      }
+    }
+    self.sat.add_clause_now(&clause);
+    return true;
   }
 
   // The variable `q` of `(div t d)` for the sums `t` at `sa` and `d` at `sd`, where `d` has
@@ -3121,12 +3414,46 @@ impl Session {
       } else {
         v = self.eval_int(self.arg(t, 2));
       }
+    } else if k == T_APPLY {
+      v = self.application_value(t);
     } else {
       self.eval_failed = true;
     }
     self.eval_done.set(t, true);
     self.eval_ints.set(t, v.clone());
     return v;
+  }
+
+  // The value of the application `t` with the values of the names: the value in the simplex of an
+  // application of the same function whose arguments have the same values in the simplex. With no
+  // such application, the evaluation fails. With no values from the simplex, each application is
+  // 0, as each Int name is.
+  fn application_value(self : &mut Session, t : i32) -> BigInt {
+    let args = self.applied_args(t);
+    let mut values = Vec<BigInt>::new();
+    for i in 0..args.len() {
+      values.push(self.eval_int(args.get(i)));
+    }
+    if !self.lia_model_ok {
+      return BigInt::zero();
+    }
+    let f = self.param(t, 0);
+    for i in 0..self.app_var.len() {
+      if self.app_fun.get(i) == f {
+        let from = self.app_first.get(i);
+        let mut same = true;
+        for k in 0..values.len() {
+          if self.sum_value(self.app_sums.get(from + k)).cmp(values.get_ref(k)) != Ordering::Equal {
+            same = false;
+          }
+        }
+        if same {
+          return self.lia.value(self.app_var.get(i)).numerator();
+        }
+      }
+    }
+    self.eval_failed = true;
+    return BigInt::zero();
   }
 
   // The value of the Bool term `t` for `names_are_an_answer`.
@@ -4035,9 +4362,10 @@ impl Session {
     return self.const_bits.get(self.param(f, 0) + i) == 1i8;
   }
 
-  // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`. A defined
-  // name has the value of its term.
-  fn write_values(self : &mut Session, terms : &Vec<i32>, out : &mut Vec<u8>) -> void {
+  // Writes `((term value) ...)` for the names and applications `terms`, with the values of the
+  // last `sat`. A defined name has the value of its term. The text of term `i` is from `starts[i]`
+  // to `ends[i]`, and an application is written with that text.
+  fn write_values(self : &mut Session, terms : &Vec<i32>, starts : &Vec<i32>, ends : &Vec<i32>, out : &mut Vec<u8>) -> void {
     self.start_eval();
     out.push(40u8);
     for i in 0..terms.len() {
@@ -4046,6 +4374,16 @@ impl Session {
         put(out, "\n ");
       }
       out.push(40u8);
+      if self.kind(t) == T_APPLY {
+        for k in starts.get(i)..ends.get(i) {
+          out.push(self.text.get(k));
+        }
+        out.push(32u8);
+        let v = self.eval_int(t);
+        put_value(out, &v);
+        out.push(41u8);
+        continue;
+      }
       let sym = self.name_sym.get(self.param(t, 0));
       let from = self.sym_from.get(sym);
       let n = self.sym_len.get(sym);
@@ -4068,13 +4406,7 @@ impl Session {
       let w = self.width(t);
       if w == INT {
         let v = self.eval_int(t);
-        if v.is_negative() {
-          put(out, "(- ");
-          put_string(out, &v.negate().to_string());
-          out.push(41u8);
-        } else {
-          put_string(out, &v.to_string());
-        }
+        put_value(out, &v);
       } else if w == 0 {
         if self.name_bit(t, 0) {
           put(out, "true");

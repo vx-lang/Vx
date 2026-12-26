@@ -30,6 +30,11 @@ looks at what the body does with the local, and chooses one of three ways:
   local itself, not a copy.
 - The body only reads a struct or a tensor. The closure borrows it as `&`.
 
+The closure captures the whole local, also when the body uses only one field of a struct. So a
+closure that changes `s.v` holds all of `s`. To keep the other fields free, borrow the field before
+you make the closure, as in `let v = &mut s.v;`, and use `v` in the body. Rust 2021 captures only
+the fields that the body uses.
+
 A borrow lasts until the last use of the closure, and the rules of
 [Ownership and borrowing](ownership.md) apply to it. This program shows the two forms and the three
 ways (`book_closures_capture.vx`):

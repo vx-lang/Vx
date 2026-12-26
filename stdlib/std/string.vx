@@ -63,9 +63,7 @@ extern {
 ///
 /// Released when it is dropped.
 pub struct String {
-  pkg ptr : *mut i8,
-
-  invariant true,
+  pkg get ptr : *mut i8,
 }
 
 /// Why bytes are not a `String`: the bytes from `valid_up_to` on are not UTF-8.
@@ -114,7 +112,7 @@ impl String {
   /// A copy of the `n` bytes at `p`, which must be UTF-8. It copies a 0 byte like any other.
   ///
   /// A call in safe code proves that `p` points at `n` bytes that hold values, for example
-  /// with `v.as_mut_ptr()` and `v.len()` of a `Vec<u8>`.
+  /// with `v.as_ptr()` and `v.len()` of a `Vec<u8>`.
   pub fn from_bytes(p : *const u8, n : i32) -> Result<String, Utf8Error>
   requires valid(p, n)
   requires initialized(p, n)
@@ -133,7 +131,7 @@ impl String {
 
   /// A copy of the bytes of `bytes`, which must be UTF-8.
   pub fn from_utf8(bytes : &Vec<u8>) -> Result<String, Utf8Error> {
-    return String::from_bytes(bytes.as_mut_ptr() as *const u8, bytes.len());
+    return String::from_bytes(bytes.as_ptr(), bytes.len());
   }
 
   /// The string that `ptr` holds, such as one from `vx_string_with_len`.
@@ -407,7 +405,7 @@ impl f64 {
       return Result<f64, ParseNumberError>::Err(ParseNumberError::Empty);
     }
     let mut value = 0.0f64;
-    let start = add(bytes.as_mut_ptr() as *const u8, from as usize);
+    let start = add(bytes.as_ptr(), from as usize);
     let status = unsafe {
       vx_parse_f64(start, (to - from) as i64, (&mut value) as *mut f64)
     };
@@ -427,7 +425,7 @@ impl f32 {
       return Result<f32, ParseNumberError>::Err(ParseNumberError::Empty);
     }
     let mut value = 0.0f32;
-    let start = add(bytes.as_mut_ptr() as *const u8, from as usize);
+    let start = add(bytes.as_ptr(), from as usize);
     let status = unsafe {
       vx_parse_f32(start, (to - from) as i64, (&mut value) as *mut f32)
     };

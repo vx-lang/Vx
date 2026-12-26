@@ -16,11 +16,12 @@ use crate::codegen::lower::{LowerError, LowerToMelior};
 use crate::mlir_ty::ScalarTy;
 use crate::syntax;
 
-type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
+/// The locals that an expression whose type is inferred declares, in order, with their types.
+type AstLocals = Vec<(crate::symbol::Symbol, Option<LocalId>, Option<syntax::Type>)>;
 
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
-        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
+        syntax::Pattern::Identifier(n, local) => locals.push((n.clone(), *local, None)),
         syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -35,28 +36,33 @@ fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     }
 }
 
-/// A name a `let` in a block shadows, with everything the generator knew about it before.
-pub(crate) struct Shadowed<'c> {
-    name: crate::symbol::Symbol,
-    value: Option<(Value<'c, 'c>, Type<'c>)>,
-    in_a_slot: bool,
-    ast_ty: Option<syntax::Type>,
-    owned: bool,
+/// What the end of a block undoes.
+pub(crate) enum Undo {
+    /// A local that the block declares. Its value and its facts end with the block.
+    Declared(LocalId),
+    /// The local that a name found before the block declared another local of that name.
+    Name(crate::symbol::Symbol, Option<LocalId>),
 }
 
 pub struct MeliorGenerator<'c> {
     pub(crate) context: &'c Context,
     pub(crate) module: Module<'c>,
-    pub(crate) env: HashMap<crate::symbol::Symbol, (Value<'c, 'c>, Type<'c>)>,
-    pub(crate) ast_env: HashMap<crate::symbol::Symbol, syntax::Type>,
+    /// The value of each local of the function being lowered, and its MLIR type.
+    pub(crate) env: HashMap<LocalId, (Value<'c, 'c>, Type<'c>)>,
+    pub(crate) ast_env: HashMap<LocalId, syntax::Type>,
+    /// The local that each name finds at this point of the function. A use that the checker made
+    /// has no ID and finds its local here, as does a statement that names a local, such as a drop.
+    pub(crate) names: HashMap<crate::symbol::Symbol, LocalId>,
+    /// The ID of the next local that the code generator makes itself.
+    pub(crate) next_local: u32,
     /// Locals bound to a tensor the compiler allocated, as against a view over memory it does
     /// not control.
-    pub(crate) owned_tensors: std::collections::HashSet<crate::symbol::Symbol>,
+    pub(crate) owned_tensors: std::collections::HashSet<LocalId>,
     /// The `printMemref*` helpers declared so far; each is declared on its first use.
     pub(crate) declared_tensor_prints: std::collections::HashSet<&'static str>,
     /// The locals of the function being lowered that are borrowed with `&x`. Each gets a stack
     /// slot, so every borrow of it is the same address.
-    pub(crate) address_taken: std::collections::HashSet<crate::symbol::Symbol>,
+    pub(crate) address_taken: std::collections::HashSet<LocalId>,
     /// Declared memory spaces, keyed by space, so a `transfer` can emit the sub-space descriptor
     /// (granule/capacity/scope/parent) as IR metadata for later passes (see subspace_scheduling.md).
     pub(crate) memories: HashMap<syntax::MemorySpace, syntax::MemoryDecl>,
@@ -155,7 +161,8 @@ pub struct MeliorGenerator<'c> {
     /// `Box` and `NonNull`, when they are the standard ones: their pointer is never null.
     pub(crate) never_null_structs: std::collections::HashSet<crate::symbol::Symbol>,
     pub continue_blocks: Vec<*const melior::ir::Block<'c>>,
-    pub allocs: std::collections::HashSet<String>,
+    /// The locals whose value in `env` is the slot that holds them.
+    pub(crate) allocs: std::collections::HashSet<LocalId>,
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
     /// these get an end.
     pub(crate) started_slots: std::collections::HashSet<usize>,
@@ -166,12 +173,11 @@ pub struct MeliorGenerator<'c> {
     /// it, so the slot ends with the statement. LLVM can then give the slots of the drops at each
     /// exit of a function one place.
     pub(crate) statement_slots: Vec<Vec<melior::ir::Value<'c, 'c>>>,
-    /// The names that a `match` arm binds to a tensor payload. The enum owned the tensor, as a
-    /// struct owns a tensor field, so the drop of such a name frees it as a field.
-    pub(crate) payload_tensors: std::collections::HashSet<crate::symbol::Symbol>,
-    /// One frame per block being lowered: what each name a `let` in the block shadows meant
-    /// before it, put back when the block ends.
-    pub(crate) blocks: Vec<Vec<Shadowed<'c>>>,
+    /// The locals that a `match` arm binds to a tensor payload. The enum owned the tensor, as a
+    /// struct owns a tensor field, so the drop of such a local frees it as a field.
+    pub(crate) payload_tensors: std::collections::HashSet<LocalId>,
+    /// One frame per block being lowered: what the end of the block undoes.
+    pub(crate) blocks: Vec<Vec<Undo>>,
     pub(crate) is_lvalue_context: bool,
     /// The indices of an assignment's place, computed before its value. The next
     /// `flatten_indices` uses them in place of the index expressions.
@@ -199,6 +205,8 @@ pub struct MeliorGenerator<'c> {
     /// `llvm.intr.assume` certificates (`vxc --emit-seam-certs`). Off by default so
     /// ordinary lowering is unchanged. See `crate::codegen::lower::seam_cert`.
     pub emit_seam_certs: bool,
+    /// `-fbounds-checks`: check the index of a row before its offset is computed.
+    pub bounds_checks: bool,
     /// For `--emit-ptx` and `--emit-msl`: a function that holds a `spawn` keeps the Vx name and
     /// type of each parameter, so the compiler can describe the parameters of its GPU kernel.
     pub describe_params: bool,
@@ -210,7 +218,7 @@ pub struct MeliorGenerator<'c> {
     /// The multiple-of facts of the current function's parameters, in parameter order: the
     /// `?n` of a parameter's type with the `n % N == 0` a `requires` of the function states
     /// about it. The function's entry and each device region assume them. Reset per function.
-    pub(crate) extent_mults: Vec<(crate::symbol::Symbol, Vec<(usize, u64)>)>,
+    pub(crate) extent_mults: Vec<(LocalId, Vec<(usize, u64)>)>,
 }
 
 /// `memref<2x3xf32>` as `memref<?x?xf32>`, with the same rank and element type. A memref with a
@@ -556,54 +564,94 @@ impl<'c> MeliorGenerator<'c> {
         self.blocks.len() - 1
     }
 
-    /// End every block opened above `depth`, restoring what the names its `let`s shadowed meant.
+    /// End every block opened above `depth`: its locals end, and each name finds what it found
+    /// before the block.
     pub(crate) fn close_blocks_to(&mut self, depth: usize) {
         while self.blocks.len() > depth {
             let frame = self.blocks.pop().expect("a frame above depth");
-            for s in frame {
-                match s.value {
-                    Some(v) => self.env.insert(s.name.clone(), v),
-                    None => self.env.remove(&s.name),
-                };
-                match s.ast_ty {
-                    Some(t) => self.ast_env.insert(s.name.clone(), t),
-                    None => self.ast_env.remove(&s.name),
-                };
-                if s.in_a_slot {
-                    self.allocs.insert(s.name.to_string());
-                } else {
-                    self.allocs.remove(s.name.as_ref());
-                }
-                if s.owned {
-                    self.owned_tensors.insert(s.name);
-                } else {
-                    self.owned_tensors.remove(&s.name);
+            for undo in frame.into_iter().rev() {
+                match undo {
+                    Undo::Declared(local) => {
+                        self.env.remove(&local);
+                        self.ast_env.remove(&local);
+                        self.allocs.remove(&local);
+                        self.owned_tensors.remove(&local);
+                    }
+                    Undo::Name(name, Some(local)) => {
+                        self.names.insert(name, local);
+                    }
+                    Undo::Name(name, None) => {
+                        self.names.remove(&name);
+                    }
                 }
             }
         }
     }
 
-    /// Called before a `let` or a pattern binds `name`: the first time in a block, remember what
-    /// the name meant, for `close_blocks_to` to put back.
-    pub(crate) fn note_shadow(&mut self, name: &str) {
-        let Some(frame) = self.blocks.last() else {
-            return;
-        };
-        if frame.iter().any(|s| s.name.as_ref() == name) {
-            return;
+    /// Starts the local `local` that a `let`, a parameter or a pattern declares: from here on,
+    /// `name` finds it. Its value and its facts end with the block.
+    pub(crate) fn declare(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<LocalId>,
+    ) -> LocalId {
+        let local = local.unwrap_or_else(|| panic!("the binder of `{name}` has no ID"));
+        if let Some(frame) = self.blocks.last_mut() {
+            if !frame
+                .iter()
+                .any(|u| matches!(u, Undo::Name(n, _) if n == name))
+            {
+                frame.push(Undo::Name(name.clone(), self.names.get(name).copied()));
+            }
+            frame.push(Undo::Declared(local));
         }
-        let name: crate::symbol::Symbol = name.into();
-        let before = Shadowed {
-            value: self.env.get(&name).copied(),
-            in_a_slot: self.allocs.contains(name.as_ref()),
-            ast_ty: self.ast_env.get(&name).cloned(),
-            owned: self.owned_tensors.contains(&name),
-            name,
-        };
-        self.blocks
-            .last_mut()
-            .expect("a frame, checked above")
-            .push(before);
+        self.names.insert(name.clone(), local);
+        local
+    }
+
+    /// Starts a local that the code generator makes itself, with a new ID.
+    pub(crate) fn declare_new(&mut self, name: &str) -> LocalId {
+        let local = LocalId(self.next_local);
+        self.next_local += 1;
+        self.declare(&name.into(), Some(local))
+    }
+
+    /// The local that `id` names: its own ID, or for a use with no ID, the local of its name.
+    pub(crate) fn local_of(&self, id: &syntax::IdentifierExpr) -> Option<LocalId> {
+        id.local.or_else(|| self.names.get(&id.name).copied())
+    }
+
+    /// The local that `name` finds at this point of the function.
+    pub(crate) fn local_named(&self, name: &str) -> Option<LocalId> {
+        self.names.get(name).copied()
+    }
+
+    /// The value of the local that `id` names, and its MLIR type.
+    pub(crate) fn value_of(
+        &self,
+        id: &syntax::IdentifierExpr,
+    ) -> Option<(Value<'c, 'c>, Type<'c>)> {
+        self.env.get(&self.local_of(id)?).copied()
+    }
+
+    /// The value of the local that `name` finds, and its MLIR type.
+    pub(crate) fn value_named(&self, name: &str) -> Option<(Value<'c, 'c>, Type<'c>)> {
+        self.env.get(&self.local_named(name)?).copied()
+    }
+
+    /// The type of the local that `id` names.
+    pub(crate) fn ast_type_of(&self, id: &syntax::IdentifierExpr) -> Option<&syntax::Type> {
+        self.ast_env.get(&self.local_of(id)?)
+    }
+
+    /// The type of the local that `name` finds.
+    pub(crate) fn ast_type_named(&self, name: &str) -> Option<&syntax::Type> {
+        self.ast_env.get(&self.local_named(name)?)
+    }
+
+    /// Whether the value of `local` in `env` is the slot that holds it.
+    pub(crate) fn in_a_slot(&self, local: Option<LocalId>) -> bool {
+        local.is_some_and(|l| self.allocs.contains(&l))
     }
 
     pub fn loc(&self) -> melior::ir::Location<'c> {
@@ -1219,6 +1267,8 @@ impl<'c> MeliorGenerator<'c> {
             module,
             env: HashMap::new(),
             ast_env: HashMap::new(),
+            names: HashMap::new(),
+            next_local: 0,
             owned_tensors: std::collections::HashSet::new(),
             declared_tensor_prints: std::collections::HashSet::new(),
             address_taken: std::collections::HashSet::new(),
@@ -1290,6 +1340,7 @@ impl<'c> MeliorGenerator<'c> {
             ptr_ty,
             none_ty,
             emit_seam_certs: false,
+            bounds_checks: false,
             describe_params: false,
             spawns: 0,
             assert_facts: Vec::new(),
@@ -1666,17 +1717,12 @@ impl<'c> MeliorGenerator<'c> {
                         melior::ir::attribute::StringAttribute::new(self.context, "private").into(),
                     ),
                 ]);
-            // `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                builder = builder.add_attributes(&[(
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::attribute::Attribute::unit(self.context),
-                )]);
-            }
+            // `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of the
+            // target says.
+            builder = builder.add_attributes(&[(
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::attribute::Attribute::unit(self.context),
+            )]);
             if gets_device_pointer(ext.params.iter().map(|(_, t)| t)) {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),
@@ -1769,22 +1815,25 @@ impl<'c> MeliorGenerator<'c> {
         func: &Function,
     ) -> Result<melior::ir::Operation<'c>, LowerError> {
         self.env.clear();
-        // Without this, a local such as `v` kept the type it had in an earlier function.
         self.ast_env.clear();
+        self.names.clear();
+        self.next_local = u32::try_from(func.locals.len()).expect("fewer than 2^32 locals");
         self.allocs.clear();
+        self.owned_tensors.clear();
+        self.payload_tensors.clear();
         self.started_slots.clear();
         self.function_file = func.file.as_ref().map(|f| f.to_string());
         self.subspace_offsets.clear(); // per-function sub-space bump allocator (SS2)
-        self.address_taken = syntax::locals_with_address_taken(&func.body);
+        self.address_taken = syntax::locals_with_address_taken(&func.locals, &func.body);
         // The multiple-of facts of the parameters, from the `?n` of their types and the
         // `n % N == 0` of the function's `requires`. A kernel from a `.vxlib` has no
         // `requires`, so it gets no facts and no assume.
         self.extent_mults.clear();
         for (p, axis, n) in crate::codegen::lower::extent_mult_facts(func) {
-            let name = &func.params[p].0;
+            let local = func.param_local(p).expect("a parameter has an ID");
             match self.extent_mults.last_mut() {
-                Some((last, mults)) if last == name => mults.push((axis, n)),
-                _ => self.extent_mults.push((name.clone(), vec![(axis, n)])),
+                Some((last, mults)) if *last == local => mults.push((axis, n)),
+                _ => self.extent_mults.push((local, vec![(axis, n)])),
             }
         }
         let is_main = func.name.as_ref() == "main";
@@ -1845,20 +1894,21 @@ impl<'c> MeliorGenerator<'c> {
         for (i, (name, ast_ty)) in func.params.iter().enumerate() {
             let arg_val: Value = current_block.argument(i + slot_args)?.into();
             let arg_ty = arg_tys[i + slot_args];
+            let local = self.declare(name, func.param_local(i));
             // A borrowed struct needs one address for all its borrows, as a local does.
             // Without a slot, each `&x` copied `x` to a new place.
-            if self.address_taken.contains(name) && arg_ty.is_llvm_struct_type() {
+            if self.address_taken.contains(&local) && arg_ty.is_llvm_struct_type() {
                 let slot = self.emit_param_slot(arg_val, arg_ty, &current_block)?;
-                self.env.insert(name.to_string().into(), (slot, arg_ty));
-                self.allocs.insert(name.to_string());
+                self.env.insert(local, (slot, arg_ty));
+                self.allocs.insert(local);
             } else {
-                self.env.insert(name.to_string().into(), (arg_val, arg_ty));
+                self.env.insert(local, (arg_val, arg_ty));
             }
-            self.ast_env.insert(name.to_string().into(), ast_ty.clone());
+            self.ast_env.insert(local, ast_ty.clone());
             // A `requires n % N == 0` of the function, for the `?n` of a parameter's type,
             // reaches LLVM as an assume at the function's entry, so every access the body
             // makes can fold on it.
-            if let Some((_, mults)) = self.extent_mults.iter().find(|(n, _)| n == name) {
+            if let Some((_, mults)) = self.extent_mults.iter().find(|(l, _)| *l == local) {
                 crate::codegen::lower::assume_extents_are_multiples(
                     self,
                     arg_val,
@@ -2051,17 +2101,18 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Identifier::new(self.context, "vx.pub"),
                 melior::ir::Attribute::unit(self.context),
             ));
-            // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-            if arg_tys
-                .iter()
-                .chain(&actual_ret_tys)
-                .any(|t| t.is_llvm_struct_type())
-            {
-                func_attributes.push((
-                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
-                    melior::ir::Attribute::unit(self.context),
-                ));
-            }
+            // `vx-c-abi` takes the parameters and result as a C caller passes them.
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
+        // That pass gives a function with `vx.private` internal linkage.
+        if is_file_private(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
         }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
@@ -2148,7 +2199,7 @@ impl<'c> MeliorGenerator<'c> {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
         if d.ends_lifetime {
-            let (value, _) = *self.env.get(&d.name).ok_or_else(|| {
+            let (value, _) = self.value_named(&d.name).ok_or_else(|| {
                 LowerError::from(format!(
                     "the end of the lifetime of an unknown name {}",
                     d.name
@@ -2185,7 +2236,10 @@ impl<'c> MeliorGenerator<'c> {
         let drop = WaitingDrop::Tensor {
             buffer,
             flag: d.flag.clone(),
-            field: d.expr.is_some() || self.payload_tensors.contains(&d.name),
+            field: d.expr.is_some()
+                || self
+                    .local_named(&d.name)
+                    .is_some_and(|l| self.payload_tensors.contains(&l)),
             placed: d.placement.as_ref().and_then(|p| self.placed_topology(p)),
         };
         if d.after_value {
@@ -2319,6 +2373,21 @@ impl<'c> MeliorGenerator<'c> {
         Ok(block)
     }
 
+    /// Generate a block's last expression, then run the drops waiting for its value. A
+    /// statement inside the expression, in an `if` for example, must not run them.
+    pub(crate) fn generate_block_value(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let waiting = std::mem::take(&mut self.queued_drops);
+        let generated = self.generate_expr(expr, block);
+        self.queued_drops.extend(waiting);
+        let (val, ty, block) = generated?;
+        let block = self.run_queued_drops(block)?;
+        Ok((val, ty, block))
+    }
+
     fn generate_statement_inner(
         &mut self,
         stmt: &Statement,
@@ -2352,12 +2421,11 @@ impl<'c> MeliorGenerator<'c> {
             Statement::Return(s) => LowerToMelior::lower(s, self, block),
             Statement::LetDecl(s) => {
                 // `let h = b` of a tensor that a `match` took out of an enum: `h` owns it now.
-                let from_payload = matches!(&s.expr,
-                    Expr::Identifier(id) if self.payload_tensors.contains(&id.name));
+                let from_payload = matches!(&s.expr, Expr::Identifier(id)
+                    if self.local_of(id).is_some_and(|l| self.payload_tensors.contains(&l)));
                 if from_payload {
-                    self.payload_tensors.insert(s.name.clone());
-                } else {
-                    self.payload_tensors.remove(&s.name);
+                    let local = s.local.expect("a `let` has an ID");
+                    self.payload_tensors.insert(local);
                 }
                 LowerToMelior::lower(s, self, block)
             }
@@ -2425,6 +2493,19 @@ impl<'c> MeliorGenerator<'c> {
             Statement::Drop(d) => self.lower_drop(d, block),
             Statement::Error(_) => Ok(None),
         }
+    }
+
+    /// Generate an expression with its own expected type, then restore the caller's type.
+    pub(crate) fn generate_expr_with_expected_type(
+        &mut self,
+        expr: &Expr,
+        block: melior::ir::BlockRef<'c, 'c>,
+        expected_type: Option<Type<'c>>,
+    ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+        let previous = std::mem::replace(&mut self.expected_type, expected_type);
+        let lowered = self.generate_expr(expr, block);
+        self.expected_type = previous;
+        lowered
     }
 
     pub(crate) fn generate_expr(
@@ -3498,7 +3579,7 @@ impl<'c> MeliorGenerator<'c> {
                     .ty_ann
                     .clone()
                     .or_else(|| self.infer_ast_type_in(&l.expr, locals));
-                locals.push((l.name.clone(), ty));
+                locals.push((l.name.clone(), l.local, ty));
             }
         }
     }
@@ -3543,8 +3624,8 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
             | syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            syntax::Pattern::Identifier(n) => {
-                locals.push((n.clone(), scrutinee.cloned()));
+            syntax::Pattern::Identifier(n, local) => {
+                locals.push((n.clone(), *local, scrutinee.cloned()));
             }
             syntax::Pattern::EnumVariant {
                 enum_name: en,
@@ -3553,7 +3634,7 @@ impl<'c> MeliorGenerator<'c> {
                 payload: Some(pats),
             } => {
                 for (position, pat) in pats.iter().enumerate() {
-                    let syntax::Pattern::Identifier(n) = pat else {
+                    let syntax::Pattern::Identifier(n, local) = pat else {
                         push_unknown_pattern_ast(pat, locals);
                         continue;
                     };
@@ -3589,7 +3670,7 @@ impl<'c> MeliorGenerator<'c> {
                             scrutinee,
                         ),
                     };
-                    locals.push((n.clone(), ty));
+                    locals.push((n.clone(), *local, ty));
                 }
             }
         }
@@ -3731,10 +3812,14 @@ impl<'c> MeliorGenerator<'c> {
                 Some(syntax::Type::Scalar(syntax::ElementType::Bool))
             }
             Expr::Identifier(id) => {
-                if let Some((_, ty)) = locals.iter().rev().find(|(n, _)| n == &id.name) {
+                let declared_here = locals.iter().rev().find(|(n, l, _)| match id.local {
+                    Some(local) => *l == Some(local),
+                    None => n == &id.name,
+                });
+                if let Some((_, _, ty)) = declared_here {
                     return ty.clone();
                 }
-                self.ast_env.get(&id.name).cloned().or_else(|| {
+                self.ast_type_of(id).cloned().or_else(|| {
                     // A bare function name used as a *value* (`let f = probe`) is a function pointer;
                     // recover its signature from the function registry so a later indirect call `f(..)`
                     // can build the callee type (#268). The frontend already types this via `self.lookup`;
@@ -4215,6 +4300,14 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
     }
 }
 
+/// Whether only the file of `func` can call it, so that it gets internal linkage: no other
+/// object file can link to it. `main` has no level, and C can call an `extern fn`.
+pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
+    func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
+}
+
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.
 pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
     matches!(
@@ -4288,8 +4381,10 @@ mod tests {
         let context = context();
         let mut gen = MeliorGenerator::new(&context, String::new());
         let vector = Type::Simd(U32, 4);
-        gen.ast_env.insert("vector".into(), vector.clone());
-        gen.ast_env.insert("scalar".into(), Type::Scalar(U32));
+        for (name, ty) in [("vector", vector.clone()), ("scalar", Type::Scalar(U32))] {
+            let local = gen.declare_new(name);
+            gen.ast_env.insert(local, ty);
+        }
         let id = |name: &str| {
             Box::new(Expr::Identifier(IdentifierExpr::new(
                 name.into(),

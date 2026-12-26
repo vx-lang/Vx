@@ -29,9 +29,9 @@
 //
 // FLAT: Warning in function `mut_view_copies`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
 // The AST code generator's warnings come in the order of its module.
-// AST: .vx:115:{{[0-9]+}}: a transfer to device memory copies a tensor, because the call to `sum_on_device` can change the copy or keep it.
-// AST: .vx:131:{{[0-9]+}}: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
-// AST: .vx:124:{{[0-9]+}}: a transfer to device memory copies a tensor, because the call to `sum_on_device` can change the copy or keep it.
+// AST: .vx:118:{{[0-9]+}}: a transfer to device memory copies a tensor, because the call to `sum_on_device` can change the copy or keep it.
+// AST: .vx:134:{{[0-9]+}}: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+// AST: .vx:127:{{[0-9]+}}: a transfer to device memory copies a tensor, because the call to `sum_on_device` can change the copy or keep it.
 //
 // OUT: param=150;
 // OUT-NEXT: const_view=150;
@@ -39,7 +39,7 @@
 //
 // The two transfers in `param_in_place` and `const_view_in_place` are of `out`, to the GPU and
 // back.
-// IR-LABEL: llvm.func hidden @param_in_place(
+// IR-LABEL: llvm.func internal @param_in_place(
 // IR: %[[FIVE:[0-9]+]] = llvm.mlir.constant(5 : i32) : i32
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_alloc_and_transfer(
@@ -50,12 +50,15 @@
 // IR: llvm.call @vx_plugin_control(%[[FIVE]],
 // IR-NEXT: llvm.return
 //
-// The functions come in the order of the module.
-// IR-LABEL: llvm.func hidden @mut_view_copies(
+// The functions come in the order of the module. The plugin copies from the first element of
+// the view, at `%arg0` plus the offset of the view.
+// IR-LABEL: llvm.func internal @mut_view_copies(
 // IR-NOT: llvm.func
-// IR: llvm.call @vx_plugin_alloc_and_transfer({{.*}}%arg0,
+// IR: %[[FIRST:[0-9]+]] = llvm.getelementptr %arg0[%{{[0-9]+}}] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+// IR-NOT: llvm.func
+// IR: llvm.call @vx_plugin_alloc_and_transfer({{.*}}%[[FIRST]],
 //
-// IR-LABEL: llvm.func hidden @const_view_in_place(
+// IR-LABEL: llvm.func internal @const_view_in_place(
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_alloc_and_transfer(
 // IR-NOT: llvm.func
@@ -64,7 +67,7 @@
 // IR-NOT: vx_plugin_control
 // IR: llvm.return
 //
-// IR-LABEL: llvm.func hidden @gpu_view_to_cpu(
+// IR-LABEL: llvm.func internal @gpu_view_to_cpu(
 // IR-DAG: %[[SIX:[0-9]+]] = llvm.mlir.constant(6 : i32) : i32
 // IR-NOT: llvm.func
 // IR: llvm.call @vx_plugin_control(%[[SIX]],
@@ -73,7 +76,7 @@
 // IR: llvm.return
 //
 // The AST code generator reads the view in `gpu_view_to_cpu` in place too.
-// AST_IR-LABEL: llvm.func hidden @gpu_view_to_cpu(
+// AST_IR-LABEL: llvm.func internal @gpu_view_to_cpu(
 // AST_IR-DAG: %[[SIX:[0-9]+]] = llvm.mlir.constant(6 : i32) : i32
 // AST_IR-NOT: llvm.func
 // AST_IR: llvm.call @vx_plugin_control(%[[SIX]],

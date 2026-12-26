@@ -223,11 +223,21 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
     let runtime_dir = dir.join("runtime");
     let runtime_library = runtime_dir.join("libvx_std_core.so");
     let dispatch_library = dir.join("host_dispatch.so");
-    for path in [&sysroot, &gcc_toolchain, &runtime_dir] {
+    let target_mlir_dir = dir.join("target_mlir");
+    let target_mlir_libraries = [
+        "libmlir_c_runner_utils.so",
+        "libmlir_runner_utils.so",
+        "libmlir_float16_utils.so",
+        "libvx_mlir_shims.so",
+    ];
+    for path in [&sysroot, &gcc_toolchain, &runtime_dir, &target_mlir_dir] {
         std::fs::create_dir(path).unwrap();
     }
     std::fs::write(&runtime_library, "").unwrap();
     std::fs::write(&dispatch_library, "").unwrap();
+    for name in target_mlir_libraries {
+        std::fs::write(target_mlir_dir.join(name), "").unwrap();
+    }
 
     let clang_log = dir.join("clang-arguments");
     let fake_clang = dir.join("fake-clang");
@@ -256,6 +266,7 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
         .env("VX_SYSROOT", &sysroot)
         .env("VX_GCC_TOOLCHAIN", &gcc_toolchain)
         .env("VX_RUNTIME_LIB_DIR", &runtime_dir)
+        .env("VX_MLIR_RUNNER_LIB_DIR", &target_mlir_dir)
         .env("VX_DISPATCH_LIB", &dispatch_library)
         .output()
         .expect("failed to run vxc");
@@ -295,18 +306,34 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
         args.contains(&runtime_library.to_string_lossy().into_owned()),
         "clang did not get the target runtime: {args:?}"
     );
-    for host_input in [
+    for name in [
         "libmlir_c_runner_utils",
         "libmlir_runner_utils",
         "libvx_mlir_shims",
-        "host_dispatch.so",
-        "-Wl,-rpath",
     ] {
-        assert!(
-            !args.iter().any(|arg| arg.contains(host_input)),
-            "clang got the host-only input '{host_input}': {args:?}"
+        let target = target_mlir_dir
+            .join(format!("{name}.so"))
+            .to_string_lossy()
+            .into_owned();
+        let matching: Vec<_> = args.iter().filter(|arg| arg.contains(name)).collect();
+        assert_eq!(
+            matching,
+            vec![&target],
+            "clang did not get exactly the target MLIR input '{name}': {args:?}"
         );
     }
+    assert!(
+        !args.iter().any(|arg| arg.contains("libmlir_float16_utils")),
+        "clang got the float16 library, which the target loader finds at run time: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.contains("host_dispatch.so")),
+        "clang got the host dispatch library: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.contains("-Wl,-rpath")),
+        "clang got a host rpath: {args:?}"
+    );
 }
 
 /// A host file for this Linux machine keeps `emit-exe` on the native link path.

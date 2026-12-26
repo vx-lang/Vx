@@ -203,6 +203,10 @@ pub struct ConstEvalState {
     /// condition is not known at compile time, or an arm of a `match` with more arms. A false
     /// assert there stops the program only on some inputs, so it stays a run-time check.
     pub uncertain_branch_depth: u32,
+    /// How many places around the expression being checked hold code that may run later than
+    /// the code after them, or not at all: an operand of `&&` or `||`, or the body of a
+    /// `spawn on`. A range check there gives no fact to the code after it.
+    pub code_that_may_not_run_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -838,6 +842,7 @@ impl Default for ConstEvalState {
             comptime_return_is_value: false,
             closure_body_depth: 0,
             uncertain_branch_depth: 0,
+            code_that_may_not_run_depth: 0,
         }
     }
 }
@@ -1253,6 +1258,17 @@ pub struct TrafficState {
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// Whether to build the program graph of each function. Only `--diagnostics-json` reads
+    /// it, so other compiles skip the work.
+    pub build_program_graphs: bool,
+    /// The program graph of each checked function, in the order the checks finished.
+    pub program_graphs: Vec<crate::report::FnProgramGraph>,
+    /// The function that recorded each entry of `staging_routes`, at the same index.
+    pub route_functions: Vec<String>,
+    /// The variables of the current function that hold a placed tensor, by local ID. Reset per
+    /// function.
+    pub(crate) placed_locals:
+        HashMap<crate::syntax::LocalId, crate::hir::check::program_graph::PlacedLocal>,
 }
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which

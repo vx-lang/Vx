@@ -32,13 +32,14 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
   the result of an IO action, vxlc keeps the branch where the action succeeded: `println!` cannot
   fail.
 -/
-import Vxlc.Translate.Types
+import Vxlc.Translate.Dyn
 import Vxlc.Translate.Ops
 import Vxlc.Translate.Loops
 import Vxlc.Extern.InitTable
 
 namespace Vxlc.Translate
 open Lean Lean.Compiler.LCNF
+open Vxlc.Specialize (dynValName dynValExpr isDynVal)
 open Vxlc.IR hiding Expr Ident Param
 
 /-- A join point that became a helper function, or a state of the loop. -/
@@ -53,6 +54,8 @@ structure JoinPoint where
   /-- One entry for each parameter of the join point: `false` when the parameter has no data at
   run time, so the call leaves it out. -/
   passed : Array Bool
+  /-- The Lean type of each parameter of the join point. -/
+  paramTypes : Array Expr
 
 /-- What a variable of the Lean code is in the Vx code. -/
 inductive Var where
@@ -78,10 +81,15 @@ structure FnState where
   isMain : Bool
   /-- What the function returns. `none` for no value. -/
   ret : Option Ty
+  /-- The Lean type that the function returns. -/
+  retLean : Expr := erasedExpr
   vars : Std.HashMap FVarId Var := {}
   joinPoints : Std.HashMap FVarId JoinPoint := {}
   /-- The variables that have a Vx type, with their Vx names and types. -/
   locals : Std.HashMap FVarId (VxIdent × Ty) := {}
+  /-- The Lean type of each variable, such as `List UInt64`. A constructor, a projection and a
+  `cases` find the Vx type from it. -/
+  leanTypes : Std.HashMap FVarId Expr := {}
   nextLocal : Nat := 0
   nextJoinPoint : Nat := 0
   /-- The tail-call group of the function. Empty for `main`. -/
@@ -111,6 +119,7 @@ private def setVar (x : FVarId) (v : Var) : FnM Unit :=
 /-- Bind the Lean variable `x` of type `ty`. Returns its Vx name, or `none` when it has no data at
 run time. -/
 private def bindParam (x : FVarId) (ty : Expr) : FnM (Option (VxIdent × Ty)) := do
+  modify fun s => { s with leanTypes := s.leanTypes.insert x ty }
   match ← lowerType (← get).fn ty with
   | none => setVar x (.val .erased); return none
   | some vxTy =>
@@ -159,9 +168,30 @@ private def rtExpr (v : Val) : FnM VxExpr := do
 /-- The Vx value of a variable that the code uses as a value: a clone for a `Nat` or an `Int`. -/
 private def ownedExpr (v : Val) : FnM VxExpr := do
   match v with
-  | .rt e ty _ => if isShared ty then return .methodCall e (← ident "clone") [] else return e
+  | .rt e ty _ => if ← needsClone ty then return .methodCall e (← ident "clone") [] else return e
   | .nat _ (some name) => return .methodCall (.var name) (← ident "clone") []
   | _ => rtExpr v
+
+/-- `e` of type `ty` as a value of its own: a clone when the type is not `Copy`. For a field read,
+which must not move the field out. -/
+private def copyOf (e : VxExpr) (ty : Ty) : FnM VxExpr := do
+  if ← needsClone ty then return .methodCall e (← ident "clone") [] else return e
+
+/-- The Lean type of the variable `x`. -/
+private def leanTypeOf (x : FVarId) : FnM Expr := do
+  match (← get).leanTypes[x]? with
+  | some t => pure t
+  | none => throwError s!"vxlc: a variable of {(← get).fn} has no Lean type. This is a bug in vxlc."
+
+/-- The value of `a` for a place of the Lean type `dst`, converted when the types differ, such as
+a `UInt64` for a `DynVal`. -/
+private def valueAt (a : Arg .pure) (dst : Expr) : FnM VxExpr := do
+  let fn := (← get).fn
+  let v ← argVal a
+  match a, v with
+  | _, .erased => if isDynVal dst then dynErased fn else rtExpr v
+  | .fvar x, _ => convert fn (← ownedExpr v) (← leanTypeOf x) dst
+  | _, _ => ownedExpr v
 
 /-- The arguments of a call to `callee`, without those for parameters that have no data at run
 time. -/
@@ -173,28 +203,51 @@ private def callArgs (callee : Name) (params : Array (Param .pure)) (args : Arra
   let mut out := #[]
   for (p, a) in params.zip args do
     if (← lowerType callee p.type).isSome then
-      out := out.push (← ownedExpr (← argVal a))
+      out := out.push (← valueAt a p.type)
   return out.toList
 
-/-- The value of a constructor of a struct or an enum that vxlc declares. -/
-private def ctorValue (ctor : Name) (info : ConstructorVal) (args : Array (Arg .pure)) :
-    FnM Val := do
+/-- The value of a constructor of a struct or an enum that vxlc declares. `ty` is the Lean type
+of the value, such as `List UInt64`. -/
+private partial def ctorValue (ctor : Name) (info : ConstructorVal) (ty : Expr)
+    (args : Array (Arg .pure)) : FnM Val := do
   let fn := (← get).fn
+  -- A value that the code keeps as a `DynVal` is built in its erased form.
+  if isDynVal ty then
+    let natural ← erasedOfInductive info.induct
+    let .rt e _ _ ← ctorValue ctor info natural args | return .erased
+    let some dynTy ← lowerType fn ty | unreachable!
+    return .rt (← convert fn e natural ty) dynTy
   let fieldArgs := args.extract info.numParams args.size
-  match ← typeDecl fn info.induct with
+  let fieldTypes ← ctorFieldTypes info ty.getAppArgs
+  match ← typeDecl fn ty with
   | .struct name _ fields =>
     let mut values := #[]
-    for (field, a) in fields.zip fieldArgs do
+    for ((field, a), fty) in (fields.zip fieldArgs).zip fieldTypes do
       if let some (fieldName, _) := field then
-        values := values.push (fieldName, ← ownedExpr (← argVal a))
+        values := values.push (fieldName, ← valueAt a fty)
     return .rt (.structLit name values.toList) (.named name [])
   | .enum name ctors =>
-    let some (_, variant, tys) := ctors.find? (·.1 == ctor)
-      | throwError s!"vxlc: {ctor} is not a constructor of {info.induct}. This is a bug in vxlc."
-    let mut values := #[]
-    for (ty, a) in tys.zip fieldArgs do
-      if ty.isSome then values := values.push (← ownedExpr (← argVal a))
-    return .rt (.variant name [] variant values.toList) (.named name [])
+    let some c := ctors.find? (·.ctor == ctor)
+      | throwError s!"vxlc: {ctor} is not a constructor of {ty}. This is a bug in vxlc."
+    match c.boxed with
+    | none =>
+      let mut values := #[]
+      for ((fty, a), lt) in (c.fields.zip fieldArgs).zip fieldTypes do
+        if fty.isSome then values := values.push (← valueAt a lt)
+      return .rt (.variant name [] c.variant values.toList) (.named name [])
+    | some (box, names) =>
+      let mut values := #[]
+      for ((f, a), lt) in (names.zip fieldArgs).zip fieldTypes do
+        if let some f := f then values := values.push (f, ← valueAt a lt)
+      let cell := Vxlc.IR.Expr.assocCall (.named (← ident "Shared") [.named box []])
+        (← ident "new") [.structLit box values.toList]
+      return .rt (.variant name [] c.variant [cell]) (.named name [])
+
+/-- The Lean types of the fields of the constructor `ctor` in a value of type `t`. -/
+private def fieldLeanTypes (ctor : Name) (t : Expr) : FnM (Array Expr) := do
+  let some (.ctorInfo c) := (← getEnv).find? ctor
+    | throwError s!"vxlc: {ctor} is not a constructor. This is a bug in vxlc."
+  ctorFieldTypes c t.getAppArgs
 
 /-- The type that a function of type `t` with `n` parameters returns. -/
 private def resultTypeOf (t : Expr) : Nat → Expr
@@ -237,8 +290,22 @@ private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy 
   | .num t => return .rt (if ty == .int t then call else .cast call ty) ty
   | _ => return .rt call ty
 
+/-- True when `t` names no type that vxlc does not know: no `lcAny` and no `◾`. -/
+private def isConcrete (t : Expr) : Bool :=
+  (t.find? fun e => e.isConstOf ``lcAny || e.isConstOf ``lcErased).isNone
+
+/-- The Lean types of the parameters of `n`, and of its result, at the mono phase. Empty for a
+constant without such a type. -/
+private def opSignature (n : Name) : FnM (Array Expr × Expr) := do
+  let ty ← try getOtherDeclMonoType n catch _ => return (#[], erasedExpr)
+  let rec go (t : Expr) (acc : Array Expr) : Array Expr × Expr :=
+    match t with
+    | .forallE _ d b _ => go b (acc.push d)
+    | t => (acc, t)
+  return go ty #[]
+
 /-- The value of `let x : ty := v`. -/
-private def letValue (v : LetValue .pure) : FnM Val := do
+private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
   let fn := (← get).fn
   match v with
   | .lit (.nat n) => return .nat n
@@ -249,31 +316,47 @@ private def letValue (v : LetValue .pure) : FnM Val := do
   | .lit (.usize n) => return .rt (.lit (.int (← litOf .u64 n.toNat))) (.int .u64)
   | .lit (.str _) => fnFail "it uses a String. Strings come later."
   | .erased => return .erased
-  | .proj typeName idx s =>
-    match ← typeDecl fn typeName with
-    | .struct _ _ fields =>
-      match fields[idx]? with
-      | some (some (field, ty)) => return .rt (.field (← rtExpr (← argVal (.fvar s))) field) ty
-      | some none => return .erased
-      | none => throwError s!"vxlc: {typeName} has no field {idx}. This is a bug in vxlc."
-    | .enum .. => fnFail s!"it reads a field of {typeName}, which has several constructors."
+  -- Lean's pass `structProjCases` turns each projection into a `cases` before it saves the mono
+  -- code.
+  | .proj typeName .. =>
+    throwError s!"vxlc: {fn} reads a field of {typeName} by a projection, but the mono code of \
+      Lean has no projections. This is a bug in vxlc."
   | .const n _ args =>
-    let vals ← args.mapM argVal
-    if let some val ← lowerOp fn n vals then return val
+    -- An operation on a `DynVal`, such as `UInt64.add`, takes the value out of it first.
+    let (paramTypes, opRet) ← opSignature n
+    let vals ← args.mapIdxM fun i a => do
+      let v ← argVal a
+      let (.fvar x, some pt) := (a, paramTypes[i]?) | return v
+      if v matches .erased || !isConcrete pt then return v
+      let lt ← leanTypeOf x
+      if lt == pt || !(hasDynVal lt) then return v
+      let some vty ← lowerType fn pt | return v
+      return .rt (← convert fn (← ownedExpr v) lt pt) vty
+    if let some val ← lowerOp fn n vals then
+      if let .rt e _ _ := val then
+        if isDynVal ty && isConcrete opRet && !isDynVal opRet then
+          let some dynTy ← lowerType fn ty | unreachable!
+          return .rt (← convert fn e opRet ty) dynTy
+      return val
     -- Before the constructors: Lean writes some of them in C, such as `Int.ofNat`.
-    let callee? ← getMonoDecl? n
+    let callee? ← getDecl? n
     if let some callee := callee? then
       if let .extern .. := callee.value then
         return ← externCall n callee.params (resultTypeOf callee.type callee.params.size) args
     if let some (.ctorInfo info) := (← getEnv).find? n then
-      return ← ctorValue n info args
+      return ← ctorValue n info ty args
     let some callee := callee?
       | fnFail s!"it calls {n}, which vxlc cannot translate yet."
     enqueue n
-    let ret ← lowerType fn (resultTypeOf callee.type callee.params.size)
+    let retLean := resultTypeOf callee.type callee.params.size
+    let ret ← lowerType fn retLean
     let call := Vxlc.IR.Expr.call (← globalName n) (← callArgs n callee.params args)
     match ret with
-    | some ty => return .rt call ty
+    | some rty =>
+      if retLean != ty && (hasDynVal ty || hasDynVal retLean) then
+        let some vty ← lowerType fn ty | return .erased
+        return .rt (← convert fn call retLean ty) vty
+      return .rt call rty
     | none => return .erased
   | .fvar .. => fnFail "it calls a function value. Closures come later."
 
@@ -390,7 +473,7 @@ private def lowerTailCall (n : Name) (args : Array (Arg .pure)) : FnM (List Stmt
   if st.inHelper then
     throwError s!"vxlc: a helper function of {st.fn} has a tail call of {n}. This is a bug in \
       vxlc."
-  let some callee ← getMonoDecl? n
+  let some callee ← getDecl? n
     | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
   let values ← callArgs n callee.params args
   match st.loop with
@@ -425,7 +508,8 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
           return stmt :: (← lowerCode scope k)
     if let some (n, args) := tailCall? d k then
       if (← get).group.contains n then return ← lowerTailCall n args
-    match ← letValue d.value with
+    modify fun s => { s with leanTypes := s.leanTypes.insert d.fvarId d.type }
+    match ← letValue d.value d.type with
     | .rt e ty known =>
       let name ← freshLocal
       setVar d.fvarId (.val (.rt (.var name) ty known))
@@ -453,8 +537,8 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
       | throwError s!"vxlc: a jump in {(← get).fn} has no join point. This is a bug in vxlc."
     let mut values := #[]
     for x in jp.captured do values := values.push (← ownedExpr (← argVal (.fvar x)))
-    for (keep, a) in jp.passed.zip args do
-      if keep then values := values.push (← ownedExpr (← argVal a))
+    for ((keep, a), t) in (jp.passed.zip args).zip jp.paramTypes do
+      if keep then values := values.push (← valueAt a t)
     if jp.isState then return ← setState jp.helper values.toList
     let call := Vxlc.IR.Expr.call jp.helper values.toList
     return [← returnStmt call]
@@ -465,7 +549,7 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     | .val .erased =>
       if (← get).ret.isSome then fnFail "it returns an erased value where Vx needs one."
       return [.ret none]
-    | .val v => return [.ret (some (← ownedExpr v))]
+    | .val _ => return [.ret (some (← valueAt (.fvar x) (← get).retLean))]
   | .unreach _ =>
     useRuntime "prim"
     -- vxc refuses a bare call to a `-> !` function at the end of an `if` branch in a function
@@ -525,7 +609,8 @@ partial def lowerJoinPoint (scope : Array FVarId) (d : FunDecl .pure) : FnM Unit
     addItem (1, helper.name)
       (.fn { name := helper, params := params.toList, ret := retTyOf st.isMain st.ret, body })
   modify fun s => { s with
-    joinPoints := s.joinPoints.insert d.fvarId { helper, isState, captured, passed } }
+    joinPoints := s.joinPoints.insert d.fvarId
+      { helper, isState, captured, passed, paramTypes := d.params.map (·.type) } }
 
 /-- The statements of a `cases`. -/
 partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stmt) := do
@@ -538,8 +623,22 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
         for p in params do setVar p.fvarId (.val .erased)
         return ← lowerCode scope code
     fnFail "it uses the result of IO in a way that vxlc cannot translate yet."
-  let .val discrVal := discr | unreachable!
+  let .val leanVal := discr | unreachable!
+  let leanTy ← leanTypeOf cs.discr
+  -- A `cases` on a `DynVal` works on the erased form in it, in a new variable.
+  let (pre, discrVal, discrLean) ← if isDynVal leanTy && cs.typeName != dynValName then do
+      let natural ← erasedOfInductive cs.typeName
+      let some ty ← lowerType fn natural
+        | fnFail s!"it has a case of {cs.typeName}, whose values have no data."
+      let x ← freshLocal
+      let e ← convert fn (← ownedExpr leanVal) leanTy natural
+      pure ([Stmt.letDecl false x ty e], Val.rt (.var x) ty none, natural)
+    else pure ([], leanVal, leanTy)
+  let fromDyn := !pre.isEmpty
   let d ← rtExpr discrVal
+  -- The value of a field of Lean type `ft`, for the parameter `p` of the branch.
+  let fieldValue (e : VxExpr) (fty : Ty) (ft : Expr) (p : Param .pure) : FnM VxExpr := do
+    convert fn (← copyOf e fty) ft p.type
   if cs.typeName == ``Bool then
     let mut onTrue := none
     let mut onFalse := none
@@ -555,50 +654,79 @@ partial def lowerCases (scope : Array FVarId) (cs : Cases .pure) : FnM (List Stm
     -- the sign of `Float.ofScientific`.
     let branch (value : Bool) : Option (Code .pure) → FnM (List Stmt)
       | some code => do
+        if fromDyn then return ← lowerCode scope code
         let .rt e ty _ := discrVal | unreachable!
         setVar cs.discr (.val (.rt e ty (some value)))
         let body ← lowerCode scope code
         setVar cs.discr discr
         return body
       | none => pure []
-    return [.ifElse d (← branch true onTrue) (← branch false onFalse)]
-  match ← typeDecl fn cs.typeName with
+    return pre ++ [.ifElse d (← branch true onTrue) (← branch false onFalse)]
+  match ← typeDecl fn discrLean with
   | .struct _ _ fields =>
     let some alt := cs.alts[0]? | fnFail s!"it has a case of {cs.typeName} with no branch."
     match alt with
-    | .default code => lowerCode scope code
-    | .alt _ params code =>
+    | .default code => return pre ++ (← lowerCode scope code)
+    | .alt ctor params code =>
+      let fieldTypes ← fieldLeanTypes ctor discrLean
       let mut stmts := #[]
       let mut inner := scope
-      for (p, field) in params.zip fields do
+      for ((p, field), ft) in (params.zip fields).zip fieldTypes do
         match field with
-        | some (fieldName, _) =>
+        | some (fieldName, fty) =>
           let some (name, ty) ← bindParam p.fvarId p.type | continue
-          stmts := stmts.push (.letDecl false name ty (.field d fieldName))
+          stmts := stmts.push (.letDecl false name ty (← fieldValue (.field d fieldName) fty ft p))
           inner := inner.push p.fvarId
         | none => setVar p.fvarId (.val .erased)
-      return stmts.toList ++ (← lowerCode inner code)
+      return pre ++ stmts.toList ++ (← lowerCode inner code)
     | _ => unreachable!
   | .enum name ctors =>
+    -- A value that is not `Copy` stays where it is: the `match` is on a clone. A pattern cannot
+    -- bind a reference instead, because a loop can assign the variable inside the `match`.
+    let .rt _ discrTy _ := discrVal | unreachable!
+    let byClone ← needsClone discrTy
     let mut arms := #[]
     for alt in cs.alts do
       match alt with
       | .default code => arms := arms.push (.wildcard, ← lowerCode scope code)
       | .alt ctor params code =>
-        let some (_, variant, _) := ctors.find? (·.1 == ctor)
+        let some c := ctors.find? (·.ctor == ctor)
           | fnFail s!"it has a case for {ctor}, which is not a constructor of {cs.typeName}."
+        let fieldTypes ← fieldLeanTypes ctor discrLean
         let mut binds := #[]
+        let mut stmts := #[]
         let mut inner := scope
-        for p in params do
-          match ← bindParam p.fvarId p.type with
-          | some (x, _) =>
-            binds := binds.push (Pattern.bind x)
-            inner := inner.push p.fvarId
-          | none => pure ()
+        match c.boxed with
+        | some (_, names) =>
+          let cell ← freshLocal
+          binds := binds.push (Pattern.bind cell)
+          let value := Vxlc.IR.Expr.methodCall (.var cell) (← ident "get") []
+          for (((p, f), fty), ft) in ((params.zip names).zip c.fields).zip fieldTypes do
+            match ← bindParam p.fvarId p.type, f, fty with
+            | some (x, ty), some f, some fty =>
+              stmts := stmts.push (.letDecl false x ty (← fieldValue (.field value f) fty ft p))
+              inner := inner.push p.fvarId
+            | _, _, _ => pure ()
+        | none =>
+          for ((p, fty), ft) in (params.zip c.fields).zip fieldTypes do
+            match ← bindParam p.fvarId p.type, fty with
+            | some (x, ty), some _ =>
+              if ft == p.type || !(hasDynVal ft || hasDynVal p.type) then
+                binds := binds.push (Pattern.bind x)
+              else
+                -- The field has another form of the type: bind it, then convert it.
+                let raw ← freshLocal
+                binds := binds.push (Pattern.bind raw)
+                stmts := stmts.push (.letDecl false x ty (← convert fn (.var raw) ft p.type))
+              inner := inner.push p.fvarId
+            | some (x, ty), none =>
+              stmts := stmts.push (.letDecl false x ty (← convert fn (← dynErased fn) dynValExpr p.type))
+              inner := inner.push p.fvarId
+            | none, _ => pure ()
         let body ← lowerCode inner code
-        arms := arms.push (.variant name [] variant binds.toList, body)
+        arms := arms.push (.variant name [] c.variant binds.toList, stmts.toList ++ body)
       | _ => unreachable!
-    return [.matchOn d arms.toList]
+    return pre ++ [.matchOn (← if byClone then copyOf d discrTy else pure d) arms.toList]
 
 end
 
@@ -607,7 +735,8 @@ variables of an earlier function of the group are forgotten, but the numbers of 
 on, so that each name stays unique in the merged function. -/
 private def startBody (decl : Decl .pure) (group : Array Name) (body : Code .pure) : FnM Unit :=
   modify fun s => { s with fn := decl.name, vars := {}, joinPoints := {}, locals := {},
-                           nextJoinPoint := 0, group, info := loopInfo group body }
+                           nextJoinPoint := 0, group, info := loopInfo group body,
+                           retLean := resultTypeOf decl.type decl.params.size }
 
 /-- New Vx parameters for the parameters of `decl` that have data at run time. -/
 private def freshParams (decl : Decl .pure) : FnM (Array VxParam) := do
@@ -643,7 +772,7 @@ private def lowerStates (enumName : VxIdent) (members : Array (Decl .pure × Cod
   let state ← ident "state"
   let stateTy := Ty.named enumName []
   let allArms := (arms ++ st.stateArms).toList
-  unless allVariants.any (·.2.any isShared) do
+  unless ← allVariants.anyM (·.2.anyM fun t => needsClone t) do
     addItem (0, enumName.name) (.enum { name := enumName, variants := allVariants })
     addItem (0, enumName.name ++ " copy") (.implCopy enumName)
     return [.letDecl true state stateTy init, .loop [.matchOn (.var state) allArms]]
@@ -671,7 +800,7 @@ private def lowerGroup (group : Array Name) : TransM Unit := do
   let mut members := #[]
   let mut ret := none
   for n in group do
-    let some decl ← getMonoDecl? n
+    let some decl ← getDecl? n
       | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
     let .code body := decl.value
       | throwError s!"vxlc: {n} has no Lean code. This is a bug in vxlc."

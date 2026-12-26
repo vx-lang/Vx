@@ -95,7 +95,9 @@ let r = &mut y;
 **Shared or exclusive, never both (E4002, E4003, E4004).** While a `&mut` borrow of `x` is still
 going to be used, `x` cannot be read, written or borrowed again. While a `&` borrow is still going
 to be used, `x` cannot be borrowed `&mut`. Two borrows passed to one call count as alive together.
-So do two borrows in one tuple or struct literal: `(&mut x, &x)` is an error (E4003).
+So do two borrows in one tuple or struct literal: `(&mut x, &x)` is an error (E4003). A method
+that takes `&self` or `&mut self` borrows its receiver before its arguments run. So an argument
+may read `v`, as in `v.push(v.len())`, but `v[0].add(grow(&mut v))` is an error (E4003).
 
 ```rust
 let m = &mut x;
@@ -112,11 +114,14 @@ print(x);           // m is not used again
 ```
 
 The value of a `let` holds what its earlier parts borrow while its later parts run. A later part
-may read the place, but may not move it (E4007) or write it (E4002). So
-`let a = keep(&mut t, consume(t));` is an error, and `let a = keep(&mut t, t.len());` is fine.
+may read the place, but may not move it (E4007), write it (E4002) or borrow it `&mut` (E4003,
+E4004). So `let a = keep(&mut t, consume(t));` is an error, and `let a = keep(&mut t, t.len());`
+is fine: the `&mut t` of a call starts when the call runs. A `&mut` that an earlier call returned
+is in use at once, so `let a = keep(id(&mut t), t.len());` is an error (E4004).
 
 **Different fields are borrowed separately.** `&mut p.a` and `&mut p.b` can be alive together;
-`&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot.
+`&mut p.a` twice, or `&p.a` while `&mut p` is alive, cannot. In the same way, `p.a` can move out
+while a borrow of `p.b` is in use, but not while a borrow of `p.a` or of `p` is (E4007).
 
 **A reborrow borrows the reference (E4002, E4004).** `let n = &mut *m;` borrows `m` for as long as
 `n` is used. Until then `m` cannot be read, written or reborrowed `&mut` again. After `n`'s last use,
@@ -183,16 +188,25 @@ print(q[1][0]);     // fine: r is not used again
   every tensor it may come from, and a view taken through a reference (`rq[1]` with `rq = &q`)
   borrows the tensor behind the reference. A closure that uses a view keeps the view's tensor
   borrowed for as long as the closure is used.
-- An index into a reshape counts in the shape of the view, not in the shape of its tensor.
-  After `let mut v = m.reshape([4, 2])`, with `m` of shape `[2, 4]`, the row `v[2]` is the
-  elements 4 and 5 of `m`, which are in `m[1]`. So `v[2]` borrows `m[1]`, and
-  `f(&mut v[2], &mut m[1])` is an error (E4004). An index borrows all of what the view shows
-  when the checker cannot find one row of the tensor that holds it: an index that is not a
-  number, a shape that is not known while compiling, or a row of the view in two rows of the
-  tensor. An index into a broadcast always borrows all of it.
+- The ends of a range can be values that the program computes, as in `q[a..b]`. Then the view
+  has `?` rows. With `-fbounds-checks`, a range with `b < a` or past the last row stops the
+  program.
+- An index into a reshape or a broadcast borrows all of what the view shows. After
+  `let mut v = m.reshape([4, 2])`, `f(&mut v[2], &mut m[1])` is an error (E4004). For
+  `w = m[0].reshape([2, 2])`, the view borrows `m[0]` only, so `m[1]` stays free.
 - A view declared `mut` is a `&mut` borrow, and its owner must be `mut` (E4010). Any other view
   is a `&` borrow, so two of them can be used together. A view through a `&` reference cannot be
   declared `mut` (E4006).
+- A view borrows only its own rows. While `let mut a = q[0..4]` is in use, `q[5] = 1` is fine.
+  For a row that a variable gives, as `q[j]`, the checker uses what it knows about `j` at that
+  point: the condition of an `if`, a `requires` clause, the range of a `for` loop, or an earlier
+  `return`. So `q[j] = 1` is fine inside `if j >= 4`, and an error without the `if` (E4002). It
+  knows this only for a variable that is not `mut`, and for `j + 1` only where the sum cannot
+  overflow. The ends of a range work the same way. With `requires 0 <= k && k <= n`, the views
+  `q[0..k]` and `q[k..n]` can both be `mut`. Without it, `q[0..k]` can end before it starts,
+  and the second view is an error (E4004). With `-fbounds-checks`, the program stops at
+  `q[a..b]` unless `0 <= a <= b <= rows`. So in CPU code, the checker knows these facts after
+  the view, and the two views need no `requires`.
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
   the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
   reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use

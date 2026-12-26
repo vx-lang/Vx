@@ -52,6 +52,7 @@ fn main() -> i32 {
   let pointer : *mut i32 = &mut x;
   let _pointers = set_through_pointers(pointer, pointer);
   let _borrows_as_pointers = set_through_pointers(&mut x, &mut x);
+  set_through_pointers(&mut x, &mut x);
   let _read = pair.read_a(&pair.b);
   let _set_a = pair.set_a(&x);
   let kept = &mut pair.a;

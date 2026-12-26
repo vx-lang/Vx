@@ -246,6 +246,7 @@ fn flat_llvm(src: &str) -> Option<String> {
         &[],
         vxc::config::Schedule::Parallel,
         false,
+        false,
     )
     .ok()?;
 
@@ -346,6 +347,7 @@ fn flat_module_mlir(src: &str) -> Option<String> {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .map_err(|e| eprintln!("flat path failed to emit: {e:?}"))
@@ -2783,6 +2785,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .expect("double's body came from the .vxlib artifact")
         .clone();
     let synth = Function {
+        locals: Vec::new(),
         is_unsafe: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,
@@ -2841,6 +2844,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .expect("flat codegen emits the linked module");

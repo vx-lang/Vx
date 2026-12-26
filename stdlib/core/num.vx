@@ -350,6 +350,12 @@ macro_rules stamp_signed_int {
         return self.abs();
       }
 
+      /// The absolute value as the unsigned type. Never overflows: the
+      /// signed minimum gives the value one past the signed maximum.
+      pub fn unsigned_abs(self : $t) -> $ut {
+        return self.wrapping_abs().cast_unsigned();
+      }
+
       /// The negation, held at the largest value for the smallest.
       pub fn saturating_neg(self : $t) -> $t {
         if self == self.min_value() {
@@ -1130,6 +1136,14 @@ macro_rules stamp_unsigned_int {
           return Option<$t>::None();
         }
         return Option<$t>::Some(self - rhs);
+      }
+
+      /// Adds a signed value. Nothing if the sum goes above the largest value or below zero.
+      pub fn checked_add_signed(self : $t, rhs : $st) -> Option<$t> {
+        if rhs >= (0 as $st) {
+          return self.checked_add(rhs.cast_unsigned());
+        }
+        return self.checked_sub(rhs.unsigned_abs());
       }
 
       /// Checked by dividing back out, exact when the product fit.

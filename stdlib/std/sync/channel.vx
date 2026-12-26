@@ -122,24 +122,20 @@ pub struct SendError<T> {
 
 /// The end of a channel that sends. Clone it to send from many tasks.
 pub struct Sender<T> {
-  pkg words : *mut AtomicI64,
-  pkg data : *mut T,
+  pkg get words : *mut AtomicI64,
+  pkg get data : *mut T,
   cap : i64,
   // The line that made the channel, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 /// The end of a channel that receives. A channel has one.
 pub struct Receiver<T> {
-  pub get pkg set words : *mut AtomicI64,
-  pkg data : *mut T,
-  pkg cap : i64,
+  pub get words : *mut AtomicI64,
+  pkg get data : *mut T,
+  pkg get cap : i64,
   // The line that made the channel, for the deadlock report.
-  pkg made : Location,
-
-  invariant true,
+  pkg get made : Location,
 }
 
 // The ends move values of `T` between tasks, so they can move to another task when `T` can.
