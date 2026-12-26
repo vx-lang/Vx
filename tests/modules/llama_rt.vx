@@ -44,7 +44,7 @@ extern {
   // access to the target space, so a backend can notice it is handing out
   // memory the host cannot read. These calls are hand-written FFI with no
   // declared space behind them, so they pass 0 -- "unknown", checked nowhere.
-  pub fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *mut f32,
+  pub fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *const f32,
     topology_id : i32, space_access : i32) -> *mut f32 in Memory::GPU_HBM;
 
   // The three calls a disaggregated run is made of (#347).
