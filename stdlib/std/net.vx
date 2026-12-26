@@ -53,8 +53,8 @@ extern {
     local_len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::local_addr` and `TcpStream::peer_addr`. Each writes the
   /// address as text into `out` and its length to `len`.
-  pkg fn vx_tcp_stream_local_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
-  pkg fn vx_tcp_stream_peer_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  pkg fn vx_tcp_stream_local_addr(ptr : *const i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  pkg fn vx_tcp_stream_peer_addr(ptr : *const i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::read_raw`.
   pub fn vx_tcp_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::write_raw`.
@@ -89,8 +89,8 @@ extern {
   pkg fn vx_unix_stream_connect(c_path : *const i8, out : *mut *mut i8) -> i32;
   pkg fn vx_unix_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   pkg fn vx_unix_stream_write(ptr : *mut i8, buffer : *const u8, len : u64, out : *mut u64) -> i32;
-  pkg fn vx_unix_stream_fd(ptr : *mut i8) -> i32;
-  pkg fn vx_unix_stream_peer_credentials(ptr : *mut i8, uid : *mut u32, gid : *mut u32,
+  pkg fn vx_unix_stream_fd(ptr : *const i8) -> i32;
+  pkg fn vx_unix_stream_peer_credentials(ptr : *const i8, uid : *mut u32, gid : *mut u32,
     pid : *mut i32) -> i32;
   pkg fn vx_unix_stream_drop(ptr : *mut i8) -> void;
   /// The Rust core behind `UnixListener`.
@@ -253,7 +253,7 @@ pub fn lookup(_network : &Network, host : &String) -> Result<Vec<IpAddress>, Net
 const ADDRESS_LIMIT : i32 = 64;
 
 /// The local address of the socket at `ptr`, or the address of its peer when `peer` is set.
-fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
+fn socket_address(ptr : *const i8, peer : bool) -> Result<String, NetError> {
   let mut buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
   let mut len : u64 = 0;
   let mut status = 0;

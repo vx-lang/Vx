@@ -1262,7 +1262,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The local address of the socket, as `getsockname` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_local_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
@@ -1275,7 +1275,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The address of the peer of the socket, as `getpeername` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_peer_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
