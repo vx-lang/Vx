@@ -3494,12 +3494,14 @@ impl<'a> TypeChecker<'a> {
         // The check is what turns `v[i]` into that call, so the place is looked at after it.
         let before_lhs = self.borrow.snapshot();
         self.checking_assign_lhs = true;
+        self.last_deref_is_borrow = false;
         // `b = a` replaces the whole of `b`, and `b += a` reads it.
         let lhs_ty = if op.is_none() {
             self.check_whole_value(lhs, |c, e| c.check_expr_type_flag(e, false))
         } else {
             self.check_expr_type_flag(lhs, false)
         };
+        let derefs_borrow = self.last_deref_is_borrow;
         self.checking_assign_lhs = false;
         self.check_field_change(lhs, "this assignment changes");
         // `(*v.index_mut(i)).n = x`, from `v[i].n = x`, writes through such a reference too.
@@ -3635,6 +3637,9 @@ impl<'a> TypeChecker<'a> {
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
                 );
             }
+        }
+        if copies_into_tensor && derefs_borrow {
+            self.check_tensor_written_through_reference_is_visible(&lhs_ty, &lhs.span());
         }
         // The right-hand side is read before the write, so `o = o` still reads a moved `o`.
         self.restore_moved(moved_before);

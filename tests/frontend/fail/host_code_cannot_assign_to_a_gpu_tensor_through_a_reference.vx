@@ -1,0 +1,164 @@
+//===- host_code_cannot_assign_to_a_gpu_tensor_through_a_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `*x = t` and `*x += t` copy elements into the tensor that `x` refers to. The active topology
+// must see that tensor's memory, so CPU code cannot write to `W` through a reference, and `Dev`
+// cannot write to `CPU_DRAM` through a reference.
+//
+// These assignments compile with no error:
+//
+// - `in_a_region` does `*x = y` inside a `spawn` on `Dev`, where `W` is visible.
+// - `whole_variable` and `whole_field` give a variable or a field a new tensor.
+// - `raw_pointer_in_cpu_memory` and `box_holding_a_gpu_tensor` store a tensor through a raw
+//   pointer in CPU memory, not through a reference.
+// - `put_cpu` calls a generic `*x = y` only with CPU tensors.
+//
+// `raw_pointer_in_gpu_memory` reports only the raw-pointer E6003, not a second reference error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//===----------------------------------------------------------------------===//
+
+import std::box;
+
+Memory CPU_DRAM {
+  managed: explicit
+}
+Memory W {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::W,
+  visible: [Memory::W],
+  transfer Memory::CPU_DRAM -> Memory::W : 10,
+  transfer Memory::W -> Memory::CPU_DRAM : 10
+}
+
+struct Holder {
+  t : Tensor<f32, [4], Memory::W>,
+}
+
+fn on_gpu(v : f32) -> Tensor<f32, [4], Memory::W> {
+  return transfer(Tensor<f32, [4]>::fill(v), Memory::W);
+}
+
+fn through_a_parameter(x : &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference copies the new values into the tensor it refers to, and CPU cannot write to W. Do the assignment in a `spawn` where W is visible. You can also return the new tensor
+  *x = on_gpu(1.0);
+  return;
+}
+
+fn compound_through_a_parameter(x : &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference copies the new values into the tensor it refers to, and CPU cannot write to W.
+  *x += on_gpu(1.0);
+  return;
+}
+
+fn through_a_local_reference() -> void {
+  let mut d = on_gpu(1.0);
+  let y = &mut d;
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  *y = on_gpu(2.0);
+  return;
+}
+
+fn through_two_references(rr : &mut &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  **rr = on_gpu(1.0);
+  return;
+}
+
+fn pick(x : &mut Tensor<f32, [4], Memory::W>) -> &mut Tensor<f32, [4], Memory::W> {
+  return x;
+}
+
+fn through_a_call(x : &mut Tensor<f32, [4], Memory::W>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  *pick(x) = on_gpu(1.0);
+  return;
+}
+
+pub fn through_a_topology_placement(x : &mut Tensor<f32, [4], Topology::Dev>, y : Tensor<f32, [4], Topology::Dev>) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference copies the new values into the tensor it refers to, and CPU cannot write to W.
+  *x = y;
+  return;
+}
+
+pub fn gpu_writes_cpu_memory(x : &mut Tensor<f32, [4], Memory::CPU_DRAM>, y : Tensor<f32, [4], Memory::CPU_DRAM>) -> void {
+  spawn on(Topology::Dev) {
+    // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:5: assigning through a reference copies the new values into the tensor it refers to, and Dev cannot write to CPU_DRAM. Do the assignment on CPU, where CPU_DRAM is visible
+    *x = y;
+  }
+  return;
+}
+
+pub fn raw_pointer_in_gpu_memory(p : *mut Tensor<f32, [4], Memory::W> in Memory::W, y : Tensor<f32, [4], Memory::W>) -> void {
+  unsafe {
+    // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:5: Writing through a raw pointer into W is not possible here
+    *p = y;
+  }
+  return;
+}
+
+fn put<T>(x : &mut T, y : T) -> void {
+  // CHECK: Error[E6003] at {{.*}}.vx:[[@LINE+1]]:3: assigning through a reference
+  *x = y;
+  return;
+}
+
+fn put_cpu<T>(x : &mut T, y : T) -> void {
+  *x = y;
+  return;
+}
+
+pub fn raw_pointer_in_cpu_memory(p : *mut Tensor<f32, [4], Memory::W> in Memory::CPU_DRAM, y : Tensor<f32, [4], Memory::W>) -> void {
+  unsafe { *p = y; }
+  return;
+}
+
+fn box_holding_a_gpu_tensor() -> void {
+  let _b = Box<Tensor<f32, [4], Memory::W>>::new(on_gpu(1.0));
+  return;
+}
+
+fn in_a_region(x : &mut Tensor<f32, [4], Memory::W>, y : Tensor<f32, [4], Memory::W>) -> void {
+  spawn on(Topology::Dev) {
+    *x = y;
+  }
+  return;
+}
+
+fn whole_variable() -> Tensor<f32, [4], Memory::W> {
+  let mut d = on_gpu(1.0);
+  d = on_gpu(2.0);
+  return d;
+}
+
+fn whole_field(h : &mut Holder) -> void {
+  h.t = on_gpu(3.0);
+  return;
+}
+
+fn main() -> i32 {
+  let mut d = whole_variable();
+  through_a_parameter(&mut d);
+  compound_through_a_parameter(&mut d);
+  through_a_local_reference();
+  let mut r = &mut d;
+  through_two_references(&mut r);
+  through_a_call(&mut d);
+  put(&mut d, on_gpu(2.0));
+  let mut c = Tensor<f32, [4]>::fill(1.0);
+  put_cpu(&mut c, Tensor<f32, [4]>::fill(2.0));
+  box_holding_a_gpu_tensor();
+  in_a_region(&mut d, on_gpu(3.0));
+  let mut h = Holder {
+    t : on_gpu(1.0)
+  };
+  whole_field(&mut h);
+  return 0;
+}
