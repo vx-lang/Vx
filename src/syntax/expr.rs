@@ -374,6 +374,9 @@ pub struct FunctionCallExpr {
     /// Type arguments before `::`, separate from the function's type arguments.
     pub owner_type_args: Option<Vec<Type>>,
     pub name: Symbol,
+    /// The local that `name` is when the call calls a local variable, such as a closure. The
+    /// numbering pass gives it, as it gives the local of an `IdentifierExpr`.
+    pub local: Option<crate::syntax::LocalId>,
     pub type_args: Option<Vec<Type>>,
     pub args: Vec<Expr>,
     pub span: Span,
@@ -387,6 +390,7 @@ impl FunctionCallExpr {
         Self {
             owner_type_args: None,
             name,
+            local: None,
             type_args,
             args,
             span,
@@ -2274,6 +2278,7 @@ impl Expr {
                         .as_ref()
                         .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
                     name: new_name,
+                    local: e.local,
                     type_args: substituted_type_args,
                     args: e.args.iter().map(|a| a.substitute(mapping)).collect(),
                     span: e.span,

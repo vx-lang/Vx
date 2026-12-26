@@ -227,6 +227,7 @@ impl<'a> TypeChecker<'a> {
                     *expr = Expr::FunctionCall(FunctionCallExpr {
                         owner_type_args: None,
                         name: call_name.into(),
+                        local: None,
                         type_args: None,
                         args: new_args,
                         span: Span::default(),
@@ -1505,6 +1506,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: _,
                 name,
+                local,
                 type_args,
                 args,
                 span,
@@ -1523,11 +1525,19 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let resolved_name = name.clone();
-                // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
+                // Calling a local, `p(env, x)` with `p` a closure's function, uses it. The
+                // numbering pass gave the call the local that the name finds here, or none.
                 if self.lookup(&resolved_name).is_some() {
-                    if let Some(local) = self.local_of(&resolved_name) {
-                        self.used_vars.insert(local);
+                    if let Some(found) = self.local_of(&resolved_name) {
+                        assert_eq!(
+                            *local,
+                            Some(found),
+                            "the call of `{resolved_name}` holds the wrong local"
+                        );
+                        self.used_vars.insert(found);
                     }
+                } else if let Some(l) = local {
+                    panic!("the call of `{resolved_name}` holds {l:?}, but no local has its name");
                 } else if resolved_name.as_ref() == "main" {
                     self.refuse_a_use_of_main(span);
                     return Type::Unknown;
@@ -1963,6 +1973,7 @@ impl<'a> TypeChecker<'a> {
                             *expr = Expr::FunctionCall(FunctionCallExpr {
                                 owner_type_args: None,
                                 name: call_name.into(),
+                                local: None,
                                 type_args: None,
                                 args: new_args,
                                 span: Span::default(),
@@ -4962,6 +4973,7 @@ impl<'a> TypeChecker<'a> {
         let mut func_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+            local: None,
             type_args: None,
             args: call_args,
             span,
@@ -5236,6 +5248,7 @@ impl<'a> TypeChecker<'a> {
                         let func_call = Expr::FunctionCall(FunctionCallExpr {
                             owner_type_args: None,
                             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+                            local: None,
                             type_args: None,
                             args: args.clone(),
                             span: Span::default(),

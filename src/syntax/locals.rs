@@ -314,19 +314,24 @@ impl Numbering {
     }
 
     fn use_of(&mut self, id: &mut IdentifierExpr) {
-        let found = self.find(&id.name);
-        match (&self.mode, id.local) {
+        self.name_use(&id.name, &mut id.local, id.span);
+    }
+
+    /// A use of `name` at `span`, with its local in `local`. A call of `name` is a use too: a
+    /// local of that name hides a function of that name.
+    fn name_use(&mut self, name: &Symbol, local: &mut Option<LocalId>, span: Span) {
+        let found = self.find(name);
+        match (&self.mode, *local) {
             (Mode::Give, Some(l)) if self.in_drop => {
-                id.local = self.renumbered.get(&l).copied().or(found)
+                *local = self.renumbered.get(&l).copied().or(found)
             }
-            (Mode::Give, _) => id.local = found,
-            (Mode::GiveNew, None) => id.local = found.filter(|l| self.new.contains(l)),
-            (Mode::Move { from, to }, Some(l)) if l == *from => id.local = Some(*to),
+            (Mode::Give, _) => *local = found,
+            (Mode::GiveNew, None) => *local = found.filter(|l| self.new.contains(l)),
+            (Mode::Move { from, to }, Some(l)) if l == *from => *local = Some(*to),
             (Mode::Check, Some(l)) => assert!(
                 Some(l) == found || self.in_drop && self.in_scope(l),
-                "`{}` at {:?} in `{}` holds local {l:?}, but the binder in scope is {found:?}",
-                id.name,
-                id.span,
+                "`{name}` at {span:?} in `{}` holds local {l:?}, but the binder in scope is \
+                 {found:?}",
                 self.function
             ),
             (Mode::GiveNew | Mode::Check | Mode::Move { .. }, _) => {}
@@ -431,7 +436,10 @@ impl Numbering {
                 }
             }
             Expr::Transfer(t) => self.expr(&mut t.expr),
-            Expr::FunctionCall(c) => c.args.iter_mut().for_each(|e| self.expr(e)),
+            Expr::FunctionCall(c) => {
+                self.name_use(&c.name, &mut c.local, c.span);
+                c.args.iter_mut().for_each(|e| self.expr(e));
+            }
             Expr::IndirectCall(c) => {
                 self.expr(&mut c.callee);
                 c.args.iter_mut().for_each(|e| self.expr(e));

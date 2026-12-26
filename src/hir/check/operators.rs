@@ -1414,6 +1414,7 @@ impl<'a> TypeChecker<'a> {
                 let mut call = Expr::FunctionCall(crate::syntax::expr::FunctionCallExpr {
                     owner_type_args: None,
                     name: helper.into(),
+                    local: None,
                     type_args: None,
                     args: vec![lhs_ref, rhs_ref],
                     span,
