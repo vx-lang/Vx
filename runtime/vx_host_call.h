@@ -169,9 +169,9 @@ extern "C" int64_t vx_host_worker_count(void) { return vx_host_worker_total; }
 /// `host_split=1` says that the compiler split the loop of the host copy, and
 /// `launch=` gives the trip of that loop. `launch=` alone is for a GPU, so it
 /// does not prove that the host copy was split. The comma form is the
-/// two-level one (`launch=B,T`, Vx#379), whose host copy is not split --
-/// what a host worker should own across a block/thread mapping is a separate
-/// question -- so it is declined here rather than half-driven.
+/// two-level one (`launch=B,T`), whose host copy is not split -- what a host
+/// worker should own across a block/thread mapping is a separate question -- so
+/// it is declined here rather than half-driven.
 ///
 /// `host_blocks=1` marks an `across` kernel whose host clone reads the block id
 /// and the grid size of axis x from `vx_host_worker_id` and

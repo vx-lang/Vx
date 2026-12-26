@@ -15156,11 +15156,11 @@ struct ConvertVxToLLVMPass
     }
 
     // A region the frontend proved has disjoint iterations can be shared out
-    // across host workers. Single-level only for now: a two-level region
-    // (Vx#379) maps blocks and threads onto a launch shape, and what a host
-    // worker should own there is a separate question from this one. Each launch
-    // of a split kernel says `host_split=1`. This runs before the conversion,
-    // which lowers a launch without a look at its kernel.
+    // across host workers. Single-level only for now: a two-level region maps
+    // blocks and threads onto a launch shape, and what a host worker should own
+    // there is a separate question from this one. Each launch of a split kernel
+    // says `host_split=1`. This runs before the conversion, which lowers a
+    // launch without a look at its kernel.
     llvm::StringSet<> hostSplit;
     module.walk([&](vx::KernelOp kernel) {
       if (kernel->hasAttr("vx_parallel_trip") &&
