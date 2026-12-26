@@ -698,20 +698,16 @@ impl<'a> TypeChecker<'a> {
         let Some(captures) = self.mono.closure_captures_stack.last() else {
             return Vec::new();
         };
-        let mut names: Vec<&crate::symbol::Symbol> = captures.keys().collect();
-        names.sort();
+        // A variable of the body can hide a capture, so each capture is found by its ID.
+        let mut captures: Vec<_> = captures.iter().collect();
+        captures.sort_by(|a, b| a.1 .0.cmp(&b.1 .0));
         let mut out = Vec::new();
-        for name in names {
-            let Some((ty, _)) = self.lookup(name.as_ref()) else {
-                continue;
-            };
+        for (&local, (name, ty)) in captures {
             // The closure borrows a variable that its body changes `&mut`.
-            let changed = self
-                .local_of(name)
-                .is_some_and(|l| self.changed_vars.contains(&l));
+            let changed = self.changed_vars.contains(&local);
             let reach = if changed { Reach::Back } else { Reach::Own };
             let root = Expr::Identifier(IdentifierExpr {
-                local: None,
+                local: Some(local),
                 name: name.clone(),
                 span: Span::default(),
             });

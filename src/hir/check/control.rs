@@ -2651,25 +2651,38 @@ impl<'a> TypeChecker<'a> {
                 let changed_in_body = std::mem::replace(&mut self.changed_vars, changed_outside);
                 self.changed_vars.extend(changed_in_body.iter().cloned());
 
-                let mut captured_vars: Vec<(crate::symbol::Symbol, Type)> =
-                    captured_vars_map.into_iter().collect();
+                let mut captured_vars: Vec<(crate::symbol::Symbol, Type)> = Vec::new();
+                let mut capture_local = HashMap::new();
+                for (local, (name, ty)) in captured_vars_map {
+                    // The environment of the closure has a field for each capture, by its name.
+                    let earlier = capture_local.insert(name.clone(), local);
+                    assert!(
+                        earlier.is_none(),
+                        "two variables that a closure captures have the name `{name}`"
+                    );
+                    captured_vars.push((name, ty));
+                }
                 captured_vars.sort_by(|a, b| a.0.cmp(&b.0)); // Stable layout
+                                                             // A use of the capture `name` where the closure is written.
+                let closure_span = e.span;
+                let capture_at = |name: &crate::symbol::Symbol| IdentifierExpr {
+                    local: Some(capture_local[name]),
+                    name: name.clone(),
+                    span: closure_span,
+                };
                 self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
                 // The captures that the body changes. A variable that the body declares is
                 // another local, also when it has the name of a capture.
                 let changed_captures: std::collections::HashSet<crate::symbol::Symbol> =
                     (captured_vars.iter())
-                        .filter(|(name, _)| {
-                            self.local_of(name)
-                                .is_some_and(|l| changed_in_body.contains(&l))
-                        })
+                        .filter(|(name, _)| changed_in_body.contains(&capture_local[name]))
                         .map(|(name, _)| name.clone())
                         .collect();
 
                 // A body that moves a capture can run only once.
                 let moved_capture = captured_vars
                     .iter()
-                    .find(|(name, _)| self.is_moved(name.as_ref()))
+                    .find(|(name, _)| self.is_moved_use(&capture_at(name)))
                     .map(|(name, _)| name.clone());
                 if let Some(moved) = &moved_capture {
                     self.mono
@@ -2694,7 +2707,7 @@ impl<'a> TypeChecker<'a> {
                 let borrows: HashMap<crate::symbol::Symbol, bool> = captured_vars
                     .iter()
                     .filter_map(|(name, ty)| {
-                        if self.is_moved(name.as_ref()) {
+                        if self.is_moved_use(&capture_at(name)) {
                             None
                         } else if changed_captures.contains(name) {
                             Some((name.clone(), true))
@@ -2720,8 +2733,8 @@ impl<'a> TypeChecker<'a> {
                     // A closure whose body moves a capture takes it, so the code around the
                     // closure must not drop it too. The move in the body stopped at the body.
                     for (name, ty) in &captured_vars {
-                        if !matches!(ty, Type::Tensor(..)) && self.is_moved(name.as_ref()) {
-                            self.drops_note_move(name.as_ref(), false);
+                        if !matches!(ty, Type::Tensor(..)) && self.is_moved_use(&capture_at(name)) {
+                            self.drops_note_move_of(name.as_ref(), capture_local[name], false);
                         }
                     }
                     // A tensor that the body moves goes into the closure.
@@ -2729,13 +2742,9 @@ impl<'a> TypeChecker<'a> {
                         if matches!(ty, Type::Tensor(_, _, _))
                             && !borrows.contains_key(name)
                             && (self.is_copy(ty)
-                                || !self.refuse_move_behind_ref(
-                                    &self.var(name).as_use(),
-                                    name,
-                                    &e.span,
-                                ))
+                                || !self.refuse_move_behind_ref(&capture_at(name), name, &e.span))
                         {
-                            self.consume(name.as_ref());
+                            self.consume_use(&capture_at(name));
                         }
                     }
                     let copied: Vec<String> = captured_vars
@@ -2891,7 +2900,7 @@ impl<'a> TypeChecker<'a> {
                 // conflict with a borrow made before the closure.
                 let mut fields = Vec::new();
                 for (cap_name, _) in &captured_vars {
-                    let mut value = Expr::Identifier(IdentifierExpr::new(cap_name.clone(), e.span));
+                    let mut value = Expr::Identifier(capture_at(cap_name));
                     if let Some(&is_mut) = borrows.get(cap_name) {
                         value = Expr::Borrow(BorrowExpr {
                             expr: Box::new(value),
@@ -2925,7 +2934,7 @@ impl<'a> TypeChecker<'a> {
                     // In the body of a closure around this one, the value is a use of that
                     // closure's capture.
                     let outer = self.mono.closure_depths.last().copied();
-                    let depth = self.lookup_with_depth(cap_name.as_ref()).map(|(_, _, d)| d);
+                    let depth = (self.local_with_depth(&capture_at(cap_name))).map(|(_, _, d)| d);
                     if matches!((depth, outer), (Some(d), Some(o)) if d < o) {
                         if let Some(uses) = self.mono.closure_capture_uses.last_mut() {
                             uses.push((cap_name.clone(), e.span));
