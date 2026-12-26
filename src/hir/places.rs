@@ -513,6 +513,17 @@ fn push<T: AsRef<str> + From<String>>(path: &mut Vec<T>, step: Step<'_>) {
 }
 
 /// The root local and path of a place, such as `q[0].x`, or `None` for an unnamed value.
+/// The variable at the root of the place `e`, as `v` in `v[i].f` or in `*v`.
+pub fn root_use(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+    match e {
+        Expr::Identifier(id) => Some(id),
+        Expr::IndexAccess(ix) => root_use(&ix.base),
+        Expr::MemberAccess(m) => root_use(&m.base),
+        Expr::Dereference(d) => root_use(&d.expr),
+        _ => None,
+    }
+}
+
 pub fn base_and_path(e: &Expr) -> Option<(Symbol, Vec<Symbol>)> {
     match e {
         Expr::Identifier(id) => Some((id.name.clone(), Vec::new())),
