@@ -86,6 +86,9 @@ lists what to change. Each item shows the Rust form and the Vx form.
   `&S` is still a `*mut T`. In Vx it reads as `*const T`, so a `&S` also keeps the memory that the
   field points to unchanged. Put memory that a method on `&self` changes in a `SharedCell`, the Vx
   form of `UnsafeCell`. A `*mut SharedCell<T>` field stays `*mut`.
+- **A cast from `*const T` to `*mut T` needs `unsafe`.** Rust allows `p as *mut T` in safe code,
+  and only the write through it needs `unsafe`. Vx gives E5002 for the cast outside an `unsafe`
+  block, because a `*const T` can point to memory that a `&` borrow keeps unchanged.
 - **A closure or a task holds the whole variable.** Rust 2021 captures only the fields that a
   closure uses. In Vx, a closure or a task that changes `s.v` holds all of `s`, until the last use
   of the closure or the join of the task. Borrow the field first: `let v = &mut s.v;`.
