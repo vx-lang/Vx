@@ -88,20 +88,25 @@ pub(crate) struct ExprTailSummary {
 }
 
 impl<'a> TypeChecker<'a> {
+    /// The view that the variable `local` holds.
+    pub(crate) fn view_of_local(&self, local: LocalId) -> Option<&View> {
+        self.borrow.views.get(&local)
+    }
+
+    /// The view that the variable of the use `id` holds.
+    pub(crate) fn view_for_use(&self, id: &IdentifierExpr) -> Option<&View> {
+        self.view_of_local(self.local_of_use(id)?)
+    }
+
+    /// The view that the variable of `name` here holds.
     pub(crate) fn view_for(&self, name: &str) -> Option<&View> {
-        let scope = self.scope_of(name)?;
-        self.borrow.views[scope].get(name)
+        self.view_of_local(self.local_of(name)?)
     }
 
-    pub(crate) fn set_view(&mut self, name: &str, view: View) {
-        if let Some(scope) = self.scope_of(name) {
-            self.borrow.views[scope].insert(name.into(), view);
-        }
-    }
-
-    pub(crate) fn remove_view(&mut self, name: &str) {
-        if let Some(scope) = self.scope_of(name) {
-            self.borrow.views[scope].remove(name);
+    /// The variable of the use `id` holds no view now: it got a new value.
+    pub(crate) fn remove_view_of_use(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
+            self.borrow.views.remove(&local);
         }
     }
 
@@ -151,7 +156,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         match expr {
-            Expr::Identifier(id) => self.view_for(id.name.as_ref()).cloned(),
+            Expr::Identifier(id) => self.view_for_use(id).cloned(),
             Expr::MemberAccess(m) if self.closure_moves_field(m) => None,
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
                 let (root, path) = Self::extract_base_and_path(expr)?;
@@ -306,7 +311,7 @@ impl<'a> TypeChecker<'a> {
                     let Expr::Identifier(id) = captured else {
                         continue;
                     };
-                    if let Some(view) = self.view_for(id.name.as_ref()).cloned() {
+                    if let Some(view) = self.view_for_use(id).cloned() {
                         let view_is_mut = self.is_mutable(id.name.as_ref());
                         for (owner, path) in &view.owners {
                             self.check_borrow_conflicts(owner, path, view_is_mut, None, span);
@@ -362,10 +367,10 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        self.remove_view(name);
         let declared = self
             .local_of(name)
             .expect("a `let` declares its variable first");
+        self.borrow.views.remove(&declared);
         self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
@@ -403,7 +408,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .declared_views
             .insert(declared, view.owner().to_string());
-        self.set_view(name, view);
+        self.borrow.views.insert(declared, view);
     }
 
     /// Record that `borrower` borrows each tensor `view` may point into.
@@ -755,10 +760,10 @@ impl<'a> TypeChecker<'a> {
     /// with `row` a view through one, as after `let row = r[1]`.
     fn writes_through_a_shared_reference(&self, place: &Expr) -> bool {
         self.shared_reference_in_place(place).is_some()
-            || Self::extract_base_and_path(place).is_some_and(|(root, _)| {
-                self.view_for(root.as_str())
-                    .is_some_and(|v| v.through_shared.is_some())
-            })
+            || (places::base_and_path(place).is_some()
+                && places::root_use(place)
+                    .and_then(|root| self.view_for_use(root))
+                    .is_some_and(|v| v.through_shared.is_some()))
     }
 
     /// E4018 for each argument of a call to `callee` that is a broadcast, or a view made from
