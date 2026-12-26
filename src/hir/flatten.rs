@@ -701,6 +701,9 @@ struct Lowerer<'r> {
     /// step-2 refinement (§3.2): a non-mutated scalar keeps a register even under control flow, where
     /// the old function-global rule slotted *every* local. (#230)
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. For a vector, a lane write gives the local a
+    /// new value, so a vector in this set needs a slot as a local in `mutated` does.
+    index_written: HashSet<LocalId>,
     /// Whether the function has control flow (`if`/`loop`/`for`/`match`/logical op) — the precondition
     /// for the mutated-scalar slot rule above. Distinct from `memory` (which also turns on for an
     /// aggregate param / struct construction to drive the block model): a mutated scalar in a
@@ -825,6 +828,7 @@ impl<'r> Lowerer<'r> {
             ret_void: false,
             materialized: HashSet::new(),
             mutated: HashSet::new(),
+            index_written: HashSet::new(),
             has_control_flow: false,
             place_bindings: HashSet::new(),
             pending_place_write: None,
@@ -1650,10 +1654,15 @@ impl<'r> Lowerer<'r> {
         let needs_slot = match &v.ty {
             LoweredTy::Aggregate(_) => true,
             // Code that lane 0 alone runs keeps each name in a slot, which later code can read.
-            LoweredTy::Scalar(_) | LoweredTy::Ptr | LoweredTy::Vector { .. } => {
+            LoweredTy::Scalar(_) | LoweredTy::Ptr => {
                 materialized
                     || (self.has_control_flow && self.mutated.contains(&local))
                     || self.across.on_lane0
+            }
+            // A lane write `v[i] = x` gives a vector a new value, as `v = ..` does.
+            LoweredTy::Vector { .. } => {
+                let changes = self.mutated.contains(&local) || self.index_written.contains(&local);
+                materialized || (self.has_control_flow && changes) || self.across.on_lane0
             }
             _ => self.memory,
         };
@@ -9184,6 +9193,7 @@ fn try_lower<'r>(
     let uses = analyze_local_uses(&func.body, &func.locals);
     lw.materialized = uses.materialized;
     lw.mutated = uses.mutated;
+    lw.index_written = uses.index_written;
     lw.place_bindings = uses.place_bindings;
     lw.overlap_clauses = overlap_clauses(func, &lw.mutated);
     // A transfer site copies in the body of its `impl Transfer` lowering. That body's locals live
@@ -9198,6 +9208,7 @@ fn try_lower<'r>(
         }
         lw.materialized.extend(body_uses.materialized);
         lw.mutated.extend(body_uses.mutated);
+        lw.index_written.extend(body_uses.index_written);
     }
     // Control flow drives the block model (entry block + branch skeletons) and is the precondition for
     // slotting a *mutated* scalar (it must cross a block boundary). An aggregate param or a struct
@@ -9524,6 +9535,9 @@ fn expr_constructs_struct(e: &Expr) -> bool {
 struct LocalUses {
     materialized: HashSet<LocalId>,
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. The scan does not know types, so this holds
+    /// tensors and pointers too. Only a vector needs a slot for it.
+    index_written: HashSet<LocalId>,
     /// Ref-locals realized as symbolic `Binding::Place`s — a `let r = &<lvalue>` whose reference does
     /// not escape. A scalar place (`&x`, empty path — Example A) additionally requires immutability,
     /// read-only use, and an un-materialized base; a field place (`&[mut] p.x` — Example B/C) has no
@@ -9705,6 +9719,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
     let mut scan = BorrowScan {
         uses: &uses,
         mutated: HashSet::new(),
+        index_written: HashSet::new(),
         place_candidates: HashMap::new(),
         raw_borrowed: HashSet::new(),
     };
@@ -9746,6 +9761,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
     LocalUses {
         materialized,
         mutated: scan.mutated,
+        index_written: scan.index_written,
         place_bindings,
     }
 }
@@ -9755,6 +9771,7 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
 struct BorrowScan<'a> {
     uses: &'a UseLocals,
     mutated: HashSet<LocalId>,
+    index_written: HashSet<LocalId>,
     place_candidates: HashMap<LocalId, Candidate>,
     raw_borrowed: HashSet<LocalId>,
 }
@@ -9796,6 +9813,11 @@ impl BorrowScan<'_> {
                         matches!(&a.rhs, Expr::BinaryOp(b) if matches!(b.op, BinaryOp::MatMul));
                     if let (Expr::Identifier(id), false) = (&a.lhs, fills) {
                         self.mutated.extend(self.uses.of(id));
+                    }
+                    if let Expr::IndexAccess(ix) = &a.lhs {
+                        if let Expr::Identifier(id) = &*ix.base {
+                            self.index_written.extend(self.uses.of(id));
+                        }
                     }
                     self.expr(&a.lhs);
                     self.expr(&a.rhs);
