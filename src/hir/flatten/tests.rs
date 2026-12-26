@@ -3009,6 +3009,47 @@ fn a_borrowed_vector_set_by_an_if_gets_a_slot_that_has_an_address() {
     verify_hir_stream(&w);
 }
 
+#[test]
+fn a_vector_with_a_lane_written_in_an_if_gets_a_slot() {
+    // `v[2] = 3` is the only change to `v`, and it happens in the `if`. The new value of `v` must
+    // reach the `return` after the `if`, so `v` needs a slot, as it would for `v = ...`.
+    let (did, w) = lower_with_registry(
+        "fn make(n : i32) -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           if n > 16 { v[2] = 3u64; }\n\
+           return v;\n\
+         }",
+        "make",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "`v` is read back from its slot after the `if`"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_vector_with_a_lane_written_in_a_loop_gets_a_slot() {
+    // Each pass of the loop reads the value of `v` that the pass before it wrote.
+    let (did, w) = lower_with_registry(
+        "fn count() -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           for _i in 0..4 { v[1] = v[1] + 1u64; }\n\
+           return v;\n\
+         }",
+        "count",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "each pass reads `v` from its slot"
+    );
+    verify_hir_stream(&w);
+}
+
 fn borrow_memref_slot(name: &str, ty: LoweredTy) {
     let registry = registry_of("");
     let mut lowerer = Lowerer::new(&registry);
