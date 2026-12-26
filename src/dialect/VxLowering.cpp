@@ -1038,6 +1038,66 @@ static void addLaneCopyTensorMaps(PatternRewriter &rewriter, Operation *spawn,
   }
 }
 
+/// A host scalar local is a stack slot. Reading it inside a device region
+/// captures the slot, but a device can neither use the host `llvm.alloca`
+/// pointer nor the descriptor of a rank-0 `memref.alloca`. Hoist the load to
+/// just before the spawn so the kernel takes the scalar value instead.
+static void hoistScalarSlotCaptures(SpawnOp op, Region &body,
+                                    PatternRewriter &rewriter) {
+  SetVector<Value> captures;
+  getUsedValuesDefinedAbove(body, captures);
+  for (Value slot : captures) {
+    Operation *def = slot.getDefiningOp();
+    if (!def || body.isAncestor(def->getParentRegion()) ||
+        !isa<LLVM::AllocaOp, memref::AllocaOp>(def))
+      continue;
+    SmallVector<Operation *> loads;
+    bool safe = true;
+    for (Operation *user : slot.getUsers()) {
+      if (!body.isAncestor(user->getParentRegion()))
+        continue;
+      Type loadedType;
+      if (auto load = dyn_cast<LLVM::LoadOp>(user)) {
+        if (load.getAddr() != slot) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else if (auto load = dyn_cast<memref::LoadOp>(user)) {
+        if (load.getMemRef() != slot || !load.getIndices().empty()) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else {
+        safe = false;
+        break;
+      }
+      if (!loadedType.isIntOrFloat()) {
+        safe = false;
+        break;
+      }
+      loads.push_back(user);
+    }
+    if (!safe || loads.empty())
+      continue;
+
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    Value loaded;
+    if (auto llvmLoad = dyn_cast<LLVM::LoadOp>(loads.front())) {
+      loaded = LLVM::LoadOp::create(rewriter, op.getLoc(),
+                                    llvmLoad.getResult().getType(), slot);
+    } else {
+      loaded = rewriter.create<memref::LoadOp>(op.getLoc(), slot);
+    }
+    for (Operation *user : loads) {
+      rewriter.replaceAllUsesWith(user->getResult(0), loaded);
+      rewriter.eraseOp(user);
+    }
+  }
+}
+
 // "file:line" of a `spawn`, or "" when the line is not known. Both code
 // generators put the line in `vx.line` and the file of the function in
 // `vx.file`. A `spawn` in an MLIR file has them in its location. The file of
@@ -1212,6 +1272,7 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     }
 
     addLaneCopyTensorMaps(rewriter, op, spawnBody);
+    hoistScalarSlotCaptures(op, spawnBody, rewriter);
 
     SetVector<Value> captures;
     getUsedValuesDefinedAbove(spawnBody, captures);
