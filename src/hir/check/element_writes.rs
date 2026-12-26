@@ -468,7 +468,7 @@ impl crate::hir::TypeChecker<'_> {
             .into_iter()
             .cloned()
             .collect();
-        if self.lookup(base.name.as_ref()).and_then(|(t, _)| rank(t)) != Some(indexes.len()) {
+        if self.lookup_local(base).and_then(|(t, _)| rank(t)) != Some(indexes.len()) {
             return None;
         }
         self.keep_facts_over_a_write_to(&base.name, &indexes, ty, value, value_is_known, false)

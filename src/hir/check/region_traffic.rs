@@ -585,9 +585,16 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 });
                             }
+                            // The walk can read the region before its check, when the `let` is in
+                            // no scope yet, so the lookup does not assert.
+                            let this = IdentifierExpr {
+                                local: l.local,
+                                name: l.name.clone(),
+                                span: l.span,
+                            };
                             if top_level {
-                                match self.lookup(l.name.as_ref()) {
-                                    Some((ty, _)) => match self.placed_space(ty) {
+                                match self.type_of_local(&this) {
+                                    Some(ty) => match self.placed_space(ty) {
                                         Some(space) => {
                                             let ty = ty.clone();
                                             Some(match self.region_elem_bytes(&ty) {
@@ -751,8 +758,8 @@ impl<'a> TypeChecker<'a> {
                     Some(Ok((_, elem))) => Ok(elem),
                     // The source could not be sized, so neither can the destination.
                     Some(Err(why)) => Err(why),
-                    None => match self.lookup(id.name.as_ref()) {
-                        Some((ty, _)) => self.region_elem_bytes(ty),
+                    None => match self.type_of_local(id) {
+                        Some(ty) => self.region_elem_bytes(ty),
                         None => Err("a tile staged inside the region comes from a value whose \
                                      type this counter cannot see, so its bytes cannot be sized"
                             .to_string()),
@@ -1189,7 +1196,7 @@ impl<'a> TypeChecker<'a> {
                     return None;
                 }
                 let _ = outer; // placement of the ROOT is not the question; its type is
-                self.lookup(id.name.as_ref()).map(|(t, _)| t.clone())
+                self.type_of_local(id).cloned()
             }
             _ => None,
         }

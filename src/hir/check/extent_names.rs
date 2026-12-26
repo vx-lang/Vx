@@ -241,7 +241,7 @@ impl crate::hir::TypeChecker<'_> {
             }
         }
         let ty = match arg {
-            Expr::Identifier(id) => self.lookup(id.name.as_ref())?.0.clone(),
+            Expr::Identifier(id) => self.lookup_local(id)?.0.clone(),
             other => self.check_expr_type_probe(other),
         };
         let Type::Tensor(_, dims, _) = ty.behind_refs() else {
