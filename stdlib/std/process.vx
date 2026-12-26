@@ -24,8 +24,8 @@ extern {
   /// `vx_process_arg` adds one argument, and `vx_process_run` starts the program, waits, and
   /// frees the command. It gives 0 and the exit code, 1 when the program did not start, or 2 and
   /// the signal that stopped the program.
-  fn vx_process_new(program : *mut i8) -> *mut i8;
-  fn vx_process_arg(command : *mut i8, arg : *mut i8) -> void;
+  fn vx_process_new(program : *const i8) -> *mut i8;
+  fn vx_process_arg(command : *mut i8, arg : *const i8) -> void;
   fn vx_process_run(command : *mut i8, code : *mut i32) -> i32;
   /// The Rust core behind `current_uid`, `effective_uid` and `process_id`.
   fn vx_process_uid() -> u32;

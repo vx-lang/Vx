@@ -80,9 +80,9 @@ extern {
   pub fn vx_tcp_listener_drop(ptr : *mut i8) -> i32;
 
   /// The file descriptor of each kind of socket, for a `select`.
-  pub fn vx_tcp_stream_fd(ptr : *mut i8) -> i32;
-  pub fn vx_tcp_listener_fd(ptr : *mut i8) -> i32;
-  pub fn vx_udp_socket_fd(ptr : *mut i8) -> i32;
+  pub fn vx_tcp_stream_fd(ptr : *const i8) -> i32;
+  pub fn vx_tcp_listener_fd(ptr : *const i8) -> i32;
+  pub fn vx_udp_socket_fd(ptr : *const i8) -> i32;
   /// 1 when a read of `fd` does not wait, else 0.
   pub fn vx_fd_can_read(fd : i32) -> i32;
   /// The Rust core behind `UnixStream`.

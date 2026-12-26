@@ -212,7 +212,7 @@ Vec<T> {
   pub fn as_slice(self : &Vec<T>) -> &T
   ensures !frees(self)
   {
-    let ptr : *mut T = self.data;
+    let ptr : *const T = self.data;
     return unsafe { &*ptr };
   }
 

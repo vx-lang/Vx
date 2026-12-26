@@ -128,8 +128,8 @@ fn map_group(ctrl : *mut u8, g : i32) -> <16 x u8> {
 
 // The control bytes of the 16 slots from slot `at` on. A window that starts in the last 15 slots
 // goes on into the copy of the first 16 control bytes.
-fn map_window(ctrl : *mut u8, at : u32) -> <16 x u8> {
-  let p = add(ctrl as *const u8, at as usize);
+fn map_window(ctrl : *const u8, at : u32) -> <16 x u8> {
+  let p = add(ctrl, at as usize);
   return unsafe {
     mlir!( inputs : (%p = p : !llvm.ptr), returns : <16 x u8>, dialects : ["llvm"]) {
       %r = llvm.load %p {

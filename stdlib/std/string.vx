@@ -32,14 +32,14 @@ extern {
   /// The Rust core behind `String::push_c_str`.
   pub fn vx_string_push_c_str(ptr : *mut i8, c_str : *const i8) -> i32;
   /// The Rust core behind `String::len`.
-  pub fn vx_string_len(ptr : *mut i8) -> i32;
+  pub fn vx_string_len(ptr : *const i8) -> i32;
   /// The Rust core behind `==` on two strings: 1 when they hold the same bytes.
-  pub fn vx_string_eq(a : *mut i8, b : *mut i8) -> i32;
+  pub fn vx_string_eq(a : *const i8, b : *const i8) -> i32;
   /// The Rust core behind `String::as_c_str`. It allocates a NUL-terminated copy, and the
   /// caller owns it.
-  pub fn vx_string_as_c_str(ptr : *mut i8) -> *const i8;
+  pub fn vx_string_as_c_str(ptr : *const i8) -> *const i8;
   /// `vx_string_as_c_str`, but null when the string holds a NUL byte. `std::net` uses it.
-  pub fn vx_string_try_as_c_str(ptr : *mut i8) -> *const i8;
+  pub fn vx_string_try_as_c_str(ptr : *const i8) -> *const i8;
   /// The Rust core behind `String::free_c_str`. It releases what `vx_string_as_c_str` or
   /// `vx_string_try_as_c_str` returned. It always returns 0. The code generators call it
   /// too, after they print a `String`, and they expect an `i32`.
@@ -54,9 +54,9 @@ extern {
   /// overwrite with `n` ASCII bytes.
   pkg fn vx_string_extend_zeroed(ptr : *mut i8, n : i64) -> *mut i8;
   /// The bytes of a string, for reading only.
-  pkg fn vx_string_bytes(ptr : *mut i8) -> *const u8;
+  pkg fn vx_string_bytes(ptr : *const i8) -> *const u8;
   /// Append the bytes of `other` to `ptr`. The two may be the same string.
-  pkg fn vx_string_push_str(ptr : *mut i8, other : *mut i8) -> void;
+  pkg fn vx_string_push_str(ptr : *mut i8, other : *const i8) -> void;
 }
 
 /// A growable, owned string, held by the Rust core behind an opaque pointer.
