@@ -373,6 +373,9 @@ impl Numbering {
         match stmt {
             Statement::LetDecl(l) => {
                 // The value is read before the new name exists: `let x = x + 1`.
+                if let Some(t) = &mut l.ty_ann {
+                    self.ty(t);
+                }
                 self.expr(&mut l.expr);
                 self.bind(&l.name, LocalKind::Let, &mut l.local);
             }
@@ -430,6 +433,47 @@ impl Numbering {
         }
     }
 
+    /// The types that the program writes in a body. A dimension can name a variable, as `n` in
+    /// `Tensor<f32, [n, n]>::uninit()`.
+    fn types<'t>(&mut self, types: impl Iterator<Item = &'t mut Type>) {
+        types.for_each(|t| self.ty(t));
+    }
+
+    fn ty(&mut self, t: &mut Type) {
+        match t {
+            Type::Tensor(_, dims, _) => {
+                for d in dims {
+                    if let Dim::Static(e) = d {
+                        self.expr(e);
+                    }
+                }
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Pointer(inner, _, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => self.ty(inner),
+            Type::GenericInstance(base, args) => {
+                self.ty(base);
+                self.types(args.iter_mut());
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                self.types(params.iter_mut());
+                self.ty(ret);
+            }
+            Type::Scalar(_)
+            | Type::Struct(..)
+            | Type::Enum(..)
+            | Type::Generic(..)
+            | Type::Module(..)
+            | Type::Simd(..)
+            | Type::Const(_)
+            | Type::Unknown => {}
+        }
+    }
+
     fn expr(&mut self, e: &mut Expr) {
         match e {
             Expr::Identifier(id) => self.use_of(id),
@@ -438,9 +482,10 @@ impl Numbering {
             | Expr::TransferPredicate(_)
             | Expr::MemorySpace(_)
             | Expr::Topology(_)
-            | Expr::MacroCall(_)
-            | Expr::SizeOf(_) => {}
+            | Expr::MacroCall(_) => {}
+            Expr::SizeOf(s) => self.ty(&mut s.target_ty),
             Expr::EnumVariant(v) => {
+                self.types(v.type_args.iter_mut().flatten());
                 for e in v.payload.iter_mut().flatten() {
                     self.expr(e);
                 }
@@ -451,6 +496,8 @@ impl Numbering {
                 if !(self.mode == Mode::GiveNew && c.local.is_none()) {
                     self.name_use(&c.name, &mut c.local, c.span);
                 }
+                self.types(c.owner_type_args.iter_mut().flatten());
+                self.types(c.type_args.iter_mut().flatten());
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::IndirectCall(c) => {
@@ -465,6 +512,7 @@ impl Numbering {
             }
             Expr::MethodCall(m) => {
                 self.expr(&mut m.base);
+                self.types(m.type_args.iter_mut().flatten());
                 m.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::BinaryOp(b) => {
@@ -486,7 +534,10 @@ impl Numbering {
             Expr::ComptimeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::SpawnOn(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::TaskBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
-            Expr::StructInit(s) => s.fields.iter_mut().for_each(|(_, e)| self.expr(e)),
+            Expr::StructInit(s) => {
+                self.types(s.type_args.iter_mut());
+                s.fields.iter_mut().for_each(|(_, e)| self.expr(e));
+            }
             Expr::If(i) => {
                 self.expr(&mut i.cond);
                 self.block(&mut i.then_block);
@@ -518,6 +569,7 @@ impl Numbering {
             }
             Expr::VecMacro(v) => v.elements.iter_mut().for_each(|e| self.expr(e)),
             Expr::Closure(c) => {
+                self.types(c.params.iter_mut().map(|(_, t)| t).chain(c.ret_ty.as_mut()));
                 self.open();
                 let renumber = self.mode == Mode::Give;
                 let mut ids = Vec::new();
@@ -533,7 +585,10 @@ impl Numbering {
                 self.expr(&mut c.body);
                 self.close();
             }
-            Expr::AsCast(c) => self.expr(&mut c.expr),
+            Expr::AsCast(c) => {
+                self.expr(&mut c.expr);
+                self.ty(&mut c.target_ty);
+            }
             Expr::Print(p) => p.args.iter_mut().for_each(|e| self.expr(e)),
             Expr::Println(p) => p.args.iter_mut().for_each(|e| self.expr(e)),
             Expr::InlineMlir(m) => {
