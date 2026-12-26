@@ -95,7 +95,7 @@ pub(crate) enum ValuesBeforeALoop {
 
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
-    moved: Vec<Rc<HashSet<String>>>,
+    moved: crate::hir::borrow_cx::MovedMarks,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
@@ -2328,7 +2328,7 @@ impl<'a> TypeChecker<'a> {
     /// variable is moved if any path out of it moved it.
     fn settle_loop_moves(
         &mut self,
-        marks_before: Vec<Rc<std::collections::HashSet<String>>>,
+        marks_before: crate::hir::borrow_cx::MovedMarks,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
@@ -2348,13 +2348,14 @@ impl<'a> TypeChecker<'a> {
             .flatten()
             .reduce(Self::union_moved);
         if let Some(next_pass) = next_pass {
-            let mut moved: Vec<String> = next_pass
-                .iter()
-                .zip(&marks_before)
-                .take(outer_depth)
-                .filter(|(after, before)| !Rc::ptr_eq(after, before))
-                .flat_map(|(after, before)| after.difference(before).cloned())
-                .collect();
+            // Only a variable from outside the loop is there on the next pass.
+            let mut moved: Vec<String> = Vec::new();
+            if !Rc::ptr_eq(&next_pass, &marks_before) {
+                moved = (next_pass.difference(&marks_before))
+                    .filter(|(local, _)| self.is_a_local_of_the_first_scopes(*local, outer_depth))
+                    .map(|(_, place)| place.clone())
+                    .collect();
+            }
             moved.sort();
             for name in moved {
                 if !self.speculating {
@@ -7649,6 +7650,34 @@ fn main() -> i32 { return f(9); }";
         Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(second);
         checker.insert_local("n".into(), i32_ty, second);
         assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
+    }
+
+    /// `n` is moved, and a later `let n = ..;` in the same scope hides it. The move of the hidden
+    /// `n` keeps its mark, and the later `n` is not moved.
+    #[test]
+    fn a_hidden_variable_keeps_its_move() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), first);
+        checker.mark_used_keep_drop("n");
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), second);
+        assert!(checker
+            .borrow
+            .moved_vars
+            .contains(&(first, "n".to_string())));
+        assert!(!checker.is_moved("n"));
+        // A second check of a binder, as in a loop body, starts its variable with no moves.
+        checker.mark_used_keep_drop("n");
+        assert!(checker.is_moved("n"));
+        checker.insert_local("n".into(), i32_ty, second);
+        assert!(!checker.is_moved("n"));
     }
 
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.

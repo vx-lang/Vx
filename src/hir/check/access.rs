@@ -3484,23 +3484,17 @@ impl<'a> TypeChecker<'a> {
         Some((root, path, at.span()))
     }
 
-    /// The scope of the variable of `receiver`, and its moved marks before the arguments run.
+    /// The variable of `receiver`, and the moved marks before the arguments run.
     pub(crate) fn moved_marks_before_arguments(
         &self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-    ) -> Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)> {
+    ) -> Option<(LocalId, crate::hir::borrow_cx::MovedMarks)> {
         let (root, ..) = receiver?;
         if self.speculating {
             return None;
         }
-        let scope = self
-            .scopes
-            .iter()
-            .rposition(|scope| scope.contains_key(root.as_str()))?;
-        Some((
-            scope,
-            std::rc::Rc::clone(self.borrow.moved_vars.get(scope)?),
-        ))
+        let local = self.local_of(root)?;
+        Some((local, std::rc::Rc::clone(&self.borrow.moved_vars)))
     }
 
     /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
@@ -3518,28 +3512,28 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn refuse_a_move_of_the_receiver(
         &mut self,
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
-        before: Option<(usize, std::rc::Rc<std::collections::HashSet<String>>)>,
+        before: Option<(LocalId, crate::hir::borrow_cx::MovedMarks)>,
         errors_before: usize,
         is_index: bool,
     ) {
-        let (Some((root, path, at)), Some((scope, was))) = (receiver, before) else {
+        let (Some((root, path, at)), Some((local, was))) = (receiver, before) else {
             return;
         };
         if self.speculating || self.borrow.skip_borrow_check {
             return;
         }
         let whole = Self::field_place(root, path);
-        let Some(now) = self.borrow.moved_vars.get(scope) else {
-            return;
-        };
+        let now = &self.borrow.moved_vars;
         // The same set: the arguments moved nothing.
         if std::rc::Rc::ptr_eq(now, &was) {
             return;
         }
         let Some(moved) = now
             .iter()
-            .find(|m| !was.contains(*m) && Self::a_move_takes_the_receiver(m, &whole))
-            .cloned()
+            .find(|m| {
+                m.0 == local && !was.contains(*m) && Self::a_move_takes_the_receiver(&m.1, &whole)
+            })
+            .map(|m| m.1.clone())
         else {
             return;
         };

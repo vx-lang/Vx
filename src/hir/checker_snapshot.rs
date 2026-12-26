@@ -1003,7 +1003,7 @@ mod tests {
         fn shared<T>(a: &[Rc<T>], b: &[Rc<T>]) -> bool {
             a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
         }
-        assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
+        assert!(Rc::ptr_eq(&before.borrow.moved_vars, &c.borrow.moved_vars));
         assert!(Rc::ptr_eq(
             &before.borrow.mutable_vars,
             &c.borrow.mutable_vars
@@ -1029,7 +1029,7 @@ mod tests {
         c.used_vars.insert(first_id);
         Rc::make_mut(&mut c.literal_typed_lets[inner]).insert(first_id);
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert(first_s, 5);
-        insert_shared(&mut c.borrow.moved_vars[inner], "first");
+        insert_shared(&mut c.borrow.moved_vars, (first_id, "first".to_string()));
         assert_eq!(
             c.text_len(&name("s")),
             Some(5),
@@ -1038,7 +1038,7 @@ mod tests {
         assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
         assert!(!Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
         assert!(before.scopes[inner].is_empty());
-        assert!(before.borrow.moved_vars[inner].is_empty());
+        assert!(before.borrow.moved_vars.is_empty());
         assert!(before.literal_typed_lets[inner].is_empty());
         assert!(before.string_literal_lets[inner].is_empty());
         let after_first = c.snapshot_since(&before);
@@ -1084,7 +1084,10 @@ mod tests {
         assert!(c.borrow.mutable_vars.contains(&outer_id));
         assert!(!c.borrow.mutable_vars.contains(&second));
         assert!(!c.borrow.loop_exits[0].changed_before.contains(&second));
-        assert!(c.borrow.moved_vars[inner].contains("first"));
+        assert!(c
+            .borrow
+            .moved_vars
+            .contains(&(first_id, "first".to_string())));
         assert_eq!(
             c.declared_vars
                 .iter()
