@@ -1680,10 +1680,11 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let mut bound = Vec::new();
-        pattern_names(pattern, &mut bound);
+        pattern_binders(pattern, &mut bound);
         let depth = self.scopes.len();
         let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
-        for name in bound {
+        for binder in bound {
+            let name = binder.name;
             if let Some(from) = &root {
                 self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
                 self.reborrow_mut_variable(from.as_ref(), name.as_ref(), None);
@@ -1704,8 +1705,11 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
             }
-            self.set_binding_ref_provenance(&name, provenance);
-            self.set_binding_store_target(&name, store_target);
+            let local = binder
+                .local
+                .expect("the numbering pass gives each binder an ID");
+            self.set_ref_provenance_of(local, provenance);
+            self.set_store_target_of(local, store_target);
         }
     }
 
@@ -2560,7 +2564,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 for (i, (name, ty)) in cloned_params.iter().enumerate() {
                     self.insert_local(name.to_string(), ty.clone(), e.param_locals[i]);
-                    self.record_param(name.clone(), ty.clone());
+                    self.record_param(e.param_locals[i], ty.clone());
                 }
                 let mut b = e.body.clone();
                 // A closure is a function, so its body starts a fresh compile-time context.

@@ -407,8 +407,8 @@ impl TypeChecker<'_> {
     /// term must name a variable that cannot change, and must be the variable in scope now.
     /// Otherwise the facts here are about another value. A sum must not wrap.
     fn term_value(&self, facts: &DifferenceFacts, t: Term<'_>) -> Option<(usize, i128)> {
-        let same_variable =
-            self.local_of(t.name) == Some(LocalId(t.local)) && !self.is_mutable(t.name);
+        let same_variable = self.local_of(t.name) == Some(LocalId(t.local))
+            && !self.is_mutable_local(LocalId(t.local));
         let &x = facts.nodes.get(t.name).filter(|_| same_variable)?;
         facts.exact(x, t.offset).then_some((x, t.offset))
     }
