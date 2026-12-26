@@ -59,9 +59,9 @@ pub(crate) struct BorrowCx {
     /// The variables that the current function declares `mut`, by variable ID. The checker
     /// refuses a change to any other variable.
     pub(crate) mutable_vars: Rc<HashSet<LocalId>>,
-    /// The names that a `match` on a reference bound to a part of the value behind it, one set
-    /// per lexical scope, kept in step with `moved_vars`. They do not own their values.
-    pub(crate) bound_behind_ref: Vec<Rc<HashSet<String>>>,
+    /// The variables, by variable ID, that a `match` on a reference bound to a part of the value
+    /// behind it. They do not own their values.
+    pub(crate) bound_behind_ref: Rc<HashSet<LocalId>>,
     /// Provenance of each binding that can hold a reference, and of each reference
     /// parameter that an assignment gave a new value: does it root in caller memory
     /// (`External`) or a function-local slot (`Local`)? One map per lexical scope, kept in step
@@ -332,14 +332,6 @@ pub(crate) fn insert_shared(set: &mut Rc<HashSet<String>>, name: &str) {
     }
 }
 
-/// Removes `name` from a set that copies of the checker state can share. The set is made
-/// unshared only when it changes.
-pub(crate) fn remove_shared(set: &mut Rc<HashSet<String>>, name: &str) {
-    if set.contains(name) {
-        Rc::make_mut(set).remove(name);
-    }
-}
-
 /// Keeps only the names of a shared set that `keep` accepts. The set is made unshared only when
 /// it changes.
 pub(crate) fn retain_shared(set: &mut Rc<HashSet<String>>, keep: impl Fn(&String) -> bool) {
@@ -396,7 +388,7 @@ impl Default for BorrowCx {
             moved_without_a_drop_note: HashSet::new(),
             scrutinee_binds_nothing: false,
             mutable_vars: Rc::default(),
-            bound_behind_ref: vec![Rc::default()],
+            bound_behind_ref: Rc::default(),
             ref_provenance: vec![HashMap::new()],
             store_targets: vec![HashMap::new()],
             store_target_vars: HashMap::new(),

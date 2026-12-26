@@ -7626,6 +7626,31 @@ fn main() -> i32 { return f(9); }";
         assert!(!checker.is_mutable("n"));
     }
 
+    /// A `match` on a reference binds `n`, and a later `let n = ..;` in the same scope hides it.
+    /// The hidden `n` keeps its mark, and the later `n` gets none.
+    #[test]
+    fn a_hidden_variable_stays_bound_behind_a_reference() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), first);
+        Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(first);
+        let second = checker.new_local("n", crate::syntax::LocalKind::Let);
+        checker.insert_local("n".into(), i32_ty.clone(), second);
+        assert!(checker.is_bound_behind_ref(&use_of("n", Some(first))));
+        assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
+        assert!(!checker.is_bound_behind_ref(&use_of("n", None)));
+        // A second check of a binder, as in a loop body, starts its variable with no mark.
+        Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(second);
+        checker.insert_local("n".into(), i32_ty, second);
+        assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
+    }
+
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.
     #[test]
     #[should_panic(expected = "which no open scope declares")]
