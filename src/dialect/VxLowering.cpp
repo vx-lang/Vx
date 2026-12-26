@@ -7,6 +7,7 @@
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Pass.h"
+#include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/Passes.h"
@@ -75,8 +76,10 @@
 #include "llvm/IR/ConstantFold.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
@@ -11992,8 +11995,8 @@ static bool chipHasTensorMaps(StringRef chip) {
 /// libdevice.10.bc, if this machine has it.
 ///
 /// Every `math` op lowers to a libdevice call under the NVVM conversion --
-/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` and `__nv_fabsf` too, which have
-/// native PTX instructions. Linking the bitcode resolves and inlines them:
+/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` too, which has a native PTX
+/// instruction. Linking the bitcode resolves and inlines them:
 /// `math.exp` becomes a single `ex2.approx.f32` and the module is left with no
 /// externals at all, which is what makes it loadable.
 ///
@@ -12584,6 +12587,155 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
+/// Whether `user` gives a result that does not depend on the sign or the other
+/// bits of a NaN operand. LLVM specifies no such bits for a NaN result of
+/// arithmetic. An operation that is not in this list costs one instruction, but
+/// the result is still correct.
+static bool ignoresNanBits(const llvm::Instruction *user) {
+  if (isa<llvm::FCmpInst, llvm::FPToSIInst, llvm::FPToUIInst,
+          llvm::BinaryOperator>(user))
+    return true;
+  auto *call = dyn_cast<llvm::CallInst>(user);
+  const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+  if (!callee)
+    return false;
+  // These are functions of libdevice. On a machine without libdevice, a kernel
+  // keeps its calls to them.
+  if (llvm::StringSwitch<bool>(callee->getName())
+          .Cases({"__nv_fmaf", "__nv_floorf", "__nv_ceilf", "__nv_rintf",
+                  "__nv_rint", "__nv_sqrtf"},
+                 true)
+          .Default(false))
+    return true;
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(user);
+  if (!intrinsic)
+    return false;
+  switch (intrinsic->getIntrinsicID()) {
+  case llvm::Intrinsic::fma:
+  case llvm::Intrinsic::sqrt:
+  case llvm::Intrinsic::tanh:
+  case llvm::Intrinsic::floor:
+  case llvm::Intrinsic::ceil:
+  case llvm::Intrinsic::trunc:
+  case llvm::Intrinsic::vector_reduce_fadd:
+  case llvm::Intrinsic::nvvm_round_f:
+  case llvm::Intrinsic::nvvm_round_d:
+  case llvm::Intrinsic::nvvm_sqrt_rn_f:
+  case llvm::Intrinsic::nvvm_sqrt_approx_f:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isNegOrAbs(const llvm::Instruction *i) {
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(i);
+  return i->getOpcode() == llvm::Instruction::FNeg ||
+         (intrinsic && intrinsic->getIntrinsicID() == llvm::Intrinsic::fabs);
+}
+
+/// Whether `changeSignBit` accepts a value of this type. It does not accept an
+/// `fp128`, because one PTX integer instruction changes at most 64 bits.
+static bool isSupportedSignBitType(llvm::Type *type) {
+  if (type->isScalableTy())
+    return false;
+  llvm::Type *scalar = type->getScalarType();
+  return scalar->isHalfTy() || scalar->isBFloatTy() || scalar->isFloatTy() ||
+         scalar->isDoubleTy();
+}
+
+/// Whether the result of `user` can hold the bits of a NaN operand.
+static bool forwardsNanBits(const llvm::Instruction *user) {
+  return isNegOrAbs(user) ||
+         isa<llvm::PHINode, llvm::SelectInst, llvm::FPExtInst,
+             llvm::FPTruncInst, llvm::InsertElementInst,
+             llvm::ExtractElementInst, llvm::ShuffleVectorInst>(user);
+}
+
+/// `-x`, or the absolute value of `x`, as one integer instruction on the bits
+/// of `x`. It is inline assembly because NVPTX turns an LLVM `xor` of the sign
+/// bit back into `neg.f32`.
+static llvm::Value *changeSignBit(llvm::IRBuilder<> &b, llvm::Value *x,
+                                  bool isAbs) {
+  llvm::Type *type = x->getType();
+  unsigned laneBits = type->getScalarSizeInBits();
+  unsigned bits = type->getPrimitiveSizeInBits();
+  // Two 16-bit lanes share one 32-bit register. Other vectors go lane by lane.
+  if (auto *vector = dyn_cast<llvm::FixedVectorType>(type);
+      vector && (laneBits != 16 || bits != 32)) {
+    llvm::Value *result = llvm::PoisonValue::get(type);
+    for (unsigned lane = 0; lane < vector->getNumElements(); ++lane)
+      result = b.CreateInsertElement(
+          result, changeSignBit(b, b.CreateExtractElement(x, lane), isAbs),
+          lane);
+    return result;
+  }
+  assert(bits == 16 || bits == 32 || bits == 64);
+  llvm::APInt mask =
+      llvm::APInt::getSplat(bits, llvm::APInt::getSignMask(laneBits));
+  if (isAbs)
+    mask.flipAllBits();
+  std::string text =
+      llvm::formatv("{0}.b{1} $0, $1, {2:x};", isAbs ? "and" : "xor", bits,
+                    mask.getZExtValue());
+  StringRef constraints = bits == 16 ? "=h,h" : bits == 32 ? "=r,r" : "=l,l";
+  llvm::Type *integer = b.getIntNTy(bits);
+  llvm::CallInst *call = b.CreateCall(
+      llvm::InlineAsm::get(llvm::FunctionType::get(integer, {integer}, false),
+                           text, constraints, /*hasSideEffects=*/false),
+      {b.CreateBitCast(x, integer)});
+  call->setDoesNotAccessMemory();
+  call->setDoesNotThrow();
+  call->addFnAttr(llvm::Attribute::WillReturn);
+  return b.CreateBitCast(call, type);
+}
+
+/// Makes `-x` and `abs(x)` of a NaN keep its bits except the sign, as on the
+/// CPU. The PTX instructions `neg.f32` and `abs.f32` can give any NaN. This
+/// changes only an operation whose NaN bits the program can read, such as one
+/// that it stores. An operation that only arithmetic uses stays, because
+/// `ptxas` folds it into that arithmetic.
+static void keepNanBitsInNegAndAbs(llvm::Module &module) {
+  for (llvm::Function &f : module) {
+    llvm::SetVector<llvm::Instruction *> reached;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (isNegOrAbs(&i) && !i.hasNoNaNs() &&
+          isSupportedSignBitType(i.getType()))
+        reached.insert(&i);
+    llvm::SmallVector<llvm::Instruction *> candidates(reached.begin(),
+                                                      reached.end());
+    // Follow each result to its uses. `sources` is the way back.
+    llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *>>
+        sources;
+    llvm::SetVector<llvm::Instruction *> observed;
+    for (size_t n = 0; n < reached.size(); ++n) {
+      llvm::Instruction *i = reached[n];
+      for (llvm::User *u : i->users()) {
+        auto *user = cast<llvm::Instruction>(u);
+        if (ignoresNanBits(user))
+          continue;
+        if (!forwardsNanBits(user)) {
+          observed.insert(i);
+          continue;
+        }
+        sources[user].push_back(i);
+        reached.insert(user);
+      }
+    }
+    for (size_t n = 0; n < observed.size(); ++n)
+      for (llvm::Instruction *source : sources.lookup(observed[n]))
+        observed.insert(source);
+    for (llvm::Instruction *i : candidates) {
+      if (!observed.contains(i))
+        continue;
+      llvm::IRBuilder<> b(i);
+      i->replaceAllUsesWith(changeSignBit(
+          b, i->getOperand(0), i->getOpcode() != llvm::Instruction::FNeg));
+      i->eraseFromParent();
+    }
+  }
+}
+
 /// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
 /// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
 /// before them. Returns null on failure, with `error` naming the stage.
@@ -12718,6 +12870,31 @@ static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // The NVVM conversion turns `math.absf` into libdevice's `__nv_fabsf`, and
+  // converts an `f16` to `f32` and back for it. Both can change the bits of a
+  // NaN. The conversion leaves a call to `llvm.fabs` as it is.
+  {
+    SmallVector<math::AbsFOp> absolutes;
+    device->walk([&](math::AbsFOp op) {
+      Type element = getElementTypeOrSelf(op.getType());
+      if (LLVM::isCompatibleType(op.getType()) &&
+          (element.isF16() || element.isBF16() || element.isF32() ||
+           element.isF64()))
+        absolutes.push_back(op);
+    });
+    for (math::AbsFOp op : absolutes) {
+      OpBuilder b(op);
+      auto fabs = b.create<LLVM::CallIntrinsicOp>(
+          op.getLoc(), op.getType(), b.getStringAttr("llvm.fabs"),
+          ValueRange{op.getOperand()},
+          LLVM::FastmathFlagsAttr::get(
+              context,
+              arith::convertArithFastMathFlagsToLLVM(op.getFastmath())));
+      op.getResult().replaceAllUsesWith(fabs.getResult(0));
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -12781,7 +12958,11 @@ static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
           symbols.emplace(device);
         return &*symbols;
       },
-      /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
+      /*initialLlvmIRCallback=*/{}, unrollShortLoops,
+      [](llvm::Module &module) {
+        moveDisjointConstantsOut(module);
+        keepNanBitsInNegAndAbs(module);
+      });
   if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};

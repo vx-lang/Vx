@@ -1,0 +1,466 @@
+//===- gpu_neg_and_abs_keep_the_sign_of_a_nan_in_ptx.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `-x` flips the sign bit of a float, and `x.abs()` clears it. The NVIDIA GPU instructions
+// `neg.f32` and `abs.f32` can change other bits of a NaN, or its sign. So when a program can read
+// the sign of the result, the kernel uses the integer instructions `xor` and `and`.
+// Arithmetic and comparisons do not depend on the sign of a NaN. There, the kernel keeps
+// `neg.f32` and `abs.f32`, which the GPU can do as a part of the next instruction.
+// gpu_neg_and_abs_keep_the_sign_of_a_nan.vx checks the results on a GPU.
+//
+// RUN: env -u VX_GPU_CHIP vxc %s --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not='{{(neg|abs)[.]b?f|xor[.]b|0x7f|__nv_fabs}}' < %t.ptx
+// RUN: env -u VX_GPU_CHIP vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t.ast.ptx
+// RUN: FileCheck %s --check-prefix=PTX --implicit-check-not='{{(neg|abs)[.]b?f|xor[.]b|0x7f|__nv_fabs}}' < %t.ast.ptx
+//
+// `--implicit-check-not` refuses each instruction of these kinds that the lines below do not
+// name. The kernels are in the order of the PTX file. The ones that `main` calls come last.
+// On a machine without the CUDA library `libdevice`, the PTX calls `__nv_fmaf` and
+// `__nv_copysignf` where it otherwise has one instruction.
+//
+// PTX-LABEL: .entry arithmetic(
+// PTX: neg.f32
+// PTX: neg.f32
+// PTX: {{fma[.]rn[.]f32|__nv_fmaf}}
+// PTX: abs.f32
+// PTX: {{fma[.]rn[.]f32|__nv_fmaf}}
+// PTX-LABEL: .entry arithmetic_f32(
+// PTX: abs.f32
+// PTX-LABEL: .entry arithmetic_f64(
+// PTX: abs.f64
+// PTX-LABEL: .entry arithmetic_f16(
+// PTX: abs.f16
+// PTX-LABEL: .entry arithmetic_loop(
+// PTX: neg.f32
+// PTX: neg.f64
+// PTX-COUNT-4: neg.f32
+// PTX: abs.f32
+// PTX-LABEL: .entry flip_f128(
+// PTX: xor.b64 {{.*}}, -9223372036854775808;
+// PTX-LABEL: .entry flip_in_a_loop(
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX-LABEL: .entry four_f16(
+// PTX-COUNT-4: xor.b16 {{.*}}, 0x8000;
+// PTX-COUNT-4: and.b16 {{.*}}, 0x7fff;
+// PTX-LABEL: .entry no_nan(
+// PTX: abs.f32
+// PTX: neg.f32
+// PTX-LABEL: .entry pick(
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX-LABEL: .entry store_bf16(
+// PTX: xor.b16 {{.*}}, 0x8000;
+// PTX: and.b16 {{.*}}, 0x7fff;
+// PTX-LABEL: .entry store_f16(
+// PTX: xor.b16 {{.*}}, 0x8000;
+// PTX: and.b16 {{.*}}, 0x7fff;
+// PTX-LABEL: .entry store_f64(
+// PTX: xor.b64 {{.*}}, 0x8000000000000000;
+// PTX: and.b64 {{.*}}, 0x7fffffffffffffff;
+// PTX-LABEL: .entry two_bf16(
+// PTX: xor.b32 {{.*}}, 0x80008000;
+// PTX: and.b32 {{.*}}, 0x7fff7fff;
+// PTX-LABEL: .entry two_f16(
+// PTX: xor.b32 {{.*}}, 0x80008000;
+// PTX: and.b32 {{.*}}, 0x7fff7fff;
+// PTX-LABEL: .entry vector(
+// PTX-COUNT-4: xor.b32 {{.*}}, 0x80000000;
+// PTX-COUNT-4: and.b32 {{.*}}, 0x7fffffff;
+// PTX-LABEL: .entry widen(
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX-LABEL: .entry compare(
+// PTX: abs.f32
+// PTX: setp.lt.f32
+// PTX-LABEL: .entry copy_sign(
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX: {{copysign[.]f32|__nv_copysignf}}
+// PTX-LABEL: .entry is_negative(
+// PTX-COUNT-4: xor.b32 {{.*}}, 0x80000000;
+// PTX-LABEL: .entry neg_of_abs(
+// PTX: and.b32 {{.*}}, 0x7fffffff;
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX-LABEL: .entry store_f32(
+// PTX: xor.b32 {{.*}}, 0x80000000;
+// PTX: and.b32 {{.*}}, 0x7fffffff;
+//
+// The five kernels that main calls, on the CPU. The inputs are a NaN, a NaN with the sign bit set, 1.5 and -0.0.
+// 2143289344 and 4290772992 are the bits of the two NaNs, and 2147483648 is the sign bit.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: neg 4290772992, abs 2143289344, neg of abs 4290772992, copysign -2, negative 1, small 0
+// CHECK-NEXT: neg 2143289344, abs 2143289344, neg of abs 4290772992, copysign 2, negative 0, small 0
+// CHECK-NEXT: neg 3217031168, abs 1069547520, neg of abs 3217031168, copysign -2, negative 1, small 0
+// CHECK-NEXT: neg 0, abs 0, neg of abs 2147483648, copysign 2, negative 0, small 1
+
+import core::convert;
+import core::num;
+import core::simd;
+
+// Only arithmetic uses -a, a.abs() and the value that the `if` picks.
+pub fn arithmetic(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f32, [?], Memory::HBM>, b : &Tensor<f32, [?], Memory::HBM>, s : f32, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let picked = if i > 5 {
+        -b[i]
+      } else {
+        s
+      };
+      out[i] = (-a[i]).mul_add(s, b[i]) + a[i].abs().mul_add(s, b[i]) + picked;
+    }
+  }
+  return;
+}
+
+// Each use of `positive` is arithmetic, a comparison or a conversion to an integer. The vectors
+// that hold it also go only to arithmetic.
+pub fn arithmetic_f32(out : &mut Tensor<f32, [?, 11], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, b : f32, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let positive = x[i].abs();
+      out[i][0] = positive + b;
+      out[i][1] = positive - b;
+      out[i][2] = positive * b;
+      out[i][3] = b / positive;
+      out[i][4] = positive.sqrt();
+      out[i][5] = positive.fast_tanh();
+      out[i][6] = positive.floor() + positive.ceil() + positive.trunc();
+      out[i][7] = positive.round_ties_even();
+      out[i][8] = (positive as i32) as f32 + (positive as u32) as f32;
+      let lanes : <4 x f32> = splat(positive);
+      let mut others : <4 x f32> = splat(b);
+      others[1] = positive;
+      out[i][9] = lanes.min(others).sum();
+      out[i][10] = lanes.max(others).sum();
+    }
+  }
+  return;
+}
+
+pub fn arithmetic_f64(out : &mut Tensor<f64, [?], Memory::HBM>, x : &Tensor<f64, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let positive = x[0].abs();
+    out[0] = positive.sqrt();
+    out[1] = positive.round_ties_even();
+  }
+  return;
+}
+
+// The GPU computes the square root of an f16 as an f32.
+pub fn arithmetic_f16(out : &mut Tensor<f16, [?], Memory::HBM>, x : &Tensor<f16, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i] = x[i].abs().sqrt();
+    }
+  }
+  return;
+}
+
+// The loop flips signs, but the kernel stores only sums and products. The loop has one `neg.f32`
+// for `v` and four for the lanes of `lanes`.
+pub fn arithmetic_loop(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, y : &Tensor<f64, [?], Memory::HBM>, b : f32, n : i32) -> void {
+  spawn on(Topology::Device) {
+    let mut v = x[0];
+    let mut sum : f32 = 1.0;
+    let mut wide = y[0];
+    let mut lanes : <4 x f32> = splat(x[0]);
+    lanes[1] = b;
+    for k in 0..n {
+      v = -v;
+      sum = v * sum + sum;
+      wide = -wide;
+      lanes = -lanes;
+    }
+    out[0] = sum;
+    out[1] = (wide.abs() as f32) * b;
+    out[2] = lanes[0] * b + lanes[1];
+  }
+  return;
+}
+
+// A comparison is the only use of a.abs().
+pub fn compare(out : &mut Tensor<i32, [?], Memory::HBM>, a : &Tensor<f32, [?], Memory::HBM>, eps : f32, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i] = if a[i].abs() < eps {
+        1
+      } else {
+        0
+      };
+    }
+  }
+  return;
+}
+
+// The result of `copysign` has the sign of -x.
+pub fn copy_sign(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let two : f32 = 2.0;
+      out[i] = two.copysign(-x[i]);
+    }
+  }
+  return;
+}
+
+// An f128 has 128 bits. LLVM changes its sign with one instruction on the upper 64 bits. The loop
+// flips the sign of a float whose upper 64 bits are x[0].
+pub fn flip_f128(out : &mut Tensor<i64, [?], Memory::HBM>, x : &Tensor<i64, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let v = x[0];
+    out[0] = unsafe {
+      mlir!( inputs : (%v = v : i64), returns : i64, dialects : ["arith", "scf"]) {
+        %zero = arith.constant 0 : i64
+        %one = arith.constant 1 : i64
+        %half = arith.constant 64 : i128
+        %wide = arith.extui %v : i64 to i128
+        %upper = arith.shli %wide, %half : i128
+        %first = arith.bitcast %upper : i128 to f128
+        %last = scf.for %k = %zero to %v step %one iter_args(%a = %first) -> (f128) : i64 {
+          %n = arith.negf %a : f128
+          scf.yield %n : f128
+        }
+        %bits = arith.bitcast %last : f128 to i128
+        %top = arith.shrui %bits, %half : i128
+        %r = arith.trunci %top : i128 to i64
+        macro.yield %r : i64
+      }
+    };
+  }
+  return;
+}
+
+// Each pass of the inner loop flips the sign, and the kernel stores the last value.
+pub fn flip_in_a_loop(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let mut v = x[i];
+      for k in 0..n {
+        v = -v;
+      }
+      out[i] = v;
+    }
+  }
+  return;
+}
+
+// A vector of four f16 lanes. The kernel changes one lane at a time.
+pub fn four_f16(neg : &mut Tensor<f16, [?, 4], Memory::HBM>, abs : &mut Tensor<f16, [?, 4], Memory::HBM>, x : &Tensor<f16, [?, 4], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let mut v : <4 x f16> = splat(x[i][0]);
+      v[1] = x[i][1];
+      v[2] = x[i][2];
+      v[3] = x[i][3];
+      let a = -v;
+      let b : <4 x f16> = mlir!( inputs : (%v = v : vector<4xf16>), returns : <4 x f16>, dialects : ["math"]) {
+        %r = math.absf %v : vector<4xf16>
+        macro.yield %r : vector<4xf16>
+      };
+      neg[i][0] = a[0];
+      neg[i][1] = a[1];
+      neg[i][2] = a[2];
+      neg[i][3] = a[3];
+      abs[i][0] = b[0];
+      abs[i][1] = b[1];
+      abs[i][2] = b[2];
+      abs[i][3] = b[3];
+    }
+  }
+  return;
+}
+
+// The compiler writes the four passes of this loop one after the other, so the PTX has four `xor`
+// instructions.
+pub fn is_negative(out : &mut Tensor<i32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      out[i] = if (-x[i]).is_sign_negative() {
+        1
+      } else {
+        0
+      };
+    }
+  }
+  return;
+}
+
+pub fn neg_of_abs(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i] = -x[i].abs();
+    }
+  }
+  return;
+}
+
+// `nnan` promises that no input is NaN, so the kernel can use `abs.f32` and `neg.f32`.
+pub fn no_nan(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let v = x[0];
+    out[0] = unsafe {
+      mlir!( inputs : (%v = v : f32), returns : f32, dialects : ["math"]) {
+        %r = math.absf %v fastmath<nnan> : f32
+        macro.yield %r : f32
+      }
+    };
+    out[1] = unsafe {
+      mlir!( inputs : (%v = v : f32), returns : f32, dialects : ["arith"]) {
+        %r = arith.negf %v fastmath<nnan> : f32
+        macro.yield %r : f32
+      }
+    };
+  }
+  return;
+}
+
+// The kernel stores -x or y.
+pub fn pick(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, y : f32, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let negated = -x[i];
+      out[i] = if i > 1 {
+        negated
+      } else {
+        y
+      };
+    }
+  }
+  return;
+}
+
+pub fn store_bf16(neg : &mut Tensor<bf16, [?], Memory::HBM>, abs : &mut Tensor<bf16, [?], Memory::HBM>, x : &Tensor<bf16, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      neg[i] = -x[i];
+      abs[i] = x[i].abs();
+    }
+  }
+  return;
+}
+
+pub fn store_f16(neg : &mut Tensor<f16, [?], Memory::HBM>, abs : &mut Tensor<f16, [?], Memory::HBM>, x : &Tensor<f16, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      neg[i] = -x[i];
+      abs[i] = x[i].abs();
+    }
+  }
+  return;
+}
+
+pub fn store_f32(neg : &mut Tensor<f32, [?], Memory::HBM>, abs : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      neg[i] = -x[i];
+      abs[i] = x[i].abs();
+    }
+  }
+  return;
+}
+
+pub fn store_f64(neg : &mut Tensor<f64, [?], Memory::HBM>, abs : &mut Tensor<f64, [?], Memory::HBM>, x : &Tensor<f64, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      neg[i] = -x[i];
+      abs[i] = x[i].abs();
+    }
+  }
+  return;
+}
+
+// Two bf16 values share one 32-bit register, so one instruction changes both signs.
+pub fn two_bf16(out : &mut Tensor<bf16, [?, 4], Memory::HBM>, x : &Tensor<bf16, [?, 4], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i][0] = -x[i][0];
+      out[i][1] = -x[i][1];
+      out[i][2] = x[i][2].abs();
+      out[i][3] = x[i][3].abs();
+    }
+  }
+  return;
+}
+
+// The same for two f16 values.
+pub fn two_f16(out : &mut Tensor<f16, [?, 4], Memory::HBM>, x : &Tensor<f16, [?, 4], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i][0] = -x[i][0];
+      out[i][1] = -x[i][1];
+      out[i][2] = x[i][2].abs();
+      out[i][3] = x[i][3].abs();
+    }
+  }
+  return;
+}
+
+// The operators of a vector work on each of its four lanes.
+pub fn vector(neg : &mut Tensor<f32, [?, 4], Memory::HBM>, abs : &mut Tensor<f32, [?, 4], Memory::HBM>, x : &Tensor<f32, [?, 4], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      let mut v : <4 x f32> = splat(x[i][0]);
+      v[1] = x[i][1];
+      v[2] = x[i][2];
+      v[3] = x[i][3];
+      let a = -v;
+      let b = v.abs();
+      neg[i][0] = a[0];
+      neg[i][1] = a[1];
+      neg[i][2] = a[2];
+      neg[i][3] = a[3];
+      abs[i][0] = b[0];
+      abs[i][1] = b[1];
+      abs[i][2] = b[2];
+      abs[i][3] = b[3];
+    }
+  }
+  return;
+}
+
+// The f64 holds the sign and the other bits of the f32 NaN.
+pub fn widen(out : &mut Tensor<f64, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..n {
+      out[i] = (-x[i]) as f64;
+    }
+  }
+  return;
+}
+
+fn zeros() -> Tensor<f32, [4], Memory::HBM> {
+  return transfer(Tensor<f32, [4]>::fill(0.0), Memory::HBM);
+}
+
+fn main() -> i32 {
+  let mut inputs = Tensor<f32, [4]>::fill(0.0);
+  inputs[0] = f32::from_bits(0x7fc00000);
+  inputs[1] = f32::from_bits(0xffc00000);
+  inputs[2] = 1.5;
+  inputs[3] = -0.0;
+  let x = transfer(inputs, Memory::HBM);
+  let mut gpu_neg = zeros();
+  let mut gpu_abs = zeros();
+  let mut gpu_neg_abs = zeros();
+  let mut gpu_two = zeros();
+  let mut gpu_negative = transfer(Tensor<i32, [4]>::fill(0), Memory::HBM);
+  let mut gpu_small = transfer(Tensor<i32, [4]>::fill(0), Memory::HBM);
+  store_f32(&mut gpu_neg, &mut gpu_abs, &x, 4);
+  neg_of_abs(&mut gpu_neg_abs, &x, 4);
+  copy_sign(&mut gpu_two, &x, 4);
+  is_negative(&mut gpu_negative, &x);
+  compare(&mut gpu_small, &x, 1.0, 4);
+  let neg = transfer(gpu_neg, Memory::CPU_DRAM);
+  let abs = transfer(gpu_abs, Memory::CPU_DRAM);
+  let neg_abs = transfer(gpu_neg_abs, Memory::CPU_DRAM);
+  let two = transfer(gpu_two, Memory::CPU_DRAM);
+  let negative = transfer(gpu_negative, Memory::CPU_DRAM);
+  let small = transfer(gpu_small, Memory::CPU_DRAM);
+  for i in 0..4 {
+    println!("neg {}, abs {}, neg of abs {}, copysign {}, negative {}, small {}", neg[i].to_bits(), abs[i].to_bits(), neg_abs[i].to_bits(), two[i], negative[i], small[i]);
+  }
+  return 0;
+}
