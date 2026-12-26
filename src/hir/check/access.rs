@@ -1024,8 +1024,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether all of a value of type `ty` is in a `SharedCell`, as for `SharedCell<i64>` and
-    /// `AtomicI64`. A `&` borrow already lets code change that memory, so the pointer stays `*mut`.
+    /// Whether all of a value of type `ty` is in a `SharedCell`, as for `SharedCell<i64>` and the
+    /// atomic integers of `core::sync`. A `&` borrow already lets code change that memory, so the
+    /// pointer stays `*mut`.
     fn all_in_a_shared_cell(&self, ty: &Type, depth: usize) -> bool {
         assert!(depth < 64, "all_in_a_shared_cell: {ty:?} nests too deep");
         let (base, args): (&Type, &[Type]) = match ty {
