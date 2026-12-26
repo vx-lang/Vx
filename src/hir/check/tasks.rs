@@ -772,6 +772,9 @@ impl TypeChecker<'_> {
             }
             return Type::Unknown;
         };
+        if self.speculating {
+            return ok_ty;
+        }
         let closures = self.mono.closure_depths.len();
         let target = self.tasks.frames.last().filter(|f| match f {
             Frame::Tasks { closures: c, .. } | Frame::Spawn { closures: c, .. } => *c == closures,
@@ -818,13 +821,12 @@ impl TypeChecker<'_> {
             Expr::Identifier(IdentifierExpr::new(name.clone(), span))
         };
         let pass_up = if leaves_region {
-            if !self.speculating {
-                if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
-                    self.tasks.frames.last_mut()
-                {
-                    passed_up.push((err_ty.clone(), span));
-                }
+            if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
+                self.tasks.frames.last_mut()
+            {
+                passed_up.push((err_ty.clone(), span));
             }
+
             let mut leave = BreakStmt::new(span);
             leave.tasks_value = Some(Box::new(ident(&err)));
             Statement::Break(leave)
@@ -867,9 +869,7 @@ impl TypeChecker<'_> {
             span,
         ));
         let ty = self.check_expr_type_flag(&mut lowered, true);
-        if !self.speculating {
-            *expr = lowered;
-        }
+        *expr = lowered;
         ty
     }
 

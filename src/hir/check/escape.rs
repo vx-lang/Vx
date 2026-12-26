@@ -1544,6 +1544,13 @@ impl<'a> TypeChecker<'a> {
                     .map(|(f, _)| f.return_type.clone())
                     .unwrap_or(Type::Unknown)
             }
+
+            Expr::UnaryOp(u) if u.op == UnaryOp::Try => {
+                let inner = self.check_expr_type_probe(&u.expr);
+                crate::hir::check::tasks::result_parts(&inner)
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(Type::Unknown)
+            }
             // Anything else: unknown, which the escape gate treats as "could hold one".
             _ => Type::Unknown,
         }

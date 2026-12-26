@@ -1,0 +1,89 @@
+//===- a_try_before_a_struct_field_and_operator.vx - Vx Compiler *- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field of the value of `?` can be an operand of `+` without a false
+// "Unknown struct 'void'" error.
+
+import core::result;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn made(id : i32) -> Result<Noisy, i32> {
+  return Result<Noisy, i32>::Ok(Noisy {
+    id : id
+  });
+}
+
+struct Base {
+  noisy : Noisy,
+  fail : bool,
+}
+
+impl Base {
+  fn make(self : Base) -> Result<Noisy, i32> {
+    if self.fail {
+      return Result<Noisy, i32>::Err(self.noisy.id);
+    }
+    return Result<Noisy, i32>::Ok(self.noisy);
+  }
+}
+
+fn get_base(id : i32, fail : bool) -> Base {
+  return Base {
+    noisy : Noisy {
+      id : id
+    },
+    fail : fail
+  };
+}
+
+fn value() -> Result<i32, i32> {
+  let s = made(10)?.id + 1 + get_base(20, false).make()?.id + 1;
+  return Result<i32, i32>::Ok(s);
+}
+
+fn failed_value() -> Result<i32, i32> {
+  return Result<i32, i32>::Ok(get_base(30, true).make()?.id + 1);
+}
+
+// CHECK: drop 10{{$}}
+// CHECK-NEXT: drop 20{{$}}
+// CHECK-NEXT: 32{{$}}
+// CHECK-NEXT: drop 30{{$}}
+// CHECK-NEXT: 30{{$}}
+fn main() -> i32 {
+  let r = value();
+  match r {
+    Result<i32, i32>::Ok(v) => {
+      println!("{}", v);
+    }
+    Result<i32, i32>::Err(e) => {
+      println!("{}", e);
+    }
+  };
+
+  let failed = failed_value();
+  match failed {
+    Result<i32, i32>::Ok(v) => {
+      println!("{}", v);
+    }
+    Result<i32, i32>::Err(e) => {
+      println!("{}", e);
+    }
+  };
+  return 0;
+}
