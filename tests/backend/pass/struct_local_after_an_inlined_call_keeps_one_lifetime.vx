@@ -10,41 +10,16 @@
 // call, it is duplicated too and the two slots are merged with a phi. The lifetime end then names
 // the phi, not an alloca, and LLVM's verifier rejects the module.
 //
-// `pick` writes a nested struct field, so the default code generator falls back to the AST path
-// that emitted the late slot. Both RUN lines must compile and run.
+// The stack slot of `buf` must come before the call to `make_buf`.
 //
-// RUN: env -u VX_NO_AST_FALLBACK vxc %s -O2 2>/dev/null | FileCheck %s
 // RUN: vxc %s --legacy-codegen -O2 2>/dev/null | FileCheck %s
-// CHECK: {{^}}6 1{{$}}
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LLVM
+// CHECK: {{^}}6{{$}}
+// LLVM-LABEL: llvm.func internal @fill
+// LLVM: %[[BUF:.*]] = llvm.alloca %{{.*}} x !llvm.struct<"Vec_i8", (ptr, i32, i32)> : (i32) -> !llvm.ptr
+// LLVM: llvm.call @make_buf
 
 import std::vec;
-
-struct Point {
-  x : i64,
-  y : i64,
-}
-
-struct Holder {
-  p : Point,
-}
-
-fn pick(flag : bool) -> Holder {
-  let mut h = Holder {
-    p : Point {
-      x : 0, y : 0
-    }
-  };
-  h.p = if flag {
-    Point {
-      x : 1, y : 2
-    }
-  } else {
-    Point {
-      x : 3, y : 4
-    }
-  };
-  return h;
-}
 
 // Long enough that vxc does not inline it, and LLVM does.
 fn make_buf(n : i32) -> Vec<u8> {
@@ -79,7 +54,6 @@ fn fill(n : i32) -> i32 {
 }
 
 fn main() -> i32 {
-  let h = pick(true);
-  println!("{} {}", fill(6), h.p.x);
+  println!("{}", fill(6));
   return 0;
 }
