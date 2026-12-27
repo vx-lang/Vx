@@ -14,7 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
-use std::collections::HashMap;
+use crate::hir::env::Use;
+use std::collections::{HashMap, HashSet};
 
 /// The most passes of one loop that the compiler unrolls for a register tensor.
 const MAX_UNROLLED_PASSES: i64 = 1024;
@@ -2359,7 +2360,7 @@ impl<'a> TypeChecker<'a> {
     /// the place that gets the copy, when the caller knows it.
     pub(crate) fn reborrow_mut_variable(
         &mut self,
-        from: &str,
+        from: &IdentifierExpr,
         holder: &str,
         holder_ty: Option<&Type>,
     ) {
@@ -2368,15 +2369,15 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn reborrow_mut_variable_to(
         &mut self,
-        from: &str,
+        from: &IdentifierExpr,
         holder: Option<&str>,
         holder_ty: Option<&Type>,
     ) {
         if self.speculating
-            || holder == Some(from)
+            || holder.map(|h| self.holder_of(h)) == Some(self.holder_of_use(from))
             || !matches!(
-                self.lookup(from),
-                Some((Type::Borrow { is_mut: true, .. }, _))
+                self.type_of_local(from),
+                Some(Type::Borrow { is_mut: true, .. })
             )
         {
             return;
@@ -2388,35 +2389,39 @@ impl<'a> TypeChecker<'a> {
             self.refuse_a_mut_copy_while_shared(from, holder_ty);
         }
         self.borrow.record(
-            &self.borrowed_var(from),
+            &self.borrowed_var_of_use(from),
             BorrowRecord {
                 carried_from: None,
                 through_reference: false,
                 is_mut: true,
                 scope_depth: self.target_borrow_depth(holder),
-                borrower_name: holder.map(str::to_string),
+                borrower: holder.map(|h| self.holder_of(h)),
                 path: Vec::new(),
             },
         );
         // A write through the holder changes what `from` points at, as after `&mut *from`.
-        self.note_a_change_behind(from.to_string());
+        self.note_a_change_behind(from.name.to_string());
     }
 
     /// E4003 when the `&mut` in `from` goes to a place of type `to` while a shared borrow of
     /// `*from` is in use. That place can write what `from` points at, as `&mut *from` can. A
     /// place of type `&T` gets a shared reborrow, which a shared borrow allows. A `&mut` borrow
     /// already makes the read of `from` an error (E4002).
-    pub(crate) fn refuse_a_mut_copy_while_shared(&mut self, from: &str, to: Option<&Type>) {
+    pub(crate) fn refuse_a_mut_copy_while_shared(
+        &mut self,
+        from: &IdentifierExpr,
+        to: Option<&Type>,
+    ) {
         if self.speculating
             || matches!(to, Some(Type::Borrow { is_mut: false, .. }))
             || !matches!(
-                self.lookup(from),
-                Some((Type::Borrow { is_mut: true, .. }, _))
+                self.type_of_local(from),
+                Some(Type::Borrow { is_mut: true, .. })
             )
         {
             return;
         }
-        let base = self.borrowed_var(from);
+        let base = self.borrowed_var_of_use(from);
         let Some(b) = self
             .borrow
             .live_borrows(&base)
@@ -2430,7 +2435,8 @@ impl<'a> TypeChecker<'a> {
         self.errors.error_with_code(
             crate::diagnostic::DiagnosticCode::E4003,
             format!(
-                "Cannot borrow '{from}' as mutable because it is also borrowed as immutable.{}",
+                "Cannot borrow '{}' as mutable because it is also borrowed as immutable.{}",
+                from.name,
                 self.held_by_note(&b, &base)
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
@@ -2447,7 +2453,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h)) {
             for from in Self::value_variables(value) {
-                self.refuse_a_mut_copy_while_shared(from.as_ref(), Some(part_ty));
+                self.refuse_a_mut_copy_while_shared(&from, Some(part_ty));
             }
         }
     }
@@ -2479,7 +2485,7 @@ impl<'a> TypeChecker<'a> {
                 through_reference,
                 is_mut,
                 scope_depth: depth,
-                borrower_name: borrower.map(|name| name.to_string()),
+                borrower: self.current_assignment_target.holder(),
                 path,
             },
         );
@@ -2593,8 +2599,9 @@ impl<'a> TypeChecker<'a> {
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, mut owner_path, owner_mut) in
-                                self.borrow.borrowed_by_with_mutability(&name)
+                            for (owner, mut owner_path, owner_mut) in self
+                                .borrow
+                                .borrowed_by_with_mutability(&self.visible_holder(&name))
                             {
                                 if !path.is_empty() {
                                     crate::hir::places::push_whole(&mut owner_path);
@@ -2610,11 +2617,13 @@ impl<'a> TypeChecker<'a> {
                         // `&v[1]` with `v` a view points into what `v` views, and keeps it
                         // borrowed after the last use of `v`. Conflicts are checked on `v`,
                         // which holds its own borrow of it.
-                        if self.view_for(name.as_str()).is_some() {
-                            let view = self.view_into(name.clone(), path.clone());
+                        let root = crate::hir::places::root_use(inner)
+                            .filter(|root| root.name.as_ref() == name.as_str());
+                        if let Some(root) = root.filter(|root| self.view_for_use(root).is_some()) {
+                            let view = self.view_into(root, path.clone());
                             for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
                                 self.record_result_borrow(
-                                    &self.borrowed_var(owner),
+                                    owner,
                                     owner_path.clone(),
                                     *is_mut,
                                     false,
@@ -2695,14 +2704,15 @@ impl<'a> TypeChecker<'a> {
         }
         // A token of a lane copy holds its borrow with no reference that the code generators
         // keep.
-        let copy_tokens: std::collections::HashSet<String> = self
-            .tokens
-            .iter()
-            .filter(|(t, ..)| {
-                self.lookup(t.as_ref())
-                    .is_some_and(|(ty, _)| crate::syntax::types::is_copy_token(ty))
+        let copy_tokens: Vec<crate::hir::env::Holder> = (self.tokens.iter())
+            .filter(|(t, _)| {
+                self.type_of_local(t)
+                    .is_some_and(crate::syntax::types::is_copy_token)
             })
-            .map(|(t, ..)| t.as_ref().to_string())
+            .map(|(t, _)| crate::hir::env::Holder {
+                name: t.name.to_string(),
+                local: t.local,
+            })
             .collect();
         let base = self.borrowed_var(name);
         let live = self.borrow.live_borrows(&base).to_vec();
@@ -2710,10 +2720,7 @@ impl<'a> TypeChecker<'a> {
             // Overlapping borrows are refused by `check_borrow_conflicts` already.
             b.is_mut
                 && !self.borrow.held_by_pending_let(b)
-                && !b
-                    .borrower_name
-                    .as_ref()
-                    .is_some_and(|n| copy_tokens.contains(n))
+                && !copy_tokens.iter().any(|t| b.is_held_by(t))
                 && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()
@@ -2741,10 +2748,10 @@ impl<'a> TypeChecker<'a> {
         let outside = self
             .lookup_with_depth(name)
             .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
-        for (base, path) in self.borrow.borrowed_by(name) {
+        for (base, path) in self.borrow.borrowed_by(&self.visible_holder(name)) {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
-                    && b.borrower_name.as_deref() != Some(name)
+                    && b.holder_name() != Some(name)
                     && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
@@ -2774,9 +2781,24 @@ impl<'a> TypeChecker<'a> {
         operand_of: Option<usize>,
         span: &crate::syntax::Span,
     ) {
+        let var = self.borrowed_var(name);
+        self.check_borrow_conflicts_of(&var, path, is_mut, operand_of, span);
+    }
+
+    /// [`Self::check_borrow_conflicts`] for the variable `var`, also when a later `let` hid its
+    /// name.
+    pub(crate) fn check_borrow_conflicts_of(
+        &mut self,
+        var: &crate::hir::borrow_cx::BorrowedVar,
+        path: &[String],
+        is_mut: bool,
+        operand_of: Option<usize>,
+        span: &crate::syntax::Span,
+    ) {
         if self.speculating {
             return;
         }
+        let name = var.name.as_ref();
         // NLL: `live_borrows` sweeps dead borrows first, so a borrow whose borrower is no longer
         // used does not block a new one (#276).
         // One error: E4004 over E4003, and of the borrows it conflicts with, the one with the
@@ -2788,9 +2810,9 @@ impl<'a> TypeChecker<'a> {
         let atomic = self.tasks.atomic_operand;
         let outside = atomic
             && self
-                .lookup_with_depth(name)
+                .local_with_depth(&var.as_use())
                 .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
-        let base = self.borrowed_var(name);
+        let base = var.clone();
         for b in &self.borrow.live_borrows(&base).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !self.places_may_alias(path, &b.path) {
@@ -3705,47 +3727,49 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The variables that each of `operands` names and that can hold a borrow.
-    pub(crate) fn holders_in_each(
-        &self,
-        operands: &[Expr],
-    ) -> Vec<std::collections::HashSet<String>> {
+    /// The uses of variables in each of `operands`, of the variables that can hold a borrow.
+    pub(crate) fn holders_in_each(&self, operands: &[Expr]) -> Vec<HashSet<Use>> {
         operands
             .iter()
             .map(|e| {
-                let mut names = std::collections::HashSet::new();
-                Self::extract_uses_expr(e, &mut names);
-                names.retain(|name| {
-                    self.lookup(name)
-                        .is_some_and(|(ty, _)| self.can_hold_a_borrow(ty))
+                let mut uses = HashSet::new();
+                Self::extract_uses_expr(e, &mut uses);
+                uses.retain(|u| {
+                    let id = IdentifierExpr {
+                        local: u.local,
+                        name: u.name.clone(),
+                        span: crate::syntax::Span::default(),
+                    };
+                    self.type_of_local(&id)
+                        .is_some_and(|ty| self.can_hold_a_borrow(ty))
                 });
-                names
+                uses
             })
             .collect()
     }
 
     /// The call holds the value of an argument until it runs. When the value of `arg`, of type
-    /// `ty`, can hold a borrow, add the variables in the argument, `names`, to `held`. Then they
-    /// stay in use while the later arguments run. A variable used only in parts that the value
-    /// cannot hold, such as `*m == 5`, is left out.
+    /// `ty`, can hold a borrow, add the uses in the argument, `uses`, to `held`. Then they stay
+    /// in use while the later arguments run. A use only in parts that the value cannot hold,
+    /// such as `*m == 5`, is left out.
     pub(crate) fn hold_the_value(
         &self,
         arg: &Expr,
         ty: &Type,
-        names: Option<&std::collections::HashSet<String>>,
-        held: &mut std::collections::HashSet<String>,
+        uses: Option<&HashSet<Use>>,
+        held: &mut HashSet<Use>,
     ) {
-        let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) else {
+        let Some(uses) = uses.filter(|_| self.can_hold_a_borrow(ty)) else {
             return;
         };
-        let mut kept = std::collections::HashSet::new();
-        let mut cut = std::collections::HashSet::new();
+        let mut kept = HashSet::new();
+        let mut cut = HashSet::new();
         self.visit_value_parts(
             arg,
             &mut |e, _| {
                 match e {
                     Expr::Identifier(id) => {
-                        kept.insert(id.name.to_string());
+                        kept.insert(Use::of(id));
                     }
                     Expr::MacroCall(_) => Self::extract_uses_expr(e, &mut kept),
                     _ => {}
@@ -3755,16 +3779,15 @@ impl<'a> TypeChecker<'a> {
             &mut |e| Self::extract_uses_expr(e, &mut cut),
         );
         held.extend(
-            names
-                .iter()
-                .filter(|name| kept.contains(*name) || !cut.contains(*name))
+            (uses.iter())
+                .filter(|u| kept.contains(*u) || !cut.contains(*u))
                 .cloned(),
         );
     }
 
     /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a
     /// variable in `later` holds is still used. Gives whether it started, which the end needs.
-    pub(crate) fn start_the_operands(&mut self, later: std::collections::HashSet<String>) -> bool {
+    pub(crate) fn start_the_operands(&mut self, later: HashSet<Use>) -> bool {
         if self.speculating {
             return false;
         }
@@ -3772,23 +3795,23 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// What a call uses after its argument `i`: `held`, and the names in the arguments after
+    /// What a call uses after its argument `i`: `held`, and the uses in the arguments after
     /// `i`. `held` is the function or the receiver, and the earlier arguments that
     /// [`Self::hold_the_value`] added. `arguments` comes from [`Self::holders_in_each`].
     pub(crate) fn used_after_operand(
-        held: &std::collections::HashSet<String>,
-        arguments: &[std::collections::HashSet<String>],
+        held: &HashSet<Use>,
+        arguments: &[HashSet<Use>],
         i: usize,
-    ) -> std::collections::HashSet<String> {
-        let mut names = held.clone();
+    ) -> HashSet<Use> {
+        let mut uses = held.clone();
         for later in arguments.iter().skip(i + 1) {
-            names.extend(later.iter().cloned());
+            uses.extend(later.iter().cloned());
         }
-        names
+        uses
     }
 
-    /// The next operand of the call: the call uses the variables in `later` after it.
-    pub(crate) fn next_operand(&mut self, started: bool, later: std::collections::HashSet<String>) {
+    /// The next operand of the call: the call uses the variables of `later` after it.
+    pub(crate) fn next_operand(&mut self, started: bool, later: HashSet<Use>) {
         if let (true, Some(top)) = (started, self.borrow.used_later_by_calls.last_mut()) {
             *top = later;
         }
@@ -3833,7 +3856,7 @@ impl<'a> TypeChecker<'a> {
         let record = crate::hir::env::BorrowRecord {
             is_mut: false,
             scope_depth: self.scopes.len(),
-            borrower_name: None,
+            borrower: None,
             path: path.clone(),
             carried_from: None,
             through_reference: false,
@@ -4096,7 +4119,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn track_reference_arg_borrow(
         &mut self,
-        base: &str,
+        var: &crate::hir::borrow_cx::BorrowedVar,
         path: Vec<String>,
         access_is_mut: bool,
         record_is_mut: bool,
@@ -4110,8 +4133,8 @@ impl<'a> TypeChecker<'a> {
         // sweep the access checks run, #276) before the shared-XOR-mutable conflict check.
         // One error, as in `check_borrow_conflicts`.
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
-        let var = self.borrowed_var(base);
-        for b in &self.borrow.live_borrows(&var).to_vec() {
+        let base = &var.name;
+        for b in &self.borrow.live_borrows(var).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !self.places_may_alias(&path, &b.path) {
                 continue;
@@ -4123,20 +4146,20 @@ impl<'a> TypeChecker<'a> {
             // As in `check_borrow_conflicts`.
             if !access_is_mut
                 && self.borrow.held_by_pending_let(b)
-                && (!b.is_mut || self.borrow.made_by_an_open_operand(&var, b))
-                || self.borrow.is_pointer_argument(&var, b)
+                && (!b.is_mut || self.borrow.made_by_an_open_operand(var, b))
+                || self.borrow.is_pointer_argument(var, b)
             {
                 continue;
             }
             let reserved =
-                access_is_mut && self.borrow.receiver_hold(&var, b).is_some_and(|(_, m)| m);
+                access_is_mut && self.borrow.receiver_hold(var, b).is_some_and(|(_, m)| m);
             let found = if b.is_mut || reserved {
                 (
                     crate::diagnostic::DiagnosticCode::E4004,
                     format!(
                         "Cannot borrow '{}' because it is already borrowed as mutable.{}",
                         base,
-                        self.held_by_note(b, &var)
+                        self.held_by_note(b, var)
                     ),
                 )
             } else if access_is_mut {
@@ -4145,7 +4168,7 @@ impl<'a> TypeChecker<'a> {
                     format!(
                         "Cannot borrow '{}' as mutable because it is also borrowed as immutable.{}",
                         base,
-                        self.held_by_note(b, &var)
+                        self.held_by_note(b, var)
                     ),
                 )
             } else {
@@ -4167,7 +4190,7 @@ impl<'a> TypeChecker<'a> {
         if persist {
             let mut path = path;
             crate::hir::places::push_whole(&mut path);
-            self.record_result_borrow(&var, path, record_is_mut, false);
+            self.record_result_borrow(var, path, record_is_mut, false);
         }
     }
 
@@ -4267,7 +4290,7 @@ impl<'a> TypeChecker<'a> {
             crate::hir::places::push_whole(&mut coarsened);
             let Some(at) = added.iter().position(|(base, r)| {
                 base.name.as_ref() == root
-                    && r.borrower_name.as_deref() == Some(holder.as_ref())
+                    && r.holder_name() == Some(holder.as_ref())
                     && (r.path == path || r.path == coarsened)
                     && r.carried_from.is_none()
                     && !r.through_reference
@@ -4278,9 +4301,15 @@ impl<'a> TypeChecker<'a> {
             ended.push(added.swap_remove(at));
             let depth = self.target_borrow_depth(Some(holder.as_ref()));
             if was_coarsened {
-                self.copy_borrows_through_to_coarsened_tracked(&root, Some(holder.as_ref()), depth);
+                let source = self.visible_holder(&root);
+                self.copy_borrows_through_to_coarsened_tracked(
+                    &source,
+                    Some(holder.as_ref()),
+                    depth,
+                );
             } else {
-                self.copy_borrows_through_to_tracked(&root, Some(holder.as_ref()), depth);
+                let source = self.visible_holder(&root);
+                self.copy_borrows_through_to_tracked(&source, Some(holder.as_ref()), depth);
             }
         }
         self.borrow.forget_one_copy_each(ended);

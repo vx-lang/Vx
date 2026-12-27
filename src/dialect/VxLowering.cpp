@@ -126,14 +126,7 @@ Value floatToF32(OpBuilder &b, Location loc, Value x);
 
 namespace {
 
-// Classify what an outlined region computes, for plugins that route to vendor
-// kernels (#325). Returns "" when the region is not a single recognised
-// operation, which is the common case and carries no attribute.
-//
-// Deliberately conservative: it counts the payload operations in the region and
-// classifies only when exactly one is present, because a library call replaces
-// the whole kernel. A matmul with a bias add fused around it is not something a
-// plain GEMM call can stand in for.
+// Whether `v` is the floating-point constant 0.
 static bool isZeroConstant(Value v) {
   Operation *def = v.getDefiningOp();
   if (!def || def->getName().getStringRef() != "arith.constant")
@@ -363,61 +356,95 @@ static std::string regionInWords(vx::KernelOp kernel) {
   return text + " (kernel `" + kernel.getSymName().str() + "`)";
 }
 
-static StringRef kernelKindOf(Region &body, Operation **payloadOut = nullptr) {
-  if (payloadOut)
-    *payloadOut = nullptr;
-  Operation *matmul = nullptr;
-  Operation *fill = nullptr;
-  unsigned otherPayload = 0;
+// Whether `type` is a slot that holds one buffer. The AST code generator keeps
+// a tensor variable in such a slot.
+static bool isBufferSlotType(Type type) {
+  auto slot = dyn_cast<MemRefType>(type);
+  return slot && slot.getRank() == 0 &&
+         isa<BaseMemRefType>(slot.getElementType());
+}
 
-  // Only the region's own operations, not a deep walk: a linalg op carries its
-  // arithmetic in a nested region, and descending into it would count that
-  // op's `linalg.yield` as separate payload and classify nothing.
-  for (Block &block : body) {
-    for (Operation &opRef : block) {
-      Operation *op = &opRef;
-      StringRef name = op->getName().getStringRef();
-      // Structural and bookkeeping operations are not the payload.
-      if (name == "vx.yield" || name == "vx.return" ||
-          name.starts_with("arith.") || name.starts_with("memref.") ||
-          name.starts_with("llvm.") || name.starts_with("scf.") ||
-          name.starts_with("cf.") || name.starts_with("builtin.")) {
-        continue;
-      }
-      if (name == "linalg.matmul" && !matmul) {
-        matmul = op;
-        continue;
-      }
-      if (name == "linalg.fill" && !fill) {
-        fill = op;
-        continue;
-      }
-      ++otherPayload;
-    }
-  }
+// On a `cf.assert` that checks the size of a tensor allocation.
+constexpr StringLiteral allocCheckAttr = "vx.alloc_check";
 
-  if (!matmul || otherPayload > 0)
+static std::string matmulRolesOf(Operation *matmul, Region &body,
+                                 const SetVector<Value> &captures,
+                                 StringRef &outKind);
+
+// Classify what an outlined region computes, for plugins that route to vendor
+// kernels. Returns "" when the region is not a single recognised operation,
+// which is the common case and carries no attribute.
+//
+// Deliberately conservative: the region must be one matmul that always runs,
+// its zero fill, and setup, because a library call replaces the whole kernel. A
+// matmul with a store or a loop after it is not something a plain GEMM call can
+// stand in for.
+//
+// Fills `roles` and `outKind` when the region has a kind.
+static StringRef kernelKindOf(Region &body, const SetVector<Value> &captures,
+                              std::string &roles, StringRef &outKind) {
+  // With a branch or a loop, the matmul may not run, or may run many times. A
+  // library call also gives back no value.
+  if (!body.hasOneBlock())
+    return StringRef();
+  if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(body.getParentOp());
+      spawn && spawn.getNumResults() != 0)
     return StringRef();
 
-  // `c = a @ b` emits a zero-fill of the accumulator followed by the matmul,
-  // which is precisely GEMM with beta = 0 -- a library call subsumes both. The
-  // fill has to be zeroing *this* matmul's output for that to hold: filling
-  // with a non-zero v computes A*B + v, which no beta = 0 GEMM reproduces.
-  if (fill) {
-    if (fill->getNumOperands() < 2 || matmul->getNumOperands() < 3)
-      return StringRef();
-    if (fill->getOperand(1) != matmul->getOperand(2))
-      return StringRef();
-    if (!isZeroConstant(fill->getOperand(0)))
-      return StringRef();
+  auto madeHere = [&](Value v) { return v.getParentBlock() == &body.front(); };
+  linalg::FillOp fill;
+  linalg::MatmulOp matmul;
+  memref::AllocOp result;
+  bool published = false;
+  for (Operation &op : body.front()) {
+    if (isa<vx::YieldOp>(op))
+      continue;
+    // Setup, which nothing outside the region sees.
+    if ((isPure(&op) && op.getNumRegions() == 0) || op.hasAttr(allocCheckAttr))
+      continue;
+    if (auto load = dyn_cast<memref::LoadOp>(op);
+        load && isBufferSlotType(load.getMemRefType()))
+      continue;
+    if (auto slot = dyn_cast<memref::AllocaOp>(op);
+        slot && isBufferSlotType(slot.getType()))
+      continue;
+    if (auto alloc = dyn_cast<memref::AllocOp>(op); alloc && !result) {
+      result = alloc;
+      continue;
+    }
+    if (auto f = dyn_cast<linalg::FillOp>(op); f && !fill) {
+      fill = f;
+      continue;
+    }
+    // `c = a @ b` is a zero fill of the result and then the matmul, which is
+    // GEMM with beta = 0. A matmul adds to its result, so without a zero fill
+    // of that result before it, it is not that GEMM.
+    if (auto m = dyn_cast<linalg::MatmulOp>(op);
+        m && !matmul && fill && fill.getOutputs()[0] == m.getOutputs()[0] &&
+        isZeroConstant(fill.getInputs()[0])) {
+      matmul = m;
+      continue;
+    }
+    if (auto store = dyn_cast<memref::StoreOp>(op);
+        store && isBufferSlotType(store.getMemRefType())) {
+      Value slot = store.getMemRef();
+      if (madeHere(slot) && slot.getDefiningOp<memref::AllocaOp>())
+        continue;
+      // The one store that gives the new tensor to the code around the region.
+      // `matmulRolesOf` finds no roles when it stores another tensor.
+      if (result && !published) {
+        published = true;
+        continue;
+      }
+    }
+    return StringRef();
   }
+  if (!matmul || (result && result.getResult() != matmul.getOutputs()[0]))
+    return StringRef();
 
-  // Only on success, so a caller cannot read a payload op out of a region that
-  // was ultimately rejected.
-  if (payloadOut)
-    *payloadOut = matmul;
-
-  return "matmul";
+  // Without the roles no plugin can run the matmul.
+  roles = matmulRolesOf(matmul, body, captures, outKind);
+  return roles.empty() ? StringRef() : "matmul";
 }
 
 // Describe which launch operand plays which role in a recognised matmul, as
@@ -541,8 +568,9 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
   // A plugin reads the operands out of the slots as they stand when the launch
   // is called, which is before any of the region runs. That matches what the
   // loads above would have produced only if nothing in the region writes to an
-  // input's slot first. Nothing does today -- the region holds one matmul and
-  // at most a zero fill -- but the reading is only valid while that is true.
+  // input's slot first. The region can hold one zero fill, one matmul, one
+  // allocation, and one store of the result, so this loop rejects a store into
+  // an input slot.
   for (Block &block : body) {
     for (Operation &opRef : block) {
       if (opRef.getName().getStringRef() != "memref.store" ||
@@ -1467,29 +1495,21 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // assignment conforms, and swapping them yields a plausible matrix of wrong
     // numbers rather than a failure.
     //
-    // Matched on the operation name rather than through the Linalg headers, to
-    // avoid taking a dialect dependency here for what is a single string
-    // comparison. Only a region whose whole job is the one op is classified: a
-    // matmul with other computation around it is not a matmul the runtime can
-    // hand to cuBLAS wholesale.
+    // Only a region whose whole job is the one op is classified: a matmul with
+    // other computation around it is not a matmul the runtime can hand to
+    // cuBLAS wholesale.
     //
     // A kernel that is not recognised carries no attribute and dispatches
     // exactly as before -- routing is an optimisation, and a kernel the
     // compiler cannot classify is not an error.
-    Operation *payloadOp = nullptr;
-    StringRef kernelKind = kernelKindOf(spawnBody, &payloadOp);
+    std::string kernelRoles;
     StringRef outKind;
-    std::string kernelRoles =
-        matmulRolesOf(payloadOp, spawnBody, captures, outKind);
+    StringRef kernelKind =
+        kernelKindOf(spawnBody, captures, kernelRoles, outKind);
     if (!kernelKind.empty()) {
       kernelOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        kernelOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          kernelOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      kernelOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      kernelOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
 
     // Clone the entire region to avoid leaving SpawnOp with an invalid empty
@@ -1560,13 +1580,8 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // the dispatch call, so this is where the fact has to be to reach a plugin.
     if (!kernelKind.empty()) {
       launchOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        launchOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          launchOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      launchOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      launchOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
     // The trip count too, for the same reason: the launch's payload is how the
     // runtime learns how wide the strided kernel's work is (#251).
@@ -2582,13 +2597,14 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
     Region &body = spawn.getBody();
     if (body.empty())
       return;
-    std::string spirvReason;
-    if (!kernelKindOf(body).empty() ||
+    SetVector<Value> captures;
+    getUsedValuesDefinedAbove(body, captures);
+    std::string spirvReason, roles;
+    StringRef outKind;
+    if (!kernelKindOf(body, captures, roles, outKind).empty() ||
         spawnRunsOnDevice(spawn, /*valueInDeviceMemory=*/false, &spirvReason))
       return;
 
-    SetVector<Value> captures;
-    getUsedValuesDefinedAbove(body, captures);
     vx::TransferOp xfer =
         captureTheHostCannotRead(body, captures.getArrayRef());
     if (!xfer)
@@ -7468,7 +7484,7 @@ static void readCellsBeforeSpawns(ModuleOp module) {
     spawn.getBody().walk([&](Operation *op) {
       for (Value v : op->getOperands()) {
         auto cell = v.getDefiningOp<memref::AllocaOp>();
-        if (!cell || !isa<BaseMemRefType>(cell.getType().getElementType()) ||
+        if (!cell || !isBufferSlotType(cell.getType()) ||
             spawn->isAncestor(cell))
           continue;
         if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -7725,7 +7741,7 @@ static void promoteBufferCells(ModuleOp module) {
   module.walk([](func::FuncOp func) {
     SmallVector<PromotableAllocationOpInterface> cells;
     func.walk([&](memref::AllocaOp alloca) {
-      if (isa<BaseMemRefType>(alloca.getType().getElementType()))
+      if (isBufferSlotType(alloca.getType()))
         cells.push_back(cast<PromotableAllocationOpInterface>(*alloca));
     });
     if (cells.empty())
@@ -9460,13 +9476,12 @@ struct ConvertVxToStandardPass
         }
       }
       // Say so, or a program meant for the GPU runs on the CPU in silence. A
-      // `linalg` op is the matmul that the plugin sends to cuBLAS, on purpose.
+      // kernel with the matmul label is one that the plugin sends to cuBLAS.
       // A kernel with `across` loops asked for a launch of its own, so it gets
       // no such route: the checker refuses a whole matmul there (E6032), and
       // this stops what the checker does not see.
       bool across = k->hasAttr("vx.across");
-      if (!across && blocker->getDialect() &&
-          blocker->getDialect()->getNamespace() == "linalg")
+      if (!across && k->hasAttr("vx.kernel_kind"))
         return;
       std::string what =
           "the op '" + blocker->getName().getStringRef().str() + "'";
@@ -10281,8 +10296,7 @@ struct ConvertVxToStandardPass
 
     // Before anything is rewritten, so the diagnostic describes the program as
     // written rather than a partially converted version of it.
-    if (::mlir::failed(diagnoseUnrunnableSpawns(getOperation())) ||
-        ::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
+    if (::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
       signalPassFailure();
       return;
     }
@@ -10302,6 +10316,13 @@ struct ConvertVxToStandardPass
     // After the cells are promoted, so that a value the region reads from a
     // cell is a plain value.
     forwardCapturedSpawnResults(getOperation());
+    // After cell promotion and result forwarding, so `kernelKindOf` sees the
+    // promoted region. Before the next step, which would let a region that
+    // computes a number pass this check.
+    if (failed(diagnoseUnrunnableSpawns(getOperation()))) {
+      signalPassFailure();
+      return;
+    }
     returnSpawnNumbersThroughDeviceMemory(getOperation());
     // After the cells are promoted, so that most buffers a drop names are
     // plain values again.
@@ -17072,9 +17093,15 @@ struct CheckTensorAllocsPass
   }
 
   using CmpIPredicate = arith::CmpIPredicate;
+  static void emitAssert(ImplicitLocOpBuilder &b, Value ok,
+                         const char *message) {
+    b.create<cf::AssertOp>(ok, message)
+        ->setAttr(allocCheckAttr, b.getUnitAttr());
+  }
+
   static void emitFalseAssert(ImplicitLocOpBuilder &b, const char *message) {
     Value f = b.create<arith::ConstantIntOp>(b.getI1Type(), 0);
-    b.create<cf::AssertOp>(f, message);
+    emitAssert(b, f, message);
   }
 
   // Check the source of the cast before a wide extent can lose bits.
@@ -17104,12 +17131,12 @@ struct CheckTensorAllocsPass
     if (!ui) {
       Value zero = b.create<arith::ConstantIntOp>(n.getType(), 0);
       Value ok = b.create<arith::CmpIOp>(CmpIPredicate::sge, n, zero);
-      b.create<cf::AssertOp>(ok, kNegativeMessage);
+      emitAssert(b, ok, kNegativeMessage);
     }
     if (width > 64 || (ui && width == 64)) {
       Value max = b.create<arith::ConstantIntOp>(n.getType(), kMaxBytes);
       Value fits = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
-      b.create<cf::AssertOp>(fits, kOverflowMessage);
+      emitAssert(b, fits, kOverflowMessage);
     }
     if (width > 64)
       n = b.create<arith::TruncIOp>(i64, n);
@@ -17125,7 +17152,7 @@ struct CheckTensorAllocsPass
     };
     auto check = [&](Value n, Value max) {
       Value ok = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
-      b.create<cf::AssertOp>(ok, message);
+      emitAssert(b, ok, message);
     };
     Dim product{1, {}};
     for (Dim factor : llvm::reverse(dims)) {
@@ -17164,8 +17191,7 @@ struct CheckTensorAllocsPass
             b.create<arith::CmpIOp>(CmpIPredicate::eq, mul.getHigh(), zero);
         Value loNonNeg =
             b.create<arith::CmpIOp>(CmpIPredicate::sge, mul.getLow(), zero);
-        b.create<cf::AssertOp>(b.create<arith::AndIOp>(hiZero, loNonNeg),
-                               message);
+        emitAssert(b, b.create<arith::AndIOp>(hiZero, loNonNeg), message);
         product.runtime = mul.getLow();
       }
     }

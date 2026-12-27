@@ -28,6 +28,7 @@
 import core::convert;
 import core::ct;
 import core::slice;
+import std::ct_bytes;
 import std::io;
 import std::root;
 import std::vec;
@@ -110,17 +111,17 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
 }
 
 // The bytes as secrets, as a program holds a private key.
-fn secret_bytes(v : &Vec<u8>) -> Vec<Secret<u8>> {
-  let mut out = Vec<Secret<u8>>::new();
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(secret(v[i]));
   }
-  return out;
+  return SecretBytes::from_vec(out);
 }
 
 // The bytes of a result, for the test to compare and print. A program declassifies a public key
 // in the same way before it sends it.
-fn public_bytes(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn public_bytes(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::new();
   for i in 0..v.len() {
     out.push(v[i].declassify());
