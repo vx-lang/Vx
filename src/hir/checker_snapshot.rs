@@ -361,7 +361,7 @@ pub(crate) struct CheckerSnapshot {
     borrow_clause_errors: std::collections::HashSet<(Span, String)>,
     errors: crate::diagnostic::DiagnosticsVec,
     in_unsafe_block: bool,
-    tokens: Vec<(crate::symbol::Symbol, Span, usize)>,
+    tokens: Vec<(crate::syntax::IdentifierExpr, usize)>,
     closure_body_next: bool,
     last_statement_type_next: bool,
     last_statement_type: Option<Type>,
