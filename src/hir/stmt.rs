@@ -1315,15 +1315,16 @@ impl<'a> TypeChecker<'a> {
         // A variable that this one hides keeps its pointer facts. A fact about this local can stay
         // from an earlier check of a loop body, so it ends here, after the value read the facts.
         self.set_mutable(declared, *_is_mut);
-        let pointer = self.pointer_value_for(name.as_ref(), expr);
         let var = crate::hir::prover::Var {
             name: name.clone(),
             local: Some(declared),
         };
+        let binder = var.as_use();
+        let pointer = self.pointer_value_for(&binder, expr);
         self.pointer_facts.forget_var(&var);
         self.note_pointer_value(var, pointer);
-        self.pointer_facts_name_the_result(name.as_ref(), expr);
-        self.pointer_facts_note_an_owner(name.as_ref(), expr);
+        self.pointer_facts_name_the_result(&binder, expr);
+        self.pointer_facts_note_an_owner(&binder, expr);
         // `raw::extent(t)` folds to its literal element count first: the prover cannot
         // lower a function call, so `let n = raw::extent(src)` would otherwise record
         // an unlowerable fact and every bound written against `n` would be unprovable
@@ -3938,7 +3939,7 @@ impl<'a> TypeChecker<'a> {
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
         let pointer = match lhs {
-            Expr::Identifier(id) => self.pointer_value_for(id.name.as_ref(), rhs),
+            Expr::Identifier(id) => self.pointer_value_for(id, rhs),
             _ => None,
         };
         if let Some(root_use) = crate::hir::places::root_use(lhs) {
@@ -7629,6 +7630,11 @@ fn main() -> i32 { return f(9); }";
             Some((m, Type::Scalar(ElementType::Bool), inner - 1))
         );
         assert_eq!(at(use_of("n", Some(m))), None);
+        assert_eq!(
+            checker.var_of_use(&use_of("n", Some(first))).local,
+            Some(first)
+        );
+        assert_eq!(checker.var_of_use(&use_of("n", None)).local, Some(second));
     }
 
     /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds
@@ -7708,6 +7714,31 @@ fn main() -> i32 { return f(9); }";
         checker.unconsume(&first_use);
         assert!(!checker.is_moved_use(&first_use));
         assert!(checker.is_moved("n"));
+    }
+
+    /// `let p : *const i32 = ..; let p = 0;` in one scope. The pointer value of the hidden `p`
+    /// comes from its own type, not from the type of the later `p`.
+    #[test]
+    fn a_hidden_pointer_gets_its_pointer_value() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("p", crate::syntax::LocalKind::Let);
+        let pointer = Type::Pointer(Box::new(i32_ty.clone()), None, false);
+        checker.insert_local("p".into(), pointer, first);
+        let later = checker.new_local("p", crate::syntax::LocalKind::Let);
+        checker.insert_local("p".into(), i32_ty, later);
+        let zero = Expr::Number(NumberExpr::new("0".into(), None, Span::default()));
+        assert!(checker
+            .pointer_value_for(&use_of("p", Some(first)), &zero)
+            .is_some());
+        assert!(checker
+            .pointer_value_for(&use_of("p", Some(later)), &zero)
+            .is_none());
     }
 
     /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the

@@ -997,18 +997,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `let name = init` declared the candidate `name`. It is an owner when it holds a value, and
-    /// `init` calls a function with no argument that can free memory, as `Vec<i64>::new()` does.
-    /// A call reaches the memory of its caller only through its arguments, so the value owns only
-    /// new memory.
-    pub(crate) fn pointer_facts_note_an_owner(&mut self, name: &str, init: &Expr) {
+    /// `let name = init` declared the candidate `name`, and `binder` is a use of that variable. It
+    /// is an owner when it holds a value, and `init` calls a function with no argument that can
+    /// free memory, as `Vec<i64>::new()` does. A call reaches the memory of its caller only through
+    /// its arguments, so the value owns only new memory.
+    pub(crate) fn pointer_facts_note_an_owner(&mut self, binder: &IdentifierExpr, init: &Expr) {
+        let name = binder.name.as_ref();
         if !self.pointer_function.owner_candidates.contains(name) {
             return;
         }
         let Expr::FunctionCall(fc) = init else {
             return;
         };
-        let holds_a_value = self.lookup(name).is_some_and(|(t, _)| {
+        let holds_a_value = self.lookup_local(binder).is_some_and(|(t, _)| {
             !matches!(
                 t,
                 Type::Pointer(..)
@@ -1053,10 +1054,15 @@ impl<'a> TypeChecker<'a> {
         self.type_can_free(ty, depth) || parts.iter().any(|t| self.type_can_point(t, depth + 1))
     }
 
-    /// The value of `init` for the variable `name`, when `name` is a raw pointer. Computed before
-    /// the facts about `name` are dropped, because `init` can use the old value.
-    pub(crate) fn pointer_value_for(&mut self, name: &str, init: &Expr) -> Option<PointerValue> {
-        match self.lookup(name).map(|(t, _)| t.clone()) {
+    /// The value of `init` for the variable of the use `target`, when it is a raw pointer.
+    /// Computed before the facts about the variable are dropped, because `init` can use the old
+    /// value.
+    pub(crate) fn pointer_value_for(
+        &mut self,
+        target: &IdentifierExpr,
+        init: &Expr,
+    ) -> Option<PointerValue> {
+        match self.lookup_local(target).map(|(t, _)| t.clone()) {
             Some(Type::Pointer(pointee, ..)) => {
                 let v = self.pointer_value(init, Some(&pointee));
                 Some(self.as_pointer_to(init, v, Some(&pointee)))
@@ -1397,8 +1403,9 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts.tasks.retain(|t| running.contains(&t.0));
     }
 
-    /// `let name = f(..)`: the facts of the `ensures` of `f` call its result `name`.
-    pub(crate) fn pointer_facts_name_the_result(&mut self, name: &str, init: &Expr) {
+    /// `let name = f(..)`: the facts of the `ensures` of `f` call its result `name`. `binder` is a
+    /// use of the variable `name`.
+    pub(crate) fn pointer_facts_name_the_result(&mut self, binder: &IdentifierExpr, init: &Expr) {
         let Expr::FunctionCall(fc) = crate::syntax::bare_unsafe_value(init) else {
             return;
         };
@@ -1406,9 +1413,8 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let to = Expr::Identifier(IdentifierExpr {
-            local: self.local_of(name),
-            name: name.into(),
             span: fc.span,
+            ..binder.clone()
         });
         let names = HashMap::from([(from.name, to)]);
         let rename = |e: &mut Expr| *e = crate::hir::prover::substitute_names(e, &names);

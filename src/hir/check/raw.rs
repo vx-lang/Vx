@@ -1533,17 +1533,17 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(d) => (&*d.expr, true),
             place => (place, false),
         };
-        let Some((root, path)) =
-            field_path_through_derefs(field).filter(|(_, path)| !path.is_empty())
+        let Some((_, path)) = field_path_through_derefs(field).filter(|(_, path)| !path.is_empty())
         else {
             return false;
         };
+        let root = crate::hir::places::root_use(field).expect("a field has a root");
         if !self.fact_change_frames.is_empty()
-            || matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+            || matches!(self.lookup_local(root), Some((Type::Pointer(..), _)))
         {
             return false;
         }
-        let var = self.var(&root);
+        let var = self.var_of_use(root);
         self.end_the_facts_that_read(&var, &path);
         if !behind {
             self.pointer_facts.forget_var(&var);
@@ -2243,8 +2243,9 @@ impl<'a> TypeChecker<'a> {
                 .collect::<Vec<_>>();
             // The callee writes behind the pointer that the field holds, not the other fields.
             for field in pointer_fields {
-                if let Some((root, path)) = field_path(field) {
-                    this.end_the_facts_that_read(&this.var(&root), &path);
+                if let Some((_, path)) = field_path(field) {
+                    let root = crate::hir::places::root_use(field).expect("a field has a root");
+                    this.end_the_facts_that_read(&this.var_of_use(root), &path);
                 }
             }
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
@@ -2345,9 +2346,10 @@ impl<'a> TypeChecker<'a> {
     /// Whether `arg` is a field, such as `v.data`, that holds a raw pointer, of a variable that
     /// is not a raw pointer.
     fn is_a_pointer_field(&self, arg: &Expr) -> bool {
-        field_path(arg).is_some_and(|(root, path)| {
+        field_path(arg).is_some_and(|(_, path)| {
+            let root = crate::hir::places::root_use(arg).expect("a field has a root");
             !path.is_empty()
-                && !matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+                && !matches!(self.lookup_local(root), Some((Type::Pointer(..), _)))
                 && matches!(self.check_expr_type_probe(arg), Type::Pointer(..))
         })
     }
