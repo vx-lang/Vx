@@ -965,7 +965,7 @@ impl BorrowCx {
                 copies.push(copy);
             }
             if !copies.is_empty() {
-                self.drops.note_given(&base.name, to_name);
+                self.drops.note_given(base, to);
             }
             records.extend(copies);
         }
@@ -1071,8 +1071,8 @@ impl BorrowCx {
                 }
             }
             if !copies.is_empty() {
-                if let Some(name) = to {
-                    self.drops.note_given(&base.name, name);
+                if let Some(holder) = to_holder {
+                    self.drops.note_given(base, holder);
                 }
             }
             records.extend(copies);
@@ -1127,8 +1127,8 @@ impl BorrowCx {
 
     /// Record a new borrow of `base`.
     pub(crate) fn record(&mut self, base: &BorrowedVar, record: BorrowRecord) {
-        if let Some(b) = record.holder_name() {
-            self.drops.note_given(&base.name, b);
+        if let Some(holder) = &record.borrower {
+            self.drops.note_given(base, holder);
         }
         self.record_again(base, record);
     }
