@@ -1264,7 +1264,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
-        if self.view_for(name.as_ref()).is_none() {
+        if self.view_of_local(new_local).is_none() {
             self.check_spawn_capture_moved(expr);
         }
         // A view of a `*const` pointer stays read-only also when another name takes it.
@@ -3722,7 +3722,7 @@ impl<'a> TypeChecker<'a> {
                 in_place = holds_its_buffer && self.writes_in_place(id, rhs);
                 self.drops_note_assign(id, owner_before, id.span.line, in_place);
                 self.unconsume(id);
-                self.remove_view(id.name.as_ref());
+                self.remove_view_of_use(id);
                 self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
                 if !self.speculating {
                     // After the value is checked, so `m = &mut *m` still conflicts with an

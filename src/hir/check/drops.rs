@@ -1692,7 +1692,7 @@ impl<'a> TypeChecker<'a> {
         // An owner of this name in this block keeps its drop, also when the new variable owns
         // nothing.
         self.drops_hide_owner(name);
-        if self.view_for(name).is_some() {
+        if self.view_of_local(local).is_some() {
             self.drops_note_view_that_can_own(name, local, ty, is_mut);
             return;
         }

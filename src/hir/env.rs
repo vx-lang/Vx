@@ -1318,7 +1318,6 @@ impl<'a> TypeChecker<'a> {
         self.scopes.push(Rc::default());
         self.literal_typed_lets.push(Rc::default());
         self.string_literal_lets.push(Rc::default());
-        self.borrow.views.push(std::collections::HashMap::new());
         self.consteval.env.push(Default::default());
     }
 
@@ -1346,7 +1345,6 @@ impl<'a> TypeChecker<'a> {
         // Pop every per-scope table together before `pointer_facts_end_scope`: its `drops_glue`
         // call can instantiate and check a generic `Drop::drop` through `check_function`.
         let popped = self.scopes.pop();
-        self.borrow.views.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.pop();
         self.string_literal_lets.pop();
@@ -1414,11 +1412,6 @@ impl<'a> TypeChecker<'a> {
             self.consteval.env.len(),
             depth,
             "the compile-time values lost step with the scopes"
-        );
-        assert_eq!(
-            self.borrow.views.len(),
-            depth,
-            "the view bindings lost step with the scopes"
         );
     }
 
@@ -1793,9 +1786,7 @@ impl<'a> TypeChecker<'a> {
         if self.borrow.bound_behind_ref.contains(&local) {
             Rc::make_mut(&mut self.borrow.bound_behind_ref).remove(&local);
         }
-        if let Some(views) = self.borrow.views.last_mut() {
-            views.remove(name.as_str());
-        }
+        self.borrow.views.remove(&local);
         // A variable that this one hides keeps its facts until its scope ends: they name another
         // local. The facts of this local end when the checker checks its binder again.
         let var = crate::hir::prover::Var {
@@ -3234,7 +3225,7 @@ impl<'a> TypeChecker<'a> {
         let outer_params = std::mem::take(&mut self.borrow.current_params);
         let outer_store_targets = std::mem::take(&mut self.borrow.store_targets);
         let outer_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
-        let outer_views = self.borrow.views.split_off(1);
+        let outer_views = std::mem::take(&mut self.borrow.views);
         let outer_consteval = self.consteval.env.split_off(1);
         // A `let` is only in a function body, so the base scope holds none to show the body.
         assert!(
@@ -3549,7 +3540,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.current_params = outer_params;
         self.borrow.store_targets = outer_store_targets;
         self.borrow.foreign_views = outer_foreign_views;
-        self.borrow.views.extend(outer_views);
+        self.borrow.views = outer_views;
         self.consteval.env.extend(outer_consteval);
         self.literal_typed_lets.extend(outer_literal_typed);
         self.string_literal_lets.extend(outer_string_literal);

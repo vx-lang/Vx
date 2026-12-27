@@ -28,7 +28,7 @@ pub(crate) struct BlockValue {
 
 /// The active borrow table plus the NLL liveness that keeps it honest, and the rest of the frontend's
 /// borrow/move-checking state (moves, reference provenance, current parameters). See the module docs.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct BorrowCx {
     /// `variable -> its borrow records`. **Private**: readable for a conflict check only via
     /// [`Self::live_borrows`], which sweeps dead borrows before returning.
@@ -104,9 +104,8 @@ pub(crate) struct BorrowCx {
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     pub(crate) overwritten_on_branch: Option<Symbol>,
-    /// What each view variable (`let r = q[i]`) borrows, one map per lexical scope, kept in step
-    /// with `TypeChecker::scopes`.
-    pub(crate) views: Vec<HashMap<Symbol, crate::hir::check::views::View>>,
+    /// What each view variable (`let r = q[i]`) borrows, by variable ID.
+    pub(crate) views: HashMap<LocalId, crate::hir::check::views::View>,
     /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
     /// Every checked expression gets an entry, even when empty, so readers do not re-walk closed
     /// scopes. Reset per function.
@@ -372,57 +371,6 @@ pub(crate) struct LoopExitBorrowCount {
     loops: usize,
     at_break: usize,
     at_continue: usize,
-}
-
-impl Default for BorrowCx {
-    fn default() -> Self {
-        Self {
-            active_borrows: HashMap::new(),
-            before_statements: Vec::new(),
-            block_liveness: Vec::new(),
-            field_values: Vec::new(),
-            current_stmt_idx: Vec::new(),
-            skip_borrow_check: false,
-            moved_vars: Rc::default(),
-            moved_without_a_drop_note: HashSet::new(),
-            scrutinee_binds_nothing: false,
-            mutable_vars: Rc::default(),
-            bound_behind_ref: Rc::default(),
-            ref_provenance: HashMap::new(),
-            store_targets: HashMap::new(),
-            store_target_vars: HashMap::new(),
-            current_params: HashMap::new(),
-            loop_exits: Vec::new(),
-            loop_logs: Vec::new(),
-            loops_outside_the_closure: 0,
-            closure_bodies: Vec::new(),
-            views: vec![HashMap::new()],
-            expr_tails: HashMap::new(),
-            foreign_views: HashMap::new(),
-            const_views: HashSet::new(),
-            values_into_their_own_blocks: HashSet::new(),
-            block_value_provenances: HashMap::new(),
-            finding_block_value: None,
-            refs_to_broadcasts: HashSet::new(),
-            view_owners_by_let: HashMap::new(),
-            declared_views: HashMap::new(),
-            held_by_calls: Vec::new(),
-            used_later_by_calls: Vec::new(),
-            pending_lets: Vec::new(),
-            receiver_holds: Vec::new(),
-            pointer_arguments: Vec::new(),
-            operand_borrows: Vec::new(),
-            direct_operand_of: None,
-            shadowed: Vec::new(),
-            borrowers_ever: HashMap::new(),
-            drops: Default::default(),
-            running_tasks: HashSet::new(),
-            held_until_return: HashSet::new(),
-            ended_by_assignment: Vec::new(),
-            overwritten_on_branch: None,
-            stored: Vec::new(),
-        }
-    }
 }
 
 impl BorrowCx {
