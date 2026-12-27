@@ -1379,7 +1379,7 @@ impl TypeChecker<'_> {
         ended_by_join: bool,
         at: &Span,
     ) {
-        for (base, _) in self.borrow.borrowed_by(name) {
+        for (base, _) in self.borrow.borrowed_by(&self.visible_holder(name)) {
             let base_depth = self.lookup_with_depth(&base.name).map(|(_, _, d)| d);
             if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
                 self.report_ends_before_task(name, Some(&base.name), at);
@@ -1399,9 +1399,10 @@ impl TypeChecker<'_> {
             },
             local: None,
         };
-        self.borrow.copy_borrows(name, &holder, tasks_scope_len);
+        let source = self.visible_holder(name);
+        self.borrow.copy_borrows(&source, &holder, tasks_scope_len);
         if atomic {
-            self.borrow.make_borrows_mut(&holder.name);
+            self.borrow.make_borrows_mut(&holder);
         }
     }
 

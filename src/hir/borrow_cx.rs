@@ -840,18 +840,18 @@ impl BorrowCx {
     }
 
     /// Each borrow that `holder` holds, with the variable it borrows.
-    pub(crate) fn records_held_by(&self, holder: &str) -> Vec<(BorrowedVar, BorrowRecord)> {
+    pub(crate) fn records_held_by(&self, holder: &Holder) -> Vec<(BorrowedVar, BorrowRecord)> {
         self.active_borrows
             .iter()
             .flat_map(|(base, records)| records.iter().map(move |r| (base, r)))
-            .filter(|(_, r)| r.holder_name() == Some(holder))
+            .filter(|(_, r)| r.is_held_by(holder))
             .map(|(base, r)| (base.clone(), r.clone()))
             .collect()
     }
 
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
     /// at after `let rq = &q.f`.
-    pub(crate) fn borrowed_by(&self, borrower: &str) -> Vec<(BorrowedVar, Vec<String>)> {
+    pub(crate) fn borrowed_by(&self, borrower: &Holder) -> Vec<(BorrowedVar, Vec<String>)> {
         self.borrowed_by_with_mutability(borrower)
             .into_iter()
             .map(|(base, path, _)| (base, path))
@@ -861,12 +861,12 @@ impl BorrowCx {
     /// [`Self::borrowed_by`], with whether each borrow is a `&mut` one.
     pub(crate) fn borrowed_by_with_mutability(
         &self,
-        borrower: &str,
+        borrower: &Holder,
     ) -> Vec<(BorrowedVar, Vec<String>, bool)> {
         let mut found = Vec::new();
         for (base, records) in &self.active_borrows {
             for r in records {
-                if r.holder_name() == Some(borrower) {
+                if r.is_held_by(borrower) {
                     found.push((base.clone(), r.path.clone(), r.is_mut));
                 }
             }
@@ -882,17 +882,12 @@ impl BorrowCx {
         borrower: &StoreHolder,
         visible: impl Fn(&Symbol) -> StoreHolder,
     ) -> Vec<StoreHolder> {
-        let current = visible(&borrower.name);
-        let borrows_base = |records: &[BorrowRecord]| {
-            records.iter().any(|r| {
-                r.is_mut
-                    && r.holder_name() == Some(borrower.name.as_ref())
-                    && match self.hidden_borrower(&borrower.name, r.scope_depth) {
-                        Some(shadow) => shadow.holder.as_ref() == Some(borrower),
-                        None => &current == borrower,
-                    }
-            })
+        let holder = Holder {
+            name: borrower.name.to_string(),
+            local: borrower.local,
         };
+        let borrows_base =
+            |records: &[BorrowRecord]| records.iter().any(|r| r.is_mut && r.is_held_by(&holder));
         let mut found: Vec<_> = self
             .active_borrows
             .iter()
@@ -919,8 +914,8 @@ impl BorrowCx {
 
     /// Ends every borrow that `holder` holds, also in the tables that the statements around
     /// this point put back when they end: the wait of a copy token, which ends the copy.
-    pub(crate) fn forget_borrows_of(&mut self, holder: &str) {
-        let held = |r: &BorrowRecord| r.holder_name() == Some(holder);
+    pub(crate) fn forget_borrows_of(&mut self, holder: &Holder) {
+        let held = |r: &BorrowRecord| r.is_held_by(holder);
         for table in std::iter::once(&mut self.active_borrows).chain(&mut self.before_statements) {
             for list in table.values_mut() {
                 list.retain(|r| !held(r));
@@ -946,16 +941,16 @@ impl BorrowCx {
     /// `to = from`: `to` now holds every borrow `from` holds, so each stays alive while either
     /// is used. A reference or a closure copied to another variable keeps what it points at
     /// borrowed.
-    pub(crate) fn copy_borrows(&mut self, from: &str, to: &Holder, scope_depth: usize) {
+    pub(crate) fn copy_borrows(&mut self, from: &Holder, to: &Holder, scope_depth: usize) {
         let to_name = to.name.as_str();
         for (base, records) in &mut self.active_borrows {
             // A variable does not hold a borrow of itself.
-            if base.name.as_ref() == to_name {
+            if base.name.as_ref() == to_name && base.local == to.local {
                 continue;
             }
             let mut copies: Vec<BorrowRecord> = Vec::new();
-            for r in records.iter().filter(|r| r.holder_name() == Some(from)) {
-                if from == to_name && r.scope_depth >= scope_depth {
+            for r in records.iter().filter(|r| r.is_held_by(from)) {
+                if from == to && r.scope_depth >= scope_depth {
                     continue;
                 }
                 let copy = BorrowRecord {
@@ -964,7 +959,7 @@ impl BorrowCx {
                     carried_from: None,
                     ..r.clone()
                 };
-                if from == to_name && (records.contains(&copy) || copies.contains(&copy)) {
+                if from == to && (records.contains(&copy) || copies.contains(&copy)) {
                     continue;
                 }
                 copies.push(copy);
@@ -975,7 +970,7 @@ impl BorrowCx {
             records.extend(copies);
         }
         for (base, borrowers) in &mut self.borrowers_ever {
-            if base != to_name && borrowers.contains(from) {
+            if base != to_name && borrowers.contains(&from.name) {
                 borrowers.insert(to.name.clone());
             }
         }
@@ -983,9 +978,9 @@ impl BorrowCx {
 
     /// Makes every borrow that `holder` holds a `&mut` one: the hold of a task that changes what
     /// it borrows with atomic operations.
-    pub(crate) fn make_borrows_mut(&mut self, holder: &str) {
+    pub(crate) fn make_borrows_mut(&mut self, holder: &Holder) {
         for r in self.active_borrows.values_mut().flatten() {
-            if r.holder_name() == Some(holder) {
+            if r.is_held_by(holder) {
                 r.is_mut = true;
             }
         }
@@ -996,60 +991,59 @@ impl BorrowCx {
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
     pub(crate) fn copy_borrows_through(
         &mut self,
-        from: &str,
+        from: &Holder,
         to: &Holder,
         scope_depth: usize,
-    ) -> Vec<String> {
+    ) -> Vec<Holder> {
         self.copy_borrows_through_to(from, Some(to), scope_depth)
     }
 
     pub(crate) fn copy_borrows_through_to(
         &mut self,
-        from: &str,
+        from: &Holder,
         to: Option<&Holder>,
         scope_depth: usize,
-    ) -> Vec<String> {
+    ) -> Vec<Holder> {
         self.copy_borrows_through_impl(from, to, scope_depth, false)
     }
 
     pub(crate) fn copy_borrows_through_to_coarsened(
         &mut self,
-        from: &str,
+        from: &Holder,
         to: Option<&Holder>,
         scope_depth: usize,
-    ) -> Vec<String> {
+    ) -> Vec<Holder> {
         self.copy_borrows_through_impl(from, to, scope_depth, true)
     }
 
     fn copy_borrows_through_impl(
         &mut self,
-        from: &str,
+        from: &Holder,
         to_holder: Option<&Holder>,
         scope_depth: usize,
         coarsen: bool,
-    ) -> Vec<String> {
+    ) -> Vec<Holder> {
         let to = to_holder.map(|h| h.name.as_str());
         let field_value = to.is_some_and(|name| self.is_field_value(name));
-        let mut reached: Vec<String> = Vec::new();
-        let mut pending = vec![from.to_string()];
+        let mut reached: Vec<Holder> = Vec::new();
+        let mut pending = vec![from.clone()];
         while let Some(var) = pending.pop() {
             if reached.contains(&var) {
                 continue;
             }
-            pending.extend(
-                self.borrowed_by(&var)
-                    .into_iter()
-                    .map(|(base, _)| base.name.to_string()),
-            );
+            // A variable that `var` borrows can hold borrows too.
+            pending.extend(self.borrowed_by(&var).into_iter().map(|(base, _)| Holder {
+                name: base.name.to_string(),
+                local: base.local,
+            }));
             reached.push(var);
         }
         let held_by_reached = |r: &BorrowRecord| {
-            r.holder_name()
-                .is_some_and(|b| reached.iter().any(|v| v == b))
-                && !(r.holder_name() == to && r.scope_depth >= scope_depth)
+            reached.iter().any(|v| r.is_held_by(v))
+                && !(r.borrower.as_ref() == to_holder && r.scope_depth >= scope_depth)
         };
         for (base, records) in &mut self.active_borrows {
-            if to.is_some_and(|name| base.name.as_ref() == name) {
+            if to_holder.is_some_and(|h| base.name.as_ref() == h.name && base.local == h.local) {
                 continue;
             }
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
@@ -1060,7 +1054,7 @@ impl BorrowCx {
                     crate::hir::places::push_whole(&mut path);
                 }
                 let same = |c: &BorrowRecord| {
-                    c.holder_name() == to
+                    c.borrower.as_ref() == to_holder
                         && c.scope_depth == scope_depth
                         && c.is_mut == r.is_mut
                         && c.path == path
@@ -1085,7 +1079,7 @@ impl BorrowCx {
         }
         if let Some(name) = to {
             for borrowers in self.borrowers_ever.values_mut() {
-                if reached.iter().any(|v| borrowers.contains(v)) {
+                if reached.iter().any(|v| borrowers.contains(&v.name)) {
                     borrowers.insert(name.to_string());
                 }
             }
@@ -1125,10 +1119,10 @@ impl BorrowCx {
     }
 
     /// Whether `borrower` holds a borrow of `base` now.
-    pub(crate) fn holds_borrow(&self, base: &BorrowedVar, borrower: &str) -> bool {
+    pub(crate) fn holds_borrow(&self, base: &BorrowedVar, borrower: &Holder) -> bool {
         self.active_borrows
             .get(base)
-            .is_some_and(|records| records.iter().any(|r| r.holder_name() == Some(borrower)))
+            .is_some_and(|records| records.iter().any(|r| r.is_held_by(borrower)))
     }
 
     /// Record a new borrow of `base`.
@@ -1183,12 +1177,9 @@ impl BorrowCx {
     }
 
     /// Each borrow that `holder` holds lasts at least to `depth`, the depth of its scope.
-    pub(crate) fn hold_at_least_to(&mut self, holder: &str, depth: usize) {
+    pub(crate) fn hold_at_least_to(&mut self, holder: &Holder, depth: usize) {
         for records in self.active_borrows.values_mut() {
-            for r in records
-                .iter_mut()
-                .filter(|r| r.holder_name() == Some(holder))
-            {
+            for r in records.iter_mut().filter(|r| r.is_held_by(holder)) {
                 r.scope_depth = r.scope_depth.min(depth);
             }
         }
@@ -1468,16 +1459,10 @@ impl BorrowCx {
         table
     }
 
-    pub(crate) fn end_reassigned_borrows(&mut self, holder: &str, remember: bool) {
-        let depth = self
-            .shadowed
-            .iter()
-            .rev()
-            .find(|s| s.name.as_ref() == holder)
-            .map_or(0, |s| s.hidden_at);
+    pub(crate) fn end_reassigned_borrows(&mut self, holder: &Holder, remember: bool) {
         self.active_borrows.retain(|base, records| {
             records.retain(|r| {
-                if r.holder_name() != Some(holder) || r.scope_depth < depth {
+                if !r.is_held_by(holder) {
                     return true;
                 }
                 if remember {
@@ -1514,21 +1499,21 @@ impl BorrowCx {
     /// borrow of `q` ends with the read.
     pub(crate) fn forget_new_borrows_of(
         &mut self,
-        holder: &str,
+        holder: &Holder,
         depth: usize,
         before: &BorrowTable,
     ) {
         let mut stored: Vec<(BorrowedVar, BorrowRecord)> = self
             .stored
             .iter()
-            .filter(|(_, r)| r.holder_name() == Some(holder))
+            .filter(|(_, r)| r.is_held_by(holder))
             .cloned()
             .collect();
         let held: Vec<_> = self
             .added_copies_since(before)
             .into_iter()
             .filter(|(base, r)| {
-                if r.holder_name() != Some(holder) || r.scope_depth < depth {
+                if !r.is_held_by(holder) || r.scope_depth < depth {
                     return false;
                 }
                 let same = |(sb, sr): &(BorrowedVar, BorrowRecord)| sb == base && sr.same_borrow(r);

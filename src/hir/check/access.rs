@@ -2359,7 +2359,7 @@ impl<'a> TypeChecker<'a> {
     /// the place that gets the copy, when the caller knows it.
     pub(crate) fn reborrow_mut_variable(
         &mut self,
-        from: &str,
+        from: &IdentifierExpr,
         holder: &str,
         holder_ty: Option<&Type>,
     ) {
@@ -2368,15 +2368,15 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn reborrow_mut_variable_to(
         &mut self,
-        from: &str,
+        from: &IdentifierExpr,
         holder: Option<&str>,
         holder_ty: Option<&Type>,
     ) {
         if self.speculating
-            || holder == Some(from)
+            || holder.map(|h| self.holder_of(h)) == Some(self.holder_of_use(from))
             || !matches!(
-                self.lookup(from),
-                Some((Type::Borrow { is_mut: true, .. }, _))
+                self.type_of_local(from),
+                Some(Type::Borrow { is_mut: true, .. })
             )
         {
             return;
@@ -2388,7 +2388,7 @@ impl<'a> TypeChecker<'a> {
             self.refuse_a_mut_copy_while_shared(from, holder_ty);
         }
         self.borrow.record(
-            &self.borrowed_var(from),
+            &self.borrowed_var_of_use(from),
             BorrowRecord {
                 carried_from: None,
                 through_reference: false,
@@ -2399,24 +2399,28 @@ impl<'a> TypeChecker<'a> {
             },
         );
         // A write through the holder changes what `from` points at, as after `&mut *from`.
-        self.note_a_change_behind(from.to_string());
+        self.note_a_change_behind(from.name.to_string());
     }
 
     /// E4003 when the `&mut` in `from` goes to a place of type `to` while a shared borrow of
     /// `*from` is in use. That place can write what `from` points at, as `&mut *from` can. A
     /// place of type `&T` gets a shared reborrow, which a shared borrow allows. A `&mut` borrow
     /// already makes the read of `from` an error (E4002).
-    pub(crate) fn refuse_a_mut_copy_while_shared(&mut self, from: &str, to: Option<&Type>) {
+    pub(crate) fn refuse_a_mut_copy_while_shared(
+        &mut self,
+        from: &IdentifierExpr,
+        to: Option<&Type>,
+    ) {
         if self.speculating
             || matches!(to, Some(Type::Borrow { is_mut: false, .. }))
             || !matches!(
-                self.lookup(from),
-                Some((Type::Borrow { is_mut: true, .. }, _))
+                self.type_of_local(from),
+                Some(Type::Borrow { is_mut: true, .. })
             )
         {
             return;
         }
-        let base = self.borrowed_var(from);
+        let base = self.borrowed_var_of_use(from);
         let Some(b) = self
             .borrow
             .live_borrows(&base)
@@ -2430,7 +2434,8 @@ impl<'a> TypeChecker<'a> {
         self.errors.error_with_code(
             crate::diagnostic::DiagnosticCode::E4003,
             format!(
-                "Cannot borrow '{from}' as mutable because it is also borrowed as immutable.{}",
+                "Cannot borrow '{}' as mutable because it is also borrowed as immutable.{}",
+                from.name,
                 self.held_by_note(&b, &base)
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
@@ -2447,7 +2452,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h)) {
             for from in Self::value_variables(value) {
-                self.refuse_a_mut_copy_while_shared(from.as_ref(), Some(part_ty));
+                self.refuse_a_mut_copy_while_shared(&from, Some(part_ty));
             }
         }
     }
@@ -2593,8 +2598,9 @@ impl<'a> TypeChecker<'a> {
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, mut owner_path, owner_mut) in
-                                self.borrow.borrowed_by_with_mutability(&name)
+                            for (owner, mut owner_path, owner_mut) in self
+                                .borrow
+                                .borrowed_by_with_mutability(&self.visible_holder(&name))
                             {
                                 if !path.is_empty() {
                                     crate::hir::places::push_whole(&mut owner_path);
@@ -2740,7 +2746,7 @@ impl<'a> TypeChecker<'a> {
         let outside = self
             .lookup_with_depth(name)
             .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
-        for (base, path) in self.borrow.borrowed_by(name) {
+        for (base, path) in self.borrow.borrowed_by(&self.visible_holder(name)) {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
                     && b.holder_name() != Some(name)
@@ -4277,9 +4283,15 @@ impl<'a> TypeChecker<'a> {
             ended.push(added.swap_remove(at));
             let depth = self.target_borrow_depth(Some(holder.as_ref()));
             if was_coarsened {
-                self.copy_borrows_through_to_coarsened_tracked(&root, Some(holder.as_ref()), depth);
+                let source = self.visible_holder(&root);
+                self.copy_borrows_through_to_coarsened_tracked(
+                    &source,
+                    Some(holder.as_ref()),
+                    depth,
+                );
             } else {
-                self.copy_borrows_through_to_tracked(&root, Some(holder.as_ref()), depth);
+                let source = self.visible_holder(&root);
+                self.copy_borrows_through_to_tracked(&source, Some(holder.as_ref()), depth);
             }
         }
         self.borrow.forget_one_copy_each(ended);

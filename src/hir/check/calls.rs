@@ -1080,7 +1080,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || Self::arg_reborrow_base(arg).is_some() {
             return None;
         }
-        let target = self.current_assignment_target.borrower()?;
+        let target = self.current_assignment_target.holder()?;
         Some(self.borrow.records_held_by(&target))
     }
 
@@ -1092,7 +1092,7 @@ impl<'a> TypeChecker<'a> {
         before: Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>>,
     ) -> Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>> {
         let mut before = before?;
-        let target = self.current_assignment_target.borrower()?;
+        let target = self.current_assignment_target.holder()?;
         // Count the copies: `&x` in an earlier argument can give the result the same record.
         let gave: Vec<_> = self
             .borrow
@@ -1132,7 +1132,8 @@ impl<'a> TypeChecker<'a> {
         }
         let target = self.current_assignment_target.borrower();
         let depth = self.target_borrow_depth(target.as_deref());
-        self.copy_borrows_through_to_coarsened_tracked(from, target.as_deref(), depth);
+        let source = self.visible_holder(from);
+        self.copy_borrows_through_to_coarsened_tracked(&source, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call

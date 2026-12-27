@@ -241,7 +241,11 @@ impl<'a> TypeChecker<'a> {
                 // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
                 // for the variable that takes the value.
                 let given = if !*has_semi && i == last && tail.is_none() {
-                    self.borrows_held_by(&Self::value_variables(expr))
+                    let holders: Vec<_> = Self::value_variables(expr)
+                        .iter()
+                        .map(|id| self.holder_of_use(id))
+                        .collect();
+                    self.borrows_held_by(&holders)
                 } else {
                     Vec::new()
                 };

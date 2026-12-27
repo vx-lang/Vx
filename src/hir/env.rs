@@ -793,6 +793,11 @@ impl BorrowRecord {
         self.borrower.as_ref().map(|h| h.name.as_str())
     }
 
+    /// Whether `holder` holds the borrow.
+    pub fn is_held_by(&self, holder: &Holder) -> bool {
+        self.borrower.as_ref() == Some(holder)
+    }
+
     /// Whether the two records are the same borrow, made at any scope depth or pass.
     pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
         self.borrower == other.borrower
@@ -1676,6 +1681,51 @@ impl<'a> TypeChecker<'a> {
         Holder {
             name: name.to_string(),
             local,
+        }
+    }
+
+    /// The variable of the use `id`. When the name finds a task's copy of that variable here, the
+    /// copy. After `let r = r.f` declares the new `r`, the use `r` in the value is still the
+    /// outer `r`.
+    fn local_of_this_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
+        let found = self.local_of(&id.name);
+        match id.local {
+            Some(used)
+                if found.is_some_and(|f| self.copied_local(f) == self.copied_local(used)) =>
+            {
+                found
+            }
+            Some(used) => Some(used),
+            None => found,
+        }
+    }
+
+    /// The use `id` as a holder of borrows, as [`Self::local_of_this_use`] finds its variable.
+    pub(crate) fn holder_of_use(&self, id: &IdentifierExpr) -> Holder {
+        Holder {
+            name: id.name.to_string(),
+            local: self.local_of_this_use(id),
+        }
+    }
+
+    /// The use `id` as a key of the borrow table, as [`Self::local_of_this_use`] finds its
+    /// variable.
+    pub(crate) fn borrowed_var_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> crate::hir::borrow_cx::BorrowedVar {
+        crate::hir::borrow_cx::BorrowedVar {
+            name: id.name.clone(),
+            local: self.local_of_this_use(id),
+        }
+    }
+
+    /// The variable that `name` finds here, as a holder: the source of a copy, or a holder whose
+    /// borrows the checker looks up. In the value of `let r = r.f`, `r` is the outer `r`.
+    pub(crate) fn visible_holder(&self, name: &str) -> Holder {
+        Holder {
+            name: name.to_string(),
+            local: self.local_of(name),
         }
     }
 

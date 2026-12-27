@@ -255,7 +255,7 @@ impl<'a> TypeChecker<'a> {
             let repeats = self.refers_to_a_broadcast(&root);
             let behind = self
                 .borrow
-                .borrowed_by(&root)
+                .borrowed_by(&self.visible_holder(&root))
                 .into_iter()
                 .map(|(o, p)| (o.name.to_string(), places::join_paths(&p, &path)))
                 .collect();
@@ -383,7 +383,8 @@ impl<'a> TypeChecker<'a> {
                         continue;
                     };
                     // A captured reference or borrowed holder: the closure holds what it borrows.
-                    self.copy_borrows_tracked(id.name.as_ref(), name, self.scopes.len());
+                    let source = self.holder_of_use(id);
+                    self.copy_borrows_tracked(&source, name, self.scopes.len());
                 }
                 if let Some(PreparedView::Closure(closure_views)) = prepared {
                     for (view, view_is_mut) in closure_views {
