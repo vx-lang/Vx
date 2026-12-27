@@ -1,0 +1,80 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A function that writes only its own variables, and takes and returns integers, gives equal
+// results for equal arguments. So `i == j` proves `square(i) == square(j)`, also when the two
+// arguments have other text.
+// `contracts_with_calls_that_can_have_two_values.vx` has the proofs that the prover must refuse.
+
+fn square(x : i64) -> i64
+requires -1000 <= x && x <= 1000 {
+  return x * x;
+}
+
+fn same(x : i64) -> i64
+ensures return == x {
+  return x;
+}
+
+fn mix(x : i32, y : i32) -> i32 {
+  return x ^ y;
+}
+
+// The `ensures` of `same` gives each call its value, so `same(a) * same(b)` is `a * b`. The solver
+// uses `return == x` for that before it uses the rule for `same`.
+fn _a_product_of_two_calls(a : i64, b : i64) -> i64
+requires -1000 <= a && a <= 1000 && -1000 <= b && b <= 1000
+ensures same(a) * same(b) == a * b {
+  return 0;
+}
+
+fn _equal_arguments(i : i64, j : i64) -> i64
+requires i == j && -1000 <= i && i <= 1000
+ensures return == 0 {
+  return square(i) - square(j);
+}
+
+fn _an_argument_that_is_a_sum(i : i64, j : i64) -> i64
+requires j == i + 1 && -1000 <= i && i <= 999
+ensures return == 0 {
+  return square(i + 1) - square(j);
+}
+
+fn _in_a_contract(i : i64, j : i64) -> i64
+requires i <= j && j <= i && -1000 <= i && i <= 1000
+ensures square(i) == square(j) {
+  return 0;
+}
+
+// Neither side of `2 * i == 2 * j` is a name, so the solver needs the rule for `square` itself.
+fn _equal_doubles(i : i64, j : i64) -> i64
+requires 2 * i == 2 * j && -1000 <= i && i <= 1000 && -1000 <= j && j <= 1000
+ensures square(i) == square(j) {
+  return 0;
+}
+
+fn _a_copy(i : i64) -> i64
+requires -1000 <= i && i <= 1000
+ensures return == 0 {
+  let k = i;
+  return square(i) - square(k);
+}
+
+fn _two_parameters(a : i32, b : i32, c : i32, d : i32) -> i32
+requires a == c && b == d
+ensures mix(a, b) == mix(c, d) {
+  return 0;
+}
+
+fn _a_call_inside_a_call(i : i32, j : i32) -> i32
+requires i == j
+ensures mix(mix(i, 1i32), 2i32) == mix(mix(j, 1i32), 2i32) {
+  return 0;
+}
+
+fn main() -> i32 {
+  print(square(3));
+  print(mix(1i32, 2i32));
+  print(same(3));
+  return 0;
+}

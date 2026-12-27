@@ -200,3 +200,130 @@ impl CostSource {
         }
     }
 }
+
+/// The program graph of one function: which step produces the bytes that another step reads.
+///
+/// The nodes are the steps that move or compute placed tensors: a `transfer`, a `spawn`
+/// region, a call, and the places where a placed value enters or leaves the function. An edge
+/// says that the node `to` reads a buffer whose bytes the node `from` produced. Every edge goes
+/// from a lower id to a higher id, so the edges form a DAG. A loop that carries a buffer from
+/// one pass to the next lists that dependency in its `carried` list, never in `edges`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnProgramGraph {
+    pub function: String,
+    pub nodes: Vec<GraphNode>,
+    /// `None` when the graph cannot follow some code of the function. Then
+    /// `edges_absent_reason` says why. A partial list of edges would look like a buffer that
+    /// nothing reads, so the function gets no edges at all.
+    pub edges: Option<Vec<GraphEdge>>,
+    pub loops: Vec<GraphLoop>,
+    /// Why `edges` is `None`. `None` when the edges are present.
+    pub edges_absent_reason: Option<String>,
+}
+
+/// What a node of the program graph is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphNodeKind {
+    /// A parameter that holds a placed tensor, at the start of the function.
+    Param,
+    /// A placed tensor that the function makes, such as `Tensor<..>::uninit()`.
+    Alloc,
+    /// One hop of a `transfer`.
+    Transfer,
+    /// A `spawn on(...)` region.
+    Spawn,
+    /// A call that reads, changes or returns a placed tensor.
+    Call,
+    /// The function returns a placed tensor.
+    Return,
+    /// A `&mut` parameter that holds a placed tensor, at the end of a function that wrote it.
+    ParamOut,
+}
+
+impl GraphNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphNodeKind::Param => "param",
+            GraphNodeKind::Alloc => "alloc",
+            GraphNodeKind::Transfer => "transfer",
+            GraphNodeKind::Spawn => "spawn",
+            GraphNodeKind::Call => "call",
+            GraphNodeKind::Return => "return",
+            GraphNodeKind::ParamOut => "param_out",
+        }
+    }
+}
+
+/// One node of a [`FnProgramGraph`]. Its id is its index in `nodes`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphNode {
+    pub kind: GraphNodeKind,
+    /// The topology of a `transfer` to a device, a `spawn` or a call.
+    pub topology: Option<String>,
+    /// The memory space of the value that the node makes or takes.
+    pub space: Option<crate::syntax::MemorySpace>,
+    /// The device (`Gpu[0]`) when the space is the memory of one device of a topology.
+    pub device: Option<String>,
+    /// The position in the source. 0 when the compiler wrote the code.
+    pub line: usize,
+    pub column: usize,
+    /// The innermost host loop around the node, as an index in `loops`.
+    pub loop_id: Option<usize>,
+    /// The index of the route in `routes` that a `transfer` node is.
+    pub route_index: Option<usize>,
+    /// The index of the record in `spawn_regions` that a `spawn` node is.
+    pub spawn_region_index: Option<usize>,
+    /// The routes of the `transfer`s inside a `spawn` region.
+    pub route_indices: Vec<usize>,
+    /// The function that a call node calls, by the name of its instance.
+    pub callee: Option<String>,
+    /// The variable of a `param`, `alloc` or `param_out` node.
+    pub name: Option<String>,
+    /// The position of the parameter of a `param` or `param_out` node.
+    pub param_index: Option<usize>,
+}
+
+/// One edge of a [`FnProgramGraph`]: the node `to` reads the bytes of `buffer` that the node
+/// `from` produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphEdge {
+    pub from: usize,
+    pub to: usize,
+    /// The variable that holds the buffer. Empty when no variable holds it, as for the result
+    /// of a call that goes directly into another call.
+    pub buffer: String,
+    pub space: crate::syntax::MemorySpace,
+    pub device: Option<String>,
+    /// The size of the whole buffer in bytes. `None` when the shape is not known statically.
+    pub buffer_bytes: Option<u64>,
+    /// `true` when the producer is not certain: an `if` chose between producers, a write
+    /// changed only some elements, a call may have written the buffer, or the variable may
+    /// name another buffer. It does not say whether the node `to` runs.
+    pub may: bool,
+}
+
+/// A host loop that holds nodes of a [`FnProgramGraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphLoop {
+    /// The loop around this one, as an index in `loops`.
+    pub parent: Option<usize>,
+    /// How many passes the loop makes. `None` when the count is not known statically.
+    pub trip_count: Option<u64>,
+    pub line: usize,
+    pub column: usize,
+    /// The bytes that one pass produces and a later pass reads.
+    pub carried: Vec<CarriedEdge>,
+}
+
+/// A dependency from one pass of a loop to a later pass: the node `to` reads, in a later
+/// pass, the bytes that the node `from` produced in an earlier pass. `to` can come before, at
+/// or after `from` in the loop body, so this is not an edge of the DAG.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedEdge {
+    pub from: usize,
+    pub to: usize,
+    pub buffer: String,
+    pub space: crate::syntax::MemorySpace,
+    pub device: Option<String>,
+    pub buffer_bytes: Option<u64>,
+}

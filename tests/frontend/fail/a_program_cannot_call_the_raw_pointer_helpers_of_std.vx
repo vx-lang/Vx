@@ -15,8 +15,8 @@ fn main() -> i32 {
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `word` is `pkg` in `channel.vx`, so only the package `std` can call it. Write `pub fn word` there, so that other packages can call it
   let n = word(rx.words, 0).load(AtomicOrdering::SeqCst);
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+3]]:3: `release` is `pkg` in `channel.vx`, so only the package `std` can call it. Write `pub fn release` there, so that other packages can call it
-  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+2]]:29: the field `data` of `Receiver` is `pkg` in `channel.vx`, so only the package `std` can use it
-  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:38: the field `cap` of `Receiver` is `pkg` in `channel.vx`, so only the package `std` can use it
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+2]]:29: the field `data` of `Receiver` is `pkg get` in `channel.vx`, so only the package `std` can use it
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:38: the field `cap` of `Receiver` is `pkg get` in `channel.vx`, so only the package `std` can use it
   release<i64>(rx.words, rx.data, rx.cap);
   let v : Vec<i64> = Vec::new();
   let data : *mut i8 = v.data;

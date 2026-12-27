@@ -1,0 +1,195 @@
+//===- a_range_does_not_borrow_rows_outside_it.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+//
+// A view of rows 0 and 1 leaves row 3 free for both reads and writes.
+
+fn write_outside_the_range() -> f32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let r = q[0..2];
+  q[3][0] = 5.0;
+  return r[0][0];
+}
+
+fn read_outside_the_range() -> f32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut r = q[0..2];
+  let x = q[3][0];
+  r[0][0] = 5.0;
+  return x + r[0][0];
+}
+
+// The reshape changes the row size but still uses only the first two rows of `q`.
+fn reshape_one_range() -> f32 {
+  let mut q = Tensor<f32, [4, 2]>::new();
+  let mut b = q[2..4];
+  let mut a = q[0..2].reshape([4, 1]);
+  a[3][0] = 6.0;
+  b[0][0] = 7.0;
+  return q[1][1] + q[2][0];
+}
+
+struct TwoTensors {
+  t : Tensor<f32, [4, 2]>,
+  u : Tensor<f32, [4, 2]>,
+}
+
+// A range of one field through a reference leaves a sibling field free.
+fn range_of_a_field_through_a_reference() -> f32 {
+  let mut s = TwoTensors {
+    t : Tensor<f32, [4, 2]>::new(),
+    u : Tensor<f32, [4, 2]>::new()
+  };
+  let r = &mut s;
+  let mut a = r.t[0..2];
+  let mut w = s.u[0];
+  a[0][0] = 1.0;
+  w[0] = 2.0;
+  return a[0][0] + w[0];
+}
+
+// A broadcast in a closed block does not mark an outer tensor of the same name.
+fn ended_broadcast_does_not_affect_later_name(c : bool) -> f32 {
+  let mut b = Tensor<f32, [4, 2]>::new();
+  if c {
+    let q = Tensor<f32, [1, 2]>::new();
+    let b = q.broadcast([4, 2]);
+    let _x = b[0][0];
+  }
+  let r1 = &b[0];
+  let r2 = &mut b[1];
+  r2[0] = 5.0;
+  return r1[0] + r2[0];
+}
+
+// Giving a broadcast variable its own tensor clears its broadcast state.
+fn rows_after_a_new_value() -> f32 {
+  let mut col = Tensor<f32, [3, 1]>::fill(1.0);
+  let mut wide = col.broadcast([3, 4]);
+  let x = wide[0][0];
+  wide = Tensor<f32, [3, 4]>::fill(7.0);
+  let r1 = &wide[0];
+  let r2 = &mut wide[1];
+  r2[0] = 1.0;
+  return x + r1[0] + r2[0];
+}
+
+fn take_row(t : Tensor<f32, [4]>) -> f32 {
+  return t[0];
+}
+
+fn read_grid(t : &Tensor<f32, [3, 4]>) -> f32 {
+  return t[2][3];
+}
+
+// A branch-local owned tensor that reuses an outer view name stays owned.
+fn branch_local_hides_outer_view(c : bool) -> f32 {
+  let q = Tensor<f32, [3, 4]>::fill(1.0);
+  let w = q[0];
+  let x = w[0];
+  let t = if c {
+    let w = Tensor<f32, [4]>::fill(1.0);
+    w
+  } else {
+    let w = Tensor<f32, [4]>::fill(2.0);
+    w
+  };
+  let m = match c {
+    true => {
+      let w = Tensor<f32, [4]>::fill(3.0);
+      w
+    },
+    false => {
+      let w = Tensor<f32, [4]>::fill(4.0);
+      w
+    }
+  };
+  return take_row(t) + m[0] + x;
+}
+
+// A branch-local owned tensor or reference that reuses an outer broadcast name is not a broadcast.
+fn branch_local_hides_outer_broadcast(c : bool) -> f32 {
+  let col = Tensor<f32, [3, 1]>::fill(1.0);
+  let w = col.broadcast([3, 4]);
+  let x = w[0][0];
+  let mut t = if c {
+    let w = Tensor<f32, [3, 4]>::fill(1.0);
+    w
+  } else {
+    let w = Tensor<f32, [3, 4]>::fill(2.0);
+    w
+  };
+  t[0][0] = 5.0;
+  let own_a = Tensor<f32, [3, 4]>::fill(3.0);
+  let own_b = Tensor<f32, [3, 4]>::fill(4.0);
+  let y = read_grid(if c {
+    let w = &own_a;
+    w
+  } else {
+    let w = &own_b;
+    w
+  });
+  return x + t[0][0] + y;
+}
+
+// Copying a row from a broadcast into another tensor copies elements, not the broadcast.
+fn copy_row_from_broadcast() -> f32 {
+  let col = Tensor<f32, [1, 4]>::fill(3.0);
+  let wide = col.broadcast([4, 4]);
+  let mut q = Tensor<f32, [4, 4]>::fill(0.0);
+  q[0] = wide[0];
+  let mut row = q[0];
+  row[1] = 5.0;
+  let r1 = &q[0][0];
+  let r2 = &mut q[0][1];
+  *r2 = 6.0;
+  return *r1 + *r2 + wide[1][1];
+}
+
+// A branch-local plain reference that reuses an outer broadcast reference name stays disjoint.
+fn branch_local_hides_outer_broadcast_ref(c : bool) -> f32 {
+  let col = Tensor<f32, [1, 2]>::fill(1.0);
+  let b = col.broadcast([4, 2]);
+  let mut other = Tensor<f32, [4, 2]>::fill(2.0);
+  let r_outer = &b;
+  let x = r_outer[0][0];
+  let r = if c {
+    let r_outer = &mut other;
+    r_outer
+  } else {
+    let r_outer = &mut other;
+    r_outer
+  };
+  let mut a = r[0..2];
+  let mut d = r[2..4];
+  a[0][0] = 3.0;
+  d[0][0] = 4.0;
+  return x + a[0][0] + d[0][0];
+}
+
+fn main() -> i32 {
+  return (write_outside_the_range() + read_outside_the_range() + reshape_one_range()
+    + range_of_a_field_through_a_reference() + ended_broadcast_does_not_affect_later_name(false)
+    + rows_after_a_new_value() + branch_local_hides_outer_view(true)
+    + branch_local_hides_outer_broadcast(true) + copy_row_from_broadcast()
+    + branch_local_hides_outer_broadcast_ref(true)) as i32;
+}
+
+// CHECK-LABEL: func.func @main() -> i32
+// CHECK: call @write_outside_the_range
+// CHECK: call @read_outside_the_range
+// CHECK: call @reshape_one_range
+// CHECK: call @range_of_a_field_through_a_reference
+// CHECK: call @ended_broadcast_does_not_affect_later_name
+// CHECK: call @rows_after_a_new_value
+// CHECK: call @branch_local_hides_outer_view
+// CHECK: call @branch_local_hides_outer_broadcast
+// CHECK: call @copy_row_from_broadcast
+// CHECK: call @branch_local_hides_outer_broadcast_ref
+// CHECK-LABEL: func.func @branch_local_hides_outer_view
+// CHECK: vx.drop {{.*}} : memref<4xf32>

@@ -164,10 +164,7 @@ fn match_arm_same_type(o : Option<i64>) -> i64 {
 }
 
 fn if_same_type_field(c : bool) -> i64 {
-  let p = Pair {
-    a : 13i64,
-    b : 20i64
-  };
+  let p = Pair { a : 13i64, b : 20i64 };
   let n = 1i64;
   let x = if c {
     let n = p.a;
@@ -214,9 +211,7 @@ fn return_hiding_vec(c : bool) -> i64 {
 fn break_and_continue() -> i64 {
   let mut out = 0i64;
   for i in 0..3 {
-    let p = Loud {
-      id : 50i64
-    };
+    let p = Loud { id : 50i64 };
     if i == 0 {
       let p = 3i64;
       out = out + p;
@@ -232,13 +227,9 @@ fn break_and_continue() -> i64 {
 }
 
 fn return_moves_inner_drops_outer(c : bool) -> i64 {
-  let p = Loud {
-    id : 6i64
-  };
+  let p = Loud { id : 6i64 };
   if c {
-    let p = Loud {
-      id : 7i64
-    };
+    let p = Loud { id : 7i64 };
     return take_loud(p);
   }
   return p.id;
@@ -283,9 +274,7 @@ fn spawn_shadow() -> i64 {
 }
 
 fn return_shadowed_ref(x : &mut i64, b : &BoxRef) -> &i64 {
-  let h = Holder {
-    r : x
-  };
+  let h = Holder { r : x };
   if true {
     let h = b;
     return &*h.r;
@@ -296,9 +285,7 @@ fn return_shadowed_ref(x : &mut i64, b : &BoxRef) -> &i64 {
 fn escape_ref_shadow() -> i64 {
   let mut a = 1i64;
   let mut b = 42i64;
-  let box_ref = BoxRef {
-    r : &mut b
-  };
+  let box_ref = BoxRef { r : &mut b };
   let r = return_shadowed_ref(&mut a, &box_ref);
   return *r;
 }
@@ -316,10 +303,7 @@ fn matmul_in_branch() -> i32 {
 }
 
 fn shadow_pointer_with_field() -> i64 {
-  let pair = Pair {
-    a : 31i64,
-    b : 40i64
-  };
+  let pair = Pair { a : 31i64, b : 40i64 };
   let p : &Pair = &pair;
   let p = (*p).a;
   return p;

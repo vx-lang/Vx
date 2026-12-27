@@ -69,9 +69,7 @@ fn one() -> Vec<i64> {
 fn a_target_returned_by_a_call() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -87,12 +85,8 @@ fn a_target_returned_by_a_method() -> i64 {
   let zero = 0i64;
   let mut v = one();
   let mut pair = Pair {
-    first : Holder {
-      r : &zero
-    },
-    second : Holder {
-      r : &zero
-    }
+    first : Holder { r : &zero },
+    second : Holder { r : &zero }
   };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -109,12 +103,8 @@ fn a_method_call_on_a_returned_target() -> i64 {
   let zero = 0i64;
   let mut v = one();
   let mut pair = Pair {
-    first : Holder {
-      r : &zero
-    },
-    second : Holder {
-      r : &zero
-    }
+    first : Holder { r : &zero },
+    second : Holder { r : &zero }
   };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -130,12 +120,8 @@ fn a_method_call_on_a_returned_target() -> i64 {
 fn a_field_write_on_a_returned_target(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut pair = Pair {
-    first : Holder {
-      r : &zero
-    },
-    second : Holder {
-      r : &zero
-    }
+    first : Holder { r : &zero },
+    second : Holder { r : &zero }
   };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -151,21 +137,13 @@ fn a_field_write_on_a_returned_target(v : &mut Vec<i64>) -> i64 {
 fn a_target_picked_by_an_if() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      keep(if i == 0 {
-        &mut h
-      } else {
-        &mut h2
-      }, v.get_ref(0));
+      keep(if i == 0 { &mut h } else { &mut h2 }, v.get_ref(0));
     }
   }
   return *h.r + *h2.r;
@@ -174,9 +152,7 @@ fn a_target_picked_by_an_if() -> i64 {
 // `p` gets `&mut h` from an `unsafe` block, and the call stores through `p`.
 fn an_unsafe_target_binding(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -192,9 +168,7 @@ fn an_unsafe_target_binding(v : &mut Vec<i64>) -> i64 {
 fn an_indirect_call() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -209,9 +183,7 @@ fn an_indirect_call() -> i64 {
 fn a_generic_method_that_stores_a_reference() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut b = Boxed {
-    val : &zero
-  };
+  let mut b = Boxed { val : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);

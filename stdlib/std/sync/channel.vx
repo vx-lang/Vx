@@ -39,6 +39,7 @@
 import core::marker;
 import core::mem;
 import core::ptr;
+import core::cell;
 import core::clone;
 import core::option;
 import core::panic;
@@ -122,24 +123,20 @@ pub struct SendError<T> {
 
 /// The end of a channel that sends. Clone it to send from many tasks.
 pub struct Sender<T> {
-  pkg words : *mut AtomicI64,
-  pkg data : *mut T,
+  pkg get words : *mut AtomicI64,
+  pkg get data : *mut SharedCell<T>,
   cap : i64,
   // The line that made the channel, for the deadlock report.
   made : Location,
-
-  invariant true,
 }
 
 /// The end of a channel that receives. A channel has one.
 pub struct Receiver<T> {
-  pub get pkg set words : *mut AtomicI64,
-  pkg data : *mut T,
-  pkg cap : i64,
+  pub get words : *mut AtomicI64,
+  pkg get data : *mut SharedCell<T>,
+  pkg get cap : i64,
   // The line that made the channel, for the deadlock report.
-  pkg made : Location,
-
-  invariant true,
+  pkg get made : Location,
 }
 
 // The ends move values of `T` between tasks, so they can move to another task when `T` can.
@@ -161,7 +158,7 @@ impl<T> ReceiverOfAChannel for Receiver<T> {}
 pub fn channel<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, Receiver<T>) {
   assert(n >= 1, "channel: the room must be at least 1");
   let words : *mut AtomicI64 = alloc((SLOTS + n) * 8, 8);
-  let data : *mut T = alloc(n * sizeof<T>(), heap_align<T>());
+  let data : *mut SharedCell<T> = alloc(n * sizeof<SharedCell<T>>(), heap_align<SharedCell<T>>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("channel: out of memory");
   }
@@ -178,10 +175,16 @@ pub fn channel<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, Receiver<T
   }
   return (
     Sender<T> {
-      words : words, data : data, cap : n, made : at.location
+      words : words,
+      data : data,
+      cap : n,
+      made : at.location
     },
     Receiver<T> {
-      words : words, data : data, cap : n, made : at.location
+      words : words,
+      data : data,
+      cap : n,
+      made : at.location
     }
   );
 }
@@ -233,8 +236,15 @@ pkg fn unlock_channel(words : *mut AtomicI64, at : i64) -> void {
 
 /// Moves the value in slot `i` out of the buffer. The caller marks the slot taken, so the
 /// buffer does not drop it again.
-pub unsafe fn take_slot<T>(data : *mut T, i : i64) -> T {
-  return unsafe { data[i] };
+pub unsafe fn take_slot<T>(data : *mut SharedCell<T>, i : i64) -> T {
+  let slot = slot_at(data, i);
+  return unsafe { slot[0] };
+}
+
+/// Slot `i` of the buffer `data`. It makes no borrow of the slot, because the slot may hold no
+/// value. Read and write the slot as `p[0]`: `*p` of a tensor gives a wrong value.
+pkg fn slot_at<T>(data : *mut SharedCell<T>, i : i64) -> *mut T {
+  return SharedCell<T>::raw_get(add_mut(data, i as usize));
 }
 
 /// Wake the threads that wait on a channel, and each `select` that watches it. Call it after the
@@ -265,7 +275,7 @@ pkg fn assert_no_watcher(words : *mut AtomicI64) -> void {
 }
 
 /// One end is dropped. The last one drops the values that no `recv` took, and frees the channel.
-pkg fn release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> void {
+pkg fn release<T>(words : *mut AtomicI64, data : *mut SharedCell<T>, cap : i64) -> void {
   if word(words, ENDS).fetch_sub(1, AtomicOrdering::SeqCst) != 1 {
     return;
   }
@@ -284,7 +294,7 @@ pkg fn release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> void {
   }
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<SharedCell<T>>()); }
 }
 
 impl<T>
@@ -308,7 +318,9 @@ Sender<T> {
   pub fn send_until(self : &Sender<T>, v : T, deadline : Instant, at : Caller) -> Result<void, SendError<T>> {
     if cancelled_at(at) {
       return Result<void, SendError<T>>::Err(SendError<T> {
-        value : v, cancelled : true, timed_out : false
+        value : v,
+        cancelled : true,
+        timed_out : false
       });
     }
     let words = self.words;
@@ -319,7 +331,8 @@ Sender<T> {
     while word(words, RECEIVER).load(AtomicOrdering::SeqCst) > 0 {
       if slot.load(AtomicOrdering::Acquire) == 2 * k {
         let data = self.data;
-        unsafe { data[k % self.cap] = v; }
+        let place = slot_at(data, k % self.cap);
+        unsafe { place[0] = v; }
         slot.store(2 * k + 1, AtomicOrdering::Release);
         notify(words);
         return Result<void, SendError<T>>::Ok();
@@ -330,14 +343,18 @@ Sender<T> {
         word(words, SKIPS).fetch_add(1, AtomicOrdering::SeqCst);
         notify(words);
         return Result<void, SendError<T>>::Err(SendError<T> {
-          value : v, cancelled : was_cancelled, timed_out : !was_cancelled
+          value : v,
+          cancelled : was_cancelled,
+          timed_out : !was_cancelled
         });
       }
       wait_for_event(words, seen, deadline, WAIT_IN_SEND, at, self.made);
       seen = word(words, WAKE).load(AtomicOrdering::SeqCst);
     }
     return Result<void, SendError<T>>::Err(SendError<T> {
-      value : v, cancelled : false, timed_out : false
+      value : v,
+      cancelled : false,
+      timed_out : false
     });
   }
 }
@@ -507,9 +524,7 @@ Selector<T> {
     for _i in 0..receivers.len() {
       open.push(true);
     }
-    return Selector<T> {
-      receivers : receivers, open : open
-    };
+    return Selector<T> { receivers : receivers, open : open };
   }
 
   /// The first value from any channel of the list. Wait while each open channel is empty. Give
@@ -528,15 +543,14 @@ Selector<T> {
         return Result<Selected<T>, RecvError>::Err(RecvError::Closed);
       }
       let sources = OpenReceivers<T> {
-        receivers : &self.receivers, open : &self.open
+        receivers : &self.receivers,
+        open : &self.open
       };
       match select_from(&sources, at) {
         Result<i32, SelectError>::Ok(i) => {
           match self.receivers.get_ref(i).try_recv() {
             Result<T, TryRecvError>::Ok(v) => {
-              return Result<Selected<T>, RecvError>::Ok(Selected<T> {
-                index : i, value : v
-              });
+              return Result<Selected<T>, RecvError>::Ok(Selected<T> { index : i, value : v });
             }
             Result<T, TryRecvError>::Err(e) => {
               match e {
@@ -598,7 +612,10 @@ impl<T> Clone for Sender<T> {
     word(self.words, SENDERS).fetch_add(1, AtomicOrdering::SeqCst);
     word(self.words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
     return Sender<T> {
-      words : self.words, data : self.data, cap : self.cap, made : self.made
+      words : self.words,
+      data : self.data,
+      cap : self.cap,
+      made : self.made
     };
   }
 }

@@ -384,26 +384,27 @@ impl<'a> TypeChecker<'a> {
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
     pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        let sym = crate::symbol::Symbol::from(name);
-        for env in self.consteval.env.iter().rev() {
-            match env.get(&sym) {
-                // An integer is already exact, so it pins the value field directly.
-                Some(crate::hir::env::Value::Int(i)) => {
-                    return if *i >= 0 { Some(*i as u64) } else { None };
+        match self.known_value(name)? {
+            // An integer is already exact, so it pins the value field directly.
+            crate::hir::env::Value::Int(i) => {
+                if *i >= 0 {
+                    Some(*i as u64)
+                } else {
+                    None
                 }
-                // A float has to be a whole number, and only up to 2^53, past which it may
-                // already be a rounded stand-in for the value the program wrote.
-                Some(crate::hir::env::Value::Number(n)) => {
-                    const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
-                    if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
-                        return Some(*n as u64);
-                    }
-                    return None;
-                }
-                _ => {}
             }
+            // A float has to be a whole number, and only up to 2^53, past which it may
+            // already be a rounded stand-in for the value the program wrote.
+            crate::hir::env::Value::Number(n) => {
+                const F64_EXACT_INT_MAX: f64 = (1u64 << 53) as f64;
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= F64_EXACT_INT_MAX {
+                    Some(*n as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Whether `device` can represent `elem` at all, per its `dtypes:` list. E6026.
@@ -518,7 +519,7 @@ impl<'a> TypeChecker<'a> {
     /// The declared fields of the struct `ty` names, from this module, a generated
     /// instantiation, or an import -- the same three places a struct literal is resolved.
     #[allow(clippy::type_complexity)]
-    fn struct_fields_of(
+    pub(super) fn struct_fields_of(
         &self,
         ty: &Type,
     ) -> Option<(
@@ -958,7 +959,12 @@ impl<'a> TypeChecker<'a> {
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+                Some(name) => {
+                    let local = (self.current_let_local.as_ref())
+                        .filter(|(n, _)| n.as_ref() == name)
+                        .map(|(_, l)| *l);
+                    !self.borrow.is_variable_ever_read(name, local)
+                }
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();
@@ -985,7 +991,7 @@ impl<'a> TypeChecker<'a> {
                 scope,
                 order,
                 tasks: self.tasks.task_chain(),
-                holder: self.traffic.tile_holder.clone(),
+                holder: self.traffic.tile_holder,
                 end,
                 shared_tile,
                 held_e6009,
@@ -999,11 +1005,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_moved_tiles(&mut self) {
         let moved = std::mem::take(&mut self.traffic.moved_out);
         let end = self.traffic.placement_order + 1;
-        for (name, scope, tasks) in moved {
+        for (local, scope, tasks) in moved {
             for tiles in self.traffic.memory_placements.values_mut() {
                 let latest = tiles
                     .values_mut()
-                    .filter(|p| p.holder.as_deref() == Some(name.as_str()))
+                    .filter(|p| p.holder == Some(local))
                     .max_by_key(|p| p.order);
                 if let Some(p) = latest {
                     if p.end.is_none() && p.scope == scope && p.tasks == tasks {
@@ -2406,7 +2412,7 @@ impl<'a> TypeChecker<'a> {
     /// costs, and how much traffic it moves. Only single hops are recorded -- a staged route is
     /// rewritten into a chain that each record themselves, so recording it whole would count the
     /// same movement twice.
-    fn record_staging_route(&mut self, t: &TransferExpr, edge: &ResolvedEdge) {
+    fn record_staging_route(&mut self, t: &mut TransferExpr, edge: &ResolvedEdge) {
         if self.speculating {
             return;
         }
@@ -2514,6 +2520,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         };
+        // The program graph finds this route by its index, and checks that its own function
+        // recorded it.
+        t.route_index = Some(self.traffic.staging_routes.len());
+        self.traffic
+            .route_functions
+            .push(self.current_function.clone());
         self.traffic
             .staging_routes
             .push(crate::report::StagingRoute {
@@ -2620,6 +2632,7 @@ impl<'a> TypeChecker<'a> {
                 shared: false,
                 read_only_source: false,
                 source_borrowed_for_call: false,
+                route_index: None,
                 span: t.span,
             });
         }
@@ -2635,6 +2648,7 @@ impl<'a> TypeChecker<'a> {
             shared: false,
             read_only_source: false,
             source_borrowed_for_call: false,
+            route_index: None,
             span: t.span,
         });
         // Propagate the relaxed marker so each rewritten single-hop transfer is checked with the
@@ -2696,36 +2710,12 @@ impl<'a> TypeChecker<'a> {
         self.transfer_result_type(expr, edge.inner_ty, &edge.target_mem, consume)
     }
 
-    /// Which topology a value living in `space` is pinned on. Every memory space maps to
-    /// one, so this is total.
-    fn pinned_topology_for(space: &MemorySpace) -> Topology {
-        match space {
-            MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::NicRam | MemorySpace::RemoteHbm => {
-                Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                    written: None,
-                    value: "0".into(),
-                    ty: Some(ElementType::I32),
-                    span: Span::default(),
-                })))
-            }
-            MemorySpace::GpuHbm => Topology::gpu(0),
-            MemorySpace::CPUDRAM => Topology::CPU,
-            // A value in a user-defined memory space is pinned on the like-named
-            // custom topology (naming convention: Memory::Foo <-> Topology::Foo).
-            MemorySpace::Custom(name) => Topology::Custom(name.clone(), None),
-        }
+    /// Which topology a value living in `space` is pinned on: the one that owns the space. A
+    /// space with no single owner gives the like-named topology, as `Placement::at` does.
+    fn pinned_topology_for(&self, space: &MemorySpace) -> Topology {
+        self.transfer_cost_graph
+            .owning_topology(space)
+            .unwrap_or_else(|_| Topology::Custom(space.name().as_str().into(), None))
     }
 
     /// The type a transfer produces: the value's own type, restated in the space it now
@@ -2748,7 +2738,7 @@ impl<'a> TypeChecker<'a> {
                 p.space = target_mem.clone();
                 p
             }
-            None => Placement::in_space(target_mem.clone(), Self::pinned_topology_for(target_mem)),
+            None => Placement::in_space(target_mem.clone(), self.pinned_topology_for(target_mem)),
         };
         match inner_ty {
             Type::Ref(base_ty, _) => Type::Ref(base_ty, target_mem.clone()),
@@ -2785,7 +2775,7 @@ impl<'a> TypeChecker<'a> {
             }
             Type::Pinned(base, _) => Type::Pinned(
                 base,
-                device.unwrap_or_else(|| Self::pinned_topology_for(target_mem)),
+                device.unwrap_or_else(|| self.pinned_topology_for(target_mem)),
             ),
             // An error already reported made this value's type unknown.
             Type::Unknown => Type::Unknown,
@@ -2901,6 +2891,7 @@ impl<'a> TypeChecker<'a> {
                 arrivals,
                 max_registers,
                 split: _,
+                region_index,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();
@@ -3084,6 +3075,7 @@ impl<'a> TypeChecker<'a> {
                     self.device_spawn = Some(spawn_span);
                 }
                 self.set_active_topology(actual_top.clone());
+                self.consteval.code_that_may_not_run_depth += 1;
 
                 *top = actual_top;
 
@@ -3109,6 +3101,7 @@ impl<'a> TypeChecker<'a> {
                         kept_inside = true;
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+                                local: None,
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3119,6 +3112,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
+                                local: None,
                                 name: "$value".into(),
                                 span,
                             },
@@ -3207,6 +3201,7 @@ impl<'a> TypeChecker<'a> {
                             Err(why) => (None, Vec::new(), Some(why)),
                         };
                     let function = self.current_function.clone();
+                    *region_index = Some(self.traffic.spawn_regions.len());
                     self.traffic
                         .spawn_regions
                         .push(crate::report::SpawnRegionTraffic {
@@ -3221,6 +3216,7 @@ impl<'a> TypeChecker<'a> {
                 self.pop_scope();
 
                 self.set_active_topology(prev_top);
+                self.consteval.code_that_may_not_run_depth -= 1;
                 self.device_spawn = prev_device_spawn;
 
                 // The result of a device kernel is located ON that device: return
@@ -3295,7 +3291,7 @@ impl TypeChecker<'_> {
         let mut base = *m.base;
         let ty = self.check_expr_type_flag(&mut base, true);
         if let Expr::Identifier(id) = &base {
-            self.consume(id.name.as_ref());
+            self.consume_use(id);
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))

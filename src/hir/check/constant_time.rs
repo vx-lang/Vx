@@ -539,7 +539,7 @@ fn root_variable(e: &Expr) -> Option<String> {
 /// The names that `pattern` binds.
 fn pattern_names(pattern: &Pattern) -> Vec<String> {
     match pattern {
-        Pattern::Identifier(name) => vec![name.to_string()],
+        Pattern::Identifier(name, _) => vec![name.to_string()],
         Pattern::EnumVariant {
             payload: Some(parts),
             ..

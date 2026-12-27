@@ -476,6 +476,10 @@ In each case below, Rust accepts the program when annotated, while Vx rejects it
 When you hit one of these cases, finish reading the borrowed result before mutating the unrelated
 input, or get each reference in a separate call.
 
+A closure or a task is stricter too. It holds the whole variable that it uses, but Rust 2021
+captures only the fields. [Closures and function values](closures.md) and
+[One field of a struct](tasks.md#one-field-of-a-struct) show how to borrow only one field.
+
 ### Why Vx omits lifetime annotations
 
 - **Most code needs zero annotations.** Vx's entire standard library compiles without a single

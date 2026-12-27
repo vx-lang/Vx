@@ -1,0 +1,60 @@
+//===- a_transfer_of_a_row_or_a_range_copies_its_elements.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `transfer(&q[3], Memory::HBM)` copies row 3 of `q` to the device, and `transfer(&q[2..4], ..)`
+// copies rows 2 and 3. A row or a range starts after the start of `q`, so the copy must start
+// there too. A broadcast repeats one row, and the copy on the device holds the repeated rows.
+// Each line copies the values to the device and back, and prints them.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s 2>&1 | FileCheck %s
+
+Memory CPU_DRAM {}
+Memory HBM {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn main() -> i32 {
+  // Row i holds 10 * i and 10 * i + 1.
+  let mut q = Tensor<i32, [4, 2]>::fill(0);
+  for i in 0..4 {
+    q[i][0] = 10 * i;
+    q[i][1] = 10 * i + 1;
+  }
+
+  let row = transfer(transfer(&q[3], Memory::HBM), Memory::CPU_DRAM);
+  // CHECK: row: 30 31
+  println!("row: {} {}", row[0], row[1]);
+
+  let rows = transfer(transfer(&q[2..4], Memory::HBM), Memory::CPU_DRAM);
+  // CHECK-NEXT: range: 20 21 30 31
+  println!("range: {} {} {} {}", rows[0][0], rows[0][1], rows[1][0], rows[1][1]);
+
+  let token = transfer_async(&q[1], Memory::HBM);
+  let later = transfer(token.wait(), Memory::CPU_DRAM);
+  // CHECK-NEXT: transfer_async of a row: 10 11
+  println!("transfer_async of a row: {} {}", later[0], later[1]);
+
+  let mut r = Tensor<i32, [4]>::fill(0);
+  for i in 0..4 {
+    r[i] = i + 1;
+  }
+  let wide = r.broadcast([3, 4]);
+  let repeated = transfer(transfer(&wide, Memory::HBM), Memory::CPU_DRAM);
+  // CHECK-NEXT: broadcast: 1 4 3
+  println!("broadcast: {} {} {}", repeated[0][0], repeated[2][3], repeated[1][2]);
+  return 0;
+}

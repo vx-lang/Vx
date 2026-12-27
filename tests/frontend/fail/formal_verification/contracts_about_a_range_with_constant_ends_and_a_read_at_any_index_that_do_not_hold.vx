@@ -1,0 +1,57 @@
+//===- contracts_about_a_range_with_constant_ends_and_a_read_at_any_index_that_do_not_hold.vx -===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Proofs that read `f[j]`, with a `j` that is not a constant, from a fact `range(a, b).all(..)`
+// with constant ends, that the prover must refuse.
+// `contracts_about_a_range_with_constant_ends_and_a_read_at_any_index.vx` has the ones that it
+// makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'past_the_end' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'before_the_start' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'any_is_not_each' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_write_ends_the_range' cannot prove postcondition
+
+import core::iter;
+
+// `j` can be 128 or more.
+fn past_the_end(f : &Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(0, 128).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  return f[j];
+}
+
+// `j` can be below 10.
+fn before_the_start(f : &Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(10, 256).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  return f[j];
+}
+
+// Some element is 0, but maybe not `f[j]`.
+fn any_is_not_each(f : &Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(0, 256).any(| i : i64 | f[i as usize] == 0i16)
+ensures return == 0i16 {
+  return f[j];
+}
+
+// `j` can be 3.
+fn a_write_ends_the_range(f : &mut Tensor<i16, [256]>, j : usize) -> i16
+requires j < 256
+requires range(0, 256).all(| i : i64 | f[i as usize] < 10i16)
+ensures return < 10i16 {
+  f[3] = 50i16;
+  return f[j];
+}
+
+fn main() -> i32 {
+  return 0;
+}

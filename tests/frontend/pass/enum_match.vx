@@ -42,8 +42,8 @@ fn unwrap_or(r: Result, default: i32) -> i32 {
   match r {
     Result::Ok(val) => {
       out = val;
-    }
-    , Result::Err(code) => {
+    },
+    Result::Err(code) => {
       out = 0 - code;
     }
   }

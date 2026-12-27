@@ -1,0 +1,45 @@
+//===- range_facts_about_chunks_of_a_tensor_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Reads that a fact about chunks of `f` does not bound, so the prover must refuse each claim.
+// `range_facts_about_chunks_of_a_tensor.vx` has the reads that it bounds.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'a_chunk_past_the_end' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_number_past_the_end' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'an_element_that_no_chunk_has' cannot prove postcondition
+
+import core::iter;
+
+// `k` can be `n`, the first chunk that the fact does not cover.
+fn a_chunk_past_the_end(f : &Tensor<i16, [16]>, n : i64, k : i64) -> i16
+requires 0i64 <= k && k <= n && n < 4i64
+requires range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | 0i16 <= f[4 * (g as usize) + (l as usize)] && f[4 * (g as usize) + (l as usize)] < 10i16))
+ensures 0i16 <= return && return < 10i16 {
+  return f[4 * (k as usize) + 2];
+}
+
+// `f[6]` is in chunk 1, which the fact does not cover when `n` is 1.
+fn a_number_past_the_end(f : &Tensor<i16, [16]>, n : i64) -> i16
+requires 1i64 <= n && n <= 4i64
+requires range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | 0i16 <= f[4 * (g as usize) + (l as usize)] && f[4 * (g as usize) + (l as usize)] < 10i16))
+ensures 0i16 <= return && return < 10i16 {
+  return f[6];
+}
+
+// The fact bounds the first 3 elements of each chunk, and element 3 of chunk `k` is the fourth.
+fn an_element_that_no_chunk_has(f : &Tensor<i16, [16]>, k : i64) -> i16
+requires 0i64 <= k && k < 4i64
+requires range(0, 4).all(| g : i64 | range(0, 3).all(| l : i64 | 0i16 <= f[4 * (g as usize) + (l as usize)] && f[4 * (g as usize) + (l as usize)] < 10i16))
+ensures 0i16 <= return && return < 10i16 {
+  return f[4 * (k as usize) + 3];
+}
+
+fn main() -> i32 {
+  return 0;
+}

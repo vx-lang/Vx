@@ -1,0 +1,193 @@
+// Times key generation, encapsulation and decapsulation of `vx_pqc::ml_kem`, for
+// benchmarks/pqc/run.sh. The harnesses of the other libraries print the same lines, from the
+// same inputs:
+//
+//   <program> <set> <operation> <runs> <total ns>
+//   <program> <set> check <shared secret> <first 16 bytes of the ciphertext>
+//
+// Encapsulation checks the encapsulation key, and decapsulation checks the decapsulation key, as
+// sections 7.2 and 7.3 of FIPS 203 say.
+//
+// vx-bench flags: --package vx_pqc=packages/vx_pqc
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+import core::ct;
+import core::option;
+import core::slice;
+import core::time;
+import std::string;
+import std::time;
+import std::vec;
+import vx_pqc::ml_kem;
+
+// Each operation runs in batches until this time passed.
+const MIN_NS : u64 = 500000000u64;
+const WARM_UP : i32 = 200;
+const BATCH : i32 = 50;
+
+const KEYGEN : i32 = 0;
+const ENCAPS : i32 = 1;
+const DECAPS : i32 = 2;
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+fn hex_char(x : u8) -> u8 {
+  if x < 10u8 {
+    return 48u8 + x;
+  }
+  return 87u8 + x;
+}
+
+// The first 96 bytes of SHAKE128 of no bytes: d, z and m.
+fn inputs() -> Vec<u8> {
+  let text = String::from_literal("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2");
+  let mut out = Vec<u8>::with_capacity(96);
+  for i in 0..96 {
+    out.push(hex_digit(text.byte(2 * i)) * 16u8 + hex_digit(text.byte(2 * i + 1)));
+  }
+  return out;
+}
+
+// The bytes `from` to `to` of `v`, as secrets.
+fn secrets(v : &Vec<u8>, from : i32, to : i32) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(to - from);
+  for i in from..to {
+    out.push(secret(v[i]));
+  }
+  return out;
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+// The first `n` bytes in lowercase hex.
+fn hex(bytes : &Vec<u8>, n : i32) -> String {
+  let mut text = Vec<u8>::with_capacity(2 * n);
+  for i in 0..n {
+    text.push(hex_char(bytes[i] / 16u8));
+    text.push(hex_char(bytes[i] % 16u8));
+  }
+  return String::from_utf8(&text).unwrap();
+}
+
+fn params(set : i32) -> MlKem {
+  if set == 1 {
+    return MlKem::ml_kem_512();
+  }
+  if set == 2 {
+    return MlKem::ml_kem_768();
+  }
+  return MlKem::ml_kem_1024();
+}
+
+fn print_start(set : i32) -> void {
+  if set == 1 {
+    print!("vx ML-KEM-512");
+  } else if set == 2 {
+    print!("vx ML-KEM-768");
+  } else {
+    print!("vx ML-KEM-1024");
+  }
+}
+
+fn report(set : i32, operation : i32, runs : i64, ns : u64) -> void {
+  print_start(set);
+  if operation == KEYGEN {
+    print!(" keygen");
+  } else if operation == ENCAPS {
+    print!(" encaps");
+  } else {
+    print!(" decaps");
+  }
+  println!(" {} {}", runs, ns);
+}
+
+// ML-KEM.Encaps with the message m in place of random bytes.
+fn encaps(p : &MlKem, ek : &Slice<u8>, m : &Slice<Secret<u8>>) -> (Vec<Secret<u8>>, Vec<u8>) {
+  if !p.check_encapsulation_key(ek) {
+    panic("the encapsulation key failed its check");
+  }
+  return p.encaps_internal(ek, m);
+}
+
+fn decaps(p : &MlKem, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> Vec<Secret<u8>> {
+  match p.decaps(dk, c) {
+    Option<Vec<Secret<u8>>>::Some(key) => {
+      return key;
+    }
+    Option<Vec<Secret<u8>>>::None => {
+      panic("the decapsulation key or the ciphertext failed its check");
+      return Vec<Secret<u8>>::new();
+    }
+  }
+}
+
+// One run of the operation. Gives a byte of its output, so that the compiler keeps the run.
+fn run(p : &MlKem, operation : i32, i : i32, d : &Slice<Secret<u8>>, z : &Slice<Secret<u8>>, m : &Slice<Secret<u8>>, ek : &Slice<u8>, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> u8 {
+  if operation == KEYGEN {
+    let (new_ek, _new_dk) = p.keygen_internal(d, z);
+    return new_ek[i % 32];
+  }
+  if operation == ENCAPS {
+    let (key, _new_c) = encaps(p, ek, m);
+    return key[i % 32].declassify();
+  }
+  let key = decaps(p, dk, c);
+  return key[i % 32].declassify();
+}
+
+fn time(p : &MlKem, set : i32, operation : i32, d : &Slice<Secret<u8>>, z : &Slice<Secret<u8>>, m : &Slice<Secret<u8>>, ek : &Slice<u8>, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> u8 {
+  let mut sink = 0u8;
+  for i in 0..WARM_UP {
+    sink = sink ^ run(p, operation, i, d, z, m, ek, dk, c);
+  }
+  let start = Instant::now();
+  let mut runs : i64 = 0;
+  let mut ns = 0u64;
+  while ns < MIN_NS {
+    for i in 0..BATCH {
+      sink = sink ^ run(p, operation, i, d, z, m, ek, dk, c);
+    }
+    runs = runs + i64::from(BATCH);
+    ns = start.elapsed().as_nanos();
+  }
+  report(set, operation, runs, ns);
+  return sink;
+}
+
+fn main() -> i32 {
+  let input = inputs();
+  let d = secrets(&input, 0, 32);
+  let z = secrets(&input, 32, 64);
+  let m = secrets(&input, 64, 96);
+  let mut sink = 0u8;
+  for set in 1..4 {
+    let p = params(set);
+    let (ek, dk) = p.keygen_internal(&all_secret(&d), &all_secret(&z));
+    let (key_secret, c) = encaps(&p, &all(&ek), &all_secret(&m));
+    let mut key = Vec<u8>::with_capacity(32);
+    for i in 0..32 {
+      key.push(key_secret[i].declassify());
+    }
+    print_start(set);
+    println!(" check {} {}", hex(&key, 32), hex(&c, 16));
+    for operation in 0..3 {
+      sink = sink ^ time(&p, set, operation, &all_secret(&d), &all_secret(&z), &all_secret(&m), &all(&ek), &all_secret(&dk), &all(&c));
+    }
+  }
+  println!("vx sink {}", sink);
+  return 0;
+}

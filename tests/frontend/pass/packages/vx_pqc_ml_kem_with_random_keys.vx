@@ -1,0 +1,96 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `keygen` and `encaps` of `vx_pqc::ml_kem` take their random bytes from `&root.entropy`. For each
+// parameter set, the program makes two key pairs, and encapsulates twice with the first one:
+// - Two key pairs differ, and two encapsulations with one key differ.
+// - Decapsulation gives the shared secret that encapsulation gave.
+// - `encaps` refuses a key with the coefficient 4095, which is not below q (section 7.2).
+// - `decaps` refuses a ciphertext one byte short, and a key whose hash of `ek` changed (7.3).
+// Random keys collide by chance with a probability below 2^-200.
+//
+// CHECK: ML-KEM-512: keys differ: true, ciphertexts differ: true, same secret: true, coefficient 4095 refused: true, short ciphertext refused: true, changed hash refused: true
+// CHECK-NEXT: ML-KEM-768: keys differ: true, ciphertexts differ: true, same secret: true, coefficient 4095 refused: true, short ciphertext refused: true, changed hash refused: true
+// CHECK-NEXT: ML-KEM-1024: keys differ: true, ciphertexts differ: true, same secret: true, coefficient 4095 refused: true, short ciphertext refused: true, changed hash refused: true
+
+import core::ct;
+import core::option;
+import core::slice;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_pqc::ml_kem;
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The values of secret bytes, to compare two secrets.
+fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+fn print_name(set : i32) -> void {
+  if set == 1 {
+    print!("ML-KEM-512");
+  } else if set == 2 {
+    print!("ML-KEM-768");
+  } else {
+    print!("ML-KEM-1024");
+  }
+}
+
+fn check(set : i32, p : &MlKem, entropy : &Entropy) -> void {
+  let (ek, dk) = p.keygen(entropy);
+  let (ek2, _dk2) = p.keygen(entropy);
+  let (key, c) = p.encaps(entropy, &all(&ek)).unwrap();
+  let (_key2, c2) = p.encaps(entropy, &all(&ek)).unwrap();
+  let back = p.decaps(&all_secret(&dk), &all(&c)).unwrap();
+  // The first coefficient of t is the first byte and the low 4 bits of the second one.
+  let mut too_large = Vec<u8>::with_capacity(ek.len());
+  for i in 0..ek.len() {
+    too_large.push(ek[i]);
+  }
+  too_large.set(0, 255u8);
+  too_large.set(1, ek[1] | 15u8);
+  let short = c.slice(0, c.len() - 1);
+  // The hash of `ek` starts 32 bytes before the end of the 32 bytes of z.
+  let mut changed_hash = Vec<Secret<u8>>::with_capacity(dk.len());
+  for i in 0..dk.len() {
+    changed_hash.push(dk[i]);
+  }
+  let at = dk.len() - 64;
+  changed_hash.set(at, dk[at] ^ secret(1u8));
+  print_name(set);
+  println!(": keys differ: {}, ciphertexts differ: {}, same secret: {}, coefficient 4095 refused: {}, short ciphertext refused: {}, changed hash refused: {}",
+  !same(&ek, &ek2), !same(&c, &c2), same(&values(&key), &values(&back)),
+  p.encaps(entropy, &all(&too_large)).is_none(),
+  p.decaps(&all_secret(&dk), &short).is_none(),
+  p.decaps(&all_secret(&changed_hash), &all(&c)).is_none());
+}
+
+fn main(root : Root) -> i32 {
+  check(1, &MlKem::ml_kem_512(), &root.entropy);
+  check(2, &MlKem::ml_kem_768(), &root.entropy);
+  check(3, &MlKem::ml_kem_1024(), &root.entropy);
+  return 0;
+}

@@ -92,3 +92,7 @@ pub trait Sized {}
 /// parameter that appears in no field is still named by the type.
 pub struct PhantomData<T> {
 }
+
+// It holds no value, so a copy is always sound. A type with a `PhantomData` field can then be
+// `Copy`.
+impl<T> Copy for PhantomData<T> {}

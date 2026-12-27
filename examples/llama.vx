@@ -28,19 +28,19 @@ struct Config {
 }
 
 struct TransformerWeights {
-  token_embedding_table : *mut f32,
-  rms_att_weight : *mut f32,
-  rms_ffn_weight : *mut f32,
-  wq : *mut f32,
-  wk : *mut f32,
+  token_embedding_table : *const f32,
+  rms_att_weight : *const f32,
+  rms_ffn_weight : *const f32,
+  wq : *const f32,
+  wk : *const f32,
   wv
-  : *mut f32,
-  wo : *mut f32,
-  w1 : *mut f32,
-  w2 : *mut f32,
-  w3 : *mut f32,
-  rms_final_weight : *mut f32,
-  wcls : *mut f32
+  : *const f32,
+  wo : *const f32,
+  w1 : *const f32,
+  w2 : *const f32,
+  w3 : *const f32,
+  rms_final_weight : *const f32,
+  wcls : *const f32
 }
 
 struct RunState {
@@ -78,8 +78,8 @@ fn ptr_to_tensor_2d(ptr : *mut f32, d1 : i32, d2 : i32) -> Tensor<f32, [?, ?]> {
 }
 
 fn load_weights(ptr : *mut f32, dim : i32, hidden_dim : i32, n_layers : i32,
-n_heads : i32, n_kv_heads : i32, seq_len : i32,
-vocab_size : i32) -> TransformerWeights {
+  n_heads : i32, n_kv_heads : i32, seq_len : i32,
+  vocab_size : i32) -> TransformerWeights {
   let head_size : i32 = dim / n_heads;
 
   let w = unsafe {
@@ -102,7 +102,8 @@ vocab_size : i32) -> TransformerWeights {
 
     TransformerWeights {
       token_embedding_table:
-      p0, rms_att_weight : p1,
+      p0,
+      rms_att_weight : p1,
       rms_ffn_weight : p6,
       wq : p2,
       wk : p3,
@@ -120,11 +121,12 @@ vocab_size : i32) -> TransformerWeights {
 }
 
 fn init_run_state(dim : i32, hidden_dim : i32, n_layers : i32, n_heads : i32,
-n_kv_heads : i32, seq_len : i32, vocab_size : i32)
+  n_kv_heads : i32, seq_len : i32, vocab_size : i32)
 -> RunState {
   let kv_dim : i32 = (dim * n_kv_heads) / n_heads;
 
-  return unsafe {RunState {
+  return unsafe {
+    RunState {
       x : Vec<f32>::with_capacity(dim).leak(),
       xb : Vec<f32>::with_capacity(dim).leak(),
       xb2 : Vec<f32>::with_capacity(dim).leak(),
@@ -136,13 +138,14 @@ n_kv_heads : i32, seq_len : i32, vocab_size : i32)
       logits : Vec<f32>::with_capacity(vocab_size).leak(),
       key_cache : Vec<f32>::with_capacity(n_layers * seq_len * kv_dim).leak(),
       value_cache : Vec<f32>::with_capacity(n_layers * seq_len * kv_dim).leak()
-    }};
+    }
+  };
 }
 fn safe_get_rope_freq(pos : i32, i : i32, head_size : i32) -> f32 {
   return rope_freq(pos, i, head_size);
 }
 
-fn rmsnorm(o : *mut f32, x : *mut f32, weight : *mut f32, size : i32) -> i32 {
+fn rmsnorm(o : *mut f32, x : *mut f32, weight : *const f32, size : i32) -> i32 {
   let mut ss : f32 = 0.0;
   for j in 0..size {
     let val : f32 = unsafe { x[j] };
@@ -171,7 +174,7 @@ fn argmax(probabilities : *mut f32, n : i32) -> i32 {
 }
 
 fn transformer(token : i32, pos : i32, p : &Config, s : &mut RunState,
-w : &TransformerWeights) -> i32 {
+  w : &TransformerWeights) -> i32 {
   let dim : i32 = p.dim;
   let hidden_dim : i32 = p.hidden_dim;
   let kv_dim : i32 = (p.dim * p.n_kv_heads) / p.n_heads;
@@ -186,7 +189,7 @@ w : &TransformerWeights) -> i32 {
     // 2. Forward pass over all layers
     for l in 0..p.n_layers {
       // 2.1 Attention RMSNorm
-      rmsnorm(s.xb, s.x, add_mut(w.rms_att_weight, (l * dim) as usize), dim);
+      rmsnorm(s.xb, s.x, add(w.rms_att_weight, (l * dim) as usize), dim);
 
       // 2.2 QKV Projections (using native Tensor matmul `@`)
       // The checkpoint stores each matrix as [output][input], but `x @ W`
@@ -344,7 +347,7 @@ w : &TransformerWeights) -> i32 {
       }
 
       // 2.7 FFN RMSNorm
-      rmsnorm(s.xb, s.x, add_mut(w.rms_ffn_weight, (l * dim) as usize), dim);
+      rmsnorm(s.xb, s.x, add(w.rms_ffn_weight, (l * dim) as usize), dim);
 
       // 2.8 FFN Projections
       let mut w1_l = Tensor<f32, [?, ?]>::uninit([dim, hidden_dim]);
@@ -456,11 +459,11 @@ fn main() -> i32 {
   // Weights immediately follow the 7-integer config header (28 bytes)
   let weights_ptr : *mut f32 = add_mut(mapped_ptr, 7);
   let weights = load_weights(weights_ptr, config.dim, config.hidden_dim,
-  config.n_layers, config.n_heads, config.n_kv_heads,
-  config.seq_len, config.vocab_size);
+    config.n_layers, config.n_heads, config.n_kv_heads,
+    config.seq_len, config.vocab_size);
   let mut state = init_run_state(config.dim, config.hidden_dim, config.n_layers,
-  config.n_heads, config.n_kv_heads, config.seq_len,
-  config.vocab_size);
+    config.n_heads, config.n_kv_heads, config.seq_len,
+    config.vocab_size);
   let tokenizer_ptr
   : *mut i8 = unsafe { vx_build_tokenizer(tokenizer_path, config.vocab_size) };
 

@@ -1,0 +1,196 @@
+//===- hybrid.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// X25519MLKEM768, the hybrid key agreement of RFC 10024 for TLS 1.3. It runs ML-KEM-768 and
+// X25519 side by side and joins their shared secrets, so an attacker must break both of them.
+//
+// 1. The client sends its key share: an ML-KEM-768 encapsulation key and an X25519 public key.
+// 2. The server encapsulates to that key. It answers with the ciphertext and its own X25519
+//    public key, and it has the shared secret.
+// 3. The client decapsulates the ciphertext, and it gets the same shared secret.
+//
+// Each value puts the ML-KEM part first and the X25519 part second, as RFC 10024 says:
+//
+//   client share   the encapsulation key (1184 bytes), then the X25519 public key (32 bytes)
+//   server share   the ciphertext (1088 bytes), then the X25519 public key (32 bytes)
+//   shared secret  the ML-KEM shared secret (32 bytes), then the X25519 shared secret (32 bytes)
+//
+// When a check fails, a step gives the TLS alert that RFC 10024 names for it.
+//===----------------------------------------------------------------------===//
+import core::ct;
+import core::option;
+import core::result;
+import core::slice;
+import std::entropy;
+import std::vec;
+import vx_pqc::ml_kem;
+import vx_pqc::x25519;
+
+/// The bytes of the key share of the client.
+pub const X25519_MLKEM768_CLIENT_SHARE_BYTES : i32 = 1216;
+
+/// The bytes of the key share of the server.
+pub const X25519_MLKEM768_SERVER_SHARE_BYTES : i32 = 1120;
+
+/// The bytes of the shared secret.
+pub const X25519_MLKEM768_SECRET_BYTES : i32 = 64;
+
+// The bytes of the ML-KEM-768 encapsulation key and ciphertext.
+const ENCAPSULATION_KEY_BYTES : i32 = 1184;
+const CIPHERTEXT_BYTES : i32 = 1088;
+
+/// Why a step stopped, as the TLS alert that RFC 10024 gives for it.
+pub enum X25519MlKem768Error {
+  // The peer sent a value that fails a check: a key share of the wrong length, an encapsulation
+  // key that fails the check of section 7.2 of FIPS 203, or an X25519 public key that gives a
+  // shared secret of 0.
+  IllegalParameter,
+  // The ML-KEM decapsulation of the client failed for another reason.
+  InternalError,
+}
+
+/// The secrets of a client, from its key share until the answer of the server.
+pub struct X25519MlKem768Client {
+  // The ML-KEM-768 decapsulation key.
+  dk : Vec<Secret<u8>>,
+  // The X25519 scalar.
+  scalar : Vec<Secret<u8>>,
+}
+
+impl X25519MlKem768Client {
+  /// A client and its key share, from 96 random bytes of `entropy`.
+  pub fn new(entropy : &Entropy) -> (X25519MlKem768Client, Vec<u8>) {
+    let (ek, dk) = MlKem::ml_kem_768().keygen(entropy);
+    let scalar = secret_bytes(&entropy.bytes(X25519_BYTES));
+    return client(&ek, dk, scalar);
+  }
+
+  /// A client and its key share, from the ML-KEM seeds `d` and `z` and the X25519 scalar. Each
+  /// one has 32 bytes.
+  pub fn from_seeds(d : &Slice<Secret<u8>>, z : &Slice<Secret<u8>>, scalar : &Slice<Secret<u8>>) -> (X25519MlKem768Client, Vec<u8>) {
+    if scalar.len() != X25519_BYTES {
+      panic("X25519MLKEM768: the X25519 scalar has 32 bytes");
+    }
+    let (ek, dk) = MlKem::ml_kem_768().keygen_internal(d, z);
+    let mut own = Vec<Secret<u8>>::with_capacity(X25519_BYTES);
+    for i in 0..X25519_BYTES {
+      own.push(scalar[i]);
+    }
+    return client(&ek, dk, own);
+  }
+
+  /// The shared secret, from the key share of the server.
+  pub fn finish(self : &X25519MlKem768Client, server_share : &Slice<u8>) -> Result<Vec<Secret<u8>>, X25519MlKem768Error> {
+    // RFC 10024: the client checks the length of the ciphertext.
+    if server_share.len() != X25519_MLKEM768_SERVER_SHARE_BYTES {
+      return Result<Vec<Secret<u8>>, X25519MlKem768Error>::Err(X25519MlKem768Error::IllegalParameter);
+    }
+    let key = MlKem::ml_kem_768().decaps(&self.dk.slice(0, self.dk.len()), &server_share.slice(0, CIPHERTEXT_BYTES));
+    if key.is_none() {
+      return Result<Vec<Secret<u8>>, X25519MlKem768Error>::Err(X25519MlKem768Error::InternalError);
+    }
+    let x = x25519_secret(&self.scalar.slice(0, X25519_BYTES), &server_share.slice(CIPHERTEXT_BYTES, X25519_MLKEM768_SERVER_SHARE_BYTES));
+    if x.is_none() {
+      return Result<Vec<Secret<u8>>, X25519MlKem768Error>::Err(X25519MlKem768Error::IllegalParameter);
+    }
+    return Result<Vec<Secret<u8>>, X25519MlKem768Error>::Ok(join(&key.unwrap(), &x.unwrap()));
+  }
+}
+
+/// The key share of the server and the shared secret, for the key share of the client. The
+/// server takes 64 random bytes of `entropy`.
+pub fn x25519_mlkem768_server(entropy : &Entropy, client_share : &Slice<u8>) -> Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error> {
+  let m = secret_bytes(&entropy.bytes(32));
+  let scalar = secret_bytes(&entropy.bytes(X25519_BYTES));
+  return x25519_mlkem768_server_internal(client_share, &m.slice(0, 32), &scalar.slice(0, X25519_BYTES));
+}
+
+/// The key share of the server and the shared secret, for the key share of the client, from the
+/// ML-KEM message `m` and the X25519 scalar. Each one has 32 bytes.
+pub fn x25519_mlkem768_server_internal(client_share : &Slice<u8>, m : &Slice<Secret<u8>>, scalar : &Slice<Secret<u8>>) -> Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error> {
+  if m.len() != 32 || scalar.len() != X25519_BYTES {
+    panic("X25519MLKEM768: the message and the X25519 scalar have 32 bytes each");
+  }
+  if client_share.len() != X25519_MLKEM768_CLIENT_SHARE_BYTES {
+    return Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Err(X25519MlKem768Error::IllegalParameter);
+  }
+  let p = MlKem::ml_kem_768();
+  let ek = client_share.slice(0, ENCAPSULATION_KEY_BYTES);
+  // RFC 10024: the server checks the encapsulation key as section 7.2 of FIPS 203 says.
+  if !p.check_encapsulation_key(&ek) {
+    return Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Err(X25519MlKem768Error::IllegalParameter);
+  }
+  let x = x25519_secret(scalar, &client_share.slice(ENCAPSULATION_KEY_BYTES, X25519_MLKEM768_CLIENT_SHARE_BYTES));
+  if x.is_none() {
+    return Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Err(X25519MlKem768Error::IllegalParameter);
+  }
+  let (key, c) = p.encaps_internal(&ek, m);
+  let mut share = Vec<u8>::with_capacity(X25519_MLKEM768_SERVER_SHARE_BYTES);
+  append(&mut share, &c.slice(0, CIPHERTEXT_BYTES));
+  let public = x25519_public_key(scalar);
+  append(&mut share, &public.slice(0, X25519_BYTES));
+  return Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Ok((share, join(&key, &x.unwrap())));
+}
+
+// A client with its secrets, and its key share.
+fn client(ek : &Vec<u8>, dk : Vec<Secret<u8>>, scalar : Vec<Secret<u8>>) -> (X25519MlKem768Client, Vec<u8>) {
+  let mut share = Vec<u8>::with_capacity(X25519_MLKEM768_CLIENT_SHARE_BYTES);
+  append(&mut share, &ek.slice(0, ENCAPSULATION_KEY_BYTES));
+  let public = x25519_public_key(&scalar.slice(0, X25519_BYTES));
+  append(&mut share, &public.slice(0, X25519_BYTES));
+  return (X25519MlKem768Client { dk : dk, scalar : scalar }, share);
+}
+
+// The X25519 public key of `scalar`, for a key share. The key is public, so this is a call of
+// `declassify` that `vxc --audit` lists.
+fn x25519_public_key(scalar : &Slice<Secret<u8>>) -> Vec<u8> {
+  let base = x25519_base_point();
+  let key = x25519(scalar, &base.slice(0, X25519_BYTES));
+  let mut out = Vec<u8>::with_capacity(X25519_BYTES);
+  for i in 0..X25519_BYTES {
+    out.push(key[i].declassify());
+  }
+  return out;
+}
+
+// The X25519 shared secret of `scalar` and the public key of the peer. `None` when it is 0, a
+// check that RFC 10024 asks of both sides. Whether the step stops is public, so this is a call of
+// `declassify` that `vxc --audit` lists.
+fn x25519_secret(scalar : &Slice<Secret<u8>>, peer : &Slice<u8>) -> Option<Vec<Secret<u8>>> {
+  let key = x25519(scalar, peer);
+  if x25519_is_all_zero(&key.slice(0, X25519_BYTES)).declassify() {
+    return Option<Vec<Secret<u8>>>::None();
+  }
+  return Option<Vec<Secret<u8>>>::Some(key);
+}
+
+// The ML-KEM shared secret, then the X25519 shared secret.
+fn join(ml_kem : &Vec<Secret<u8>>, x : &Vec<Secret<u8>>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(X25519_MLKEM768_SECRET_BYTES);
+  for i in 0..ml_kem.len() {
+    out.push(ml_kem[i]);
+  }
+  for i in 0..x.len() {
+    out.push(x[i]);
+  }
+  return out;
+}
+
+fn append(out : &mut Vec<u8>, bytes : &Slice<u8>) -> void {
+  for i in 0..bytes.len() {
+    out.push(bytes[i]);
+  }
+}
+
+// Each byte of `v` as a secret.
+fn secret_bytes(v : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return out;
+}

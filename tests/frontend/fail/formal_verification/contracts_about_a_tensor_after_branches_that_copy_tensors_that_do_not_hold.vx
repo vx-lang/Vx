@@ -1,0 +1,59 @@
+// After branches that copy tensors into `r`, each element of `r` is the element of one of them.
+// The prover must refuse each proof below.
+// `contracts_about_a_tensor_after_branches_that_copy_tensors.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_branches_that_differ' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_in_a_branch' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_written_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_branch_that_writes_an_element' cannot prove postcondition
+
+// `r` can be `c`, whose element 0 is 2.
+fn _branches_that_differ(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1 && c[0] == 2
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  return r[0];
+}
+
+fn _a_write_in_a_branch(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1 && c[0] == 1
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+    r[0] = 5;
+  }
+  return r[0];
+}
+
+fn _the_written_element(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1 && c[0] == 1
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  r[0] = 5;
+  return r[0];
+}
+
+// When `k` is false, `r[1]` is `a[1]`, which is 2. That branch does not copy a tensor.
+fn _a_branch_that_writes_an_element(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[1] == 2 && c[1] == 1
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+  } else {
+    r[0] = 9;
+  }
+  return r[1];
+}
+
+fn main() -> i32 {
+  return 0;
+}

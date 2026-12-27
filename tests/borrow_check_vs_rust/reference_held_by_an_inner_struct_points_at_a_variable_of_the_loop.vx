@@ -1,0 +1,28 @@
+// In a loop, `q10.p` points at `x11`, a variable of the loop body. The program gives `r4` the
+// result of `get_p(&q10)`, which returns `q10.p`. `r4` is read after the loop, when `x11` is
+// gone.
+//
+// RUST: E0597
+// VX: E4005
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn get_p(q : &R) -> &i64 {
+  return q.p;
+}
+
+fn main() -> i32 {
+  let mut x2 = 1i64;
+  let mut r4 = &x2;
+  let mut i9 = 0i64;
+  while i9 < 2i64 {
+    let mut x11 = i9;
+    let mut q10 = R { p : &x11, n : 3i64 };
+    r4 = get_p(&q10);
+    i9 = i9 + 1i64;
+  }
+  println!("{}", *r4);
+  return 0;
+}

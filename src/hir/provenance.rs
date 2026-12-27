@@ -20,6 +20,7 @@
 // - through a raw pointer field, the result points into the struct that holds the field.
 //
 //===----------------------------------------------------------------------===//
+use crate::hir::places::{SummaryEnd, SummaryStep};
 use crate::symbol::Symbol;
 use crate::syntax::{
     ElementType, EnumDecl, Expr, Function, FunctionCallExpr, GenericParam, ImplBlock, Pattern,
@@ -47,7 +48,42 @@ fn has(bits: u32, slot: usize) -> bool {
     slot < 32 && bits & (1u32 << slot) != 0
 }
 
+/// What a call's result keeps of one argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgFlow {
+    /// The result may point where the argument points.
+    Into,
+    /// The result may point only where a reference that the argument holds points.
+    HeldOnly,
+    /// The result keeps nothing of the argument.
+    NotInResult,
+}
+
 impl ReturnProvenance {
+    /// What the result keeps of the argument at `slot`. Only a `FromParams` summary can say
+    /// less than `Into`.
+    pub(crate) fn flow_of(&self, slot: usize) -> ArgFlow {
+        match self {
+            ReturnProvenance::FromParams { .. } if self.includes(slot) => ArgFlow::Into,
+            ReturnProvenance::FromParams { .. } if self.holds(slot) => ArgFlow::HeldOnly,
+            ReturnProvenance::FromParams { .. } => ArgFlow::NotInResult,
+            _ => ArgFlow::Into,
+        }
+    }
+
+    /// The summary that the inline code of [`encode_return_provenance`] stands for. A code has
+    /// no `held` set, so a named parameter is in `into`.
+    pub(crate) fn from_inline_code(code: u8) -> ReturnProvenance {
+        match code {
+            0 => ReturnProvenance::NotAReference,
+            1..=4 => ReturnProvenance::FromParams {
+                into: 1 << (code - 1),
+                held: 0,
+            },
+            _ => ReturnProvenance::AnyParam,
+        }
+    }
+
     /// Does a call whose result is kept keep the borrow that the argument at `slot` makes?
     pub fn includes(&self, slot: usize) -> bool {
         match self {
@@ -99,6 +135,122 @@ pub fn inline_prov_includes(prov: u8, slot: usize) -> bool {
         0 => false,
         1..=4 => slot == (prov as usize - 1),
         _ => true, // 7 = conservative top; 5/6 are reserved and treated conservatively.
+    }
+}
+
+/// A place that a borrow clause names, such as `self.elements[from..to]`: a reference parameter,
+/// then fields and ranges. An end of a range is a number, or an integer parameter plus a number.
+/// Each call puts its arguments in place of those parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceSummary {
+    /// The position of the reference parameter among the parameters.
+    pub param: usize,
+    pub steps: Vec<SummaryStep>,
+}
+
+impl PlaceSummary {
+    /// Read `e`, a place in a clause of `f`. The message says why `e` is not such a place. The
+    /// reader of the clause must check the fields: a field that holds a reference leads out of
+    /// the memory of the parameter.
+    pub fn of_clause(f: &Function, e: &Expr) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        let param = Self::read(f, e, &mut steps)?;
+        Ok(Self { param, steps })
+    }
+
+    fn read(f: &Function, e: &Expr, steps: &mut Vec<SummaryStep>) -> Result<usize, String> {
+        let param = |name: &Symbol| f.params.iter().position(|(n, _)| n == name);
+        match e {
+            Expr::Identifier(id) => match param(&id.name) {
+                Some(slot) if matches!(f.params[slot].1, Type::Borrow { .. }) => Ok(slot),
+                Some(slot) => Err(format!(
+                    "a place in a clause starts at a reference parameter, but `{}` is `{}`",
+                    id.name, f.params[slot].1
+                )),
+                None => Err(format!("`{}` is not a parameter of `{}`", id.name, f.name)),
+            },
+            Expr::Dereference(d) if matches!(&*d.expr, Expr::Identifier(_)) => {
+                Self::read(f, &d.expr, steps)
+            }
+            Expr::MemberAccess(m) => {
+                let slot = Self::read(f, &m.base, steps)?;
+                steps.push(SummaryStep::Field(m.member.clone()));
+                Ok(slot)
+            }
+            Expr::IndexAccess(ix) => {
+                let slot = Self::read(f, &ix.base, steps)?;
+                let Expr::Range(r) = &*ix.index else {
+                    return Err("an index in a place of a clause must be a range, such as \
+                         `self.elements[from..to]`"
+                        .into());
+                };
+                steps.push(SummaryStep::Rows {
+                    start: Self::end(f, &r.start)?,
+                    end: Self::end(f, &r.end)?,
+                });
+                Ok(slot)
+            }
+            _ => Err(
+                "a place in a clause is a parameter, then fields and ranges, such as \
+                      `self.elements[from..to]`"
+                    .into(),
+            ),
+        }
+    }
+
+    /// An end of a range: a number, or an integer parameter plus or minus a number.
+    fn end(f: &Function, e: &Expr) -> Result<SummaryEnd, String> {
+        let number = |e: &Expr| match e {
+            Expr::Number(n) => n.value.parse::<i128>().ok(),
+            _ => None,
+        };
+        let param = |e: &Expr| {
+            match e {
+            Expr::Identifier(id) => f.params.iter().position(|(n, ty)| {
+                *n == id.name
+                    && matches!(ty, Type::Scalar(s) if s.int_bits().is_some() && *s != ElementType::Bool)
+            }),
+            _ => None,
+        }
+        };
+        let read = || match e {
+            Expr::BinaryOp(b) if b.op == crate::syntax::BinaryOp::Add => {
+                match (param(&b.lhs), number(&b.rhs)) {
+                    (Some(slot), Some(offset)) => Some((slot, offset)),
+                    _ => Some((param(&b.rhs)?, number(&b.lhs)?)),
+                }
+            }
+            Expr::BinaryOp(b) if b.op == crate::syntax::BinaryOp::Sub => {
+                Some((param(&b.lhs)?, number(&b.rhs)?.checked_neg()?))
+            }
+            e => Some((param(e)?, 0)),
+        };
+        if let Some(n) = number(e) {
+            return Ok(SummaryEnd::Number(n));
+        }
+        match read() {
+            Some((slot, offset)) => Ok(SummaryEnd::Param { slot, offset }),
+            None => Err(format!(
+                "an end of a range in a clause must be a number, or an integer parameter plus \
+                 or minus a number, but it is `{}`",
+                crate::hir::prover::to_source(e).unwrap_or_default()
+            )),
+        }
+    }
+
+    /// The path that a call with the arguments `args` borrows: `arg_path`, the path of the
+    /// argument for [`Self::param`], then the steps with the arguments in place of the
+    /// parameters.
+    pub fn path_at_call<T: AsRef<str> + From<String> + Clone>(
+        &self,
+        arg_path: &[T],
+        args: &[Expr],
+    ) -> Vec<T> {
+        let mut path = arg_path.to_vec();
+        for step in &self.steps {
+            crate::hir::places::push_summary_step(&mut path, step, args);
+        }
+        path
     }
 }
 
@@ -480,7 +632,7 @@ struct Place {
     at: Prov,
     holds: Prov,
     /// The variable whose own memory holds the place, if no pointer is on the way to it.
-    owner: Option<String>,
+    owner: Option<VarKey>,
     /// The place is the whole variable `owner`.
     whole: bool,
 }
@@ -500,9 +652,9 @@ impl Place {
 struct ProvWalk<'a> {
     /// Each variable, parameters too: where its value may point, joined over every value it is
     /// given, and its type when the walk knows it.
-    vars: HashMap<String, (Prov, Option<Type>)>,
+    vars: HashMap<VarKey, (Prov, Option<Type>)>,
     /// The variables whose address the body takes. A call may change them through it.
-    borrowed: HashSet<String>,
+    borrowed: HashSet<VarKey>,
     /// Where each returned value may point, joined.
     returned: Prov,
     saw_return: bool,
@@ -523,9 +675,17 @@ struct ProvWalk<'a> {
 }
 
 /// The variable at the root of `x`, `x.f` and `x[i]`.
-fn root_var(e: &Expr) -> Option<&str> {
+/// A variable of the walk: its name, and its local when the body is numbered. A use with no
+/// local stands for each variable of its name.
+type VarKey = (Symbol, Option<crate::syntax::LocalId>);
+
+fn key_of(id: &crate::syntax::IdentifierExpr) -> VarKey {
+    (id.name.clone(), id.local)
+}
+
+fn root_var(e: &Expr) -> Option<VarKey> {
     match e {
-        Expr::Identifier(id) => Some(id.name.as_ref()),
+        Expr::Identifier(id) => Some(key_of(id)),
         Expr::MemberAccess(m) => root_var(&m.base),
         Expr::IndexAccess(ix) => root_var(&ix.base),
         _ => None,
@@ -554,7 +714,8 @@ impl<'a> ProvWalk<'a> {
         };
         for (slot, (name, ty)) in func.params.iter().enumerate() {
             let v = walk.param_value(slot, ty);
-            walk.vars.insert(name.to_string(), (v, Some(ty.clone())));
+            let key = (name.clone(), func.param_local(slot));
+            walk.vars.insert(key, (v, Some(ty.clone())));
         }
         walk
     }
@@ -573,9 +734,23 @@ impl<'a> ProvWalk<'a> {
         }
     }
 
-    /// Give the variable `name` the value `v` too.
-    fn assign(&mut self, name: &str, v: Prov, ty: Option<Type>) {
-        match self.vars.get_mut(name) {
+    /// Give the variable `key` the value `v` too. A write with no local may be to each variable
+    /// of its name, so each of them gets `v`.
+    fn assign(&mut self, key: VarKey, v: Prov, ty: Option<Type>) {
+        if key.1.is_none() {
+            let of_the_name: Vec<VarKey> = (self.vars.keys())
+                .filter(|(name, local)| *name == key.0 && local.is_some())
+                .cloned()
+                .collect();
+            for other in of_the_name {
+                self.assign_one(other, v, None);
+            }
+        }
+        self.assign_one(key, v, ty);
+    }
+
+    fn assign_one(&mut self, key: VarKey, v: Prov, ty: Option<Type>) {
+        match self.vars.get_mut(&key) {
             Some(entry) => {
                 if entry.0.join(v) != entry.0 {
                     entry.0 = entry.0.join(v);
@@ -587,16 +762,26 @@ impl<'a> ProvWalk<'a> {
                 }
             }
             None => {
-                self.vars.insert(name.to_string(), (v, ty));
+                self.vars.insert(key, (v, ty));
                 self.changed = true;
             }
         }
     }
 
-    fn var(&self, name: &str) -> Option<(Prov, Option<Type>)> {
-        let (v, ty) = self.vars.get(name)?.clone();
+    /// The value of the variable `key`. A use with no local joins each variable of its name, and
+    /// a variable with a local also gets what a write with no local gave its name.
+    fn var(&self, key: &VarKey) -> Option<(Prov, Option<Type>)> {
+        let may_be = |(name, local): &VarKey| {
+            *name == key.0 && (key.1.is_none() || local.is_none() || *local == key.1)
+        };
+        let mut found = (self.vars.iter()).filter(|(k, _)| may_be(k));
+        let (_, first) = found.next()?;
+        let (v, ty) = found.fold(first.clone(), |(v, ty), (_, (w, t))| {
+            (v.join(*w), ty.or(t.clone()))
+        });
         // A call or a store through a pointer may have changed a variable whose address was taken.
-        if self.stores && self.borrowed.contains(name) && !ty.as_ref().is_some_and(holds_nothing) {
+        let borrowed = self.borrowed.iter().any(may_be);
+        if self.stores && borrowed && !ty.as_ref().is_some_and(holds_nothing) {
             return Some((Prov::ANY, ty));
         }
         Some((v, ty))
@@ -609,10 +794,9 @@ impl<'a> ProvWalk<'a> {
             return;
         };
         let is_ref = self
-            .vars
-            .get(root)
+            .var(&root)
             .is_some_and(|(_, ty)| ty.as_ref().is_some_and(type_is_ref));
-        if !is_ref && self.borrowed.insert(root.to_string()) {
+        if !is_ref && self.borrowed.insert(root) {
             self.changed = true;
         }
     }
@@ -681,11 +865,11 @@ impl<'a> ProvWalk<'a> {
     fn place(&mut self, e: &Expr) -> Option<(Place, Option<Type>)> {
         match e {
             Expr::Identifier(id) => {
-                let (holds, ty) = self.var(id.name.as_ref())?;
+                let (holds, ty) = self.var(&key_of(id))?;
                 let place = Place {
                     at: Prov::LOCAL,
                     holds,
-                    owner: Some(id.name.to_string()),
+                    owner: Some(key_of(id)),
                     whole: true,
                 };
                 Some((place, ty))
@@ -748,7 +932,7 @@ impl<'a> ProvWalk<'a> {
             | Expr::MemorySpace(_)
             | Expr::Topology(_)
             | Expr::TransferPredicate(_) => (Prov::NONE, None),
-            Expr::Identifier(id) => match self.var(id.name.as_ref()) {
+            Expr::Identifier(id) => match self.var(&key_of(id)) {
                 Some(v) => v,
                 None if matches!(id.name.as_ref(), "true" | "false") => (Prov::NONE, bool_ty),
                 None => (Prov::ANY, None),
@@ -896,7 +1080,7 @@ impl<'a> ProvWalk<'a> {
 
     fn bind(&mut self, pattern: &Pattern, v: Prov) {
         match pattern {
-            Pattern::Identifier(name) => self.assign(name.as_ref(), v, None),
+            Pattern::Identifier(name, local) => self.assign((name.clone(), *local), v, None),
             Pattern::EnumVariant {
                 payload: Some(parts),
                 ..
@@ -924,8 +1108,8 @@ impl<'a> ProvWalk<'a> {
             Some(i) if name.ends_with('>') => &name[..i],
             _ => name,
         };
-        // A variable of the same name, a closure, hides the function.
-        let hidden = self.vars.contains_key(name);
+        // A variable of the same name, a closure, hides the function. A call holds no local.
+        let hidden = self.vars.keys().any(|(n, _)| n.as_ref() == name);
         let not_kept = if hidden { 0 } else { (self.not_kept)(name) };
         // The function may store what it is given where a parameter reaches, through an argument
         // that lets it write there. It stores no argument that it says `!keeps` for.
@@ -998,7 +1182,7 @@ impl<'a> ProvWalk<'a> {
         match stmt {
             Statement::LetDecl(l) => {
                 let (v, ty) = self.value(&l.expr);
-                self.assign(l.name.as_ref(), v, l.ty_ann.clone().or(ty));
+                self.assign((l.name.clone(), l.local), v, l.ty_ann.clone().or(ty));
             }
             Statement::Return(r) => {
                 if let Some(e) = &r.expr {
@@ -1013,7 +1197,7 @@ impl<'a> ProvWalk<'a> {
                 let (v, _) = self.value(&f.iterable);
                 // The loop calls `next` on the iterator, which may store what it holds.
                 self.store_somewhere(v);
-                self.assign(&f.iter, Prov::ANY, None);
+                self.assign((f.iter.as_str().into(), f.local), Prov::ANY, None);
                 self.join_all(&f.invariants);
                 self.walk_block(&f.body);
             }
@@ -1043,10 +1227,10 @@ impl<'a> ProvWalk<'a> {
         match self.place(lhs) {
             Some((
                 Place {
-                    owner: Some(name), ..
+                    owner: Some(key), ..
                 },
                 _,
-            )) => self.assign(&name, v, None),
+            )) => self.assign(key, v, None),
             _ => self.store_somewhere(v),
         }
     }
@@ -1687,6 +1871,196 @@ mod tests {
                     "summary {prov:?} flags slot {slot} but the packed code {code} does not"
                 );
             }
+        }
+    }
+
+    /// A code read back gives a summary that keeps each argument the code keeps.
+    #[test]
+    fn a_summary_read_from_an_inline_code_keeps_what_the_code_keeps() {
+        for code in [0u8, 1, 2, 3, 4, 7] {
+            let prov = ReturnProvenance::from_inline_code(code);
+            assert_eq!(encode_return_provenance(&prov), code);
+            for slot in 0..32 {
+                let kept = prov.flow_of(slot) == ArgFlow::Into;
+                assert!(
+                    !inline_prov_includes(code, slot) || kept,
+                    "code {code} slot {slot}"
+                );
+            }
+        }
+    }
+
+    const SLICES: &str = "
+        struct Vec<T> { data : *mut T, len : i32 }
+        struct Slice<T> { data : *mut T, len : i32 }
+        fn slice<T>(self : &Vec<T>, from : i32, to : i32) -> Slice<T>
+        ensures points_only_into(return, self.elements[from..to])
+        { return Slice { data : self.data, len : to - from }; }
+        fn set<T>(self : &mut Vec<T>, index : i32, val : T) -> i32
+        ensures writes_only(self.elements[index..index + 1])
+        { return 0; }
+        fn last_two<T>(self : &mut Vec<T>, to : i32) -> i32
+        ensures writes_only(self.elements[to - 2..to])
+        { return 0; }
+        fn caller(v : &mut Vec<i32>, k : i32, n : i32) -> i32 {
+          let a = slice(v, 2, 6);
+          let b = slice(v, k, n - 1);
+          let c = slice(v, k * 2, 8);
+          let d = slice(v, 4, 2);
+          let e = set(v, k + 2, 7);
+          let f = set(v, 3, 7);
+          return 0;
+        }
+    ";
+
+    /// The place that the last clause of `fname` names.
+    fn place_of_clause(
+        program: &crate::syntax::Program,
+        fname: &str,
+    ) -> Result<PlaceSummary, String> {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == fname)
+            .expect("function present");
+        let Some(Expr::FunctionCall(clause)) = f.ensures.last() else {
+            panic!("`{fname}` has no clause");
+        };
+        PlaceSummary::of_clause(f, clause.args.last().expect("a place"))
+    }
+
+    /// The arguments of each call in `caller`, in order.
+    fn calls_in_caller(program: &crate::syntax::Program) -> Vec<Vec<Expr>> {
+        let caller = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == "caller")
+            .expect("caller present");
+        let mut calls = Vec::new();
+        crate::syntax::visit_exprs(&caller.body, &mut |e| {
+            if let Expr::FunctionCall(fc) = e {
+                calls.push(fc.args.clone());
+            }
+        });
+        calls
+    }
+
+    #[test]
+    fn a_clause_names_a_place_with_terms_over_parameters() {
+        let program = parse(SLICES);
+        let field = |f: &str| SummaryStep::Field(f.into());
+        let param = |slot, offset| SummaryEnd::Param { slot, offset };
+        assert_eq!(
+            place_of_clause(&program, "slice"),
+            Ok(PlaceSummary {
+                param: 0,
+                steps: vec![
+                    field("elements"),
+                    SummaryStep::Rows {
+                        start: param(1, 0),
+                        end: param(2, 0)
+                    }
+                ],
+            })
+        );
+        assert_eq!(
+            place_of_clause(&program, "set"),
+            Ok(PlaceSummary {
+                param: 0,
+                steps: vec![
+                    field("elements"),
+                    SummaryStep::Rows {
+                        start: param(1, 0),
+                        end: param(1, 1)
+                    }
+                ],
+            })
+        );
+        assert_eq!(
+            place_of_clause(&program, "last_two"),
+            Ok(PlaceSummary {
+                param: 0,
+                steps: vec![
+                    field("elements"),
+                    SummaryStep::Rows {
+                        start: param(1, -2),
+                        end: param(1, 0)
+                    }
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_call_puts_its_arguments_in_place_of_the_parameters() {
+        let mut program = parse(SLICES);
+        crate::syntax::locals::number_locals_in(&mut program);
+        let slice = place_of_clause(&program, "slice").expect("a place");
+        let set = place_of_clause(&program, "set").expect("a place");
+        let calls = calls_in_caller(&program);
+        let local = |e: &Expr| match e {
+            Expr::Identifier(id) => id.local.expect("a local").0,
+            Expr::BinaryOp(b) => match &*b.lhs {
+                Expr::Identifier(id) => id.local.expect("a local").0,
+                _ => panic!("not a variable plus a number"),
+            },
+            _ => panic!("not a variable"),
+        };
+        let (k, n) = (local(&calls[1][1]), local(&calls[1][2]));
+        let k_number = format!("[k#{k}..n#{n}-1]");
+        let k_plus_two = format!("[k#{k}+2..k#{k}+3]");
+        let cases: [(&PlaceSummary, usize, &str); 6] = [
+            (&slice, 0, "[2..6]"),
+            (&slice, 1, &k_number),
+            // `k * 2` is not a variable plus a number, so the range holds any row.
+            (&slice, 2, "[..]"),
+            // A range that ends before it starts holds any row.
+            (&slice, 3, "[..]"),
+            (&set, 4, &k_plus_two),
+            (&set, 5, "[3..4]"),
+        ];
+        for (summary, call, rows) in cases {
+            let path: Vec<String> = summary.path_at_call(&[] as &[String], &calls[call]);
+            assert_eq!(path, ["elements", rows], "call {call}");
+        }
+        // The place goes after the path of the argument, and a whole borrow stays whole.
+        let path = slice.path_at_call(&["inner".to_string()], &calls[0]);
+        assert_eq!(path, ["inner", "elements", "[2..6]"]);
+        let path = slice.path_at_call(&["[*]".to_string()], &calls[0]);
+        assert_eq!(path, ["[*]"]);
+    }
+
+    #[test]
+    fn a_place_in_a_clause_starts_at_a_reference_and_has_ranges_over_integers() {
+        let program = parse(
+            "
+            struct Vec<T> { data : *mut T, len : i32 }
+            fn row<T>(self : &Vec<T>, i : i32) -> i32
+            ensures writes_only(self.elements[i])
+            { return 0; }
+            fn twice<T>(self : &Vec<T>, i : i32) -> i32
+            ensures writes_only(self.elements[i..i * 2])
+            { return 0; }
+            fn by_value<T>(self : Vec<T>, i : i32) -> i32
+            ensures writes_only(self.elements[0..i])
+            { return 0; }
+            fn by_reference<T>(self : &Vec<T>, i : &i32) -> i32
+            ensures writes_only(self.elements[0..i])
+            { return 0; }
+            fn by_float<T>(self : &Vec<T>, x : f32) -> i32
+            ensures writes_only(self.elements[0..x])
+            { return 0; }
+        ",
+        );
+        for (fname, message) in [
+            ("row", "must be a range"),
+            ("twice", "`i * 2`"),
+            ("by_value", "starts at a reference parameter"),
+            ("by_reference", "but it is `i`"),
+            ("by_float", "but it is `x`"),
+        ] {
+            let err = place_of_clause(&program, fname).expect_err(fname);
+            assert!(err.contains(message), "{fname}: {err}");
         }
     }
 }

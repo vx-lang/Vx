@@ -30,8 +30,6 @@ pub struct Location {
   pub get file : *const i8,
   pub get line : i32,
   pub get column : i32,
-
-  invariant true,
 }
 
 // A `Location` is three numbers, so it can be given to many calls.

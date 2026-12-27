@@ -1,0 +1,115 @@
+//===- a_variable_that_hides_another_is_its_own_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each kind of variable can hide an older variable with the same name: a `let`, a `for`
+// variable, a name in a `match` pattern and a closure parameter. The compiler gives each
+// variable an ID of its own, and stops with an internal error when a use of a name finds a
+// different variable than that ID. The outer variable comes back at the end of the block.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: a let: 12
+// CHECK-NEXT: a parameter: 8
+// CHECK-NEXT: a block: 21
+// CHECK-NEXT: a for variable: 37
+// CHECK-NEXT: a match name: 5 9
+// CHECK-NEXT: a closure parameter: 111
+// CHECK-NEXT: a task: 5
+// CHECK-NEXT: after the task: 3
+
+import core::result;
+
+struct Holder {
+  v : i64,
+}
+
+fn check(h : Holder) -> Result<i64, i32> {
+  return Result<i64, i32>::Ok(h.v);
+}
+
+fn a_let_reads_the_one_it_hides() -> i32 {
+  let x = 5;
+  let x = x + 7;
+  return x;
+}
+
+fn a_let_hides_a_parameter(x : i32) -> i32 {
+  let x = x * 2;
+  return x;
+}
+
+fn a_block_hides_until_its_end(c : bool) -> i32 {
+  let x = 1;
+  let mut inner = 0;
+  if c {
+    let x = 2;
+    inner = x;
+  }
+  return inner * 10 + x;
+}
+
+fn a_for_variable_hides(n : i32) -> i32 {
+  let i = 7;
+  let mut sum = 0;
+  for i in 0..n {
+    sum = sum + i;
+  }
+  return sum * 10 + i;
+}
+
+fn a_match_name_hides(o : Option<i32>) -> i32 {
+  let v = 9;
+  let got = match o {
+    Option<i32>::Some(v) => {
+      v
+    }
+    Option<i32>::None => {
+      v
+    }
+  };
+  return got;
+}
+
+fn a_closure_parameter_hides(x : i32) -> i32 {
+  let k = 3;
+  let add = |x : i32| -> i32 {
+    x + k
+  };
+  return add(8) * 10 + x;
+}
+
+// The compiler looks at the type of the task's last expression before it checks the task's
+// body, so outside the scope of the task's `t`.
+fn a_task_hides() -> void {
+  let t = 3;
+  let b = Holder { v : 5 };
+  tasks {
+    spawn {
+      let t = b;
+      match check(t) {
+        Result<i64, i32>::Ok(v) => {
+          println!("a task: {}", v);
+        }
+        Result<i64, i32>::Err(_e) => {}
+      }
+    };
+  };
+  println!("after the task: {}", t);
+}
+
+fn main() -> i32 {
+  println!("a let: {}", a_let_reads_the_one_it_hides());
+  println!("a parameter: {}", a_let_hides_a_parameter(4));
+  println!("a block: {}", a_block_hides_until_its_end(true));
+  println!("a for variable: {}", a_for_variable_hides(3));
+  let some = a_match_name_hides(Option<i32>::Some(5));
+  println!("a match name: {} {}", some, a_match_name_hides(Option<i32>::None));
+  println!("a closure parameter: {}", a_closure_parameter_hides(1));
+  a_task_hides();
+  return 0;
+}

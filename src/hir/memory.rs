@@ -961,6 +961,7 @@ mod tests {
         assert_eq!(static_tensor_size(&f32, &back), StaticSize::Bytes(8));
         // A dimension that is not constant makes the whole shape unknown, even next to a bad one.
         let n = Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "n".into(),
             span: crate::syntax::Span::default(),
         });
@@ -973,6 +974,7 @@ mod tests {
     #[test]
     fn tensor_bytes_declines_non_constant_dimensions() {
         let ident = Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "n".into(),
             span: crate::syntax::Span::default(),
         });
@@ -1434,6 +1436,7 @@ mod tests {
     fn tensor_bytes_dynamic_shape_is_unknown() {
         // A non-literal dimension (an identifier) => size unknown => no check possible.
         let dyn_dim = Expr::Identifier(crate::syntax::IdentifierExpr {
+            local: None,
             name: "N".into(),
             span: crate::syntax::Span::default(),
         });

@@ -284,9 +284,9 @@ pub struct DriverOptions {
     /// buffering, which the memory model otherwise forbids. The default,
     /// `-fno-weak-relaxed-atomics`, makes each relaxed read an acquire read.
     ///
-    /// `-fbounds-checks`: an index outside the shape of a tensor stops the program with an
-    /// error. The check is in CPU code, not in a GPU kernel. The default, `-fno-bounds-checks`,
-    /// does not check indices.
+    /// `-fbounds-checks`, the default: an index outside the shape of a tensor stops the program
+    /// with an error. The check is in CPU code, not in a GPU kernel. `-fno-bounds-checks` does not
+    /// check indices.
     ///
     /// For each feature, the last one wins
     #[arg(short = 'f', value_name = "FEATURE", value_parser = ["auto-schedule-levels", "no-auto-schedule-levels", "weak-relaxed-atomics", "no-weak-relaxed-atomics", "bounds-checks", "no-bounds-checks"])]
@@ -355,28 +355,29 @@ fn set_lowering_target<'c>(
 }
 
 impl DriverOptions {
-    /// Whether `-f<name>` is on: the last of it and `-fno-<name>`.
-    fn feature(&self, name: &str) -> bool {
+    /// Whether `-f<name>` is on: the last of it and `-fno-<name>`, or `default` when the command
+    /// line has neither.
+    fn feature(&self, name: &str, default: bool) -> bool {
         self.features
             .iter()
             .rev()
             .find(|f| f.strip_prefix("no-").unwrap_or(f) == name)
-            .is_some_and(|f| f == name)
+            .map_or(default, |f| f == name)
     }
 
     /// Whether `-fauto-schedule-levels` is on.
     pub fn auto_schedule_levels(&self) -> bool {
-        self.feature("auto-schedule-levels")
+        self.feature("auto-schedule-levels", false)
     }
 
     /// Whether `-fweak-relaxed-atomics` is on.
     pub fn weak_relaxed_atomics(&self) -> bool {
-        self.feature("weak-relaxed-atomics")
+        self.feature("weak-relaxed-atomics", false)
     }
 
-    /// Whether `-fbounds-checks` is on.
+    /// Whether `-fbounds-checks` is on. It is the default.
     pub fn bounds_checks(&self) -> bool {
-        self.feature("bounds-checks")
+        self.feature("bounds-checks", true)
     }
 
     /// Whether `--sanitize=thread` is on.
@@ -782,6 +783,7 @@ impl CompilerDriver {
                 sched,
                 intern_mode,
                 self.options.auto_schedule_levels(),
+                self.options.bounds_checks(),
                 reported,
             )
             .map_err(|e| match e {
@@ -1207,10 +1209,13 @@ impl CompilerDriver {
     fn session_with_interfaces(
         interfaces: &[Vec<u8>],
         auto_schedule_levels: bool,
+        bounds_checks: bool,
     ) -> Result<std::sync::Arc<GlobalSession>, String> {
         if interfaces.is_empty() {
             return Ok(std::sync::Arc::new(
-                GlobalSession::new(1).auto_schedule_levels(auto_schedule_levels),
+                GlobalSession::new(1)
+                    .auto_schedule_levels(auto_schedule_levels)
+                    .bounds_checks(bounds_checks),
             ));
         }
         let load = |b: &[u8]| {
@@ -1226,7 +1231,9 @@ impl CompilerDriver {
             reg.merge_from(load(bytes)?);
         }
         Ok(std::sync::Arc::new(
-            GlobalSession::with_registry(1, reg).auto_schedule_levels(auto_schedule_levels),
+            GlobalSession::with_registry(1, reg)
+                .auto_schedule_levels(auto_schedule_levels)
+                .bounds_checks(bounds_checks),
         ))
     }
 
@@ -1387,8 +1394,11 @@ impl CompilerDriver {
         // Imported calls whose module resolved to a `.vxlib` (auto-loaded or `--link-interface`) are
         // never parsed; the session carries the merged interface registry so those calls resolve
         // against it. With no interfaces, an empty registry — the AST env resolves everything (#219).
-        let global_session =
-            Self::session_with_interfaces(interfaces, self.options.auto_schedule_levels())?;
+        let global_session = Self::session_with_interfaces(
+            interfaces,
+            self.options.auto_schedule_levels(),
+            self.options.bounds_checks(),
+        )?;
 
         // Every function names its file, so a diagnostic found while checking it names the
         // file too, wherever the check runs from. A struct names its file, because only that
@@ -1463,6 +1473,7 @@ impl CompilerDriver {
         // Everything that is about the program as a whole rather than one function, before any
         // body is checked. Shared with the parallel pipeline so the two frontends cannot drift.
         checker.errors.file = whole_program_file;
+        checker.traffic.build_program_graphs = self.options.diagnostics_json.is_some();
         checker.check_whole_program_declarations();
         // Each type, trait and constant that a file names, from the bodies as written.
         checker.check_names_reach_their_items(std::iter::once(&*ast).chain(other_asts.values()));
@@ -1635,6 +1646,7 @@ impl CompilerDriver {
                 &checker.traffic.staging_routes,
                 &checker.traffic.resident_sets,
                 &checker.traffic.spawn_regions,
+                &checker.traffic.program_graphs,
                 filename,
                 self.options
                     .machine
@@ -1961,7 +1973,7 @@ impl CompilerDriver {
         // outside the flat subset, so it never regresses against the AST oracle; `--legacy-codegen`
         // forces the AST path (#201).
         let flat_module = if self.options.legacy_codegen {
-            None
+            Err(NoFlatModule::NotTried)
         } else {
             Self::build_flat_module(
                 &context,
@@ -1970,19 +1982,20 @@ impl CompilerDriver {
                 interfaces,
                 matches!(self.options.action, Action::EmitPtx | Action::EmitMsl),
                 self.options.auto_schedule_levels(),
+                self.options.bounds_checks(),
                 spawn_pure,
             )?
         };
 
         let module = match flat_module {
-            Some(m) => {
+            Ok(m) => {
                 // Quiet by default: the flat path is the usual one. VX_FLAT_DBG asks for the line.
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-codegen] emitted module via the flat path");
                 }
                 m
             }
-            None if !interfaces.is_empty() => {
+            Err(why) if !interfaces.is_empty() => {
                 // The AST codegen path cannot link an interface import: only the flat path reads
                 // `body_of` (the imported function has no AST in this compile). So a flat decline here
                 // is a hard, clean error — never an AST-fallback ICE ("Function … not found"). The
@@ -1995,6 +2008,14 @@ impl CompilerDriver {
                          `.vxlib`. Compile it without `--legacy-codegen`."
                     ));
                 }
+                if why == NoFlatModule::DoesNotParse {
+                    return Err(format!(
+                        "Cannot compile '{filename}': it imports a `.vxlib`, and the default code \
+                         generator generated MLIR that does not parse. Only that code generator can \
+                         link the functions of a `.vxlib`. The `[flat-codegen]` line above names \
+                         the function. This is a bug in the compiler."
+                    ));
+                }
                 return Err(format!(
                     "Cannot compile '{filename}': it imports a `.vxlib`, and it uses a construct \
                      that the default code generator does not support yet. Only that code \
@@ -2002,18 +2023,24 @@ impl CompilerDriver {
                      names the construct."
                 ));
             }
-            None => {
+            Err(why) => {
                 // The test runner sets this, so that a RUN line without `--legacy-codegen`
                 // never tests the AST code generator by accident.
-                if !self.options.legacy_codegen && std::env::var("VX_NO_AST_FALLBACK").is_ok() {
+                if why != NoFlatModule::NotTried && std::env::var("VX_NO_AST_FALLBACK").is_ok() {
+                    let cause = if why == NoFlatModule::DoesNotParse {
+                        "names the function whose MLIR does not parse"
+                    } else {
+                        "names the construct it does not support yet"
+                    };
                     return Err(format!(
                         "Cannot compile '{filename}' with the default code generator. The \
-                         `[flat-codegen]` line above names the construct it does not support \
-                         yet. VX_NO_AST_FALLBACK is set, so the AST code generator is not used \
-                         in its place. Add `--legacy-codegen` to use the AST code generator."
+                         `[flat-codegen]` line above {cause}. VX_NO_AST_FALLBACK is set, so the \
+                         AST code generator is not used in its place. Add `--legacy-codegen` to \
+                         use the AST code generator."
                     ));
                 }
-                if !self.options.legacy_codegen {
+                // `parse_emitted_module` already printed a line for MLIR that does not parse.
+                if why == NoFlatModule::Declined {
                     eprintln!("[flat-codegen] program outside the flat subset; using the AST path");
                 }
                 Self::check_again(
@@ -2025,6 +2052,7 @@ impl CompilerDriver {
                 let mut codegen =
                     MeliorGenerator::new(&context, monomorphized_ast.module_path.to_string());
                 codegen.emit_seam_certs = self.options.emit_seam_certs;
+                codegen.bounds_checks = self.options.bounds_checks();
                 codegen.describe_params =
                     matches!(self.options.action, Action::EmitPtx | Action::EmitMsl);
                 codegen
@@ -2178,7 +2206,15 @@ impl CompilerDriver {
                         }
                     }
                 }
-                crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
+                // melior prints the module in many small pieces. Stdout is line-buffered, so
+                // without this buffer each line of the module was its own system call.
+                crate::intern_mode::timed("mlir_print", || {
+                    use std::io::Write;
+                    let mut out =
+                        std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+                    writeln!(out, "{}", module.as_operation()).and_then(|()| out.flush())
+                })
+                .map_err(|e| format!("vxc could not write the module to stdout: {e}"))?;
             }
             Action::RunJit => {
                 let out = crate::jit::execute_mlir_module_streams(
@@ -2312,13 +2348,14 @@ impl CompilerDriver {
         }
     }
 
-    /// Build the MLIR module, or return `Ok(None)` if a function needs AST fallback.
+    /// Build the MLIR module, or return `Ok(Err(why))` if the program needs the AST path.
     /// Conflicting generated layouts return an error and stop compilation.
     /// Resolves names, freezes the registry,
     /// lowers every non-generic function across all modules to flat HIR, and emits one module via
     /// `flat::emit_module_mlir` — mirroring the differential harness (#201). Programs whose structs need
     /// a registry-backed `StructInit` GID annotation (the driver type-checks against an empty registry)
     /// simply decline here and fall back to the AST path — never a wrong result.
+    #[allow(clippy::too_many_arguments)]
     fn build_flat_module<'c>(
         context: &'c melior::Context,
         main_ast: &crate::syntax::Program,
@@ -2326,11 +2363,12 @@ impl CompilerDriver {
         interfaces: &[Vec<u8>],
         describe_params: bool,
         auto_schedule_levels: bool,
+        bounds_checks: bool,
         spawn_pure: &std::collections::HashMap<
             crate::symbol::Symbol,
             Option<crate::symbol::Symbol>,
         >,
-    ) -> Result<Option<melior::ir::Module<'c>>, String> {
+    ) -> Result<Result<melior::ir::Module<'c>, NoFlatModule>, String> {
         // The main module first (its monomorphs win any name collision), then the imports; resolve
         // names so the registry freeze sees settled struct/enum GIDs.
         let mut mods: Vec<crate::syntax::Program> = vec![main_ast.clone()];
@@ -2341,7 +2379,7 @@ impl CompilerDriver {
             m.resolve_names(&symbol_map, &topologies);
         }
         let Ok(mut registry) = crate::pipeline::build_frozen_registry(&mods) else {
-            return Ok(None);
+            return Ok(Err(NoFlatModule::Declined));
         };
         // Fold each precompiled interface's signatures + portable flat-HIR bodies into this compile's
         // registry (a `.vxlib` import auto-loaded from `import`, or an explicit `--link-interface`), so
@@ -2349,12 +2387,14 @@ impl CompilerDriver {
         // library (#219 / #265 step 7 / #220). Own entries win on collision.
         for bytes in interfaces {
             let Ok(imported) = crate::metadata::deserialize_registry_interface(bytes) else {
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             };
             registry.merge_from(imported);
         }
         let session = std::sync::Arc::new(
-            GlobalSession::with_registry(1, registry).auto_schedule_levels(auto_schedule_levels),
+            GlobalSession::with_registry(1, registry)
+                .auto_schedule_levels(auto_schedule_levels)
+                .bounds_checks(bounds_checks),
         );
 
         // Re-run the type checker against the *frozen registry* purely to annotate each `StructInit`
@@ -2460,7 +2500,7 @@ impl CompilerDriver {
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-dbg] HIR lowering declined: {}", f.name);
                 }
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             }
             let mut uses = std::collections::HashSet::new();
             for s in &f.body {
@@ -2526,6 +2566,7 @@ impl CompilerDriver {
                 }
             }
             let synth = crate::syntax::Function {
+                locals: Vec::new(),
                 is_unsafe: false,
                 // The level the library gave the function, so that a private one gets internal
                 // linkage and the others stay hidden.
@@ -2615,6 +2656,7 @@ impl CompilerDriver {
             &local_devices,
             crate::config::Schedule::Parallel,
             describe_params,
+            bounds_checks,
         ) {
             Ok(t) => t,
             Err(crate::codegen::flat::ModuleEmitError::Declined(why)) => {
@@ -2629,7 +2671,7 @@ impl CompilerDriver {
                 if std::env::var("VX_FLAT_DBG").is_ok() {
                     eprintln!("[flat-dbg] emit declined (a function outside the emitter subset)");
                 }
-                return Ok(None);
+                return Ok(Err(NoFlatModule::Declined));
             }
             Err(error) => return Err(error.to_string()),
         };
@@ -2656,8 +2698,19 @@ impl CompilerDriver {
                  emitted unparseable text instead of declining in emit_module_mlir.\n{text}"
             );
         }
-        Ok(parsed)
+        Ok(parsed.ok_or(NoFlatModule::DoesNotParse))
     }
+}
+
+/// Why the driver has no flat module, and uses the AST code generator instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoFlatModule {
+    /// `--legacy-codegen` asked for the AST code generator.
+    NotTried,
+    /// The program uses a construct that the flat code generator does not support yet.
+    Declined,
+    /// The flat code generator generated MLIR that does not parse. This is a bug in it.
+    DoesNotParse,
 }
 
 /// `vx-linalg-to-loops` and `convert-vector-to-llvm` run only on the functions that have a
@@ -2677,7 +2730,12 @@ fn get_optimization_pipeline(
     let mut passes = vec![];
 
     if opt_level > 0 || llvm_lower {
-        // First, because a pass that rewrites with patterns folds every op that it visits. MLIR
+        // Before any pass can remove a view or a load that nothing reads, so that each one is
+        // checked. It runs again below for the ops that the lowering to standard dialects makes.
+        if bounds_checks {
+            passes.push("vx-check-tensor-indices".to_string());
+        }
+        // Next, because a pass that rewrites with patterns folds every op that it visits. MLIR
         // would fold a conversion of a constant to an fp8 or fp4 type with rules of its own:
         // it rounds `100 as f8e8m0` to the nearest value, 128, where `as f8e8m0` rounds down.
         passes.push("vx-expand-narrow-floats".to_string());
@@ -2698,7 +2756,8 @@ fn get_optimization_pipeline(
         passes.push("vx-remove-unseen-drop-scopes".to_string());
         // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
         passes.push("vx-check-tensor-sizes".to_string());
-        // Before inlining, while each row of a tensor is still its own view.
+        // Before inlining, while each row of a tensor is still its own view. It checks only the
+        // ops that the first run did not see.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());
         }
@@ -2804,6 +2863,8 @@ fn get_optimization_pipeline(
         passes.push("vx-hide-program-symbols".to_string());
         // A frame larger than a page cannot reach past the guard page of a stack.
         passes.push("vx-probe-stack".to_string());
+        // Without the width of its widest vector, a function may get 512-bit code on any CPU.
+        passes.push("vx-min-legal-vector-width".to_string());
         // Each relaxed atomic read becomes an acquire read, unless `-fweak-relaxed-atomics`.
         passes.push("vx-order-relaxed-reads".to_string());
     }
@@ -2978,10 +3039,11 @@ mod flat_codegen_tests {
             &[],
             false,
             false,
+            false,
             &spawn_pure_of_source(&prog),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // In subset: a libm extern call (declared `func.func private`, linked by the JIT).
         let ext = parse(
@@ -2995,10 +3057,11 @@ mod flat_codegen_tests {
             &[],
             false,
             false,
+            false,
             &spawn_pure_of_source(&ext),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // In subset: structs (including a struct return) now build through the flat path -- the flat
         // build runs a registry-backed type-check to annotate `StructInit` GIDs (#215).
@@ -3014,25 +3077,29 @@ mod flat_codegen_tests {
             &[],
             false,
             false,
+            false,
             &spawn_pure_of_source(&strukt),
         )
         .expect("no compiler error")
-        .is_some());
+        .is_ok());
 
         // Outside the subset: a bare call to an *undefined* Vx function has no body to lower -> the
         // whole program declines -> AST fallback (never a wrong result).
         let unknown = parse("fn main() -> i32 { return mystery(1); }");
-        assert!(CompilerDriver::build_flat_module(
-            &context,
-            &unknown,
-            &empty,
-            &[],
-            false,
-            false,
-            &spawn_pure_of_source(&unknown),
-        )
-        .expect("no compiler error")
-        .is_none());
+        assert!(matches!(
+            CompilerDriver::build_flat_module(
+                &context,
+                &unknown,
+                &empty,
+                &[],
+                false,
+                false,
+                false,
+                &spawn_pure_of_source(&unknown),
+            )
+            .expect("no compiler error"),
+            Err(NoFlatModule::Declined)
+        ));
     }
 }
 
@@ -3063,7 +3130,8 @@ mod tests {
         let o = parse(&["-fbounds-checks", "-fno-weak-relaxed-atomics"]);
         assert!(o.bounds_checks());
         assert!(!parse(&["-fbounds-checks", "-fno-bounds-checks"]).bounds_checks());
-        assert!(!parse(&[]).bounds_checks());
+        assert!(parse(&["-fno-bounds-checks", "-fbounds-checks"]).bounds_checks());
+        assert!(parse(&[]).bounds_checks());
     }
 
     /// Two modules can declare a host topology at once -- `--machine fleet/h100.vx --host default`

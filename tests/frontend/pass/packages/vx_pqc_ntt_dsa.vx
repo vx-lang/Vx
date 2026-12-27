@@ -1,0 +1,126 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 525000
+// RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The second RUN line gives these proofs a budget of 525,000 solver steps. They took 417,660 steps
+// on 2026-12-21. The steps are the same on each machine.
+//
+// vxc proves the contracts of `vx_pqc::ntt_dsa`, so no addition in a layer of the NTT overflows an
+// i32. Then the program checks the results on four pairs of random polynomials:
+// - `ntt_dsa` is the NTT of FIPS 204 (Algorithm 41), modulo q. Python computed the first
+//   coefficients and the sum of (i + 1) * coefficient i of the first one, each modulo q.
+// - `inv_ntt_dsa_to_montgomery` of `multiply_ntts_dsa_montgomery` of two NTTs is the product of
+//   the polynomials, as a schoolbook multiply modulo X^256 + 1 and q computes it.
+// - `inv_ntt_dsa_to_montgomery` of an NTT is the polynomial times 2^32 mod q, which is 4193792.
+
+import core::convert;
+import core::iter;
+import vx_pqc::ntt_dsa;
+
+// The next state of a linear congruential generator, as in Numerical Recipes.
+fn next(s : u32) -> u32 {
+  return s * 1664525u32 + 1013904223u32;
+}
+
+// 256 coefficients in [0, q): the top 24 bits of each state, modulo q.
+fn random_poly(seed : u32, a : &mut Tensor<i32, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i32 <= a[i as usize] && a[i as usize] < 8380417i32) {
+  let mut s = seed;
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i32 <= a[x as usize] && a[x as usize] < 8380417i32) {
+    s = next(s);
+    a[i] = ((s >> 8u32) % 8380417u32) as i32;
+  }
+  return;
+}
+
+// `x` modulo q, in [0, q).
+fn mod_q(x : i64) -> i64
+ensures 0i64 <= return && return < 8380417i64 {
+  let r = x % 8380417i64;
+  if r < 0i64 {
+    return r + 8380417i64;
+  }
+  return r;
+}
+
+// Each coefficient modulo q.
+fn reduce(w : &mut Tensor<i32, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i32 <= w[i as usize] && w[i as usize] < 8380417i32) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i32 <= w[x as usize] && w[x as usize] < 8380417i32) {
+    w[i] = mod_q(i64::from(w[i])) as i32;
+  }
+  return;
+}
+
+// The product of `f` and `g` modulo X^256 + 1.
+fn schoolbook(f : &Tensor<i32, [256]>, g : &Tensor<i32, [256]>, c : &mut Tensor<i64, [256]>) -> void {
+  for k in 0..256 {
+    c[k] = 0i64;
+  }
+  for i in 0..256 {
+    for j in 0..256 {
+      let p = i64::from(f[i]) * i64::from(g[j]);
+      if i + j < 256 {
+        c[i + j] = c[i + j] + p;
+      } else {
+        c[i + j - 256] = c[i + j - 256] - p;
+      }
+    }
+  }
+  return;
+}
+
+fn sum(w : &Tensor<i32, [256]>) -> i64 {
+  let mut s = 0i64;
+  for i in 0..256 {
+    s = s + i64::from(i + 1) * mod_q(i64::from(w[i]));
+  }
+  return s;
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i32, [256]> = Tensor<i32, [256]>::new();
+  let mut g : Tensor<i32, [256]> = Tensor<i32, [256]>::new();
+  let mut nf : Tensor<i32, [256]> = Tensor<i32, [256]>::new();
+  let mut ng : Tensor<i32, [256]> = Tensor<i32, [256]>::new();
+  let mut h : Tensor<i32, [256]> = Tensor<i32, [256]>::new();
+  let mut c : Tensor<i64, [256]> = Tensor<i64, [256]>::new();
+  // CHECK: ntt: 2368042 2941892 4496737 4829203 sum 140186073032
+  // CHECK-NEXT: pair 0: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 1: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 2: product 0 differ, round trip 0 differ
+  // CHECK-NEXT: pair 3: product 0 differ, round trip 0 differ
+  for pair in 0..4 {
+    let seed = (2 * pair + 1) as u32;
+    random_poly(seed, &mut f);
+    random_poly(seed + 1u32, &mut g);
+    random_poly(seed, &mut nf);
+    random_poly(seed + 1u32, &mut ng);
+    ntt_dsa(&mut nf);
+    ntt_dsa(&mut ng);
+    if pair == 0 {
+      println!("ntt: {} {} {} {} sum {}", mod_q(i64::from(nf[0])), mod_q(i64::from(nf[1])), mod_q(i64::from(nf[2])), mod_q(i64::from(nf[3])), sum(&nf));
+    }
+    multiply_ntts_dsa_montgomery(&nf, &ng, &mut h);
+    inv_ntt_dsa_to_montgomery(&mut h);
+    schoolbook(&f, &g, &mut c);
+    let mut product = 0;
+    for k in 0..256 {
+      if mod_q(i64::from(h[k])) != mod_q(c[k]) {
+        product = product + 1;
+      }
+    }
+    reduce(&mut nf);
+    inv_ntt_dsa_to_montgomery(&mut nf);
+    let mut round_trip = 0;
+    for k in 0..256 {
+      if mod_q(i64::from(nf[k])) != mod_q(i64::from(f[k]) * 4193792i64) {
+        round_trip = round_trip + 1;
+      }
+    }
+    println!("pair {}: product {} differ, round trip {} differ", pair, product, round_trip);
+  }
+  return 0;
+}

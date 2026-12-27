@@ -1,0 +1,49 @@
+//===- a_tile_that_a_let_hides_is_still_counted.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let` that hides a tensor in GPU memory does not end it: the tensor stays in `W` until the end
+// of its block. A move of the new variable does not end it either. So the first `s` (2048 bytes)
+// and `b` (3072 bytes) are in `W` at the same time. `W` holds 4096.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//===----------------------------------------------------------------------===//
+
+Memory CPU_DRAM {}
+Memory W {
+  within: Memory::CPU_DRAM, capacity: 4 KiB, managed: explicit, scope: device
+}
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::W,
+  visible: [Memory::W],
+  transfer Memory::CPU_DRAM -> Memory::W : 10,
+  transfer Memory::W -> Memory::CPU_DRAM : 10
+}
+
+fn peek(_t : &Tensor<f32, [512], Memory::W>) -> f32 {
+  return 1.0;
+}
+
+fn take(t : Tensor<f32, [512]>) -> f32 {
+  return t[0];
+}
+
+// CHECK: Error[E6010] at {{.*}}.vx:[[@LINE+1]]:4: the working set placed in memory space 'W' (2 tiles) sums to 5120 bytes, over its 4096 byte capacity
+fn hidden_by_a_tensor_in_cpu_memory() -> f32 {
+  let s = transfer(Tensor<f32, [512]>::fill(1.0), Memory::W);
+  let first = peek(&s);
+  let s = Tensor<f32, [512]>::fill(2.0);
+  let x = take(s);
+  let b = transfer(Tensor<f32, [768]>::fill(2.0), Memory::W);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0] + x + first;
+}
+
+fn main() -> i32 {
+  print(hidden_by_a_tensor_in_cpu_memory());
+  return 0;
+}

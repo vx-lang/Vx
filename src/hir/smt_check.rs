@@ -14,7 +14,9 @@
 //   `get-proof` must follow from its certificate, a tree of Farkas certificates that
 //   src/hir/farkas.rs checks. Each product lemma must be the clause of a tangent plane of a
 //   product, or the clause that makes two products equal when their sums are equal up to their
-//   signs. Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
+//   signs. Each congruence lemma must be the clause that makes two applications of one function
+//   equal when their arguments are equal. Then the LRAT proof of `get-proof` must refute the
+//   clauses and the lemmas.
 //
 // So a bug in the solver can make a check fail, but it cannot make vxc accept a false answer. The
 // translation follows the rules at the top of stdlib/std/algo/smt.vx, so that the clauses and
@@ -93,6 +95,13 @@ enum Op {
     /// `a <= b` and `a < b` of two Ints.
     Le,
     Lt,
+    /// A declared function with `params` Int parameters and an Int value.
+    Function {
+        name: String,
+        params: usize,
+    },
+    /// An application of the function of the term with this number, with Int arguments.
+    Apply(usize),
 }
 
 /// The width of an Int term. A Bool has the width 0, and a bit-vector the number of its bits.
@@ -294,10 +303,10 @@ impl Query {
             };
             match atom(head)? {
                 "declare-const" | "declare-fun" => {
-                    let (name, s) = match (atom(head)?, c.len()) {
-                        ("declare-const", 3) => (atom(&c[1])?, &c[2]),
-                        ("declare-fun", 4) if c[2] == Sexp::List(Vec::new()) => {
-                            (atom(&c[1])?, &c[3])
+                    let (name, params, s) = match (atom(head)?, c.len(), c.get(2)) {
+                        ("declare-const", 3, _) => (atom(&c[1])?, &[][..], &c[2]),
+                        ("declare-fun", 4, Some(Sexp::List(params))) => {
+                            (atom(&c[1])?, params.as_slice(), &c[3])
                         }
                         _ => return Err("a declaration needs a name and a sort".into()),
                     };
@@ -305,8 +314,25 @@ impl Query {
                         return Err(format!("already declared: {name}"));
                     }
                     let w = sort(s)?;
-                    let t = q.add(Op::Name(q.names.len()), w, vec![]);
-                    q.names.push((name.to_string(), t));
+                    let t = if params.is_empty() {
+                        let t = q.add(Op::Name(q.names.len()), w, vec![]);
+                        q.names.push((name.to_string(), t));
+                        t
+                    } else {
+                        for p in params {
+                            if sort(p)? != INT {
+                                return Err("a function needs Int parameters".into());
+                            }
+                        }
+                        if w != INT {
+                            return Err("a function needs an Int value".into());
+                        }
+                        let op = Op::Function {
+                            name: name.to_string(),
+                            params: params.len(),
+                        };
+                        q.add(op, INT, vec![])
+                    };
                     symbols.insert(name, t);
                     scopes.last_mut().unwrap().0.push(name);
                 }
@@ -355,8 +381,15 @@ impl Query {
                     }
                 }
                 "set-logic" => {
-                    if c.len() != 2 || !matches!(atom(&c[1])?, "QF_BV" | "QF_LIA" | "QF_NIA") {
-                        return Err("only the logics QF_BV, QF_LIA and QF_NIA are supported".into());
+                    if c.len() != 2
+                        || !matches!(
+                            atom(&c[1])?,
+                            "QF_BV" | "QF_LIA" | "QF_NIA" | "QF_UFLIA" | "QF_UFNIA"
+                        )
+                    {
+                        return Err("only the logics QF_BV, QF_LIA, QF_NIA, QF_UFLIA and \
+                                    QF_UFNIA are supported"
+                            .into());
                     }
                 }
                 "check-sat" | "get-value" | "get-proof" | "echo" | "set-info" | "set-option"
@@ -370,6 +403,102 @@ impl Query {
     /// The declared names in scope, oldest first. A `sat` answer needs a value for each.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(|(n, _)| n.as_str())
+    }
+
+    /// The terms of a `get-value` after a `sat` answer, as SMT-LIB text: each declared name in
+    /// scope, oldest first, and then each application of a function in the assertions, in the
+    /// order of its term. `check_values` needs the answer in this order.
+    pub fn value_terms(&self) -> Vec<String> {
+        let names = self.names.iter().map(|(n, _)| format!("|{n}|"));
+        let applications = self.applications().into_iter().map(|(_, text)| text);
+        names.chain(applications).collect()
+    }
+
+    /// The applications of functions in the assertions in scope, with the text of each, in the
+    /// order of their terms. The arguments of an application come before it. Of two applications
+    /// with the same text, only the first is in the list.
+    fn applications(&self) -> Vec<(usize, String)> {
+        let mut texts = FxHashSet::default();
+        self.application_terms()
+            .into_iter()
+            .map(|t| (t, self.text(t)))
+            .filter(|(_, text)| texts.insert(text.clone()))
+            .collect()
+    }
+
+    /// The terms of the applications of functions in the assertions in scope, in order.
+    fn application_terms(&self) -> Vec<usize> {
+        let mut seen = FxHashSet::default();
+        let mut stack = self.assertions.clone();
+        let mut out = Vec::new();
+        while let Some(t) = stack.pop() {
+            if seen.insert(t) {
+                if matches!(self.terms[t].op, Op::Apply(_)) {
+                    out.push(t);
+                }
+                stack.extend(&self.terms[t].args);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The SMT-LIB text of term `t`, with each name in bars.
+    fn text(&self, t: usize) -> String {
+        let term = &self.terms[t];
+        let args: Vec<String> = term.args.iter().map(|&a| self.text(a)).collect();
+        let call = |op: &str| format!("({op} {})", args.join(" "));
+        match &term.op {
+            Op::Name(i) => format!("|{}|", self.names[*i].0),
+            Op::Bool(b) => b.to_string(),
+            Op::Bits(bits) => {
+                let digits: String = bits
+                    .iter()
+                    .rev()
+                    .map(|&b| if b { '1' } else { '0' })
+                    .collect();
+                format!("#b{digits}")
+            }
+            Op::Num(v) if v.is_negative() => format!("(- {})", -v),
+            Op::Num(v) => v.to_string(),
+            Op::Function { name, .. } => format!("|{name}|"),
+            Op::Apply(f) => call(&self.text(*f)),
+            Op::Not => call("not"),
+            Op::And => call("and"),
+            Op::Or => call("or"),
+            Op::Xor => call("xor"),
+            Op::Implies => call("=>"),
+            Op::Eq => call("="),
+            Op::Ite => call("ite"),
+            Op::BvNot => call("bvnot"),
+            Op::BvAnd => call("bvand"),
+            Op::BvOr => call("bvor"),
+            Op::BvXor => call("bvxor"),
+            Op::BvNeg => call("bvneg"),
+            Op::BvAdd => call("bvadd"),
+            Op::BvSub => call("bvsub"),
+            Op::BvMul => call("bvmul"),
+            Op::BvShl => call("bvshl"),
+            Op::BvLshr => call("bvlshr"),
+            Op::BvAshr => call("bvashr"),
+            Op::BvUlt => call("bvult"),
+            Op::BvSlt => call("bvslt"),
+            Op::Concat => call("concat"),
+            Op::Extract { hi, lo } => call(&format!("(_ extract {hi} {lo})")),
+            Op::ZeroExtend(k) => call(&format!("(_ zero_extend {k})")),
+            Op::SignExtend(k) => call(&format!("(_ sign_extend {k})")),
+            Op::Repeat(k) => call(&format!("(_ repeat {k})")),
+            Op::RotateLeft(k) => call(&format!("(_ rotate_left {k})")),
+            Op::RotateRight(k) => call(&format!("(_ rotate_right {k})")),
+            Op::BvComp => call("bvcomp"),
+            Op::Add => call("+"),
+            Op::Neg => call("-"),
+            Op::Mul | Op::Prod => call("*"),
+            Op::Mod => call("mod"),
+            Op::Div => call("div"),
+            Op::Le => call("<="),
+            Op::Lt => call("<"),
+        }
     }
 
     fn add(&mut self, op: Op, width: u32, args: Vec<usize>) -> usize {
@@ -404,10 +533,14 @@ impl Query {
                 if *a == "true" || *a == "false" {
                     return Ok(self.add(Op::Bool(*a == "true"), 0, vec![]));
                 }
-                return symbols
+                let t = symbols
                     .get(*a)
                     .copied()
-                    .ok_or_else(|| format!("unknown name {a}"));
+                    .ok_or_else(|| format!("unknown name {a}"))?;
+                if matches!(self.terms[t].op, Op::Function { .. }) {
+                    return Err(format!("a function needs arguments: {a}"));
+                }
+                return Ok(t);
             }
             Sexp::List(l) => l,
         };
@@ -507,6 +640,14 @@ impl Query {
         let mut args = Vec::new();
         for a in &l[1..] {
             args.push(self.term(a, symbols)?);
+        }
+        // A declared function comes before an operator of the same name, as in the solver.
+        if let Some(&f) = symbols.get(head) {
+            if let Op::Function { params, .. } = self.terms[f].op {
+                Self::exactly(&args, params)?;
+                self.all_have_width(&args, INT)?;
+                return Ok(self.add(Op::Apply(f), INT, args));
+            }
         }
         self.apply(head, &args)
     }
@@ -863,6 +1004,8 @@ impl Query {
             divisions: FxHashMap::default(),
             products: FxHashMap::default(),
             product_of: FxHashMap::default(),
+            applications: FxHashMap::default(),
+            application_of: FxHashMap::default(),
             ites: FxHashMap::default(),
         };
         for (&c, fixes) in conjuncts.iter().zip(fixes) {
@@ -973,16 +1116,56 @@ impl Query {
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
     /// value of its sort.
     pub fn holds(&self, model: &Model) -> Result<bool, String> {
-        let mut memo = Memo {
-            bits: vec![None; self.terms.len()],
-            ints: vec![None; self.terms.len()],
-        };
+        self.holds_with(model, &mut Memo::new(self.terms.len()))
+    }
+
+    /// `holds`, with the values of the applications of functions in `memo`.
+    fn holds_with(&self, model: &Model, memo: &mut Memo) -> Result<bool, String> {
         for &a in &self.assertions {
-            if !self.eval(a, model, &mut memo)?[0] {
+            if !self.eval(a, model, memo)?[0] {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Gives each application of the assertions its value from `values`, in the order of
+    /// `applications`. Two applications of one function with equal arguments need equal values.
+    fn apply_values(&self, values: &[Value], model: &Model, memo: &mut Memo) -> Result<(), String> {
+        let applications = self.applications();
+        if values.len() != applications.len() {
+            return Err(format!(
+                "expected values for {} applications of functions, not {}",
+                applications.len(),
+                values.len()
+            ));
+        }
+        for ((t, text), value) in applications.iter().zip(values) {
+            let t = *t;
+            let Value::Int(v) = value else {
+                return Err(format!("the value of {text} is not an Int"));
+            };
+            let Op::Apply(f) = self.terms[t].op else {
+                unreachable!("applications gives applications only");
+            };
+            let mut args = Vec::new();
+            for &a in &self.terms[t].args {
+                args.push(self.eval_int(a, model, memo)?);
+            }
+            match memo.functions.entry((f, args)) {
+                std::collections::hash_map::Entry::Occupied(e) if e.get() != v => {
+                    return Err(format!(
+                        "two applications of {} with equal arguments have two values",
+                        self.text(f)
+                    ));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The value of the Int term `t`.
@@ -1026,6 +1209,16 @@ impl Query {
                     int(memo, 1)?
                 } else {
                     int(memo, 2)?
+                }
+            }
+            Op::Apply(f) => {
+                let mut args = Vec::new();
+                for i in 0..term.args.len() {
+                    args.push(int(memo, i)?);
+                }
+                match memo.functions.get(&(*f, args)) {
+                    Some(v) => v.clone(),
+                    None => return Err(format!("the model has no value for {}", self.text(t))),
                 }
             }
             other => unreachable!("{other:?} is not an Int term"),
@@ -1145,7 +1338,9 @@ impl Query {
             | Op::Mod
             | Op::Div
             | Op::Le
-            | Op::Lt => {
+            | Op::Lt
+            | Op::Function { .. }
+            | Op::Apply(_) => {
                 unreachable!("an Int term returned above")
             }
         };
@@ -1154,10 +1349,22 @@ impl Query {
     }
 }
 
-/// The values of the terms that `Query::eval` and `Query::eval_int` found.
+/// The values of the terms that `Query::eval` and `Query::eval_int` found, and the value of each
+/// function for each list of argument values that a `sat` answer gave.
 struct Memo {
     bits: Vec<Option<Vec<bool>>>,
     ints: Vec<Option<BigInt>>,
+    functions: FxHashMap<(usize, Vec<BigInt>), BigInt>,
+}
+
+impl Memo {
+    fn new(terms: usize) -> Memo {
+        Memo {
+            bits: vec![None; terms],
+            ints: vec![None; terms],
+            functions: FxHashMap::default(),
+        }
+    }
 }
 
 fn not(x: &[bool]) -> Vec<bool> {
@@ -1248,6 +1455,10 @@ struct Blaster {
     products: FxHashMap<(Sum, Sum), usize>,
     /// The two sums of each product, by its variable `p`.
     product_of: FxHashMap<usize, (Sum, Sum)>,
+    /// The variable of each application, by its function and the sums of its arguments.
+    applications: FxHashMap<(usize, Vec<Sum>), usize>,
+    /// The function and the sums of the arguments of each application, by its variable.
+    application_of: FxHashMap<usize, (usize, Vec<Sum>)>,
     /// The sum of each Int `ite`, by the literal of its condition and its two sums.
     ites: FxHashMap<(i32, Sum, Sum), Sum>,
 }
@@ -1548,6 +1759,10 @@ impl Blaster {
                 })
             }
             Op::Ite => self.int_ite(q, t),
+            Op::Apply(f) => {
+                let sums: Vec<Sum> = term.args.iter().map(|&a| self.linear(q, a)).collect();
+                var_sum(self.application(*f, sums))
+            }
             _ => unreachable!("Blaster::linear: term {t} is not an Int term"),
         };
         self.sums[t] = Some(s.clone());
@@ -1607,6 +1822,53 @@ impl Blaster {
         };
         self.product_of.insert(p, sums);
         p
+    }
+
+    /// The variable of the application of the function `f` to the sums `sums`, as
+    /// `Session::application_var` makes it.
+    fn application(&mut self, f: usize, sums: Vec<Sum>) -> usize {
+        let key = (f, sums);
+        if let Some(&v) = self.applications.get(&key) {
+            return v;
+        }
+        let v = self.new_int_var();
+        self.applications.insert(key.clone(), v);
+        self.application_of.insert(v, key);
+        v
+    }
+
+    /// The clause of the congruence lemma of form `form`, 1 or 2, of the applications with the
+    /// variables `p` and `q`, as `Session::add_congruence` makes it. Makes the atoms that the
+    /// solver made for it.
+    fn congruence_clause(&mut self, p: usize, q: usize, form: u8) -> Result<Vec<i32>, LemmaError> {
+        let of = |b: &Self, var: usize| {
+            b.application_of
+                .get(&var)
+                .cloned()
+                .ok_or(LemmaError::NotAnApplication { var })
+        };
+        let (f, a) = of(self, p)?;
+        let (g, b) = of(self, q)?;
+        if f != g {
+            return Err(LemmaError::NotOneFunction { p, q });
+        }
+        let one = BigInt::one();
+        let minus_one = -&one;
+        let zero = BigInt::zero();
+        let mut lits = Vec::new();
+        for (x, y) in a.iter().zip(&b) {
+            let d = combine(x, &one, Some((y, &minus_one)));
+            lits.push(self.le_literal(&d, &minus_one));
+            lits.push(-self.le_literal(&d, &zero));
+        }
+        // `p` is `q` when each `d` is 0.
+        let g = combine(&var_sum(p), &one, Some((&var_sum(q), &minus_one)));
+        lits.push(if form == 1 {
+            self.le_literal(&g, &zero)
+        } else {
+            -self.le_literal(&g, &minus_one)
+        });
+        Ok(lits.into_iter().filter(|&l| l != FALSE).collect())
     }
 
     /// The variable `q` of `(div t d)` for the sums `a` of `t` and `d`, as
@@ -1984,7 +2246,9 @@ impl Blaster {
             | Op::Mod
             | Op::Div
             | Op::Le
-            | Op::Lt => {
+            | Op::Lt
+            | Op::Function { .. }
+            | Op::Apply(_) => {
                 unreachable!("an Int term or comparison returned above")
             }
         };
@@ -1995,14 +2259,35 @@ impl Blaster {
 
 /// Reads the answer of `get-value`: `((name value) ...)`, with values such as `#x2a`, `#b101`,
 /// `true`, `false`, `42` and `(- 42)`.
+/// A value of `get-value` for an application of a function is in `application_values`, not here.
 pub fn parse_values(text: &str) -> Result<Model, String> {
     let mut model = Model::new();
+    for (term, value) in value_pairs(text)? {
+        if let Sexp::Atom(name) = term {
+            model.insert(name.to_string(), value);
+        }
+    }
+    Ok(model)
+}
+
+/// The values of the applications of functions in the answer of `get-value`, in order.
+fn application_values(text: &str) -> Result<Vec<Value>, String> {
+    Ok(value_pairs(text)?
+        .into_iter()
+        .filter(|(term, _)| matches!(term, Sexp::List(_)))
+        .map(|(_, value)| value)
+        .collect())
+}
+
+/// The terms and the values of the answer of `get-value`, in order.
+fn value_pairs(text: &str) -> Result<Vec<(Sexp<'_>, Value)>, String> {
+    let mut out = Vec::new();
     for s in parse_sexps(text)? {
         let Sexp::List(pairs) = s else {
             return Err("expected ((name value) ...)".into());
         };
         for p in pairs {
-            let Sexp::List(pair) = p else {
+            let Sexp::List(mut pair) = p else {
                 return Err("expected (name value)".into());
             };
             if pair.len() != 2 {
@@ -2018,10 +2303,10 @@ pub fn parse_values(text: &str) -> Result<Model, String> {
                 Sexp::Atom(a) if a.starts_with('#') => Value::Bits(literal_bits(a)?),
                 Sexp::Atom(digits) => Value::Int(natural(digits)?),
             };
-            model.insert(atom(&pair[0])?.to_string(), value);
+            out.push((pair.swap_remove(0), value));
         }
     }
-    Ok(model)
+    Ok(out)
 }
 
 /// The number of `digits`, decimal digits only.
@@ -2075,6 +2360,13 @@ pub enum LemmaError {
     /// The literals of an equality lemma are not `expected`, the clause of its form for its two
     /// products, swap and signs.
     NotTheEquality { expected: Vec<i32> },
+    /// A congruence lemma names variable `var`, which is not the variable of an application.
+    NotAnApplication { var: usize },
+    /// A congruence lemma names the applications with the variables `p` and `q` of two functions.
+    NotOneFunction { p: usize, q: usize },
+    /// The literals of a congruence lemma are not `expected`, the clause of its form for its two
+    /// applications.
+    NotTheCongruence { expected: Vec<i32> },
 }
 
 /// A lemma of `get-proof`: a clause from the simplex, with the tree of certificates that shows
@@ -2114,20 +2406,33 @@ enum ProofLemma {
         v: i32,
         form: u8,
     },
+    /// `(congruence <id> <literals> (apply <p> <q> <form>))`: the congruence lemma of form `form`
+    /// of the applications with the variables `p` and `q`.
+    Congruence {
+        id: usize,
+        clause: Vec<i32>,
+        p: usize,
+        q: usize,
+        form: u8,
+    },
 }
 
 impl ProofLemma {
     fn id(&self) -> usize {
         match self {
             ProofLemma::Simplex(l) => l.id,
-            ProofLemma::Product { id, .. } | ProofLemma::Equal { id, .. } => *id,
+            ProofLemma::Product { id, .. }
+            | ProofLemma::Equal { id, .. }
+            | ProofLemma::Congruence { id, .. } => *id,
         }
     }
 
     fn clause(&self) -> &[i32] {
         match self {
             ProofLemma::Simplex(l) => &l.clause,
-            ProofLemma::Product { clause, .. } | ProofLemma::Equal { clause, .. } => clause,
+            ProofLemma::Product { clause, .. }
+            | ProofLemma::Equal { clause, .. }
+            | ProofLemma::Congruence { clause, .. } => clause,
         }
     }
 }
@@ -2262,13 +2567,46 @@ fn parse_product(l: &[Sexp<'_>]) -> Result<ProofLemma, String> {
     })
 }
 
-/// Reads one `(lemma <id> <literals> <nodes>)` or one `(product ...)`.
+/// Reads one `(congruence <id> <literals> (apply <p> <q> <form>))`.
+fn parse_congruence(l: &[Sexp<'_>]) -> Result<ProofLemma, String> {
+    let id = parse_index(l.get(1).ok_or("expected (congruence <id>")?)?;
+    let mut clause = Vec::new();
+    let mut i = 2;
+    while let Some(lit @ Sexp::Atom(_)) = l.get(i) {
+        clause.push(parse_literal(lit)?);
+        i += 1;
+    }
+    let (Some(Sexp::List(t)), None) = (l.get(i), l.get(i + 1)) else {
+        return Err(format!("congruence lemma {id} needs one (apply"));
+    };
+    let [Sexp::Atom("apply"), p, q, form] = t.as_slice() else {
+        return Err(format!(
+            "congruence lemma {id}: expected (apply <p> <q> <form>)"
+        ));
+    };
+    Ok(ProofLemma::Congruence {
+        id,
+        clause,
+        p: parse_index(p)?,
+        q: parse_index(q)?,
+        form: match atom(form)? {
+            "1" => 1,
+            "2" => 2,
+            other => return Err(format!("congruence lemma {id}: no form {other}")),
+        },
+    })
+}
+
+/// Reads one `(lemma <id> <literals> <nodes>)`, one `(product ...)` or one `(congruence ...)`.
 fn parse_lemma(s: &Sexp<'_>) -> Result<ProofLemma, String> {
     let Sexp::List(l) = s else {
         return Err("expected (lemma".into());
     };
     if l.first() == Some(&Sexp::Atom("product")) {
         return parse_product(l);
+    }
+    if l.first() == Some(&Sexp::Atom("congruence")) {
+        return parse_congruence(l);
     }
     if l.first() != Some(&Sexp::Atom("lemma")) || l.len() < 2 {
         return Err("expected (lemma <id>".into());
@@ -2538,10 +2876,16 @@ pub fn check_unsat(commands: &str, proof: &str) -> Result<(), Rejected> {
 
 impl Query {
     /// Checks a `sat` answer of this query: each assertion holds with the values of `get_value`,
-    /// the answer of a `get-value` of every name in scope.
+    /// the answer of a `get-value` of the terms of `value_terms`. Two applications of one function
+    /// with equal arguments need equal values.
     pub fn check_values(&self, get_value: &str) -> Result<(), Rejected> {
         let model = parse_values(get_value).map_err(Rejected::Values)?;
-        match self.holds(&model) {
+        let applied = application_values(get_value).map_err(Rejected::Values)?;
+        let mut memo = Memo::new(self.terms.len());
+        let holds = self
+            .apply_values(&applied, &model, &mut memo)
+            .and_then(|()| self.holds_with(&model, &mut memo));
+        match holds {
             Ok(true) => Ok(()),
             Ok(false) => Err(Rejected::False),
             Err(e) => Err(Rejected::Values(e)),
@@ -2591,6 +2935,13 @@ impl Query {
                     } => match b.equal_clause(*p, *q, *swap, *u, *v, *form) {
                         Ok(expected) if expected == *clause => None,
                         Ok(expected) => Some(LemmaError::NotTheEquality { expected }),
+                        Err(e) => Some(e),
+                    },
+                    ProofLemma::Congruence {
+                        clause, p, q, form, ..
+                    } => match b.congruence_clause(*p, *q, *form) {
+                        Ok(expected) if expected == *clause => None,
+                        Ok(expected) => Some(LemmaError::NotTheCongruence { expected }),
                         Err(e) => Some(e),
                     },
                 }
@@ -2870,10 +3221,7 @@ mod tests {
             let t = q2
                 .term(&parse_sexps(term).unwrap()[0], &mut symbols)
                 .unwrap();
-            let mut memo = Memo {
-                bits: vec![None; q2.terms.len()],
-                ints: vec![None; q2.terms.len()],
-            };
+            let mut memo = Memo::new(q2.terms.len());
             assert_eq!(
                 q2.eval(t, &model, &mut memo).unwrap(),
                 bits(*value, *w),
@@ -3006,7 +3354,27 @@ mod tests {
             ("(assert (or))", "wrong number of arguments"),
             (
                 "(set-logic QF_LRA)",
-                "only the logics QF_BV, QF_LIA and QF_NIA are supported",
+                "only the logics QF_BV, QF_LIA, QF_NIA, QF_UFLIA and QF_UFNIA are supported",
+            ),
+            (
+                "(declare-fun f (Bool) Int)",
+                "a function needs Int parameters",
+            ),
+            (
+                "(declare-fun f (Int) Bool)",
+                "a function needs an Int value",
+            ),
+            (
+                "(declare-fun f (Int) Int)\n(assert (= f 1))",
+                "a function needs arguments: f",
+            ),
+            (
+                "(declare-fun f (Int) Int)\n(assert (= (f 1 2) 1))",
+                "wrong number of arguments",
+            ),
+            (
+                "(declare-fun f (Int) Int)\n(assert (= (f true) 1))",
+                "an argument has the wrong sort",
             ),
             (
                 "(declare-const x Int)\n(assert (bvult x x))",
@@ -3555,6 +3923,146 @@ mod tests {
     #[test]
     fn a_proof_with_equality_lemmas_of_two_products_passes() {
         assert_eq!(check_unsat(EQUAL, EQUAL_PROOF), Ok(()));
+    }
+
+    /// `f(x, 1) < f(y, 1)` when `x <= y` and `y <= x`, and the proof of std::algo::smt that no
+    /// values fit. `x` and `y` are variables 0 and 1 of the simplex, `g(x, 1)` and `g(y, 1)` are
+    /// variables 3 and 4, and `f(x, 1)` and `f(y, 1)` are variables 6 and 7. Atom 3 is
+    /// `x - y <= -1`, and atom 2 is `x - y <= 0`. The second arguments are equal, so each lemma
+    /// leaves out their two literals. Lemma 9 is `(x - y <= -1) (x - y >= 1) (f(x, 1) - f(y, 1) <= 0)`.
+    const CONGRUENCE: &str = "(set-logic QF_UFLIA)\n(declare-fun f (Int Int) Int)\n\
+                              (declare-fun g (Int Int) Int)\n(declare-const x Int)\n\
+                              (declare-const y Int)\n(assert (<= x y))\n(assert (<= y x))\n\
+                              (assert (= (g x 1) (g y 1)))\n(assert (< (f x 1) (f y 1)))\n";
+    const CONGRUENCE_PROOF: &str = "(congruence 9 3 -2 8\n (apply 6 7 1))\n\
+                                    (congruence 10 3 -2 -7\n (apply 6 7 2))\n\
+                                    11 -5 0 7 4 0\n\
+                                    12 4 0 7 5 0\n\
+                                    13 8 0 3 2 9 0\n\
+                                    14 0 3 2 8 10 0\n";
+
+    /// The answer of the checker for `CONGRUENCE_PROOF` with `from` replaced by `to`.
+    fn congruence_with(from: &str, to: &str) -> Result<(), Rejected> {
+        assert!(CONGRUENCE_PROOF.contains(from), "{from}");
+        check_unsat(CONGRUENCE, &CONGRUENCE_PROOF.replacen(from, to, 1))
+    }
+
+    #[test]
+    fn a_proof_with_congruence_lemmas_passes() {
+        assert_eq!(check_unsat(CONGRUENCE, CONGRUENCE_PROOF), Ok(()));
+    }
+
+    #[test]
+    fn each_wrong_congruence_lemma_is_rejected() {
+        let lemma_9 = |error| Err(Rejected::Lemma { id: 9, error });
+        // Form 2 has `f(x, 1) - f(y, 1) >= 0`, the negation of atom 7.
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 6 7 2)"),
+            lemma_9(LemmaError::NotTheCongruence {
+                expected: vec![3, -2, -7]
+            })
+        );
+        // With the two applications swapped, `D` is `y - x`, and `G` is `f(y, 1) - f(x, 1)`.
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 7 6 1)"),
+            lemma_9(LemmaError::NotTheCongruence {
+                expected: vec![-2, 3, -7]
+            })
+        );
+        // `g(y, 1)` is an application of another function.
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 6 4 1)"),
+            lemma_9(LemmaError::NotOneFunction { p: 6, q: 4 })
+        );
+        // Variable 0 of the simplex is `x`, not an application.
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 0 7 1)"),
+            lemma_9(LemmaError::NotAnApplication { var: 0 })
+        );
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 6 7 3)"),
+            Err(Rejected::LemmaFormat(
+                "congruence lemma 9: no form 3".into()
+            ))
+        );
+        assert_eq!(
+            congruence_with("(apply 6 7 1)", "(apply 6 7)"),
+            Err(Rejected::LemmaFormat(
+                "congruence lemma 9: expected (apply <p> <q> <form>)".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn two_applications_to_one_sum_have_one_variable() {
+        let q = Query::parse(
+            "(set-logic QF_UFLIA)\n(declare-fun h (Int) Int)\n(declare-const x Int)\n\
+             (assert (< (h (+ x 1)) (h (+ 1 x))))\n",
+        )
+        .unwrap();
+        let b = q.translate();
+        assert_eq!(b.application_of.len(), 1);
+        // So the assertion is `h(x + 1) < h(x + 1)`, the constant false.
+        assert_eq!(b.clauses.last(), Some(&vec![FALSE]));
+    }
+
+    /// `h(x) == h(y) + 1` with `x` and `y` from 0 to 2, and `h(h(x)) == 5`.
+    const APPLIED: &str = "(set-logic QF_UFLIA)\n(declare-fun h (Int) Int)\n\
+                           (declare-const x Int)\n(declare-const y Int)\n\
+                           (assert (= (h x) (+ (h y) 1)))\n(assert (<= 0 x 2))\n\
+                           (assert (<= 0 y 2))\n(assert (= (h (h x)) 5))\n";
+
+    #[test]
+    fn a_get_value_asks_for_each_application_after_its_arguments() {
+        let q = Query::parse(APPLIED).unwrap();
+        assert_eq!(
+            q.value_terms(),
+            ["|x|", "|y|", "(|h| |x|)", "(|h| |y|)", "(|h| (|h| |x|))"]
+        );
+        let q = Query::parse(
+            "(declare-fun h (Int) Int)\n(declare-const x Int)\n\
+             (assert (= (h (+ (- x 2) (ite (< x 0) 1 (* 3 x)))) 0))\n",
+        )
+        .unwrap();
+        // The reader writes `(- x 2)` as `x + -2`.
+        assert_eq!(
+            q.value_terms(),
+            ["|x|", "(|h| (+ (+ |x| (- 2)) (ite (< |x| 0) 1 (* 3 |x|))))"]
+        );
+    }
+
+    #[test]
+    fn a_model_gives_one_value_to_each_function_at_each_argument() {
+        let values = |x: i32, y: i32, hx: i32, hy: i32, hhx: i32| {
+            format!("((|x| {x})\n (|y| {y})\n ((|h| |x|) {hx})\n ((|h| |y|) {hy})\n ((|h| (|h| |x|)) {hhx}))")
+        };
+        // `h(2)` is 3, `h(1)` is 2 and `h(3)` is 5.
+        assert_eq!(check_sat(APPLIED, &values(2, 1, 3, 2, 5)), Ok(()));
+        // `h(h(x))` is `h(2)`, the value of `h(x)`.
+        assert_eq!(
+            check_sat(APPLIED, &values(2, 1, 2, 1, 5)),
+            Err(Rejected::Values(
+                "two applications of |h| with equal arguments have two values".into()
+            ))
+        );
+        // `h(x)` and `h(y)` are both `h(1)`.
+        assert_eq!(
+            check_sat(APPLIED, &values(1, 1, 3, 2, 5)),
+            Err(Rejected::Values(
+                "two applications of |h| with equal arguments have two values".into()
+            ))
+        );
+        // `h(x)` is not `h(y) + 1`.
+        assert_eq!(
+            check_sat(APPLIED, &values(2, 1, 4, 2, 5)),
+            Err(Rejected::False)
+        );
+        assert_eq!(
+            check_sat(APPLIED, "((|x| 1)\n (|y| 0)\n ((|h| |x|) 1))"),
+            Err(Rejected::Values(
+                "expected values for 3 applications of functions, not 1".into()
+            ))
+        );
     }
 
     #[test]

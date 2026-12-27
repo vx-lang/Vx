@@ -1,0 +1,206 @@
+//===- ntt_dsa.vx - Vx Compiler --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The number-theoretic transform (NTT) of ML-DSA (FIPS 204, Algorithms 41 and 42) on a polynomial
+// of 256 coefficients modulo q = 8380417. Each coefficient is an i32.
+//
+// vxc proves that no addition or subtraction overflows an i32: each one goes through `add` or
+// `sub`, whose `requires` says that the exact result fits. A forward layer adds less than q to the
+// bound of each coefficient. An inverse layer doubles it, so a coefficient that starts below q
+// stays below 256q < 2^31. The loop invariants of each layer say which coefficients it changed
+// already. A twiddle factor is zeta^BitRev8(k) * 2^32 mod q, below q / 2 in size, so a Montgomery
+// reduction gives zeta^BitRev8(k) times its input.
+// tests/frontend/pass/packages/vx_pqc_ntt_dsa.vx compares the results with FIPS 204.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::iter;
+import vx_pqc::field;
+
+// zeta^BitRev8(k) * 2^32 mod q, with zeta = 1753. The layers do not read element 0.
+const ZETAS : Tensor<i32, [256]> = [
+  -4186625i32, 25847i32, -2608894i32, -518909i32, 237124i32, -777960i32,
+  -876248i32, 466468i32, 1826347i32, 2353451i32, -359251i32, -2091905i32,
+  3119733i32, -2884855i32, 3111497i32, 2680103i32, 2725464i32, 1024112i32,
+  -1079900i32, 3585928i32, -549488i32, -1119584i32, 2619752i32, -2108549i32,
+  -2118186i32, -3859737i32, -1399561i32, -3277672i32, 1757237i32, -19422i32,
+  4010497i32, 280005i32, 2706023i32, 95776i32, 3077325i32, 3530437i32,
+  -1661693i32, -3592148i32, -2537516i32, 3915439i32, -3861115i32, -3043716i32,
+  3574422i32, -2867647i32, 3539968i32, -300467i32, 2348700i32, -539299i32,
+  -1699267i32, -1643818i32, 3505694i32, -3821735i32, 3507263i32, -2140649i32,
+  -1600420i32, 3699596i32, 811944i32, 531354i32, 954230i32, 3881043i32,
+  3900724i32, -2556880i32, 2071892i32, -2797779i32, -3930395i32, -1528703i32,
+  -3677745i32, -3041255i32, -1452451i32, 3475950i32, 2176455i32, -1585221i32,
+  -1257611i32, 1939314i32, -4083598i32, -1000202i32, -3190144i32, -3157330i32,
+  -3632928i32, 126922i32, 3412210i32, -983419i32, 2147896i32, 2715295i32,
+  -2967645i32, -3693493i32, -411027i32, -2477047i32, -671102i32, -1228525i32,
+  -22981i32, -1308169i32, -381987i32, 1349076i32, 1852771i32, -1430430i32,
+  -3343383i32, 264944i32, 508951i32, 3097992i32, 44288i32, -1100098i32,
+  904516i32, 3958618i32, -3724342i32, -8578i32, 1653064i32, -3249728i32,
+  2389356i32, -210977i32, 759969i32, -1316856i32, 189548i32, -3553272i32,
+  3159746i32, -1851402i32, -2409325i32, -177440i32, 1315589i32, 1341330i32,
+  1285669i32, -1584928i32, -812732i32, -1439742i32, -3019102i32, -3881060i32,
+  -3628969i32, 3839961i32, 2091667i32, 3407706i32, 2316500i32, 3817976i32,
+  -3342478i32, 2244091i32, -2446433i32, -3562462i32, 266997i32, 2434439i32,
+  -1235728i32, 3513181i32, -3520352i32, -3759364i32, -1197226i32, -3193378i32,
+  900702i32, 1859098i32, 909542i32, 819034i32, 495491i32, -1613174i32,
+  -43260i32, -522500i32, -655327i32, -3122442i32, 2031748i32, 3207046i32,
+  -3556995i32, -525098i32, -768622i32, -3595838i32, 342297i32, 286988i32,
+  -2437823i32, 4108315i32, 3437287i32, -3342277i32, 1735879i32, 203044i32,
+  2842341i32, 2691481i32, -2590150i32, 1265009i32, 4055324i32, 1247620i32,
+  2486353i32, 1595974i32, -3767016i32, 1250494i32, 2635921i32, -3548272i32,
+  -2994039i32, 1869119i32, 1903435i32, -1050970i32, -1333058i32, 1237275i32,
+  -3318210i32, -1430225i32, -451100i32, 1312455i32, 3306115i32, -1962642i32,
+  -1279661i32, 1917081i32, -2546312i32, -1374803i32, 1500165i32, 777191i32,
+  2235880i32, 3406031i32, -542412i32, -2831860i32, -1671176i32, -1846953i32,
+  -2584293i32, -3724270i32, 594136i32, -3776993i32, -2013608i32, 2432395i32,
+  2454455i32, -164721i32, 1957272i32, 3369112i32, 185531i32, -1207385i32,
+  -3183426i32, 162844i32, 1616392i32, 3014001i32, 810149i32, 1652634i32,
+  -3694233i32, -1799107i32, -3038916i32, 3523897i32, 3866901i32, 269760i32,
+  2213111i32, -975884i32, 1717735i32, 472078i32, -426683i32, 1723600i32,
+  -1803090i32, 1910376i32, -1667432i32, -1104333i32, -260646i32, -3833893i32,
+  -2939036i32, -2235985i32, -420899i32, -2286327i32, 183443i32, -976891i32,
+  1612842i32, -3545687i32, -554416i32, 3919660i32, -48306i32, -1362209i32,
+  3937738i32, 1400424i32, -846154i32, 1976782i32
+];
+
+/// `a + b`, for a sum that fits an i32.
+fn add(a : i32, b : i32) -> i32
+requires -2147483648i64 <= (a as i64) + (b as i64) && (a as i64) + (b as i64) <= 2147483647i64
+ensures (return as i64) == (a as i64) + (b as i64) {
+  return a + b;
+}
+
+/// `a - b`, for a difference that fits an i32.
+fn sub(a : i32, b : i32) -> i32
+requires -2147483648i64 <= (a as i64) - (b as i64) && (a as i64) - (b as i64) <= 2147483647i64
+ensures (return as i64) == (a as i64) - (b as i64) {
+  return a - b;
+}
+
+/// `z * b / 2^32 mod q`, in [-(q - 1), q - 1], for a twiddle factor or a constant `z`. Any `b` is
+/// fine, because `z` is below q / 2 in size.
+fn mul_by(z : i32, b : i32) -> i32
+requires -4190209i32 < z && z < 4190209i32
+ensures -8380417i32 < return && return < 8380417i32 {
+  return montgomery_reduce_dsa(i64::from(z) * i64::from(b));
+}
+
+/// `a * b / 2^32 mod q`, in [-(q - 1), q - 1], for `a` and `b` below 9q in size.
+fn mul(a : i32, b : i32) -> i32
+requires -75423753i32 < a && a < 75423753i32
+requires -75423753i32 < b && b < 75423753i32
+ensures -8380417i32 < return && return < 8380417i32 {
+  return montgomery_reduce_dsa(i64::from(a) * i64::from(b));
+}
+
+/// One layer of the NTT, on blocks of 2 * LEN coefficients. A coefficient below `b` in size
+/// becomes one below `b + q`.
+fn ntt_layer<const LEN : i64>(w : &mut Tensor<i32, [256]>, b : i32) -> void
+requires 0i32 < b && b <= 67043336i32
+requires range(0, 256).all(| k : i64 | -4190209i32 < ZETAS[k as usize] && ZETAS[k as usize] < 4190209i32)
+requires range(0, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b)
+ensures range(0, 256).all(| i : i64 | -(b + 8380417i32) < w[i as usize] && w[i as usize] < b + 8380417i32) {
+  let blocks = 128 / LEN;
+  for blk in 0..blocks
+  invariant range(0, 2 * LEN * blk).all(| i : i64 | -(b + 8380417i32) < w[i as usize] && w[i as usize] < b + 8380417i32)
+  invariant range(2 * LEN * blk, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b) {
+    let zeta = ZETAS[(blocks + blk) as usize];
+    let start = 2 * LEN * blk;
+    for x in 0..LEN
+    invariant range(0, start + x).all(| i : i64 | -(b + 8380417i32) < w[i as usize] && w[i as usize] < b + 8380417i32)
+    invariant range(start + x, start + LEN).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b)
+    invariant range(start + LEN, start + LEN + x).all(| i : i64 | -(b + 8380417i32) < w[i as usize] && w[i as usize] < b + 8380417i32)
+    invariant range(start + LEN + x, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b) {
+      let j = (start + x) as usize;
+      let k = (start + LEN + x) as usize;
+      let t = mul_by(zeta, w[k]);
+      w[k] = sub(w[j], t);
+      w[j] = add(w[j], t);
+    }
+  }
+  return;
+}
+
+/// The NTT of `w` (FIPS 204, Algorithm 41), in place. Each coefficient is below q in size before,
+/// and below 9q after.
+pub fn ntt_dsa(w : &mut Tensor<i32, [256]>) -> void
+requires range(0, 256).all(| i : i64 | -8380417i32 < w[i as usize] && w[i as usize] < 8380417i32)
+ensures range(0, 256).all(| i : i64 | -75423753i32 < w[i as usize] && w[i as usize] < 75423753i32) {
+  ntt_layer<128>(w, 8380417i32);
+  ntt_layer<64>(w, 16760834i32);
+  ntt_layer<32>(w, 25141251i32);
+  ntt_layer<16>(w, 33521668i32);
+  ntt_layer<8>(w, 41902085i32);
+  ntt_layer<4>(w, 50282502i32);
+  ntt_layer<2>(w, 58662919i32);
+  ntt_layer<1>(w, 67043336i32);
+  return;
+}
+
+/// The pointwise product of `a` and `b` in the NTT domain, divided by 2^32. `inv_ntt_dsa_to_montgomery`
+/// multiplies by 2^32 again, so `inv_ntt_dsa_to_montgomery` of `c` is the product of the
+/// polynomials.
+pub fn multiply_ntts_dsa_montgomery(a : &Tensor<i32, [256]>, b : &Tensor<i32, [256]>, c : &mut Tensor<i32, [256]>) -> void
+requires range(0, 256).all(| i : i64 | -75423753i32 < a[i as usize] && a[i as usize] < 75423753i32)
+requires range(0, 256).all(| i : i64 | -75423753i32 < b[i as usize] && b[i as usize] < 75423753i32)
+ensures range(0, 256).all(| i : i64 | -8380417i32 < c[i as usize] && c[i as usize] < 8380417i32) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | -8380417i32 < c[x as usize] && c[x as usize] < 8380417i32) {
+    c[i] = mul(a[i], b[i]);
+  }
+  return;
+}
+
+/// One layer of the inverse NTT, on blocks of 2 * LEN coefficients. A coefficient below `b` in
+/// size becomes one below `2 * b`.
+fn inv_ntt_layer<const LEN : i64>(w : &mut Tensor<i32, [256]>, b : i32) -> void
+requires 8380417i32 <= b && b <= 1072693376i32
+requires range(0, 256).all(| k : i64 | -4190209i32 < ZETAS[k as usize] && ZETAS[k as usize] < 4190209i32)
+requires range(0, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b)
+ensures range(0, 256).all(| i : i64 | -(2i32 * b) < w[i as usize] && w[i as usize] < 2i32 * b) {
+  let blocks = 128 / LEN;
+  for blk in 0..blocks
+  invariant range(0, 2 * LEN * blk).all(| i : i64 | -(2i32 * b) < w[i as usize] && w[i as usize] < 2i32 * b)
+  invariant range(2 * LEN * blk, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b) {
+    let zeta = -ZETAS[(2 * blocks - 1 - blk) as usize];
+    let start = 2 * LEN * blk;
+    for x in 0..LEN
+    invariant range(0, start + x).all(| i : i64 | -(2i32 * b) < w[i as usize] && w[i as usize] < 2i32 * b)
+    invariant range(start + x, start + LEN).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b)
+    invariant range(start + LEN, start + LEN + x).all(| i : i64 | -(2i32 * b) < w[i as usize] && w[i as usize] < 2i32 * b)
+    invariant range(start + LEN + x, 256).all(| i : i64 | -b < w[i as usize] && w[i as usize] < b) {
+      let j = (start + x) as usize;
+      let k = (start + LEN + x) as usize;
+      let t = w[j];
+      w[j] = add(t, w[k]);
+      w[k] = mul_by(zeta, sub(t, w[k]));
+    }
+  }
+  return;
+}
+
+/// NTT^-1 of FIPS 204 (Algorithm 42), times 2^32 mod q, in place. Each coefficient is below q in
+/// size before and after.
+pub fn inv_ntt_dsa_to_montgomery(w : &mut Tensor<i32, [256]>) -> void
+requires range(0, 256).all(| i : i64 | -8380417i32 < w[i as usize] && w[i as usize] < 8380417i32)
+ensures range(0, 256).all(| i : i64 | -8380417i32 < w[i as usize] && w[i as usize] < 8380417i32) {
+  inv_ntt_layer<1>(w, 8380417i32);
+  inv_ntt_layer<2>(w, 16760834i32);
+  inv_ntt_layer<4>(w, 33521668i32);
+  inv_ntt_layer<8>(w, 67043336i32);
+  inv_ntt_layer<16>(w, 134086672i32);
+  inv_ntt_layer<32>(w, 268173344i32);
+  inv_ntt_layer<64>(w, 536346688i32);
+  inv_ntt_layer<128>(w, 1072693376i32);
+  // 41978 is 2^64 / 256 mod q: the factor 1 / 256 of NTT^-1, and 2^32 more after the reduction.
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | -8380417i32 < w[x as usize] && w[x as usize] < 8380417i32) {
+    w[i] = mul_by(41978i32, w[i]);
+  }
+  return;
+}

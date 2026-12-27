@@ -1,0 +1,28 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=QUERY
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=WRITTEN
+//
+// After `let mut r = t;` and the writes to `r[0]` up to `r[7]`, the prover has the fact
+// `r[k] == t[k]` for each other `k`. The proof needs it only for `r[8]`. For each written
+// element the fact is true, so the query to the solver has no fact about `t[0]` up to `t[7]`.
+// QUERY: (= |r[8]| |t[8]|)
+// WRITTEN-NOT: |t[{{[0-7]}}]|
+
+fn _a_read_after_eight_writes(t : Tensor<i64, [16]>) -> i64
+requires t[8] == 2
+ensures return == 2 {
+  let mut r = t;
+  r[0] = 7;
+  r[1] = 7;
+  r[2] = 7;
+  r[3] = 7;
+  r[4] = 7;
+  r[5] = 7;
+  r[6] = 7;
+  r[7] = 7;
+  return r[8];
+}
+
+fn main() -> i32 {
+  return 0;
+}

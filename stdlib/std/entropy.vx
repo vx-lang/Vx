@@ -14,6 +14,7 @@
 
 import core::ptr;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `Entropy::fill`: puts `len` random bytes at `buf`. It stops the
@@ -25,13 +26,16 @@ extern {
 /// `Entropy`, and a program gets one in its `Root` (`std::root`). A function that gets an
 /// `&Entropy` uses it during the call and cannot keep it.
 pub struct Entropy {
-  invariant true,
+  // No other file can set this field, so no other file can make an `Entropy`.
+  private : PhantomData<Entropy>,
 }
 
 /// The entropy right of the program, for `std::root`. Only `std` can call it, because a second
 /// `Entropy` gives the right to code that did not get it.
 pkg unsafe fn entropy_of_the_program() -> Entropy {
-  return Entropy {};
+  return Entropy {
+    private : PhantomData<Entropy> {}
+  };
 }
 
 impl Entropy {

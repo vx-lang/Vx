@@ -1,0 +1,72 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A branch below changes `v.len()` or `i` twice, and a fact from before the branch reads an
+// element: `v[0] == 7` or `t[5] == 9`. Each push or write at `i` adds "or the index was the
+// changed one" to that fact, once for each change. So the fact names two old values of the
+// length, or of `i`: the one where the branch starts, and the one between the two changes.
+// The prover proves each `ensures` below after the branch.
+// `contracts_about_a_branch_that_changes_a_place_twice_that_do_not_hold.vx` has the proofs that
+// it must refuse.
+
+import std::vec;
+
+fn _an_element_after_two_pushes_in_a_branch(v : &mut Vec<i64>, left : i32) -> i64
+requires v.len() == 1i32 && v[0] == 7i64
+ensures return == 7i64 {
+  if left == 2i32 {
+    v.push(1i64);
+    v.push(2i64);
+  }
+  return v[0];
+}
+
+fn _the_length_after_two_pushes_in_a_branch(v : &mut Vec<i64>, left : i32) -> i32
+requires v.len() == 1i32 && v[0] == 7i64
+ensures return == 1i32 || return == 3i32 {
+  if left == 2i32 {
+    v.push(1i64);
+    v.push(2i64);
+  }
+  return v.len();
+}
+
+fn _the_first_pushed_element(v : &mut Vec<i64>, left : i32) -> i64
+requires v.len() == 1i32 && v[0] == 7i64 && left == 2i32
+ensures return == 1i64 {
+  if left == 2i32 {
+    v.push(1i64);
+    v.push(2i64);
+  }
+  return v[1];
+}
+
+// The first `if` gives a fact about `out[0]`, which the second `if` keeps.
+fn _two_branches_that_push(left : i32) -> i32 {
+  let mut out = Vec<u8>::with_capacity(0);
+  if left == 1 {
+    out.push(1u8);
+  }
+  if left == 2 {
+    out.push(2u8);
+    out.push(3u8);
+  }
+  return out.len();
+}
+
+fn _writes_at_a_changing_index_in_a_branch(t : &mut Tensor<i64, [8]>, left : i32) -> i64
+requires t[5] == 9i64
+ensures return == 9i64 {
+  let mut i : usize = 0;
+  if left == 2i32 {
+    t[i] = 1i64;
+    i = i + 1;
+    t[i] = 2i64;
+    i = i + 1;
+  }
+  return t[5];
+}
+
+fn main() -> i32 {
+  return 0;
+}

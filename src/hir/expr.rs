@@ -157,6 +157,7 @@ impl<'a> TypeChecker<'a> {
         let has_value = value.is_some();
         // Taken here, so that a block inside this one does not see it.
         let closure_body = std::mem::take(&mut self.closure_body_next);
+        let keeps_last_type = std::mem::take(&mut self.last_statement_type_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
         Self::name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
@@ -167,7 +168,8 @@ impl<'a> TypeChecker<'a> {
         let mut type_at_end = None;
         let mut state_at_end = None;
         let mut never_statement = false;
-        let last = stmts.len().saturating_sub(1);
+        let stmt_count = stmts.len();
+        let last = stmt_count.saturating_sub(1);
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
         self.drops_enter_block(stmts, tail);
@@ -219,6 +221,9 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                if keeps_last_type && i == last {
+                    self.last_statement_type = Some(ty.clone());
+                }
                 if is_value && target.collects_borrows() {
                     self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
                 }
@@ -263,7 +268,9 @@ impl<'a> TypeChecker<'a> {
                     terminated = true;
                     terminated_at = Some(i);
                     type_at_end = Some(ret_ty.clone());
-                    state_at_end = Some(self.save_flow_state());
+                    if Self::exit_leaves_code_after(i, stmt_count, has_value) {
+                        state_at_end = Some(self.save_flow_state());
+                    }
                 }
                 _ => {}
             }
@@ -695,11 +702,13 @@ impl<'a> TypeChecker<'a> {
 
     /// A located tensor split into what it holds and where it is, for either
     /// spelling. `None` for a type that says nothing about where it lives.
-    fn located_parts(t: &Type) -> Option<(Type, Topology)> {
+    fn located_parts(t: &Type) -> Option<(Type, crate::syntax::Placement)> {
         match t {
-            Type::Pinned(inner, top) => Some(((**inner).clone(), top.clone())),
+            Type::Pinned(inner, top) => {
+                Some(((**inner).clone(), crate::syntax::Placement::on(top.clone())))
+            }
             Type::Tensor(e, d, Some(p)) => {
-                Some((Type::Tensor(e.clone(), d.clone(), None), p.topology.clone()))
+                Some((Type::Tensor(e.clone(), d.clone(), None), p.clone()))
             }
             _ => None,
         }
@@ -719,7 +728,7 @@ impl<'a> TypeChecker<'a> {
         // `Memory::` annotation produce the placed tensor. Comparing them by
         // constructor made a transferred tensor unassignable to a parameter that
         // named the same device.
-        if let (Some((t_inner, t_top)), Some((s_inner, s_top))) =
+        if let (Some((t_inner, t_place)), Some((s_inner, s_place))) =
             (Self::located_parts(target), Self::located_parts(source))
         {
             // A tensor fits where a smaller alignment is asked, not a larger one.
@@ -728,7 +737,8 @@ impl<'a> TypeChecker<'a> {
                     return false;
                 }
             }
-            return t_top == s_top && self.is_assignable(&t_inner, &s_inner);
+            return self.transfer_cost_graph.is_same_place(&t_place, &s_place)
+                && self.is_assignable(&t_inner, &s_inner);
         }
 
         if let Type::Struct(n_target, id_target) = target {
@@ -828,7 +838,7 @@ impl<'a> TypeChecker<'a> {
                 // it: that is where an unplaced tensor lives.
                 if top_target.is_none() {
                     if let Some(p) = top_source {
-                        if p.space != MemorySpace::CPUDRAM {
+                        if self.transfer_cost_graph.placement_space(p) != MemorySpace::CPUDRAM {
                             return false;
                         }
                     }
@@ -852,7 +862,7 @@ impl<'a> TypeChecker<'a> {
                         if vt != vs {
                             return false;
                         }
-                    } else if et != es {
+                    } else if dt != ds {
                         return false;
                     }
                 }
@@ -1036,7 +1046,11 @@ impl<'a> TypeChecker<'a> {
 
         if let Type::Pointer(target_inner, target_mem, target_mut) = target {
             if let Type::Pointer(source_inner, source_mem, source_mut) = source {
-                if target_mem == source_mem && (!*target_mut || *source_mut) {
+                if self
+                    .transfer_cost_graph
+                    .is_same_pointer_place(target_mem, source_mem)
+                    && (!*target_mut || *source_mut)
+                {
                     if let Type::Scalar(ElementType::I8) = &**source_inner {
                         return true; // allow casting *mut i8 (void*) to any pointer
                     }

@@ -171,10 +171,17 @@ impl<'a> TypeChecker<'a> {
                                         self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
                                             let holder = self.current_assignment_target.borrower();
+                                            let stored_ty =
+                                                Self::stored_part_type(&expected_ty, &expr_ty);
                                             self.hold_borrows_of_stored_value_to(
                                                 holder.as_deref(),
                                                 expr,
-                                                &expr_ty,
+                                                stored_ty,
+                                            );
+                                            self.refuse_a_mut_copy_into_a_pending_let(
+                                                holder.as_deref(),
+                                                expr,
+                                                stored_ty,
                                             );
                                         }
                                         if Self::is_located_tensor_payload(&expected_ty) {
@@ -328,8 +335,9 @@ impl<'a> TypeChecker<'a> {
         };
         let is_int = |t: &ElementType| *t != ElementType::Bool && t.int_bits().is_some();
         let same_kind = (g.is_float() && w.is_float()) || (is_int(g) && is_int(w));
-        let depth = self.literal_typed_lets.get(id.name.as_ref())?;
-        (same_kind && *depth == self.scope_depth_of(&id.name)).then(|| {
+        let local = self.local_of_use(id)?;
+        let from_a_literal = self.literal_typed_lets.iter().any(|s| s.contains(&local));
+        (same_kind && from_a_literal).then(|| {
             format!(
                 "`{0}` is {g} because its `let` has no type and starts from a literal; write \
                  `let {0} : {w} = ...`",
@@ -477,9 +485,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A note when a `const` dimension in a parameter met a `?` in the argument: the name
-    /// stands for a compile-time extent, and the argument has none in that position.
-    pub(crate) fn const_extent_note(param: &Type, arg: &Type) -> String {
+    /// A note when a `const` dimension in a parameter met a `?` in the argument, or a variable
+    /// with no fixed value: the name stands for a compile-time extent, and the argument has
+    /// none in that position.
+    pub(crate) fn const_extent_note(&self, param: &Type, arg: &Type) -> String {
         let (Some((_, pd, _)), Some((_, ad, _))) =
             (Self::as_tensor_operand(param), Self::as_tensor_operand(arg))
         else {
@@ -496,6 +505,20 @@ impl<'a> TypeChecker<'a> {
                      run-time extent",
                     id.name
                 );
+            }
+            if let (
+                crate::syntax::Dim::Static(crate::syntax::Expr::Identifier(id)),
+                crate::syntax::Dim::Static(e @ crate::syntax::Expr::Identifier(var)),
+            ) = (p, a)
+            {
+                if self.extent_of_a_named_dimension(e, var).is_none() {
+                    return format!(
+                        "; '{}' needs a compile-time extent, but dimension {i} of the argument \
+                         is the variable '{}'. Only a variable that is not `mut`, that has a \
+                         known value and that no later `let` hides gives one",
+                        id.name, var.name
+                    );
+                }
             }
         }
         String::new()
@@ -828,8 +851,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
-                    let written: Vec<_> = fields.iter().map(|(f, _)| f.clone()).collect();
-                    self.check_struct_literal_levels(base_name.as_ref(), &written, &literal_span);
+                    self.check_struct_literal_levels(base_name.as_ref(), &literal_span);
                 }
 
                 // Attach the struct's resolved GID so downstream consumers (the flat-HIR lowerer)
@@ -947,7 +969,7 @@ impl<'a> TypeChecker<'a> {
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
                             if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
-                                let records = self.borrow.snapshot_base(&base);
+                                let records = self.borrow.snapshot_base(&self.borrowed_var(&base));
                                 snapshots.entry(base).or_insert(records);
                             }
                         }
@@ -958,6 +980,8 @@ impl<'a> TypeChecker<'a> {
                     // The fields run in the order the source writes them, so they are checked in
                     // that order. That order must also be the declaration order (E3062).
                     let mut previous: Option<usize> = None;
+                    let operand_borrows =
+                        check_overlap && fields.len() > 1 && self.start_operand_borrows();
                     for (f_name, f_expr) in fields.iter_mut() {
                         let Some(index) = struct_fields.iter().position(|(n, _)| n == f_name)
                         else {
@@ -1002,6 +1026,7 @@ impl<'a> TypeChecker<'a> {
                         // The field's type is the expected type of what initializes it, so
                         // `Counter { n : 0 }` writes a `u64` zero into a `u64` field rather than
                         // an `i32` one the field then refuses.
+                        let operand = self.start_operand(operand_borrows, f_expr);
                         let f_type = self.check_whole_value(f_expr, |c, e| {
                             c.check_expr_expecting(e, Some(expected_type.clone()), consume)
                         });
@@ -1036,17 +1061,19 @@ impl<'a> TypeChecker<'a> {
                         }
                         if self.current_assignment_target.collects_borrows() {
                             let holder = self.current_assignment_target.borrower();
-                            let stored_ty = if f_type == Type::Unknown {
-                                expected_type
-                            } else {
-                                &f_type
-                            };
+                            let stored_ty = Self::stored_part_type(expected_type, &f_type);
                             self.hold_borrows_of_stored_value_to(
                                 holder.as_deref(),
                                 f_expr,
                                 stored_ty,
                             );
+                            self.refuse_a_mut_copy_into_a_pending_let(
+                                holder.as_deref(),
+                                f_expr,
+                                stored_ty,
+                            );
                         }
+                        self.end_operand(operand);
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)
                             && !self.speculating
@@ -1057,6 +1084,7 @@ impl<'a> TypeChecker<'a> {
                             ));
                         }
                     }
+                    self.end_operand_borrows(operand_borrows);
                     if check_overlap {
                         Self::add_held_borrows(&mut borrows, &held, &snapshots);
                         let what = if base_name.as_ref().starts_with("Tuple") {

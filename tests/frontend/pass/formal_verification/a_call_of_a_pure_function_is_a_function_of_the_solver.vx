@@ -1,0 +1,50 @@
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=QUERY
+// RUN: cat %t/*.smt2 | FileCheck %s --check-prefix=ONCE
+//
+// `small` writes only its own variables, and takes and returns integers. So the name of each call
+// of `small`, such as `$call_0`, is also an application of a function of the solver. A product of
+// two unknowns makes the logic nonlinear. A query with only one call of `once` says nothing about
+// `once` with its function.
+// QUERY-DAG: (set-logic QF_UFLIA)
+// QUERY-DAG: (set-logic QF_UFNIA)
+// QUERY-DAG: (declare-fun |$fn:small| (Int) Int)
+// QUERY-DAG: (assert (= |$call_0| (|$fn:small| |i|)))
+// ONCE-NOT: $fn:once
+
+fn small(x : i64) -> u8 {
+  if x < 0 {
+    return 0u8;
+  }
+  return 1u8;
+}
+
+fn once(x : i64) -> u8 {
+  if x < 0 {
+    return 0u8;
+  }
+  return 2u8;
+}
+
+fn _equal(i : i64, j : i64) -> i64
+requires i <= j && j <= i
+ensures small(i) == small(j) {
+  return 0;
+}
+
+fn _times(i : i64, j : i64, k : i64) -> i64
+requires i == j && -1000 <= k && k <= 1000
+ensures (small(i) as i64) * k == (small(j) as i64) * k {
+  return 0;
+}
+
+fn _one_call(i : i64) -> i64
+ensures once(i) <= 255u8 {
+  return 0;
+}
+
+fn main() -> i32 {
+  print(small(3));
+  print(once(3));
+  return 0;
+}

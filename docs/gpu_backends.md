@@ -127,6 +127,11 @@ copy. `--emit-msl` writes the MSL and the same manifest as `--emit-ptx`.
   access at `c` of a view that starts at `x` (`splitSharedOffsets`). It prints as `(tile + o)[c]`,
   so the Metal compiler puts `c` in the address. With `tile[x + c]` it computed each address, and
   an expert product took 6% longer. Device memory keeps `p[..]`, which was faster there.
+- An access splits this way only when the compiler proves that `x` is not negative and that `x + c`
+  is at most 2^30. The proof uses numbers, loops with constant bounds, the conditions of `if`, and
+  the ids of threads, lanes and subgroups. An index that can wrap in 32 bits, a view with a negative
+  stride, and an index with no known limit stay as they are. Otherwise `tile + o` could point
+  before the tile.
 - `vx.subgroup_schedule_barrier` in an `mlir!` block prints as
   `simdgroup_barrier(mem_flags::mem_none)`: the threads of a SIMD-group meet there, and no memory
   is ordered. It helps the Metal compiler schedule the loads before a simdgroup multiply. Other
@@ -232,7 +237,8 @@ one architecture: the device pipeline follows the declared `arch:` (#1842).
 Item 6 is still open. For item 7, `scripts/tools/vx_xpu_conformance.sh`
 compares results on the Arc with the CPU, a oneMKL matmul included, and
 `tests/integration_test/spirv_images_on_pocl.rs` compares every SPIR-V image
-with its host copy.
+with its host copy. `.github/workflows/pocl.yml` runs that test on PoCL every
+second day.
 
 1. **Kernels all land in one module, for one arch.** `materializeGpuKernels`
    in `src/dialect/VxLowering.cpp` only clones kernels whose `arch:` is

@@ -1,0 +1,80 @@
+//===- an_assignment_gives_a_struct_a_borrow_of_itself.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `q = R { p : &q.n, .. }` stores in `q` a reference into `q`. After `let q2 = q`, `q2.p` still
+// points at the field of `q`, not at `q2.n`. So an assignment refuses a value that borrows the
+// place it is stored in, directly or through a call. A field that holds a reference is a place
+// of the struct too.
+
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+struct M {
+  m : &mut i64,
+}
+
+struct Two {
+  r : &i64,
+  rr : &&i64,
+}
+
+fn id_mut(a : &mut i64) -> &mut i64 {
+  return a;
+}
+
+fn get_m(t : &mut M) -> &mut i64 {
+  return t.m;
+}
+
+fn pick(a : &i64, b : &i64) -> &i64 {
+  return b;
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:3: `q` is assigned a value that borrows `q.n`.
+fn a_struct_literal() -> void {
+  let x = 2i64;
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : &q.n, n : 5 };
+  println!("{}", *q.p);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:3: `q` is assigned a value that borrows `q.n`.
+fn a_call() -> void {
+  let x = 2i64;
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : pick(&x, &q.n), n : 5 };
+  println!("{}", *q.p);
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:5: `t.m` is assigned a value that borrows `t`.
+fn a_mut_borrow_of_the_whole_struct() -> void {
+  let mut y = 0i64;
+  let mut t = M { m : id_mut(&mut y) };
+  t.m = get_m(&mut t);
+  *t.m = 4;
+}
+
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `t` is assigned a value that borrows `t.r`.
+fn a_field_that_holds_a_reference() -> void {
+  let x = 2i64;
+  let rx = &x;
+  let mut t = Two { r : &x, rr : &rx };
+  t = Two { r : &x, rr : &t.r };
+  println!("{}", **t.rr);
+}
+
+fn main() -> i32 {
+  a_struct_literal();
+  a_call();
+  a_mut_borrow_of_the_whole_struct();
+  a_field_that_holds_a_reference();
+  return 0;
+}

@@ -13,9 +13,7 @@ fn f(k : i64) -> i64 {
   if k > 5i64 {
     y = 1i64;
   } else {
-    let s = S {
-      v : 1i64
-    };
+    let s = S { v : 1i64 };
     let t = s;
     y = t.v;
     y = y + s.v;

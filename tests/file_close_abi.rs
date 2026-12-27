@@ -58,7 +58,7 @@ fn file_close_has_no_return_value_on_both_sides_of_the_ffi() -> Result<(), Strin
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("func.func private @vx_file_drop("));
-    let expected = Some("func.func private @vx_file_drop(!llvm.ptr)");
+    let expected = Some("func.func private @vx_file_drop(!llvm.ptr) attributes {vx.c_abi}");
     if declaration != expected {
         return Err(format!(
             "Vx's file-close declaration must match Rust's void return: \
