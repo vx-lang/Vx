@@ -1654,7 +1654,7 @@ impl<'a> TypeChecker<'a> {
             rhs: Box::new(ends_in_extent),
             span: Span::default(),
         });
-        self.prove_expr(&obligation)
+        self.prove_quietly(&obligation)
     }
 
     /// `t[i]` where the compiler knows both the extent of `t`'s first axis and the largest
@@ -1710,7 +1710,10 @@ impl<'a> TypeChecker<'a> {
                 return true;
             }
 
-            *proved_in_range = true;
+            // GPU lowering removes its bounds checks, so the mark only applies to CPU code.
+            if self.active_topology == Topology::CPU {
+                *proved_in_range = true;
+            }
             return false;
         }
 
@@ -1726,7 +1729,7 @@ impl<'a> TypeChecker<'a> {
             rhs: Box::new(Expr::RelationalOp(RelationalOpExpr {
                 lhs: Box::new(idx.clone()),
                 op: RelationalOp::Lt,
-                rhs: Box::new(Self::number_expr(extent as i64)),
+                rhs: Box::new(Self::number_expr(extent)),
                 span: Span::default(),
                 operand_ty: None,
             })),
@@ -1735,7 +1738,7 @@ impl<'a> TypeChecker<'a> {
 
         if self.worker.global.bounds_checks
             && self.active_topology == Topology::CPU
-            && self.prove_expr(&obligation)
+            && self.prove_quietly(&obligation)
         {
             *proved_in_range = true;
         }

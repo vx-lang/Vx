@@ -4002,12 +4002,7 @@ impl<'a> TypeChecker<'a> {
             }
             // `a[i] = v`: replace that one element. Anything unknown -- the index, the new
             // value, or the array -- drops the whole array instead of leaving it stale.
-            Expr::IndexAccess(IndexAccessExpr {
-                base,
-                index,
-                span: _,
-                ..
-            }) => {
+            Expr::IndexAccess(IndexAccessExpr { base, index, .. }) => {
                 if let Some(root) = Self::place_root(base) {
                     // Only a write straight into a variable is carried out. A nested place
                     // like `a[i][j]` is not, so the array it belongs to becomes unknown.
@@ -5383,7 +5378,7 @@ impl<'a> TypeChecker<'a> {
 
     /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
     /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
-    fn prove_quietly(&mut self, expr: &Expr) -> bool {
+    pub(crate) fn prove_quietly(&mut self, expr: &Expr) -> bool {
         self.prove_and_maybe_warn(expr, false, false).is_ok()
     }
 
@@ -5982,12 +5977,7 @@ impl<'a> TypeChecker<'a> {
             }
             // `a[i]`, where both the array and the index are known at compile time. An index
             // past the end gives no value here; `check_indexaccess_expr` reports it.
-            Expr::IndexAccess(IndexAccessExpr {
-                base,
-                index,
-                span: _,
-                ..
-            }) => {
+            Expr::IndexAccess(IndexAccessExpr { base, index, .. }) => {
                 let Value::Array(items) = self.eval_expr(base, env)? else {
                     return None;
                 };
@@ -6566,13 +6556,7 @@ impl<'a> TypeChecker<'a> {
             // `a[i] = v`. If any part of the store is unknown the whole array is dropped:
             // keeping the old contents would report a stale element as a certainty.
             Statement::Assign(AssignStmt {
-                lhs:
-                    lhs @ Expr::IndexAccess(IndexAccessExpr {
-                        base,
-                        index,
-                        span: _,
-                        ..
-                    }),
+                lhs: lhs @ Expr::IndexAccess(IndexAccessExpr { base, index, .. }),
                 rhs,
                 ..
             }) => {

@@ -8064,7 +8064,7 @@ impl<'r> Lowerer<'r> {
             self.emit_effect(Opcode::Arg, rows.reg, Register(0), 0);
         }
         let imm =
-            rows.is_some() as u64 | u64::from(proved) * crate::bytecode::TENSOR_BOUNDS_CHECKED;
+            rows.is_some() as u64 | (u64::from(proved) * crate::bytecode::TENSOR_BOUNDS_CHECKED);
         Ok(self.emit_typed(
             Opcode::TensorRange,
             base,

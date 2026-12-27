@@ -4159,10 +4159,7 @@ impl<'c> MeliorGenerator<'c> {
     )> {
         match expr {
             Expr::IndexAccess(syntax::IndexAccessExpr {
-                base,
-                index: idx,
-                span: _,
-                ..
+                base, index: idx, ..
             }) => {
                 let (base_val, base_ty, mut indices, block) =
                     self.flatten_indices_given(base, block, given)?;

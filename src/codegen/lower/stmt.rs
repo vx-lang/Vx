@@ -1213,13 +1213,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                     gen.env.insert(local, (rhs_val, rhs_ty));
                 }
             }
-        } else if let Expr::IndexAccess(syntax::IndexAccessExpr {
-            base,
-            index: _,
-            span: _,
-            ..
-        }) = lhs
-        {
+        } else if let Expr::IndexAccess(syntax::IndexAccessExpr { base, .. }) = lhs {
             let checked = gen.bounds_checks
                 && matches!(lhs, Expr::IndexAccess(ix) if super::expr::index_chain_proved(ix));
             let place = match element_place {

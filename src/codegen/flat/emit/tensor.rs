@@ -1387,8 +1387,7 @@ impl FnEmit<'_> {
             // `memref.dim`, the strides are the row-major products, and the offset is the index
             // times the row's element count. A static position stays a literal in the type.
             if shape.iter().any(|d| d == DYN_DIM) {
-                let shape = shape.clone();
-                return self.dynamic_row(idx, &base, &base_memty, &ic, et, &shape, checked);
+                return self.dynamic_row(idx, &base, &base_memty, &ic, result_gid, checked);
             }
             let dims: Vec<i64> = shape
                 .iter()
@@ -1579,10 +1578,15 @@ impl FnEmit<'_> {
         base: &str,
         base_memty: &MemrefTy,
         ic: &str,
-        et: ScalarTy,
-        shape: &[String],
+        result_gid: TypeId,
         checked: bool,
     ) -> Lowered<()> {
+        let (elem, shape) = self
+            .ctx
+            .tensors
+            .get(&result_gid)
+            .ok_or(crate::emitter_gap!())?;
+        let et = ScalarTy::of(elem).ok_or(crate::emitter_gap!())?;
         // Sizes: a literal stays one; a `?` is `memref.dim` of the base at that position, which
         // is one deeper than in the row (the outermost dimension is the one being indexed).
         let mut sizes: Vec<String> = Vec::with_capacity(shape.len());
