@@ -3,10 +3,13 @@
 //
 // A write through a raw pointer ends the facts about elements, and the other facts stay: the
 // length of a `Vec`, a number, and the part of a fact without an element. A call that gets no raw
-// pointer keeps the facts about elements, also a call that gets a `Vec`. The prover proves each
-// `ensures` below. `contracts_after_a_write_through_a_raw_pointer_that_do_not_hold.vx` has the
-// proofs that it must refuse.
+// pointer keeps the facts about elements, also a call that gets a `Vec`. So does a call that gets
+// only `*const` pointers, such as a `Slice`, because a write through a `*const` is an error. The
+// prover proves each `ensures` below.
+// `contracts_after_a_write_through_a_raw_pointer_that_do_not_hold.vx` has the proofs that it must
+// refuse.
 
+import core::slice;
 import std::vec;
 
 fn _length(v : &Vec<i64>) -> i32
@@ -16,6 +19,14 @@ ensures return == v.len() {
 
 fn _twice(x : i64) -> i64 {
   return x + x;
+}
+
+fn _read(p : *const i64) -> i64 {
+  return unsafe { *p };
+}
+
+fn _length_of(s : &Slice<i64>) -> i32 {
+  return s.len();
 }
 
 fn _the_length(v : &mut Vec<i64>) -> i32
@@ -54,6 +65,20 @@ requires 0i32 < v.len() && v[0i32] == 3i64
 ensures return == 3i64 {
   _length(&*v);
   return v[0i32];
+}
+
+fn _a_call_with_a_const_pointer(t : &mut Tensor<i64, [4]>, p : *const i64) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  _read(p);
+  return t[0];
+}
+
+fn _a_call_with_a_slice(t : &mut Tensor<i64, [4]>, s : &Slice<i64>) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  _length_of(s);
+  return t[0];
 }
 
 fn main() -> i32 {

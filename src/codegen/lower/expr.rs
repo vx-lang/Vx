@@ -540,11 +540,15 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         {
             let mut root = &**expr;
             let mut indices = 0;
+            let mut a_range = false;
             while let Expr::IndexAccess(ix) = root {
                 root = &ix.base;
                 indices += 1;
+                a_range |= matches!(&*ix.index, Expr::Range(_));
             }
+            // `&a[0..3]` has one index for each dimension of `a`, but it is a view, not an element.
             let element_of_a_tensor = indices > 0
+                && !a_range
                 && matches!(root, Expr::Identifier(_))
                 && match gen.infer_ast_type(root) {
                     Some(syntax::Type::Tensor(_, dims, _)) => dims.len() == indices,
@@ -2195,7 +2199,7 @@ fn lower_task_block<'c>(
                     ))
                 })
                 .collect();
-            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts)
+            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts, this.ret.as_deref())
                 || leaves_the_block(&this.stmts, false)
                 || leaves_the_block(&tail, false);
             let needs_exits = exits || this.fails_as.is_some();
@@ -5179,6 +5183,7 @@ impl<'c> LowerToMelior<'c> for MethodCallExpr {
             &Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: method_name.clone(),
+                local: None,
                 type_args: None,
                 args: new_args,
                 span: *span,
@@ -6056,6 +6061,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
         let new_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: format!("Vec_{}::new", type_suffix).into(),
+            local: None,
             args: vec![],
             type_args: None,
             span: self.span,
@@ -6105,6 +6111,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
             let push_call = Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: format!("Vec_{}::push", type_suffix).into(),
+                local: None,
                 args: vec![
                     Expr::Borrow(BorrowExpr {
                         expr: Box::new(Expr::Identifier(IdentifierExpr {

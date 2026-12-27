@@ -78,13 +78,9 @@ fn in_a_loop() -> Result<i32, i32> {
 
 fn work(id : i32, fails : bool) -> Result<Noisy, Noisy> {
   if fails {
-    return Result<Noisy, Noisy>::Err(Noisy {
-      id: id
-    });
+    return Result<Noisy, Noisy>::Err(Noisy { id: id });
   }
-  return Result<Noisy, Noisy>::Ok(Noisy {
-    id: id
-  });
+  return Result<Noisy, Noisy>::Ok(Noisy { id: id });
 }
 
 fn run(a_fails : bool, b_fails : bool) -> Result<Noisy, Noisy> {
@@ -97,9 +93,7 @@ fn run(a_fails : bool, b_fails : bool) -> Result<Noisy, Noisy> {
     };
     let x = a.join();
     let y = b.join();
-    Result<Noisy, Noisy>::Ok(Noisy {
-      id: x.id + y.id
-    })
+    Result<Noisy, Noisy>::Ok(Noisy { id: x.id + y.id })
   };
   return r;
 }

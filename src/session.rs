@@ -49,7 +49,7 @@ pub struct GlobalSession {
     /// `-fauto-schedule-levels`: an `across` loop on an arch that cannot launch its levels runs
     /// as a plain `for` that carries its level, instead of E6032.
     pub auto_schedule_levels: bool,
-    /// `-fbounds-checks`: an index outside the shape of a tensor stops the program.
+    /// `-fbounds-checks`, the default: an index outside the shape of a tensor stops the program.
     pub bounds_checks: bool,
     pub registry: Arc<ImmutableGlobalRegistry>,
 
@@ -80,7 +80,7 @@ impl GlobalSession {
             epoch,
             intern_mode: crate::intern_mode::InternMode::Deferred,
             auto_schedule_levels: false,
-            bounds_checks: false,
+            bounds_checks: true,
             registry: Arc::new(registry),
             slow_path_arena: Arc::new(Vec::new()),
             generics_arena: Arc::new(Vec::new()),

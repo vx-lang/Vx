@@ -5,8 +5,26 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-21T18:00:00Z</updated>
+  <updated>2026-12-24T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>How fast is ML-KEM in Vx?</title>
+    <link href="https://vxlang.org/blog/how-fast-is-ml-kem-in-vx.html"/>
+    <id>https://vxlang.org/blog/how-fast-is-ml-kem-in-vx.html</id>
+    <updated>2026-12-24T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx now has ML-KEM, the post-quantum key exchange of FIPS 203, in vx_pqc (#5736, #5740). The compiler proves the range of each coefficient at each step. The code passes all 240 NIST ACVP vectors and the C2SP CCTV vectors for the final standard (#5781). On an Apple M4, ML-KEM-768 decapsulation took 21.11 µs in Vx. The portable Rust code of libcrux-ml-kem 0.0.13 took 20.72 µs (Vx at 0.98× its speed). The C code of mlkem-native v2.1.0 took 13.36 µs (0.63×). With hand-written vector code, libcrux took 11.72 µs (0.56×) and mlkem-native 6.94 µs (0.33×). Over 9 cases, the geometric means were 0.97×, 0.65×, 0.53× and 0.32×. On an Intel Xeon 6975P-C, they were 0.69×, 0.45×, 0.44× and 0.16×. Vx lost more from the M4 to the Xeon than the other scalar code. A Xeon profile puts 72% of Vx's time in Keccak. Without LLVM's SLP vectorizer, Vx ran 1.76 times as fast there (#5812). The cause was in vxc: it did not tell LLVM the widest vector of each function, so LLVM made 512-bit code of Keccak (#5860). On the M4, bounds checks cost Vx at most 3.1%. A profile there puts 49% of Vx's time in Keccak and 11% in malloc and free. The data and scripts are in benchmarks/pqc (#5788).</summary>
+  </entry>
+
+  <entry>
+    <title>How Vx keeps a program safe, inside the language and at its edges</title>
+    <link href="https://vxlang.org/blog/how-vx-keeps-a-program-safe.html"/>
+    <id>https://vxlang.org/blog/how-vx-keeps-a-program-safe.html</id>
+    <updated>2026-12-23T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx checks a program in layers. The borrow checker stops a use after free. Each tensor index gets a check: while compiling when the compiler can tell, and else when the program runs, which is now the default (#5747). The compiler proves requires, ensures and type invariants while it compiles, with a solver whose answers vxc checks. A function gets a right, such as opening a file, only as a value from its caller, and every right starts in main. Secret&lt;T&gt; has no == and no branch, and two tasks cannot change one variable at the same time. At the edges, a contract states what a program trusts in C, unsafe and mlir! code, and vxc --audit lists each line. The post compares Vx with C++, Go, Rust and SPARK, and lists what Vx does not protect yet: ten open holes in the borrow checker and in drops (#5568), no index checks in GPU kernels, slower table reads in the math library (#5748), no lock file (#5523), and no hardening flags that vxc asks the linker for.</summary>
+  </entry>
 
   <entry>
     <title>Vx and Anthropic's Rattle: eight shared bets, four opposite paths</title>
@@ -14,7 +32,7 @@
     <id>https://vxlang.org/blog/vx-and-rattle.html</id>
     <updated>2026-12-21T18:00:00Z</updated>
     <author><name>Aditya Kumar</name></author>
-    <summary>Anthropic open-sourced Rattle (anthropics/rattle) on 17 December 2026 as an Apache 2.0 research preview. Vx and Rattle reached eight of the same structural choices. Both use Rust-derived ownership, requires and ensures contracts on declarations, and opaque module boundaries for parallel checking. Both also use in-process proof checking, flat lifetime lists, Lean 4 translation bridges, fast debug loops, and AGENTS.md skills. The two compilers took opposite paths on four core trade-offs. Rattle embeds dependent cubical tactics (AnTT) and proves a self-hosted -O3 backend down to x86-64 Linux ELF bytes. Vx proves machine-integer contracts automatically with zero user proof scripts and drops lifetime markers from declarations. Vx also enforces private-field OS capabilities, constant-time Secret&lt;T&gt;, and typed hardware placement across CPUs and three GPU families. The post closes with four ideas from Rattle that connect directly to Vx's open roadmap (#5223, #5517, #5523, #5528, #5538, and #5542).</summary>
+    <summary>Anthropic open-sourced Rattle (anthropics/rattle) on 17 December 2026 as an Apache 2.0 research preview. Vx and Rattle reached eight of the same structural choices. Both use Rust-derived ownership, requires and ensures contracts on declarations, and opaque module boundaries for parallel checking. Both also use in-process proof checking, flat lifetime lists, Lean 4 translation bridges, fast debug loops, and standalone machine specifications outside compiler passes. The two compilers took opposite paths on four core trade-offs. Rattle embeds dependent cubical tactics (AnTT) and proves a self-hosted -O3 backend down to x86-64 Linux ELF bytes. Vx proves machine-integer contracts automatically with zero user proof scripts and drops lifetime markers from declarations. Vx also enforces private-field OS capabilities, constant-time Secret&lt;T&gt;, and typed hardware placement across CPUs and three GPU families. The post closes with four ideas from Rattle that connect directly to Vx's open roadmap (#5223, #5517, #5523, #5528, #5538, and #5542).</summary>
   </entry>
 
   <entry>

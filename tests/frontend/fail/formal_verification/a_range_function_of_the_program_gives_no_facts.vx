@@ -10,7 +10,7 @@
 // about `a`, and the `ensures` cannot be proved.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
-// CHECK: Warning at {{.*}}.vx:39:3: the prover ignores a condition here: it cannot reason about `.all(..)`
+// CHECK: Warning at {{.*}}.vx:37:3: the prover ignores a condition here: it cannot reason about `.all(..)`
 // CHECK: Error[E8001] {{.*}} Function '_first' cannot prove postcondition
 
 import core::iter;
@@ -28,9 +28,7 @@ impl Span {
 }
 
 fn range(at : i64, end : i64) -> Span {
-  return Span {
-    at : at, end : end
-  };
+  return Span { at : at, end : end };
 }
 
 fn _first(a : &Tensor<i64, [4]>) -> i64

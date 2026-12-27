@@ -28,9 +28,7 @@ fn inner_holder(v : &mut Vec<i64>, enter : bool) -> i64 {
   let mut seen = 0i64;
   if enter {
     let zero = 0i64;
-    let mut h = Holder {
-      r : &zero
-    };
+    let mut h = Holder { r : &zero };
     let dest = &mut h;
     dest.r = v.get_ref(0);
     seen = *h.r;
@@ -61,9 +59,7 @@ fn inner_reference(v : &mut Vec<i64>, enter : bool) -> i64 {
 // Dereferencing a vector element to store a plain `i64` into `(*cr).n` copies a number, not a
 // reference, so `v` is no longer borrowed after the write.
 fn copy_a_number(v : &mut Vec<i64>) -> i64 {
-  let mut counter = Counter {
-    n : 0i64
-  };
+  let mut counter = Counter { n : 0i64 };
   let cr = &mut counter;
   (*cr).n = *v.get_ref(0);
   v.push(6i64);
@@ -74,9 +70,7 @@ fn copy_a_number(v : &mut Vec<i64>) -> i64 {
 // can grow once the local holder `h` finishes being read.
 fn only_pass(v : &mut Vec<i64>, out : &mut Holder) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut dest = &mut h;
   for i in 0..1 {
     dest.r = v.get_ref(0);
@@ -94,9 +88,7 @@ fn main() -> i32 {
   let x = inner_reference(&mut v, true);
   let n = copy_a_number(&mut v);
   let zero = 0i64;
-  let mut out = Holder {
-    r : &zero
-  };
+  let mut out = Holder { r : &zero };
   let last = only_pass(&mut v, &mut out);
   println!("holder={} branch={} field={} last={} len={}", h, x, n, last, v.len());
   return 0;

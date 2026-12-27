@@ -57,9 +57,7 @@ fn keep(out : &mut Vec<&i64>, x : &i64) -> void {
 }
 
 fn pick(a : &i64, b : &i64) -> Pair {
-  return Pair {
-    x : a, y : b
-  };
+  return Pair { x : a, y : b };
 }
 
 fn put(a : &mut Vec<&i64>, b : &mut Vec<&i64>, x : &i64) -> void {
@@ -92,9 +90,7 @@ fn two_items_of_a_cursor_without_a_clause() -> i64 {
   let mut v = Vec<i64>::new();
   v.push(5i64);
   v.push(6i64);
-  let mut c = Cursor {
-    data : &v, pos : 0
-  };
+  let mut c = Cursor { data : &v, pos : 0 };
   let a = next(&mut c);
   // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:16: Cannot borrow 'c' because it is already borrowed as mutable.
   let b = next(&mut c);
@@ -119,9 +115,7 @@ fn fill(out : &mut Vec<&i64>) -> void {
 fn push_while_a_cursor_borrows_the_vector() -> i64 {
   let mut v = Vec<i64>::new();
   v.push(5i64);
-  let c = Cursor {
-    data : &v, pos : 0
-  };
+  let c = Cursor { data : &v, pos : 0 };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
   v.push(6i64);
   return c.data.len() as i64;
@@ -131,9 +125,7 @@ fn a_cursor_over_a_local_vector() -> Cursor {
   let mut v = Vec<i64>::new();
   v.push(1i64);
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
-  return Cursor {
-    data : &v, pos : 0
-  };
+  return Cursor { data : &v, pos : 0 };
 }
 
 fn a_reference_to_a_local() -> &i64 {

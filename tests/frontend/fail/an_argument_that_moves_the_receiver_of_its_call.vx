@@ -60,9 +60,7 @@ fn get_moves_its_receiver() -> i64 {
 }
 
 fn the_receiver_is_a_field_of_the_moved_struct() -> i64 {
-  let mut h = Holder {
-    v : one()
-  };
+  let mut h = Holder { v : one() };
   // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:3: `h` is moved by an argument of a call on `h.v`, and the call uses `h.v` after the move
   h.v.push(take_holder(h));
   return 0i64;

@@ -429,6 +429,11 @@ the path of a socket file. `UnixListener::bind` makes one and `accept` takes its
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
 take the network right, because a connection to a local server is a connection too.
 
+`stream.peer_credentials()` gives a `PeerCredentials` for the process at the other end: its user
+ID `uid`, its group ID `gid`, and on Linux and macOS its process ID `pid`. The kernel recorded
+them when that process connected, so a server can use them to tell which user connected. It needs
+no right. `std::process::effective_uid()` gives the user ID of this program to compare with.
+
 The methods of these types take a `String` address and a `Vec<u8>` buffer, and need no `unsafe`.
 The length of the vector is the size of the buffer. Each type also has methods that take raw
 pointers. Their names end in `_c_str` or `_raw`.

@@ -92,7 +92,7 @@ struct MonoSnapshot {
     closures_that_run_once: TrackedMapSnapshot<Symbol, Symbol>,
     closures_that_change_captures: TrackedMapSnapshot<Symbol, Symbol>,
     closure_depths: Vec<usize>,
-    closure_captures_stack: Vec<HashMap<Symbol, Type>>,
+    closure_captures_stack: Vec<HashMap<crate::syntax::LocalId, (Symbol, Type)>>,
     closure_capture_uses: Vec<Vec<(Symbol, Span)>>,
     closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     instantiation_depth: u32,
@@ -230,8 +230,12 @@ struct TrafficSnapshot {
     closure_depth: u32,
     call_sites: HashMap<String, CallSite>,
     channel_rooms: Vec<Span>,
-    tile_holder: Option<String>,
-    moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
+    tile_holder: Option<crate::syntax::LocalId>,
+    moved_out: Vec<(
+        crate::syntax::LocalId,
+        Vec<u32>,
+        Vec<crate::hir::check::tasks::TaskLevel>,
+    )>,
     capacity_summaries: ListSnapshot<crate::hir::check::capacity_fold::FnCapacitySummary>,
     build_program_graphs: bool,
     program_graphs: ListSnapshot<crate::report::FnProgramGraph>,
@@ -280,7 +284,7 @@ impl TrafficSnapshot {
             closure_depth: *closure_depth,
             call_sites: call_sites.clone(),
             channel_rooms: channel_rooms.clone(),
-            tile_holder: tile_holder.clone(),
+            tile_holder: *tile_holder,
             moved_out: moved_out.clone(),
             capacity_summaries: ListSnapshot::capture(
                 capacity_summaries,
@@ -392,15 +396,24 @@ pub(crate) struct CheckerSnapshot {
     without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
-    used_vars: TrackedSetSnapshot<crate::symbol::Symbol>,
-    declared_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
+    used_vars: TrackedSetSnapshot<crate::syntax::LocalId>,
+    declared_vars: ListSnapshot<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
     declared_names: TrackedSetSnapshot<crate::symbol::Symbol>,
     proof_cache: Option<super::stmt::ProofCache>,
-    declared_mut_vars: ListSnapshot<(crate::symbol::Symbol, crate::syntax::Span)>,
-    literal_typed_lets: Vec<std::rc::Rc<HashSet<String>>>,
-    string_literal_lets: Vec<std::rc::Rc<HashMap<String, usize>>>,
-    changed_vars: std::collections::HashSet<String>,
+    declared_mut_vars: ListSnapshot<(
+        crate::symbol::Symbol,
+        crate::syntax::Span,
+        crate::syntax::LocalId,
+    )>,
+    literal_typed_lets: Vec<std::rc::Rc<HashSet<crate::syntax::LocalId>>>,
+    string_literal_lets: Vec<std::rc::Rc<HashMap<crate::syntax::LocalId, usize>>>,
+    changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
+    references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     invariants_a_loop_keeps: Vec<String>,
@@ -452,6 +465,10 @@ impl<'a> TypeChecker<'a> {
             scopes,
             // An ID that a probe gave stays taken, so that no two variables get one ID.
             locals: _,
+            // Each `let` puts it back as it found it, so a probe changes it only for a while.
+            current_let_local: _,
+            // So a copy that a probe made keeps its entry, and the entry names no other variable.
+            task_copies: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -504,6 +521,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
@@ -596,6 +614,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: string_literal_lets.clone(),
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
+            references_from_raw_pointers: references_from_raw_pointers.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             invariant_goals: invariant_goals.clone(),
             invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
@@ -677,6 +696,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets,
             changed_vars,
             fact_change_frames,
+            references_from_raw_pointers,
             old_values,
             invariant_goals,
             invariants_a_loop_keeps,
@@ -754,6 +774,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets = string_literal_lets;
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
+        self.references_from_raw_pointers = references_from_raw_pointers;
         self.old_values.restore(old_values);
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;
@@ -950,22 +971,25 @@ mod tests {
         let insert = |c: &mut TypeChecker<'_>, n: &str, ty: Type| {
             let id = c.new_local(n, crate::syntax::LocalKind::Let);
             c.insert_local(n.into(), ty, id);
+            id
         };
 
         // The scope outside the loop: `outer`, and `s` that holds a text of 2 letters.
         c.push_scope();
         let outer = c.scopes.len() - 1;
-        insert(&mut c, "outer", i32_ty.clone());
-        insert(&mut c, "s", i32_ty.clone());
-        c.declared_vars.push(("outer".into(), Span::default()));
+        let outer_id = insert(&mut c, "outer", i32_ty.clone());
+        let outer_s = insert(&mut c, "s", i32_ty.clone());
+        c.declared_vars
+            .push(("outer".into(), Span::default(), outer_id));
         c.declared_names.insert("outer".into());
-        c.used_vars.insert("outer".into());
-        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert("outer".into());
-        Rc::make_mut(&mut c.string_literal_lets[outer]).insert("s".into(), 2);
-        insert_shared(&mut c.borrow.mutable_vars[outer], "outer");
-        insert_shared(&mut c.borrow.bound_behind_ref[outer], "outer");
+        c.used_vars.insert(outer_id);
+        Rc::make_mut(&mut c.literal_typed_lets[outer]).insert(outer_id);
+        Rc::make_mut(&mut c.string_literal_lets[outer]).insert(outer_s, 2);
+        Rc::make_mut(&mut c.borrow.mutable_vars).insert(outer_id);
+        Rc::make_mut(&mut c.borrow.bound_behind_ref).insert(outer_id);
+        let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: Rc::new(["outer".to_string()].into_iter().collect()),
+            changed_before: Rc::new([outer_local].into_iter().collect()),
             ..Default::default()
         });
         // The scope of the loop body.
@@ -976,12 +1000,15 @@ mod tests {
         assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
         assert!(Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
         assert!(Rc::ptr_eq(&before.pointer_function, &c.pointer_function));
-        let shared = |a: &Vec<Rc<HashSet<String>>>, b: &Vec<Rc<HashSet<String>>>| {
+        fn shared<T>(a: &[Rc<T>], b: &[Rc<T>]) -> bool {
             a.iter().zip(b).all(|(a, b)| Rc::ptr_eq(a, b))
-        };
-        assert!(shared(&before.borrow.moved_vars, &c.borrow.moved_vars));
-        assert!(shared(&before.borrow.mutable_vars, &c.borrow.mutable_vars));
-        assert!(shared(
+        }
+        assert!(Rc::ptr_eq(&before.borrow.moved_vars, &c.borrow.moved_vars));
+        assert!(Rc::ptr_eq(
+            &before.borrow.mutable_vars,
+            &c.borrow.mutable_vars
+        ));
+        assert!(Rc::ptr_eq(
             &before.borrow.bound_behind_ref,
             &c.borrow.bound_behind_ref
         ));
@@ -992,15 +1019,17 @@ mod tests {
         ));
 
         // The first pass: `first` and a new `s`, with a text of 5 letters, in the body.
-        insert(&mut c, "first", i32_ty.clone());
-        insert(&mut c, "s", i32_ty.clone());
-        c.declared_vars.push(("first".into(), Span::default()));
-        c.declared_mut_vars.push(("first".into(), Span::default()));
+        let first_id = insert(&mut c, "first", i32_ty.clone());
+        let first_s = insert(&mut c, "s", i32_ty.clone());
+        c.declared_vars
+            .push(("first".into(), Span::default(), first_id));
+        c.declared_mut_vars
+            .push(("first".into(), Span::default(), first_id));
         c.declared_names.insert("first".into());
-        c.used_vars.insert("first".into());
-        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert("first".into());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 5);
-        insert_shared(&mut c.borrow.moved_vars[inner], "first");
+        c.used_vars.insert(first_id);
+        Rc::make_mut(&mut c.literal_typed_lets[inner]).insert(first_id);
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert(first_s, 5);
+        insert_shared(&mut c.borrow.moved_vars, (first_id, "first".to_string()));
         assert_eq!(
             c.text_len(&name("s")),
             Some(5),
@@ -1009,7 +1038,7 @@ mod tests {
         assert!(Rc::ptr_eq(&before.scopes[outer], &c.scopes[outer]));
         assert!(!Rc::ptr_eq(&before.scopes[inner], &c.scopes[inner]));
         assert!(before.scopes[inner].is_empty());
-        assert!(before.borrow.moved_vars[inner].is_empty());
+        assert!(before.borrow.moved_vars.is_empty());
         assert!(before.literal_typed_lets[inner].is_empty());
         assert!(before.string_literal_lets[inner].is_empty());
         let after_first = c.snapshot_since(&before);
@@ -1020,8 +1049,8 @@ mod tests {
         assert_eq!(c.declared_vars.len(), 1);
         assert!(c.declared_mut_vars.is_empty());
         assert!(!c.declared_names.contains("first"));
-        assert!(!c.used_vars.contains("first"));
-        assert!(c.used_vars.contains("outer"));
+        assert!(!c.used_vars.contains(&first_id));
+        assert!(c.used_vars.contains(&outer_id));
         assert!(c.literal_typed_lets[inner].is_empty());
         assert!(c.string_literal_lets[inner].is_empty());
         let i64_ty = Type::Scalar(ElementType::I64);
@@ -1030,45 +1059,47 @@ mod tests {
             .is_none());
         assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
         // It changes a set of the outer scope, which the snapshots keep as it was.
-        insert_shared(&mut c.borrow.mutable_vars[outer], "second");
-        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert("second".into());
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
+        Rc::make_mut(&mut c.borrow.mutable_vars).insert(second);
+        Rc::make_mut(&mut c.borrow.loop_exits[0].changed_before).insert(second);
         Rc::make_mut(&mut c.scopes[outer]).insert(
             "second".into(),
             crate::hir::env::ScopeVar {
                 ty: (i32_ty.clone(), Topology::CPU),
                 local: second,
+                hides: Vec::new(),
             },
         );
         c.declared_names.insert("second".into());
-        insert(&mut c, "s", i32_ty.clone());
-        Rc::make_mut(&mut c.string_literal_lets[inner]).insert("s".into(), 9);
-        assert!(!before.borrow.mutable_vars[outer].contains("second"));
-        assert!(!before.borrow.loop_exits[0]
-            .changed_before
-            .contains("second"));
+        let second_s = insert(&mut c, "s", i32_ty.clone());
+        Rc::make_mut(&mut c.string_literal_lets[inner]).insert(second_s, 9);
+        assert!(!before.borrow.mutable_vars.contains(&second));
+        assert!(!before.borrow.loop_exits[0].changed_before.contains(&second));
         assert!(!before.scopes[outer].contains_key("second"));
 
         // Back to the state after the first pass.
         c.restore(after_first);
         assert!(c.scopes[inner].contains_key("first"));
         assert!(!c.scopes[outer].contains_key("second"));
-        assert!(c.borrow.mutable_vars[outer].contains("outer"));
-        assert!(!c.borrow.mutable_vars[outer].contains("second"));
-        assert!(!c.borrow.loop_exits[0].changed_before.contains("second"));
-        assert!(c.borrow.moved_vars[inner].contains("first"));
+        assert!(c.borrow.mutable_vars.contains(&outer_id));
+        assert!(!c.borrow.mutable_vars.contains(&second));
+        assert!(!c.borrow.loop_exits[0].changed_before.contains(&second));
+        assert!(c
+            .borrow
+            .moved_vars
+            .contains(&(first_id, "first".to_string())));
         assert_eq!(
             c.declared_vars
                 .iter()
-                .map(|(n, _)| n.as_ref())
+                .map(|(n, ..)| n.as_ref())
                 .collect::<Vec<_>>(),
             ["outer", "first"]
         );
         assert_eq!(c.declared_mut_vars.len(), 1);
         assert!(c.declared_names.contains("first"));
         assert!(!c.declared_names.contains("second"));
-        assert!(c.used_vars.contains("first"));
-        assert!(c.literal_typed_lets[inner].contains("first"));
+        assert!(c.used_vars.contains(&first_id));
+        assert!(c.literal_typed_lets[inner].contains(&first_id));
         assert!(c
             .literal_default_note(&name("first"), &i32_ty, &i64_ty)
             .is_some());
@@ -1079,6 +1110,6 @@ mod tests {
         assert_eq!(c.literal_typed_lets.len(), c.scopes.len());
         assert_eq!(c.string_literal_lets.len(), c.scopes.len());
         assert_eq!(c.text_len(&name("s")), Some(2));
-        assert!(c.literal_typed_lets[outer].contains("outer"));
+        assert!(c.literal_typed_lets[outer].contains(&outer_id));
     }
 }

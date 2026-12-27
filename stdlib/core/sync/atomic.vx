@@ -561,9 +561,7 @@ pub fn core_atomic_ptr_eq<T>(a : *mut T, b : *mut T) -> bool {
 impl<T> AtomicPtr<T> {
   /// A new atomic holding `p`.
   pub fn new(p : *mut T) -> AtomicPtr<T> {
-    return AtomicPtr<T> {
-      v : SharedCell<*mut T>::new(p)
-    };
+    return AtomicPtr<T> { v : SharedCell<*mut T>::new(p) };
   }
 
   /// The pointer, which is no longer atomic.

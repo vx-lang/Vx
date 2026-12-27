@@ -1,0 +1,441 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run -- 10000 < packages/vx_pqc/tests/cctv/ml_kem.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// `vx_pqc::ml_kem` runs the C2SP CCTV test vectors of ML-KEM (https://c2sp.org/CCTV/ML-KEM).
+// packages/vx_pqc/tests/cctv/ml_kem_vectors.py made ml_kem.txt from CCTV's files, and describes
+// the records. The program reads them from standard input:
+// - strcmp vectors: decapsulation must reject a ciphertext that matches up to a zero byte. The
+//   program checks the secret, and that it is the secret of a rejection, J(z || c).
+// - unlucky vectors: a key pair whose matrix needs more than 575 bytes of SHAKE128 for one
+//   polynomial, and an encapsulation and a decapsulation with it.
+// - bad keys: an encapsulation key with one coefficient from q to 4095. `encaps` must refuse
+//   each one, and accept the key they come from.
+//
+// Then it runs the accumulated test of CCTV, with the number of tests on the command line. To run
+// a million tests, write the program with `--action emit-exe` and give it 1000000.
+//
+// CHECK: ML-KEM-512: strcmp 1 passed, 0 failed. Unlucky 1 passed, 0 failed. Base key accepted: true. Bad keys 775 refused, 0 accepted.
+// CHECK: ML-KEM-768: strcmp 1 passed, 0 failed. Unlucky 1 passed, 0 failed. Base key accepted: true. Bad keys 780 refused, 0 accepted.
+// CHECK: ML-KEM-1024: strcmp 1 passed, 0 failed. Unlucky 1 passed, 0 failed. Base key accepted: true. Bad keys 1040 refused, 0 accepted.
+// CHECK: ML-KEM-512: 10000 accumulated tests, decapsulations 10000 passed, 0 failed, hash 705dcffc87f4e67e35a09dcaa31772e86f3341bd3ccf1e78a5fef99ae6a35a13, as expected.
+// CHECK: ML-KEM-768: 10000 accumulated tests, decapsulations 10000 passed, 0 failed, hash f959d18d3d1180121433bf0e05f11e7908cf9d03edc150b2b07cb90bef5bc1c1, as expected.
+// CHECK: ML-KEM-1024: 10000 accumulated tests, decapsulations 10000 passed, 0 failed, hash e3bf82b013307b2e9d47dde791ff6dfc82e694e6382404abdb948b908b75bad5, as expected.
+// CHECK: every vector passed
+
+import core::ct;
+import core::option;
+import core::result;
+import core::slice;
+import std::entropy;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import vx_pqc::ml_kem;
+import vx_pqc::sha3;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word, or 0 at the end of the line.
+  fn kind(self : &mut Records) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i32 {
+    let (start, end) = self.word();
+    let mut value = 0;
+    for i in start..end {
+      value = value * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn params(set : i32) -> MlKem {
+  if set == 1 {
+    return MlKem::ml_kem_512();
+  }
+  if set == 2 {
+    return MlKem::ml_kem_768();
+  }
+  return MlKem::ml_kem_1024();
+}
+
+fn print_name(set : i32) -> void {
+  if set == 1 {
+    print!("ML-KEM-512");
+  } else if set == 2 {
+    print!("ML-KEM-768");
+  } else {
+    print!("ML-KEM-1024");
+  }
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+// Each byte as a secret, for the inputs of the functions that take secrets.
+fn secrets(v : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return out;
+}
+
+// The values of secret bytes, to compare them with the vectors.
+fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+// The secret of a decapsulation, or no bytes if `decaps` refused its inputs.
+fn decapsulate(p : &MlKem, dk : &Vec<u8>, c : &Vec<u8>) -> Vec<u8> {
+  match p.decaps(&all_secret(&secrets(dk)), &all(c)) {
+    Option<Vec<Secret<u8>>>::Some(key) => {
+      return values(&key);
+    }
+    Option<Vec<Secret<u8>>>::None => {
+      return Vec<u8>::new();
+    }
+  }
+}
+
+// The secret of a rejected ciphertext: J(z || c), with z the last 32 bytes of dk.
+fn rejection_secret(dk : &Vec<u8>, c : &Vec<u8>) -> Vec<u8> {
+  let n = dk.len();
+  let mut j = Keccak::shake256();
+  j.absorb(&dk.slice(n - 32, n));
+  j.absorb(&all(c));
+  let mut out = Vec<u8>::with_capacity(32);
+  j.squeeze(&mut out, 32);
+  return out;
+}
+
+fn strcmp_vector(p : &MlKem, dk : &Vec<u8>, c : &Vec<u8>, want_key : &Vec<u8>) -> bool {
+  let key = decapsulate(p, dk, c);
+  return same(&key, want_key) && same(&key, &rejection_secret(dk, c));
+}
+
+fn unlucky_vector(p : &MlKem, r : &mut Records) -> bool {
+  let d = r.bytes();
+  let z = r.bytes();
+  let m = r.bytes();
+  let want_ek = r.bytes();
+  let want_dk = r.bytes();
+  let want_c = r.bytes();
+  let want_key = r.bytes();
+  let (ek, dk_secret) = p.keygen_internal(&all_secret(&secrets(&d)), &all_secret(&secrets(&z)));
+  let dk = values(&dk_secret);
+  let (key, c) = p.encaps_internal(&all(&ek), &all_secret(&secrets(&m)));
+  let keys_ok = same(&sha3_256(&all(&ek)), &want_ek) && same(&sha3_256(&all(&dk)), &want_dk);
+  let encaps_ok = same(&sha3_256(&all(&c)), &want_c) && same(&values(&key), &want_key);
+  return keys_ok && encaps_ok && same(&decapsulate(p, &dk, &c), &want_key);
+}
+
+// Whether `encaps` accepts the key. A key passes the check of section 7.2 when it does.
+fn accepted(p : &MlKem, entropy : &Entropy, ek : &Vec<u8>) -> bool {
+  match p.encaps(entropy, &all(ek)) {
+    Option<(Vec<Secret<u8>>, Vec<u8>)>::Some(_) => {
+      return true;
+    }
+    Option<(Vec<Secret<u8>>, Vec<u8>)>::None => {
+      return false;
+    }
+  }
+}
+
+// The base key with `bytes` at `offset`.
+fn bad_key(base : &Vec<u8>, offset : i32, bytes : &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(base.len());
+  for i in 0..base.len() {
+    if i >= offset && i < offset + bytes.len() {
+      out.push(bytes[i - offset]);
+    } else {
+      out.push(base[i]);
+    }
+  }
+  return out;
+}
+
+// The hash of `tests` accumulated tests, or no text. The hashes for the final FIPS 203 come from
+// CCTV's pull request 13 and from the tests of RustCrypto's ml-kem.
+fn expected_hash(set : i32, tests : i32) -> String {
+  if tests == 100 && set == 1 {
+    return String::from_literal("449120c6e320ef3e9fbfa2316e5f2d2e1e6dd37d8ff5d086d5d2db7d42aff0a1");
+  }
+  if tests == 100 && set == 2 {
+    return String::from_literal("8d65b902f28edc683cebee2872962fd165a4d197c9e24ec74caa4470270df0b7");
+  }
+  if tests == 100 && set == 3 {
+    return String::from_literal("c3ffe9ebecfa479c142656cbfbc6417efa05b77e994fe538eef4daed166363df");
+  }
+  if tests == 10000 && set == 1 {
+    return String::from_literal("705dcffc87f4e67e35a09dcaa31772e86f3341bd3ccf1e78a5fef99ae6a35a13");
+  }
+  if tests == 10000 && set == 2 {
+    return String::from_literal("f959d18d3d1180121433bf0e05f11e7908cf9d03edc150b2b07cb90bef5bc1c1");
+  }
+  if tests == 10000 && set == 3 {
+    return String::from_literal("e3bf82b013307b2e9d47dde791ff6dfc82e694e6382404abdb948b908b75bad5");
+  }
+  if tests == 1000000 && set == 1 {
+    return String::from_literal("21dd330d4355f2ae2876b9fa2b9de62ecaf76aca1d598de8db2b467d36e36a6a");
+  }
+  if tests == 1000000 && set == 2 {
+    return String::from_literal("3b108396a277f2952ff3243a985c9709bcb95788c39b7b36a2c4e19d1a41e51e");
+  }
+  if tests == 1000000 && set == 3 {
+    return String::from_literal("6377c4f0ecfdb32e63f7b58227960828784fe0b3e0e5e5e9f77be300f003512a");
+  }
+  return String::new();
+}
+
+fn hex_char(x : u8) -> u8 {
+  if x < 10u8 {
+    return 48u8 + x;
+  }
+  return 87u8 + x;
+}
+
+// The bytes in lowercase hex.
+fn hex(bytes : &Vec<u8>) -> String {
+  let mut text = Vec<u8>::with_capacity(2 * bytes.len());
+  for i in 0..bytes.len() {
+    text.push(hex_char(bytes[i] / 16u8));
+    text.push(hex_char(bytes[i] % 16u8));
+  }
+  return String::from_utf8(&text).unwrap();
+}
+
+fn same_text(a : &String, b : &String) -> bool {
+  return same(&a.to_bytes(), &b.to_bytes());
+}
+
+// The next `n` bytes of the stream.
+fn draw(stream : &mut Keccak, n : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  stream.squeeze(&mut out, n);
+  return out;
+}
+
+// The accumulated test of CCTV: `tests` key pairs, encapsulations and decapsulations, with the
+// inputs from one SHAKE128 stream. A second SHAKE128 hashes the outputs. Prints whether the
+// hash is the one that other implementations got.
+fn accumulated(set : i32, tests : i32) -> bool {
+  let p = params(set);
+  let mut inputs = Keccak::shake128();
+  let mut outputs = Keccak::shake128();
+  let mut failed = 0;
+  for t in 0..tests {
+    let d = draw(&mut inputs, 32);
+    let z = draw(&mut inputs, 32);
+    let m = draw(&mut inputs, 32);
+    let random_c = draw(&mut inputs, p.ciphertext_bytes());
+    let (ek, dk_secret) = p.keygen_internal(&all_secret(&secrets(&d)), &all_secret(&secrets(&z)));
+    let dk = values(&dk_secret);
+    let (key_secret, c) = p.encaps_internal(&all(&ek), &all_secret(&secrets(&m)));
+    let key = values(&key_secret);
+    // A decapsulation must give the secret of the encapsulation.
+    if !same(&decapsulate(&p, &dk, &c), &key) {
+      failed = failed + 1;
+      println!("FAIL: accumulated test {}", t);
+    }
+    outputs.absorb(&all(&ek));
+    outputs.absorb(&all(&dk));
+    outputs.absorb(&all(&c));
+    outputs.absorb(&all(&key));
+    outputs.absorb(&all(&decapsulate(&p, &dk, &random_c)));
+  }
+  let got = hex(&draw(&mut outputs, 32));
+  let want = expected_hash(set, tests);
+  print_name(set);
+  print!(": {} accumulated tests, decapsulations {} passed, {} failed, hash {}", tests, tests - failed, failed, got);
+  if want.len() == 0 {
+    println!(", no hash to compare with.");
+    return failed == 0;
+  }
+  if same_text(&got, &want) {
+    println!(", as expected.");
+    return failed == 0;
+  }
+  println!(". FAIL: the expected hash is {}.", want);
+  return false;
+}
+
+// The number of accumulated tests, the first word after the program's name. It is 0 without one.
+fn number_of_tests(args : &Vec<String>) -> i32 {
+  if args.len() < 2 {
+    return 0;
+  }
+  let mut value = 0;
+  for i in 0..args[1].len() {
+    value = value * 10 + i32::from(args[1].byte(i) - 48u8);
+  }
+  return value;
+}
+
+struct Counts {
+  // For each set, at 4 * (set - 1): strcmp, unlucky, bad keys refused, base keys accepted.
+  passed : Tensor<i32, [12]>,
+  // The same, with the bad keys accepted and the base keys refused.
+  failed : Tensor<i32, [12]>,
+}
+
+impl Counts {
+  fn add(self : &mut Counts, set : i32, kind : i32, line : i32, ok : bool) -> void {
+    let s = 4 * (set - 1) + kind;
+    if ok {
+      self.passed[s] = self.passed[s] + 1;
+    } else {
+      self.failed[s] = self.failed[s] + 1;
+      println!("FAIL: line {}", line);
+    }
+  }
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut counts = Counts {
+    passed : Tensor<i32, [12]>::new(),
+    failed : Tensor<i32, [12]>::new()
+  };
+  let mut base = Vec<u8>::new();
+  let mut line = 1;
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 83u8 {
+      // S: a strcmp vector.
+      let set = r.number();
+      let dk = r.bytes();
+      let c = r.bytes();
+      let want_key = r.bytes();
+      counts.add(set, 0, line, strcmp_vector(&params(set), &dk, &c, &want_key));
+    } else if kind == 85u8 {
+      // U: an unlucky vector.
+      let set = r.number();
+      counts.add(set, 1, line, unlucky_vector(&params(set), &mut r));
+    } else if kind == 66u8 {
+      // B: the key that the bad keys of the set come from.
+      let set = r.number();
+      base = r.bytes();
+      counts.add(set, 3, line, accepted(&params(set), &root.entropy, &base));
+    } else if kind == 77u8 {
+      // M: a bad key.
+      let set = r.number();
+      let offset = r.number();
+      let bytes = r.bytes();
+      counts.add(set, 2, line, !accepted(&params(set), &root.entropy, &bad_key(&base, offset, &bytes)));
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: a record of an unknown kind, {}", kind);
+    }
+    r.next_line();
+    line = line + 1;
+  }
+  let mut failures = 0;
+  for set in 1..4 {
+    let s = 4 * (set - 1);
+    print_name(set);
+    println!(": strcmp {} passed, {} failed. Unlucky {} passed, {} failed. Base key accepted: {}. Bad keys {} refused, {} accepted.",
+    counts.passed[s], counts.failed[s], counts.passed[s + 1], counts.failed[s + 1],
+    counts.passed[s + 3] == 1 && counts.failed[s + 3] == 0, counts.passed[s + 2], counts.failed[s + 2]);
+    for kind in 0..4 {
+      failures = failures + counts.failed[s + kind];
+    }
+  }
+  let tests = number_of_tests(&args);
+  if tests > 0 {
+    for set in 1..4 {
+      if !accumulated(set, tests) {
+        failures = failures + 1;
+      }
+    }
+  }
+  if failures == 0 {
+    println!("every vector passed");
+  }
+  return 0;
+}

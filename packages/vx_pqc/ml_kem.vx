@@ -58,21 +58,33 @@ impl MlKem {
   /// ML-KEM-512: security category 1.
   pub fn ml_kem_512() -> MlKem {
     return MlKem {
-      k : 2, eta1 : 3, eta2 : 2, du : 10, dv : 4
+      k : 2,
+      eta1 : 3,
+      eta2 : 2,
+      du : 10,
+      dv : 4
     };
   }
 
   /// ML-KEM-768: security category 3.
   pub fn ml_kem_768() -> MlKem {
     return MlKem {
-      k : 3, eta1 : 2, eta2 : 2, du : 10, dv : 4
+      k : 3,
+      eta1 : 2,
+      eta2 : 2,
+      du : 10,
+      dv : 4
     };
   }
 
   /// ML-KEM-1024: security category 5.
   pub fn ml_kem_1024() -> MlKem {
     return MlKem {
-      k : 4, eta1 : 2, eta2 : 2, du : 11, dv : 5
+      k : 4,
+      eta1 : 2,
+      eta2 : 2,
+      du : 11,
+      dv : 5
     };
   }
 
@@ -240,6 +252,8 @@ impl MlKem {
     g.squeeze(&mut rho_sigma, 64);
     let rho = rho_sigma.slice(0, 32);
     let sigma = rho_sigma.slice(32, 64);
+    // rho is public, because ek holds it. SampleNTT may branch on it.
+    mark_public_for_valgrind(&rho);
     // s-hat = NTT(s), with s from the PRF numbers 0 to k - 1.
     let mut s_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
     let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();

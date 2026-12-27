@@ -202,6 +202,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_values_stay_in_registers_between_lane_loops.vx", // needs --machine
         "optimizations/pass/across_loops_run_in_parallel_on_both_code_generators.vx", // needs --machine
         "optimizations/pass/lane_routines_run_in_parallel_on_both_code_generators.vx", // needs --machine
+        "optimizations/pass/a_let_that_hides_a_loop_index_keeps_the_lane_attributes.vx", // needs --machine
         "optimizations/pass/lane_sorts_on_the_cpu.vx",                        // needs --machine
         "optimizations/pass/lane_prefetch_into_the_l2_cache.vx",              // needs --machine
         "optimizations/pass/lane_sorts_on_the_gpu.vx",                        // needs --machine
@@ -285,6 +286,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem.vx",         // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem_cctv.vx",    // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_with_random_keys.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package

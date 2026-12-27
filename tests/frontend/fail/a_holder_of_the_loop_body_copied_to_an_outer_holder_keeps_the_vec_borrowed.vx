@@ -24,9 +24,7 @@ fn keep(h : &mut Holder, x : &i64) -> bool {
 
 impl Holder {
   fn make(x : &i64) -> Holder {
-    return Holder {
-      r : x
-    };
+    return Holder { r : x };
   }
 }
 
@@ -40,9 +38,7 @@ fn one() -> Vec<i64> {
 fn a_holder_that_a_static_method_makes() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -58,16 +54,12 @@ fn a_holder_that_a_static_method_makes() -> i64 {
 fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let mut g = Holder {
-        r : &zero
-      };
+      let mut g = Holder { r : &zero };
       keep(&mut g, v.get_ref(0));
       h = g;
     }
@@ -79,16 +71,12 @@ fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
 fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let mut g = Holder {
-        r : &zero
-      };
+      let mut g = Holder { r : &zero };
       g.r = v.get_ref(0);
       h = g;
     }
@@ -99,16 +87,12 @@ fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
 // The call stores through `gr`, a reference to `g`. Then `h = g` copies `g`.
 fn a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let mut g = Holder {
-        r : &zero
-      };
+      let mut g = Holder { r : &zero };
       let gr = &mut g;
       keep(gr, v.get_ref(0));
       h = g;

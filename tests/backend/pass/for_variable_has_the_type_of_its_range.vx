@@ -31,9 +31,7 @@ fn main() -> i32 {
   }
   let mut field = 0i64;
   for k in 2147483650i64..2147483653i64 {
-    let p = Point {
-      x: k
-    };
+    let p = Point { x: k };
     field = field + (p.x - 2147483648i64);
   }
   let mut tuple = 0i64;

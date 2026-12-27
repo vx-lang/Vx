@@ -519,7 +519,7 @@ impl<'a> TypeChecker<'a> {
     /// The declared fields of the struct `ty` names, from this module, a generated
     /// instantiation, or an import -- the same three places a struct literal is resolved.
     #[allow(clippy::type_complexity)]
-    fn struct_fields_of(
+    pub(super) fn struct_fields_of(
         &self,
         ty: &Type,
     ) -> Option<(
@@ -959,7 +959,12 @@ impl<'a> TypeChecker<'a> {
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+                Some(name) => {
+                    let local = (self.current_let_local.as_ref())
+                        .filter(|(n, _)| n.as_ref() == name)
+                        .map(|(_, l)| *l);
+                    !self.borrow.is_variable_ever_read(name, local)
+                }
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();
@@ -986,7 +991,7 @@ impl<'a> TypeChecker<'a> {
                 scope,
                 order,
                 tasks: self.tasks.task_chain(),
-                holder: self.traffic.tile_holder.clone(),
+                holder: self.traffic.tile_holder,
                 end,
                 shared_tile,
                 held_e6009,
@@ -1000,11 +1005,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_moved_tiles(&mut self) {
         let moved = std::mem::take(&mut self.traffic.moved_out);
         let end = self.traffic.placement_order + 1;
-        for (name, scope, tasks) in moved {
+        for (local, scope, tasks) in moved {
             for tiles in self.traffic.memory_placements.values_mut() {
                 let latest = tiles
                     .values_mut()
-                    .filter(|p| p.holder.as_deref() == Some(name.as_str()))
+                    .filter(|p| p.holder == Some(local))
                     .max_by_key(|p| p.order);
                 if let Some(p) = latest {
                     if p.end.is_none() && p.scope == scope && p.tasks == tasks {
@@ -2705,36 +2710,12 @@ impl<'a> TypeChecker<'a> {
         self.transfer_result_type(expr, edge.inner_ty, &edge.target_mem, consume)
     }
 
-    /// Which topology a value living in `space` is pinned on. Every memory space maps to
-    /// one, so this is total.
-    fn pinned_topology_for(space: &MemorySpace) -> Topology {
-        match space {
-            MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::NicRam | MemorySpace::RemoteHbm => {
-                Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                    written: None,
-                    value: "0".into(),
-                    ty: Some(ElementType::I32),
-                    span: Span::default(),
-                })))
-            }
-            MemorySpace::GpuHbm => Topology::gpu(0),
-            MemorySpace::CPUDRAM => Topology::CPU,
-            // A value in a user-defined memory space is pinned on the like-named
-            // custom topology (naming convention: Memory::Foo <-> Topology::Foo).
-            MemorySpace::Custom(name) => Topology::Custom(name.clone(), None),
-        }
+    /// Which topology a value living in `space` is pinned on: the one that owns the space. A
+    /// space with no single owner gives the like-named topology, as `Placement::at` does.
+    fn pinned_topology_for(&self, space: &MemorySpace) -> Topology {
+        self.transfer_cost_graph
+            .owning_topology(space)
+            .unwrap_or_else(|_| Topology::Custom(space.name().as_str().into(), None))
     }
 
     /// The type a transfer produces: the value's own type, restated in the space it now
@@ -2757,7 +2738,7 @@ impl<'a> TypeChecker<'a> {
                 p.space = target_mem.clone();
                 p
             }
-            None => Placement::in_space(target_mem.clone(), Self::pinned_topology_for(target_mem)),
+            None => Placement::in_space(target_mem.clone(), self.pinned_topology_for(target_mem)),
         };
         match inner_ty {
             Type::Ref(base_ty, _) => Type::Ref(base_ty, target_mem.clone()),
@@ -2794,7 +2775,7 @@ impl<'a> TypeChecker<'a> {
             }
             Type::Pinned(base, _) => Type::Pinned(
                 base,
-                device.unwrap_or_else(|| Self::pinned_topology_for(target_mem)),
+                device.unwrap_or_else(|| self.pinned_topology_for(target_mem)),
             ),
             // An error already reported made this value's type unknown.
             Type::Unknown => Type::Unknown,
@@ -3310,7 +3291,7 @@ impl TypeChecker<'_> {
         let mut base = *m.base;
         let ty = self.check_expr_type_flag(&mut base, true);
         if let Expr::Identifier(id) = &base {
-            self.consume(id.name.as_ref());
+            self.consume_use(id);
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))

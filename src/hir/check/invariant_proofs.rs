@@ -308,8 +308,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-            self.consteval
-                .add_facts(clauses.iter().map(|(c, _)| c.clone()));
+            self.add_facts(clauses.iter().map(|(c, _)| c.clone()));
             if comes_back && self.is_of_this_file(decl) {
                 goals.push(InvariantGoal {
                     type_name: shown_type(decl, &args),
@@ -511,8 +510,7 @@ impl<'a> TypeChecker<'a> {
         {
             if self.invariant_facts_count(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-                self.consteval
-                    .add_facts(clauses.into_iter().map(|(c, _)| c));
+                self.add_facts(clauses.into_iter().map(|(c, _)| c));
             }
         }
     }
@@ -700,21 +698,16 @@ impl<'a> TypeChecker<'a> {
         let Some(captures) = self.mono.closure_captures_stack.last() else {
             return Vec::new();
         };
-        let mut names: Vec<&crate::symbol::Symbol> = captures.keys().collect();
-        names.sort();
+        // A variable of the body can hide a capture, so each capture is found by its ID.
+        let mut captures: Vec<_> = captures.iter().collect();
+        captures.sort_by(|a, b| a.1 .0.cmp(&b.1 .0));
         let mut out = Vec::new();
-        for name in names {
-            let Some((ty, _)) = self.lookup(name.as_ref()) else {
-                continue;
-            };
+        for (&local, (name, ty)) in captures {
             // The closure borrows a variable that its body changes `&mut`.
-            let reach = if self.changed_vars.contains(name.as_ref()) {
-                Reach::Back
-            } else {
-                Reach::Own
-            };
+            let changed = self.changed_vars.contains(&local);
+            let reach = if changed { Reach::Back } else { Reach::Own };
             let root = Expr::Identifier(IdentifierExpr {
-                local: None,
+                local: Some(local),
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -895,7 +888,10 @@ fn const_parameter_value(decl: &StructDecl, param: usize, args: &[Type]) -> Expr
 
 /// `clause` with each field `self.f` replaced by the value of `f` in a struct literal.
 fn replace_fields(clause: &Expr, fields: &[(crate::symbol::Symbol, Expr)]) -> Expr {
-    let this: crate::symbol::Symbol = "self".into();
+    let this = crate::hir::prover::Var {
+        name: "self".into(),
+        local: None,
+    };
     fields.iter().fold(clause.clone(), |clause, (f, e)| {
         crate::hir::check::raw::substitute_field(&clause, &this, std::slice::from_ref(f), e)
     })

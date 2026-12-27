@@ -1,0 +1,31 @@
+//===- a_match_with_a_tensor_division_arm.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A match arm that divides two tensor fills yields a dynamic memref. The
+// default code generator must lower the match without storing the memref in a
+// scalar stack slot, and the AST path must cast it to the annotated type.
+//
+// EXPECT: false
+
+import core::option;
+
+fn f(x: i64) -> bool {
+  let _t: Tensor<i64, [2]> = (match (Option<i64>::None) {
+    Option<i64>::Some(_) => {
+      Tensor<i64, [2]>::fill(x)
+    }
+    Option<i64>::None => {
+      (Tensor<i64, [2]>::fill(x) / Tensor<i64, [2]>::fill(5i64))
+    }
+  });
+  return false;
+}
+
+fn main() -> i32 {
+  print(f(10i64));
+  return 0i32;
+}

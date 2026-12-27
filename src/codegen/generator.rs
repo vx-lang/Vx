@@ -544,7 +544,7 @@ pub(crate) enum WaitingDrop<'c> {
     /// a struct being dropped.
     Tensor {
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: bool,
         /// For a field in a device memory: the topology whose plugin frees it.
         placed: Option<i32>,
@@ -943,6 +943,27 @@ impl<'c> MeliorGenerator<'c> {
                         .unwrap();
                 block.append_operation(fill_op);
                 return Ok(dst);
+            }
+        }
+
+        // Two memrefs in the same memory space, with one element type and rank, are the same
+        // buffer; only the static extents differ. `Tensor::fill` on a static type lowers to the
+        // dynamic form, while a match merge block takes its type from the annotation.
+        if is_any_memref(from_ty) && is_any_memref(to_ty) {
+            if let (Ok(from), Ok(to)) = (MemRefType::try_from(from_ty), MemRefType::try_from(to_ty))
+            {
+                if from.element() == to.element()
+                    && from.rank() == to.rank()
+                    && memory_space(from_ty) == memory_space(to_ty)
+                {
+                    let cast_op =
+                        melior::ir::operation::OperationBuilder::new("memref.cast", self.loc())
+                            .add_operands(&[val])
+                            .add_results(&[to_ty])
+                            .build()
+                            .unwrap();
+                    return Ok(block.append_operation(cast_op).result(0)?.into());
+                }
             }
         }
 
@@ -1989,6 +2010,14 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::operation::OperationBuilder::new("func.return", self.loc())
                         .build()?,
                 );
+            } else if current_block.terminator().is_none() {
+                // The checker refuses a body that can end without returning a value (E3028), so
+                // nothing reaches this block. It follows a `match` whose arms all return, as in
+                // the flat code generator.
+                current_block.append_operation(
+                    melior::ir::operation::OperationBuilder::new("llvm.unreachable", self.loc())
+                        .build()?,
+                );
             }
         }
 
@@ -2198,13 +2227,17 @@ impl<'c> MeliorGenerator<'c> {
         d: &syntax::stmt::DropStmt,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+        // A drop can name a local that a later `let` hid.
+        let local = d.local.or_else(|| self.local_named(&d.name));
         if d.ends_lifetime {
-            let (value, _) = self.value_named(&d.name).ok_or_else(|| {
-                LowerError::from(format!(
-                    "the end of the lifetime of an unknown name {}",
-                    d.name
-                ))
-            })?;
+            let (value, _) = local
+                .and_then(|l| self.env.get(&l).copied())
+                .ok_or_else(|| {
+                    LowerError::from(format!(
+                        "the end of the lifetime of an unknown name {}",
+                        d.name
+                    ))
+                })?;
             // A struct that is not `mut` and not borrowed is a value with no slot.
             if !self.started_slots.contains(&Self::slot_key(value)) {
                 return Ok(Some(block));
@@ -2226,7 +2259,9 @@ impl<'c> MeliorGenerator<'c> {
         }
         // The tensor itself, or a tensor field of a struct being dropped.
         let place = d.expr.as_deref().cloned().unwrap_or_else(|| {
-            Expr::Identifier(syntax::IdentifierExpr::new(d.name.clone(), d.span))
+            let mut id = syntax::IdentifierExpr::new(d.name.clone(), d.span);
+            id.local = local;
+            Expr::Identifier(id)
         });
         let (buffer, ty, block) = self.generate_expr(&place, block)?;
         // A rank-0 tensor is a plain number here: there is nothing to free.
@@ -2235,11 +2270,8 @@ impl<'c> MeliorGenerator<'c> {
         }
         let drop = WaitingDrop::Tensor {
             buffer,
-            flag: d.flag.clone(),
-            field: d.expr.is_some()
-                || self
-                    .local_named(&d.name)
-                    .is_some_and(|l| self.payload_tensors.contains(&l)),
+            flag: d.flag_use(),
+            field: d.expr.is_some() || local.is_some_and(|l| self.payload_tensors.contains(&l)),
             placed: d.placement.as_ref().and_then(|p| self.placed_topology(p)),
         };
         if d.after_value {
@@ -2320,14 +2352,14 @@ impl<'c> MeliorGenerator<'c> {
     pub(crate) fn emit_drop(
         &mut self,
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: Option<Option<i32>>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<(), LowerError> {
         let mut operands = vec![buffer];
-        if let Some(flag) = flag {
-            let name = Expr::Identifier(syntax::IdentifierExpr::new(flag, self.current_span));
-            let (moved, _, _) = self.generate_expr(&name, block)?;
+        if let Some(mut flag) = flag {
+            flag.span = self.current_span;
+            let (moved, _, _) = self.generate_expr(&Expr::Identifier(flag), block)?;
             operands.push(moved);
         }
         let mut op = melior::ir::operation::OperationBuilder::new("vx.drop", self.loc())
@@ -3058,13 +3090,20 @@ impl<'c> MeliorGenerator<'c> {
         )) {
             return None;
         }
-        let space = match p.written() {
+        Some(crate::arch::memory_space_dispatch_id(
+            &self.placement_space(p),
+        ))
+    }
+
+    /// The memory that `p` places a tensor in. Name resolution did not run on this AST, so when
+    /// the source names a device, `p.space` is only the guess of the parser.
+    pub(crate) fn placement_space(&self, p: &syntax::Placement) -> syntax::MemorySpace {
+        match p.written() {
             syntax::Written::Device => {
                 crate::arch::topology_default_space(&p.topology, &self.topologies)
             }
             syntax::Written::Space => p.space.clone(),
-        };
-        Some(crate::arch::memory_space_dispatch_id(&space))
+        }
     }
 
     pub(crate) fn enum_payload_type(&self, name: &str) -> Option<Type<'c>> {
@@ -3715,6 +3754,31 @@ impl<'c> MeliorGenerator<'c> {
             Expr::If(i) => self
                 .infer_ast_block_in(&i.then_block, locals)
                 .or_else(|| self.infer_ast_block_in(i.else_block.as_deref()?, locals)),
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. The checker types both as
+            // `Tensor`, so recovering that here lets an arm or an unannotated binding name
+            // the type its value has.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let syntax::Type::Scalar(elem) = self.infer_ast_type_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()]);
+                let dims: Vec<syntax::Dim> = shape
+                    .into_iter()
+                    .map(|n| {
+                        syntax::Dim::Static(Expr::Number(syntax::NumberExpr {
+                            written: None,
+                            value: n.to_string().into(),
+                            ty: Some(syntax::ElementType::I32),
+                            span: syntax::Span::default(),
+                        }))
+                    })
+                    .collect();
+                Some(syntax::Type::Tensor(elem, dims, None))
+            }
             // A `match` that gives a value has the type of an arm's last expression.
             Expr::Match(m) => {
                 let scrutinee = self.infer_ast_type_in(&m.expr, locals);
@@ -3838,7 +3902,11 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             Expr::MemberAccess(ma) => {
-                let mut base_ty = self.infer_ast_type_in(&ma.base, locals)?;
+                // A `let` of a tuple with no type written records no type here, but the checker
+                // put the type of the struct on the field read.
+                let mut base_ty = self
+                    .infer_ast_type_in(&ma.base, locals)
+                    .or_else(|| ma.struct_ty.clone())?;
                 if let syntax::Type::Borrow { inner, .. } = base_ty {
                     base_ty = *inner;
                 }

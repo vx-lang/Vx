@@ -25,9 +25,7 @@ impl Write for Sink {
 
 /// The 5 bytes of "hello", then the 3 bytes of a `Vec`.
 pub fn literal_then_vec() -> Vec<u8> {
-  let mut sink = Sink {
-    bytes : Vec<u8>::new()
-  };
+  let mut sink = Sink { bytes : Vec<u8>::new() };
   let _r = write_buffer(&mut sink, "hello" as *const u8, 5);
   let mut v = Vec<u8>::new();
   v.push(33u8);

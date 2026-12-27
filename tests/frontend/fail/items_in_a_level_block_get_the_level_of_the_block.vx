@@ -49,9 +49,7 @@ fn after_the_blocks(s : &Square) -> i64 {
 impl Square {
   pub {
     fn new(side : i64) -> Square {
-      return Square {
-        side : side
-      };
+      return Square { side : side };
     }
 
     fn side(self : &Square) -> i64 {

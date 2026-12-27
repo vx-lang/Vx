@@ -243,11 +243,12 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i64, [12]>::new(), failed : Tensor<i64, [12]>::new(), own_passed : 0, own_failed : 0
+    passed : Tensor<i64, [12]>::new(),
+    failed : Tensor<i64, [12]>::new(),
+    own_passed : 0,
+    own_failed : 0
   };
   while !r.at_end() {
     let kind = r.kind();

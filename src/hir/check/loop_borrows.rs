@@ -40,10 +40,17 @@ use std::collections::{HashMap, HashSet};
 type HolderKey = (Symbol, usize);
 /// The carried borrows that each holder has at one point of the walk over the log. Each entry
 /// is the borrowed variable and the record of the borrow.
-type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
+type ActiveCarried = HashMap<HolderKey, Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>>;
 /// What makes two carried borrows the same one: the borrowed variable, the holder, whether the
-/// borrow is mutable, and the path inside the borrowed variable.
-type CarriedKey = (Symbol, Option<String>, bool, Vec<String>);
+/// borrow is mutable, the path inside the borrowed variable, and whether it goes through a
+/// reference.
+type CarriedKey = (
+    crate::hir::borrow_cx::BorrowedVar,
+    Option<String>,
+    bool,
+    Vec<String>,
+    bool,
+);
 
 /// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.
 #[derive(Clone)]
@@ -84,7 +91,7 @@ pub(crate) struct LoopBorrowLog {
 /// What the check of one pass of a loop body gives to the check of the next pass.
 pub(crate) struct LoopPassEnd {
     /// The borrows that the pass leaves for the next pass.
-    pub(crate) left: Vec<(Symbol, BorrowRecord)>,
+    pub(crate) left: Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
     /// The body ends in `return`, `break` or `continue`, so no pass reaches its end.
     pub(crate) terminated: bool,
     pub(crate) log: LoopBorrowLog,
@@ -98,27 +105,25 @@ struct OpenBranches {
     reaching: Vec<ActiveCarried>,
 }
 
-fn carried_key(base: &Symbol, record: &BorrowRecord) -> CarriedKey {
+fn carried_key(base: &crate::hir::borrow_cx::BorrowedVar, record: &BorrowRecord) -> CarriedKey {
     (
         base.clone(),
         record.borrower_name.clone(),
         record.is_mut,
         record.path.clone(),
+        record.through_reference,
     )
 }
 
 /// Adds the borrow to `list` unless the list has the same one. Returns whether it was added.
 fn push_unique_carried(
-    list: &mut Vec<(Symbol, BorrowRecord)>,
-    base: Symbol,
+    list: &mut Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
+    base: crate::hir::borrow_cx::BorrowedVar,
     record: BorrowRecord,
 ) -> bool {
-    let exists = list.iter().any(|(b, r)| {
-        b == &base
-            && r.borrower_name == record.borrower_name
-            && r.is_mut == record.is_mut
-            && r.path == record.path
-    });
+    let exists = list
+        .iter()
+        .any(|(b, r)| b == &base && r.same_borrow(&record));
     if !exists {
         list.push((base, record));
     }
@@ -177,7 +182,7 @@ fn walk_loop_events(
                     let entry = active.entry(to.clone()).or_default();
                     for (base, mut record) in items {
                         // A variable does not hold a borrow of itself.
-                        if base == to.0 {
+                        if base.name == to.0 {
                             continue;
                         }
                         record.borrower_name = Some(to.0.to_string());
@@ -225,7 +230,7 @@ impl<'a> TypeChecker<'a> {
         &self,
         active: &ActiveCarried,
         outer_depth: usize,
-        out: &mut Vec<(Symbol, BorrowRecord)>,
+        out: &mut Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
     ) {
         for ((name, depth), items) in active {
             if *depth <= outer_depth
@@ -254,7 +259,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn forget_new_borrows_of_tracked(
         &mut self,
         holder: &str,
-        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        before: &crate::hir::borrow_cx::BorrowTable,
         mark: &[usize],
     ) {
         let holder_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder);
@@ -474,7 +479,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn borrows_of_outer_holders(
         &self,
         outer_depth: usize,
-    ) -> Vec<(Symbol, BorrowRecord)> {
+    ) -> Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> {
         self.borrow
             .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
             .into_iter()
@@ -542,12 +547,15 @@ impl<'a> TypeChecker<'a> {
 
     /// The borrows now, of a variable from before the loop, that a variable from before the
     /// loop holds. A variable of the body with the same name does not hide them.
-    fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(Symbol, BorrowRecord)> {
+    fn outer_held_borrows(
+        &self,
+        outer_depth: usize,
+    ) -> Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> {
         self.borrow
             .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
             .into_iter()
             .filter(|(base, r)| {
-                let base_outer = self.outer_type_of(base.as_ref(), outer_depth).is_some();
+                let base_outer = self.outer_type_of(&base.name, outer_depth).is_some();
                 let can_hold = r.borrower_name.as_deref().is_some_and(|n| {
                     self.outer_type_of(n, outer_depth)
                         .is_some_and(|t| self.type_can_hold_reference(t))
@@ -560,7 +568,7 @@ impl<'a> TypeChecker<'a> {
     /// The borrows of `carried_list` by holder, as a walk over the log starts with them.
     fn seed_active_from_list(
         &self,
-        carried_list: &[(Symbol, BorrowRecord)],
+        carried_list: &[(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)],
         outer_depth: usize,
     ) -> ActiveCarried {
         let mut active: ActiveCarried = HashMap::new();
@@ -584,7 +592,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_loop_pass(
         &mut self,
         terminated: bool,
-        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        before: &crate::hir::borrow_cx::BorrowTable,
     ) -> LoopPassEnd {
         let log = self.borrow.loop_logs.pop().expect("opened for this body");
         let mut left = Vec::new();
@@ -623,9 +631,9 @@ impl<'a> TypeChecker<'a> {
             a.code == b.code && a.source_span == b.source_span && a.message == b.message
         };
         let mut known: HashSet<CarriedKey> = HashSet::new();
-        let mut carried: Vec<(Symbol, BorrowRecord)> = Vec::new();
+        let mut carried: Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> = Vec::new();
         let mut errors: Vec<Diagnostic> = Vec::new();
-        let mut leaving: Vec<(Symbol, BorrowRecord)> = Vec::new();
+        let mut leaving: Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> = Vec::new();
         // The state after the first check, and the variables through which a call in any pass
         // stored a borrow in memory of the caller. The caller holds such a borrow in each later
         // pass and after the loop.
@@ -656,7 +664,7 @@ impl<'a> TypeChecker<'a> {
                 .held_until_return
                 .extend(held_until_return.iter().cloned());
             for (base, record) in &carried {
-                self.borrow.record_again(base.as_ref(), record.clone());
+                self.borrow.record_again(base, record.clone());
             }
             let checked = self.errors.inner.len();
             let mut body = body_before.clone();
@@ -709,15 +717,15 @@ impl<'a> TypeChecker<'a> {
     fn borrows_that_copies_carry_on(
         &self,
         pass: &LoopPassEnd,
-        left: Vec<(Symbol, BorrowRecord)>,
+        left: Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
         known: &mut HashSet<CarriedKey>,
-    ) -> Vec<(Symbol, BorrowRecord)> {
+    ) -> Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> {
         let outer_depth = pass.log.outer_depth;
         let mut all = left.clone();
         let mut added = left;
         while !added.is_empty() {
             let seed = self.seed_active_from_list(&added, outer_depth);
-            let mut found: Vec<(Symbol, BorrowRecord)> = Vec::new();
+            let mut found: Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)> = Vec::new();
             let at_end = walk_loop_events(&pass.log.events, seed, |active| {
                 self.collect_outer_borrows(active, outer_depth, &mut found)
             });

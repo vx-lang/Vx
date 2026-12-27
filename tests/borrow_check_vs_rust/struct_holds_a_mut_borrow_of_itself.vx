@@ -17,9 +17,7 @@ fn get_m(t : &mut M) -> &mut i64 {
 
 fn main() -> i32 {
   let mut x2 = 0i64;
-  let mut t8 = M {
-    m : id_mut(&mut x2)
-  };
+  let mut t8 = M { m : id_mut(&mut x2) };
   t8.m = get_m(&mut t8);
   return 0;
 }

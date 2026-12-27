@@ -35,7 +35,16 @@ Two kinds, matching the two kinds of reference:
 
 A write through a `*const T` is error E4006, and so is a `&mut` borrow through one. The same is
 true for a view of memory made from a `*const T`, such as `tensor_view_2d(p, rows, cols)`. To write,
-cast the pointer: `p as *mut T`.
+cast the pointer in an `unsafe` block: `unsafe { p as *mut T }`. Outside one, the cast is error
+E5002.
+
+A `&` borrow also keeps the memory that the borrowed value points to unchanged. So through a `&`
+borrow, a field of type `*mut T` reads as `*const T`. For `w : &Holder` and a field `p : *mut i64`,
+`w.p` is a `*const i64`. Through a `&mut` borrow, or in a value that the function owns, the field
+stays `*mut T`. The cast back to `*mut T` needs `unsafe`, and it does not make a write correct. A
+write to memory reached through a `&` borrow is undefined behavior, unless that memory is in a
+`SharedCell`. All of a `SharedCell` can change through a `&` borrow, so a field of type
+`*mut SharedCell<T>` or `*mut AtomicI64` stays `*mut` through one.
 
 Unlike `&T` and `&mut T`, raw pointers are not tracked by the borrow checker. Nothing stops two
 `*mut T` pointing at the same value. That is exactly why dereferencing one needs `unsafe`.
@@ -45,9 +54,10 @@ that move a pointer keep its memory: `offset`, `add` and `sub` and their `_mut` 
 in any memory `M` and give a pointer in `M`. `read` and `write` take only a host pointer.
 
 Any pointer can be cast to `*const void` or `*mut void` in the same memory, as in
-`p as *const void in Memory::GPU_HBM`. A `void` pointer is only an address, as C's `void *`, for
-example to give to a C function. It has no element type, so a read or a write through it is error
-E3067.
+`p as *const void in Memory::GPU_HBM`. A cast from a `*const` pointer to `*mut void` needs
+`unsafe`, as each cast from `*const` to `*mut` does. A `void` pointer is only an address, as C's
+`void *`, for example to give to a C function. It has no element type, so a read or a write through
+it is error E3067.
 
 ## unsafe functions
 

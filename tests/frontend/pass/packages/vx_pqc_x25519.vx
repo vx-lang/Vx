@@ -176,9 +176,7 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut failed = 0;
   // Index 0 counts RFC 7748, and index 1 counts Wycheproof.
   let mut right = Vec<i64>::new();

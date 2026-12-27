@@ -23,9 +23,7 @@ fn check(h : Holder) -> Result<i64, i32> {
 }
 
 fn main() -> i32 {
-  let b = Holder {
-    v : 5
-  };
+  let b = Holder { v : 5 };
   tasks {
     spawn {
       let t = b;

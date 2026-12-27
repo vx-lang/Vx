@@ -27,29 +27,17 @@ fn nested_if(c : bool, d : bool, x : u8) -> u8 {
 }
 
 fn product(c : bool, x : i64) -> i64 {
-  let r = if c {
-    x
-  } else {
-    2 * 3
-  };
+  let r = if c { x } else { 2 * 3 };
   return r;
 }
 
 fn quotient(c : bool, x : u8) -> u8 {
-  let r = if c {
-    x
-  } else {
-    200 / 3
-  };
+  let r = if c { x } else { 200 / 3 };
   return r;
 }
 
 fn remainder(c : bool, x : u8) -> u8 {
-  let r = if c {
-    250 % 7
-  } else {
-    x
-  };
+  let r = if c { 250 % 7 } else { x };
   return r;
 }
 
@@ -67,11 +55,7 @@ fn nested_if_of_sums(c : bool, d : bool, x : i64) -> i64 {
 }
 
 fn float_product(c : bool, x : f32) -> f32 {
-  let r = if c {
-    x
-  } else {
-    1.5 * 2.0
-  };
+  let r = if c { x } else { 1.5 * 2.0 };
   return r;
 }
 

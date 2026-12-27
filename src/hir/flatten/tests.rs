@@ -3009,6 +3009,47 @@ fn a_borrowed_vector_set_by_an_if_gets_a_slot_that_has_an_address() {
     verify_hir_stream(&w);
 }
 
+#[test]
+fn a_vector_with_a_lane_written_in_an_if_gets_a_slot() {
+    // `v[2] = 3` is the only change to `v`, and it happens in the `if`. The new value of `v` must
+    // reach the `return` after the `if`, so `v` needs a slot, as it would for `v = ...`.
+    let (did, w) = lower_with_registry(
+        "fn make(n : i32) -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           if n > 16 { v[2] = 3u64; }\n\
+           return v;\n\
+         }",
+        "make",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "`v` is read back from its slot after the `if`"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_vector_with_a_lane_written_in_a_loop_gets_a_slot() {
+    // Each pass of the loop reads the value of `v` that the pass before it wrote.
+    let (did, w) = lower_with_registry(
+        "fn count() -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           for _i in 0..4 { v[1] = v[1] + 1u64; }\n\
+           return v;\n\
+         }",
+        "count",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "each pass reads `v` from its slot"
+    );
+    verify_hir_stream(&w);
+}
+
 fn borrow_memref_slot(name: &str, ty: LoweredTy) {
     let registry = registry_of("");
     let mut lowerer = Lowerer::new(&registry);
@@ -4409,6 +4450,55 @@ fn value_producing_spawn_yields_through_its_end() {
         w.local_hir_stream[ins.operand1.0 as usize].opcode,
         Opcode::Add,
         "the value is the region's tail"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn has_tasks_exit_reads_a_wait_in_the_trailing_expression() {
+    let wait = match crate::syntax::tasks_wait_stmt(crate::syntax::Span::default()) {
+        Statement::ExprStmt(stmt) => stmt.expr,
+        _ => unreachable!("a tasks wait is an expression statement"),
+    };
+    assert!(
+        has_tasks_exit(&[], Some(&wait)),
+        "a wait in the trailing expression leaves the tasks block"
+    );
+    assert!(!has_tasks_exit(&[], None));
+}
+
+#[test]
+fn a_return_in_a_trailing_nested_tasks_block_leaves_both_regions() {
+    let (lowered, w) = lower_with_registry(
+        "fn nested() -> i32 {\n\
+         tasks {\n\
+           tasks {\n\
+             return 2;\n\
+           }\n\
+         }\n\
+         return 0;\n\
+         }",
+        "nested",
+    );
+    assert!(lowered, "the nested tasks return must lower");
+    let ends: Vec<usize> = w
+        .local_hir_stream
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| (ins.opcode == Opcode::SpawnEnd).then_some(i))
+        .collect();
+    assert_eq!(ends.len(), 2, "the function has two tasks regions");
+    assert!(
+        !w.local_hir_stream[ends[0] + 1..ends[1]]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the inner exit handler must leave the outer region, not return inside it"
+    );
+    assert!(
+        w.local_hir_stream[ends[1] + 1..]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the function returns after both tasks regions end"
     );
     verify_hir_stream(&w);
 }

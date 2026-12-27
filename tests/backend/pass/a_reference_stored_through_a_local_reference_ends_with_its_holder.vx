@@ -67,9 +67,7 @@ fn keep_number(_h : &mut Holder, n : i64) -> bool {
 
 fn h_not_used_after_the_push(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   let first = *h.r;
@@ -80,9 +78,7 @@ fn h_not_used_after_the_push(v : &mut Vec<i64>) -> void {
 // A number holds no reference, so `h` gets no borrow of `v`.
 fn a_number_argument(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep_number(hr, *v.get_ref(0));
   v.push(6i64);
@@ -91,14 +87,10 @@ fn a_number_argument(v : &mut Vec<i64>) -> void {
 
 fn h_given_a_new_value(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
-  h = Holder {
-    r : &zero
-  };
+  h = Holder { r : &zero };
   v.push(6i64);
   println!("overwritten={}; len={};", *h.r, v.len());
 }
@@ -106,12 +98,8 @@ fn h_given_a_new_value(v : &mut Vec<i64>) -> void {
 // `hr` never points at `a`, so `a` gets no borrow of `v`.
 fn another_holder(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let a = Holder {
-    r : &zero
-  };
-  let mut h = Holder {
-    r : &zero
-  };
+  let a = Holder { r : &zero };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   let first = *hr.r;
@@ -121,15 +109,11 @@ fn another_holder(v : &mut Vec<i64>) -> void {
 
 fn h_hidden_by_a_new_h(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   keep(hr, v.get_ref(0));
   if v.len() > 0 {
-    let h = Holder {
-      r : &zero
-    };
+    let h = Holder { r : &zero };
     v.push(6i64);
     println!("hidden={}; len={};", *h.r, v.len());
   }
@@ -139,12 +123,8 @@ fn h_hidden_by_a_new_h(v : &mut Vec<i64>) -> void {
 // because it gives `a` and `h` one lifetime. Vx follows where `hr` points.
 fn a_local_reference_given_a_new_value(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut h = Holder { r : &zero };
   let mut hr = &mut a;
   hr = &mut h;
   keep(hr, v.get_ref(0));
@@ -155,9 +135,7 @@ fn a_local_reference_given_a_new_value(v : &mut Vec<i64>) -> void {
 // `zero` is a number, so the call cannot store a reference in it.
 fn a_local_reference_borrowed_again(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let hr2 = &mut *hr;
   keep(hr2, v.get_ref(0));
@@ -169,13 +147,8 @@ fn a_local_reference_borrowed_again(v : &mut Vec<i64>) -> void {
 // `pr` points at `p`, and `p.seen` points at `a`. The call can change `p`, but not `a`.
 fn a_holder_seen_through_a_shared_reference(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let a = Holder {
-    r : &zero
-  };
-  let mut p = Pair {
-    r : &zero,
-    seen : &a
-  };
+  let a = Holder { r : &zero };
+  let mut p = Pair { r : &zero, seen : &a };
   let pr = &mut p;
   keep_in_pair(pr, v.get_ref(0));
   let first = *p.r;
@@ -186,13 +159,8 @@ fn a_holder_seen_through_a_shared_reference(v : &mut Vec<i64>) -> void {
 // `pr2` borrows `pr` again. `p.seen` still only reads `a`.
 fn a_holder_seen_through_a_reference_borrowed_again(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let a = Holder {
-    r : &zero
-  };
-  let mut p = Pair {
-    r : &zero,
-    seen : &a
-  };
+  let a = Holder { r : &zero };
+  let mut p = Pair { r : &zero, seen : &a };
   let pr = &mut p;
   let pr2 = &mut *pr;
   keep_in_pair(pr2, v.get_ref(0));
@@ -204,12 +172,8 @@ fn a_holder_seen_through_a_reference_borrowed_again(v : &mut Vec<i64>) -> void {
 // A `&mut` passed to a `&` parameter: the call cannot store anything in `h`.
 fn a_local_reference_passed_to_a_shared_parameter(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut dest = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut dest = Holder { r : &zero };
   let hr = &mut h;
   read_and_keep(hr, &mut dest, v.get_ref(0));
   v.push(6i64);
@@ -218,12 +182,8 @@ fn a_local_reference_passed_to_a_shared_parameter(v : &mut Vec<i64>) -> void {
 
 fn a_method_that_takes_a_shared_self(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut dest = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut dest = Holder { r : &zero };
   let hr = &mut h;
   hr.read_and_keep(&mut dest, v.get_ref(0));
   v.push(6i64);
@@ -243,9 +203,7 @@ fn a_holder_passed_by_value(mut h : Holder, v : &mut Vec<i64>) -> void {
 fn a_local_that_hides_a_parameter(p : &mut Holder, v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   if v.len() > 0 {
-    let mut p = Holder {
-      r : &zero
-    };
+    let mut p = Holder { r : &zero };
     let hr = &mut p;
     keep(hr, v.get_ref(0));
     let first = *p.r;
@@ -258,15 +216,9 @@ fn a_local_that_hides_a_parameter(p : &mut Holder, v : &mut Vec<i64>) -> void {
 // After the `if`, `hr` points at `b` or at `c`, never at `a`.
 fn a_new_value_in_both_branches(v : &mut Vec<i64>, c : bool) -> void {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
-  let mut d = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
+  let mut d = Holder { r : &zero };
   let mut hr = &mut a;
   if c {
     hr = &mut b;
@@ -281,12 +233,8 @@ fn a_new_value_in_both_branches(v : &mut Vec<i64>, c : bool) -> void {
 // Only the branch that returns makes `hr` point at `b`.
 fn a_new_value_in_a_branch_that_returns(v : &mut Vec<i64>, c : bool) -> void {
   let zero = 0i64;
-  let mut a = Holder {
-    r : &zero
-  };
-  let mut b = Holder {
-    r : &zero
-  };
+  let mut a = Holder { r : &zero };
+  let mut b = Holder { r : &zero };
   let mut hr = &mut a;
   if c {
     hr = &mut b;
@@ -312,12 +260,8 @@ fn main() -> i32 {
   a_local_reference_passed_to_a_shared_parameter(&mut v);
   a_method_that_takes_a_shared_self(&mut v);
   let zero = 0i64;
-  a_holder_passed_by_value(Holder {
-    r : &zero
-  }, &mut v);
-  let mut outer = Holder {
-    r : &zero
-  };
+  a_holder_passed_by_value(Holder { r : &zero }, &mut v);
+  let mut outer = Holder { r : &zero };
   a_local_that_hides_a_parameter(&mut outer, &mut v);
   a_new_value_in_both_branches(&mut v, false);
   a_new_value_in_a_branch_that_returns(&mut v, false);
