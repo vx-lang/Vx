@@ -506,9 +506,8 @@ pub(crate) struct DropFrames {
     /// drops of what they use, if it has one.
     tasks_joins: Vec<Option<usize>>,
     /// The borrows that the code being checked gave to a variable: the variable borrowed, and
-    /// the variable that holds the borrow. The end of the statement reads them, while the two
-    /// names still mean the same variables.
-    given: Vec<(String, String)>,
+    /// the holder of the borrow. The end of the statement reads them.
+    given: Vec<(crate::hir::borrow_cx::BorrowedVar, crate::hir::env::Holder)>,
     /// For each call being checked, the moves of its arguments. They happen when the call runs,
     /// so a `?` in a later argument returns while the value is still there to drop.
     calls: Vec<CallMoves>,
@@ -556,8 +555,12 @@ impl DropFrames {
     }
 
     /// `borrower` now holds a borrow of `base`.
-    pub(crate) fn note_given(&mut self, base: &str, borrower: &str) {
-        self.given.push((base.to_string(), borrower.to_string()));
+    pub(crate) fn note_given(
+        &mut self,
+        base: &crate::hir::borrow_cx::BorrowedVar,
+        borrower: &crate::hir::env::Holder,
+    ) {
+        self.given.push((base.clone(), borrower.clone()));
     }
 
     /// The body being checked works with a raw pointer. A closure's pointer can point into
@@ -1842,34 +1845,35 @@ impl<'a> TypeChecker<'a> {
         // The order of the errors must not come from the order of a hash map.
         made.sort();
         made.dedup();
+        // The owner of the variable `local`, as `drops_owner_position` finds it by a name.
+        let owner_of = |this: &Self, local: Option<LocalId>| {
+            this.drops_owner_pos_at(local?, OwnerBoundary::CrossSpawn)
+        };
         for (base, borrower) in made {
             // A borrow that ended with its call is not held.
-            if !self
-                .borrow
-                .holds_borrow(&self.borrowed_var(&base), &self.visible_holder(&borrower))
-            {
+            if !self.borrow.holds_borrow(&base, &borrower) {
                 continue;
             }
-            let Some((k, h)) = self.drops_owner_position(&borrower) else {
+            let Some((k, h)) = owner_of(self, borrower.local) else {
                 continue;
             };
             // The holder reaches `base`, and what `base` borrows, and so on.
             let mut reached = vec![base];
             let mut next = 0;
             while next < reached.len() {
-                for (behind, _) in self
-                    .borrow
-                    .borrowed_by(&self.visible_holder(&reached[next]))
-                {
-                    let behind = behind.name.to_string();
+                let holder = crate::hir::env::Holder {
+                    name: reached[next].name.to_string(),
+                    local: reached[next].local,
+                };
+                for (behind, _) in self.borrow.borrowed_by(&holder) {
                     if !reached.contains(&behind) {
                         reached.push(behind);
                     }
                 }
                 next += 1;
             }
-            for name in reached {
-                let Some((frame, j)) = self.drops_owner_position(&name) else {
+            for var in reached {
+                let Some((frame, j)) = owner_of(self, var.local) else {
                     continue;
                 };
                 let FrameKind::Block(block) = &mut self.borrow.drops.frames[k] else {
