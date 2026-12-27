@@ -10,8 +10,10 @@
 // A variable that a `let` hides keeps its facts, but they are not facts about the new variable.
 // Code can change the hidden variable only through a `&mut` or a closure from before the `let`,
 // and each one ends the facts of the variable. A change of the outer variable before a `let` of
-// its name also ends them. So the compiler must refuse each proof below.
-// `facts_about_a_variable_that_a_let_hides.vx` has the proofs that it makes.
+// its name, or after the block of that `let`, also ends them. So the compiler must refuse each
+// proof below. `facts_about_a_variable_that_a_let_hides.vx` has the proofs that it makes.
+
+import std::vec;
 
 fn need_positive(n : i32) -> i32
 requires n > 0 {
@@ -197,6 +199,51 @@ fn a_loop_that_calls_a_method_of_the_outer_variable_first() -> i32 {
     let mut c = Counter { n : k };
     c.down();
     print(c.n);
+  }
+  return 0;
+}
+
+// A loop passes the outer `x` to a call, and then its own `x`.
+fn a_loop_that_passes_both_variables_to_a_call(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    set_to(&mut x, v);
+    let mut x = k;
+    set_to(&mut x, v);
+    print(x);
+  }
+  return 0;
+}
+
+// A loop changes its own `x` in a block, and then the outer `x`.
+fn a_loop_that_changes_its_own_variable_first(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    if k >= 0 {
+      let mut x = k;
+      set_to(&mut x, v);
+      print(x);
+    }
+    set_to(&mut x, v);
+  }
+  return 0;
+}
+
+// A loop pops the outer `Vec` `v`, and then pushes to its own `v`.
+fn a_loop_that_pops_the_outer_vec_first() -> i32 {
+  let mut v : Vec<i32> = Vec::new();
+  v.push(4);
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(v.len()));
+    v.pop();
+    let mut v : Vec<i32> = Vec::new();
+    v.push(k);
+    print(v.len());
   }
   return 0;
 }
