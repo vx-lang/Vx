@@ -37,6 +37,11 @@ use crate::syntax::*;
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
 
+/// What `-fbounds-checks` prints for an index outside a tensor. The pass `vx-check-tensor-indices`
+/// prints the same.
+pub(crate) const INDEX_OUT_OF_BOUNDS: &str =
+    "index out of bounds: an index is outside the shape of the tensor";
+
 /// What a program prints when a view that repeats elements gets where the elements of a tensor
 /// must be in one block of memory. The checker refuses each case it can see (E4018).
 pub(crate) const VIEW_NOT_IN_ONE_BLOCK: &str = "a view that repeats elements, such as a \
@@ -219,7 +224,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     pipeline.push_str(crate::driver::LINALG_TO_LOOPS);
     pipeline.push_str(",func.func(lower-affine),convert-scf-to-cf,vx-expand-strided-metadata,func.func(vx-promote-buffers-to-stack),func.func(vx-normalize-stack-buffers),func.func(lower-affine),");
     pipeline.push_str(crate::driver::VECTOR_TO_LLVM);
-    pipeline.push_str(",vx-check-heap-allocs,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
+    pipeline.push_str(",vx-check-heap-allocs,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-min-legal-vector-width,vx-order-relaxed-reads)");
 
     melior::utility::parse_pass_pipeline(pass_manager.as_operation_pass_manager(), &pipeline)
         .map_err(|e| format!("Failed to parse pass pipeline: {}", e))?;

@@ -41,9 +41,7 @@ fn main() -> i32 {
   println!("");
   println!("second {}", s);
   println!("third {}", s);
-  let n = Named {
-    name: s
-  };
+  let n = Named { name: s };
   println!("field {}", n.name);
   println!("again {}", n.name);
   show(&n.name);

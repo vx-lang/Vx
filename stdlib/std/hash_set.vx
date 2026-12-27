@@ -34,16 +34,12 @@ pub struct HashSet<T> {
 impl<T : Hash + Eq> HashSet<T> {
   /// An empty set.
   pub fn new() -> HashSet<T> {
-    return HashSet<T> {
-      map : HashMap<T, bool>::new()
-    };
+    return HashSet<T> { map : HashMap<T, bool>::new() };
   }
 
   /// An empty set that holds `n` values before it grows.
   pub fn with_capacity(n : i32) -> HashSet<T> {
-    return HashSet<T> {
-      map : HashMap<T, bool>::with_capacity(n)
-    };
+    return HashSet<T> { map : HashMap<T, bool>::with_capacity(n) };
   }
 
   /// How many values the set holds.

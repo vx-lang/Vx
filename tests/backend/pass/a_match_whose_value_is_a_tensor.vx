@@ -1,0 +1,31 @@
+//===- a_match_whose_value_is_a_tensor.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` in value position gives a tensor when its arms do. The merge block then takes a
+// `memref` argument, and the chain's final edge -- the one no arm reaches -- must not fill that
+// argument with `llvm.mlir.undef`, which accepts only LLVM dialect types.
+//
+// RUN: vxc %s --action emit-mlir --legacy-codegen | FileCheck %s
+// CHECK-LABEL: func.func @main() -> i32
+// CHECK: llvm.unreachable
+//
+// EXPECT: 3
+
+import core::option;
+
+fn main() -> i32 {
+  let v: Tensor<i64, [2]> = match Option<bool>::None {
+    Option<bool>::Some(b) => {
+      [1i64, 2i64]
+    }
+    Option<bool>::None => {
+      [3i64, 4i64]
+    }
+  };
+  print(v[0]);
+  return 0i32;
+}

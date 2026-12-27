@@ -63,21 +63,11 @@ fn make_a_channel_of_arcs_of_references() -> void {
 }
 
 fn main() -> i32 {
-  let send = Send {
-    a : 1
-  };
-  let sync = Sync {
-    b : 2
-  };
-  let owned = Owned {
-    c : 3
-  };
-  let clone = Clone {
-    d : 4
-  };
-  let handle = Handle {
-    id : send.a + sync.b + owned.c + clone.d
-  };
+  let send = Send { a : 1 };
+  let sync = Sync { b : 2 };
+  let owned = Owned { c : 3 };
+  let clone = Clone { d : 4 };
+  let handle = Handle { id : send.a + sync.b + owned.c + clone.d };
   print(handle.id);
   move_an_arc_of_a_cell_into_a_task();
   make_a_channel_of_arcs_of_references();

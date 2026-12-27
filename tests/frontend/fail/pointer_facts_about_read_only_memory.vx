@@ -26,16 +26,15 @@ requires valid(p, n) {
 // CHECK-NEXT: note: the compiler knows only that the program can read this memory, as for a string literal or `&x`. `valid` for a `*mut` pointer needs memory that the program can write
 fn literal() -> i32 {
   let q = "hi" as *const u8;
-  let w = q as *mut u8;
+  let w = unsafe { q as *mut u8 };
   return poke(w, 2i64);
 }
 
-// This program has no `unsafe`. The `let` changes the element type too, so the compiler knows
-// nothing about `f`.
+// The `let` changes the element type too, so the compiler knows nothing about `f`.
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:14: this call to 'Rng::fill_f32' may not meet its precondition `valid(out, count)`
 fn literal_as_f32() -> i32 {
   let q = "abcdefgh" as *const i8;
-  let w = q as *mut i8;
+  let w = unsafe { q as *mut i8 };
   let f : *mut f32 = w;
   let mut rng = Rng::seeded(1u64);
   return rng.fill_f32(f, 2);
@@ -45,7 +44,7 @@ fn literal_as_f32() -> i32 {
 // CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn const_parameter(p : *const u8, n : i64) -> i32
 requires valid(p, n) {
-  return poke(p as *mut u8, n);
+  return poke(unsafe { p as *mut u8 }, n);
 }
 
 fn as_const(p : *mut u8, n : i64) -> *const u8
@@ -59,7 +58,7 @@ ensures valid(return, n) {
 fn const_result(p : *mut u8, n : i64) -> i32
 requires valid(p, n) {
   let q = as_const(p, n);
-  return poke(q as *mut u8, n);
+  return poke(unsafe { q as *mut u8 }, n);
 }
 
 // CHECK: Error[E8012] at {{.*}}.vx:[[@LINE+5]]:3: `const_to_mut` says `valid(return, n)`, but the compiler cannot prove it at this `return`
@@ -67,19 +66,19 @@ requires valid(p, n) {
 fn const_to_mut(p : *const u8, n : i64) -> *mut u8
 requires valid(p, n)
 ensures valid(return, n) {
-  return p as *mut u8;
+  return unsafe { p as *mut u8 };
 }
 
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'poke' may not meet its precondition `valid(p, n)`
 // CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn assumed_const(p : *const u8) -> i32 {
   unsafe { assume valid(p, 1i64); }
-  return poke(p as *mut u8, 1i64);
+  return poke(unsafe { p as *mut u8 }, 1i64);
 }
 
 // CHECK: Error[E8008] at {{.*}}.vx:[[@LINE+4]]:31: this loop invariant `valid(w, 2)` may not hold when the loop starts
 fn literal_in_a_loop(n : i64) -> i32 {
-  let w = "hi" as *const u8 as *mut u8;
+  let w = unsafe { "hi" as *const u8 as *mut u8 };
   let mut r = 0;
   for _i in 0i64..n invariant valid(w, 2i64) {
     r = r + poke(w, 2i64);

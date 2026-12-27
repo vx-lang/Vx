@@ -85,9 +85,7 @@ fn main() -> i32 {
   drop(tx);
   drop(inner_tx);
 
-  let w = WaitsInATask {
-    n : 1
-  };
+  let w = WaitsInATask { n : 1 };
   let drop_start = Instant::now();
   drop(w);
   println!("the drop took less than 5 seconds: {}", drop_start.elapsed() < Duration::from_secs(5));

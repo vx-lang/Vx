@@ -1,0 +1,76 @@
+//===- each_function_tells_llvm_its_widest_vector.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function tells LLVM the width in bits of the widest vector that it takes, returns or uses,
+// in the attribute "min-legal-vector-width", as clang does. Without it, LLVM may use 512-bit
+// registers on a CPU that prefers 256-bit vectors. A function that takes a mask of 64 lanes
+// needs 512 bits, because x86 passes each lane as a byte.
+//
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-llvm --legacy-codegen 2>&1 | FileCheck %s
+// CHECK-DAG: llvm.func internal @add_one({{.*}}["min-legal-vector-width", "0"]]}
+// CHECK-DAG: llvm.func internal @first_of_four({{.*}}["min-legal-vector-width", "128"]]}
+// CHECK-DAG: llvm.func internal @twice({{.*}}["min-legal-vector-width", "512"]]}
+// CHECK-DAG: llvm.func internal @lane_count({{.*}}["min-legal-vector-width", "256"]]}
+// CHECK-DAG: llvm.func internal @pass_on({{.*}}["min-legal-vector-width", "256"]]}
+// CHECK-DAG: llvm.func internal @square_inside({{.*}}["min-legal-vector-width", "256"]]}
+// CHECK-DAG: llvm.func internal @last_flag({{.*}}["min-legal-vector-width", "512"]]}
+// CHECK-DAG: llvm.func @main({{.*}}["min-legal-vector-width", "512"]]}
+
+struct Lanes {
+  v : <4 x f64>,
+  n : i32,
+}
+
+fn add_one(x : i64) -> i64 {
+  return x + 1;
+}
+
+// A vector argument of 4 lanes of f32: 128 bits.
+fn first_of_four(v : <4 x f32>) -> f32 {
+  return v[0];
+}
+
+// A vector argument and result of 8 lanes of f64: 512 bits.
+fn twice(v : <8 x f64>) -> <8 x f64> {
+  return v + v;
+}
+
+// A vector argument of 8 lanes of f32 that the function does not use: 256 bits.
+fn lane_count(_v : <8 x f32>) -> i32 {
+  return 8;
+}
+
+// A struct with a vector of 4 lanes of f64 in it: 256 bits.
+fn pass_on(l : Lanes) -> Lanes {
+  return l;
+}
+
+// No vector in the signature, but a vector of 4 lanes of f64 inside: 256 bits.
+fn square_inside(x : f64) -> f64 {
+  let v : <4 x f64> = splat(x);
+  let w = v * v;
+  return w[2];
+}
+
+// A mask of 64 lanes: x86 passes it as 64 bytes, so 512 bits.
+fn last_flag(m : <64 x bool>) -> bool {
+  return m[63];
+}
+
+// `main` makes a vector of 8 lanes of f64 and passes it to `twice`: 512 bits.
+fn main() -> i32 {
+  let four : <4 x f32> = splat(1.0f32);
+  let eight : <8 x f64> = splat(2.0f64);
+  let eight_f32 : <8 x f32> = splat(0.0f32);
+  let l = pass_on(Lanes { v : splat(5.0f64), n : 1 });
+  println!("{} {} {} {}", add_one(1i64), first_of_four(four), twice(eight)[7], square_inside(3.0f64));
+  println!("{} {} {}", lane_count(eight_f32), l.v[3], l.n);
+  let bytes : <64 x u8> = splat(3u8);
+  println!("{}", last_flag(bytes == splat(3u8)));
+  return 0;
+}

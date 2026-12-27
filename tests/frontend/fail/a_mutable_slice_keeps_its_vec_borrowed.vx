@@ -1,0 +1,40 @@
+//===- a_mutable_slice_keeps_its_vec_borrowed.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A mutable slice borrows its vector mutably. So the vector cannot grow, or be read another
+// way, while the slice is in use. And a mutable slice of a local vector cannot be returned,
+// since the vector is dropped at the return.
+import core::slice;
+import std::vec;
+
+fn push_while_sliced(v : &mut Vec<i32>) -> i32 {
+  let s = v.slice_mut(0, 1);
+  // CHECK: Error[E4004] at {{.*}}a_mutable_slice_keeps_its_vec_borrowed.vx:[[@LINE+1]]:{{.*}}: Cannot borrow 'v' because it is already borrowed as mutable.
+  v.push(3);
+  return s[0];
+}
+
+fn read_while_sliced(v : &mut Vec<i32>) -> i32 {
+  let s = v.slice_mut(0, 1);
+  // CHECK: Error[E4004] at {{.*}}a_mutable_slice_keeps_its_vec_borrowed.vx:[[@LINE+1]]:{{.*}}: Cannot borrow 'v' because it is already borrowed as mutable.
+  let n = v.len();
+  return s[0] + n;
+}
+
+fn slice_of_a_local() -> SliceMut<i32> {
+  let mut v = Vec<i32>::new();
+  v.push(1);
+  // CHECK: Error[E4005] at {{.*}}a_mutable_slice_keeps_its_vec_borrowed.vx:[[@LINE+1]]:{{.*}}: this returns a value that points into this function's stack frame
+  return v.slice_mut(0, 1);
+}
+
+// CHECK: 3 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

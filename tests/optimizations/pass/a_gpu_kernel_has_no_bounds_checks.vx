@@ -1,0 +1,56 @@
+//===- a_gpu_kernel_has_no_bounds_checks.vx -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `-fbounds-checks` checks the indices of CPU code only. `add_one` indexes a tensor in a GPU
+// kernel, and `twice` calls `read`, a function that indexes a tensor, from a GPU kernel. The PTX
+// for an Nvidia GPU and the Metal code for an Apple GPU have no check in either kernel.
+//
+// RUN: env -u VX_GPU_CHIP vxc %s --host default --machine fleet/h100-sxm.vx --emit-ptx -fbounds-checks -o %t.ptx
+// RUN: FileCheck %s < %t.ptx
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -fbounds-checks -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+//
+// CHECK-LABEL: .entry add_one(
+// CHECK-NOT:   __assertfail
+// CHECK-LABEL: .entry twice(
+// CHECK-NOT:   __assertfail
+//
+// MSL-NOT: index out of bounds
+// MSL:     kernel void twice(
+// MSL-NOT: index out of bounds
+
+pub fn add_one(t : &mut Tensor<u32, [?], Memory::HBM>, rows : i32) -> void {
+  spawn on(Topology::Device) {
+    for row in 0..rows across blocks {
+      for lane in 0..32 across lanes {
+        t[row * 32 + lane] = t[row * 32 + lane] + 1;
+      }
+    }
+  }
+  return;
+}
+
+fn read(w : &Tensor<u32, [?], Memory::HBM>, i : i32) on Topology::Device -> u32
+ensures reads_only(w)
+{
+  return w[i];
+}
+
+pub fn twice(out : &mut Tensor<u32, [?], Memory::HBM>, w : &Tensor<u32, [?], Memory::HBM>, rows : i32) -> void {
+  spawn on(Topology::Device) {
+    for row in 0..rows across blocks {
+      for lane in 0..32 across lanes {
+        out[row * 32 + lane] = 2 * read(w, row * 32 + lane);
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

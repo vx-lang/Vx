@@ -88,12 +88,8 @@ fn gpu_count(words : &Tensor<i32, [?]>, starts : &Tensor<i32, [?]>, values : &Te
 fn count_of_solver(s : &Solver, values : &Vec<i32>) -> i32 {
   let starts = s.clause_starts();
   let wv = unsafe { tensor_view_1d(s.clause_words(), s.num_clause_words()) };
-  let sv = unsafe {
-    tensor_view_1d(starts.as_mut_ptr() as *const i32, starts.len())
-  };
-  let vv = unsafe {
-    tensor_view_1d(values.as_mut_ptr() as *const i32, values.len())
-  };
+  let sv = unsafe { tensor_view_1d(starts.as_ptr(), starts.len()) };
+  let vv = unsafe { tensor_view_1d(values.as_ptr(), values.len()) };
   return gpu_count(&wv, &sv, &vv);
 }
 
@@ -108,11 +104,7 @@ fn cpu_count_of_solver(s : &Solver, values : &Vec<i32>) -> i32 {
     let mut any = false;
     for k in 0..size {
       let lit = unsafe { words[c + CLAUSE_HEADER + k] };
-      let x = if (lit & 1) == 1 {
-        -(lit / 2 + 1)
-      } else {
-        lit / 2 + 1
-      };
+      let x = if (lit & 1) == 1 { -(lit / 2 + 1) } else { lit / 2 + 1 };
       if holds(values, x) {
         any = true;
       }
@@ -208,11 +200,7 @@ fn main() -> i32 {
   }
   let mut solution = Vec<i32>::new();
   for v in 1..(m + 1) {
-    solution.push(if t.value(v) {
-      1
-    } else {
-      0
-    });
+    solution.push(if t.value(v) { 1 } else { 0 });
   }
   println!(" learned={} agree={} false_in_solution={}", learned_clauses(&t) > 0, searched_agree, count_of_solver(&t, &solution));
   return 0;

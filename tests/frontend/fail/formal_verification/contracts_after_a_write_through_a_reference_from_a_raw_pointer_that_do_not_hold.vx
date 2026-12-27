@@ -1,0 +1,331 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_from_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_into_a_vec' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_the_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_from_a_function' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_from_a_method' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_moved_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reborrow' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_assigned_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_closure' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_in_an_option' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_closure_that_gives_the_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_that_a_call_stores' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+//
+// `unsafe { &mut *p }` makes a reference that points where the raw pointer `p` points. The
+// borrow checker does not tie the reference to the tensor or the `Vec` that `p` points into. So
+// a write through the reference can change any element, as a write through `p` can. Each
+// function below sets an element to 3 and writes 7 through such a reference. The reference can
+// reach the write through a variable, a call, a `match`, a closure or a `Vec`. So the prover
+// refuses each `ensures` that the element is 3, and each `requires` of `_needs_three` that reads
+// the element after a write. The prover proves the four functions at the end.
+
+import core::option;
+import std::vec;
+
+struct Holder {
+  p : *mut i64,
+}
+
+impl Holder {
+  fn target(self : &mut Holder) -> &mut i64 {
+    return unsafe { &mut *self.p };
+  }
+}
+
+fn _write_seven(r : &mut i64) -> void {
+  *r = 7i64;
+}
+
+fn _reference_of(p : *mut i64) -> &mut i64 {
+  return unsafe { &mut *p };
+}
+
+fn _store(out : &mut Vec<&mut i64>, r : &mut i64) -> void {
+  out.push(r);
+}
+
+fn _needs_three(x : i64) -> i32
+requires x == 3i64 {
+  return 0i32;
+}
+
+fn _read(r : &i64) -> i64 {
+  return *r;
+}
+
+fn _twice(x : i64) -> i64 {
+  return x + x;
+}
+
+fn _a_reference_from_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_reference_into_a_vec(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  v[0i32] = 3i64;
+  *r = 7i64;
+  return v[0i32];
+}
+
+fn _a_call_that_gets_the_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  u[0] = 3i64;
+  _write_seven(r);
+  return u[0];
+}
+
+fn _a_reference_from_a_function(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = _reference_of(p);
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_reference_from_a_method(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut h = Holder { p : u.as_mut_ptr() };
+  let r = h.target();
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_moved_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  let s = r;
+  u[0] = 3i64;
+  *s = 7i64;
+  return u[0];
+}
+
+fn _a_reborrow(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  let s = &mut *r;
+  u[0] = 3i64;
+  *s = 7i64;
+  return u[0];
+}
+
+fn _an_assigned_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut x = 0i64;
+  let p = u.as_mut_ptr();
+  let mut r = &mut x;
+  r = _reference_of(p);
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_closure(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  let w = | x : i64 | {
+    *r = x;
+    return x;
+  };
+  u[0] = 3i64;
+  w(7i64);
+  return u[0];
+}
+
+fn _a_reference_in_an_option(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let o = Option<&mut i64>::Some(_reference_of(p));
+  u[0] = 3i64;
+  match o {
+    Option::Some(r) => {
+      *r = 7i64;
+    }
+    Option::None => {}
+  }
+  return u[0];
+}
+
+fn _a_closure_that_gives_the_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let f = || {
+    return unsafe { &mut *p };
+  };
+  let r = f();
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_reference_that_a_call_stores(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let mut v = Vec<&mut i64>::new();
+  _store(&mut v, _reference_of(p));
+  let r = v.pop().unwrap();
+  u[0] = 3i64;
+  *r = 7i64;
+  return u[0];
+}
+
+fn _a_write_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    *r = 7i64;
+  }
+  return 0i32;
+}
+
+fn _a_call_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    _write_seven(r);
+  }
+  return 0i32;
+}
+
+fn _a_reference_made_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    let r = unsafe { &mut *p };
+    *r = 7i64;
+  }
+  return 0i32;
+}
+
+fn _a_typed_reference_made_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    let r : &mut i64 = unsafe { &mut *p };
+    _write_seven(r);
+  }
+  return 0i32;
+}
+
+// `s` comes from the pointer, and `r` points where `s` points after the assignment.
+fn _a_reference_assigned_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let mut x = 0i64;
+  let p = u.as_mut_ptr();
+  let s = _reference_of(p);
+  let mut r = &mut x;
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    r = &mut *s;
+    *r = 7i64;
+  }
+  return 0i32;
+}
+
+fn _a_loop_over_references(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let mut v = Vec<&mut i64>::new();
+  v.push(_reference_of(p));
+  for r in v {
+    u[0] = 3i64;
+    *r = 7i64;
+    _needs_three(u[0]);
+  }
+  return 0i32;
+}
+
+fn _keeps_a_plain_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut x = 0i64;
+  u[0] = 3i64;
+  let r = &mut x;
+  *r = 7i64;
+  _write_seven(r);
+  return u[0];
+}
+
+// A `&` reference only reads.
+fn _keeps_a_shared_reference_from_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let r = unsafe { &*p };
+  _read(r);
+  return u[0];
+}
+
+// `x` is a copy of the value, not a reference.
+fn _keeps_a_copy_of_the_value(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = unsafe { &mut *p };
+  let x = *r;
+  u[0] = 3i64;
+  _twice(x);
+  return u[0];
+}
+
+fn _keeps_a_shared_reference_made_in_a_loop(t : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  for k in 0i32..2i32 {
+    _needs_three(u[0]);
+    let r : &i64 = unsafe { &*p };
+    _read(r);
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

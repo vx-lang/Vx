@@ -34,11 +34,7 @@ fn an_assignment(t0 : &mut i64, other : &mut i64) -> void {
 // CHECK: Error[E4003] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
 fn the_value_of_an_if(t0 : &mut i64, other : &mut i64, c : bool) -> void {
   let p : &i64 = &*t0;
-  let t1 = if c {
-    t0
-  } else {
-    other
-  };
+  let t1 = if c { t0 } else { other };
   *t1 = 22;
   println!("{}", *p);
 }
@@ -47,11 +43,9 @@ struct H {
   r : &mut i64,
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
 fn a_field(t0 : &mut i64, other : &mut i64) -> void {
-  let mut h = H {
-    r : other
-  };
+  let mut h = H { r : other };
   let p : &i64 = &*t0;
   h.r = t0;
   *h.r = 22;
@@ -61,9 +55,7 @@ fn a_field(t0 : &mut i64, other : &mut i64) -> void {
 // CHECK: Error[E4003] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 't0' as mutable because it is also borrowed as immutable.
 fn a_struct_literal_in_a_let(t0 : &mut i64) -> void {
   let p : &i64 = &*t0;
-  let h = H {
-    r : t0
-  };
+  let h = H { r : t0 };
   *h.r = 22;
   println!("{}", *p);
 }

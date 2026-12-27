@@ -35,9 +35,7 @@ fn take_back(p : *mut Noisy) -> void {
 }
 
 fn main() -> i32 {
-  let p = Box<Noisy>::new(Noisy {
-    id: 7
-  }).into_raw();
+  let p = Box<Noisy>::new(Noisy { id: 7 }).into_raw();
   print!("raw ");
   print(unsafe { (*p).id });
   print!(" | ");

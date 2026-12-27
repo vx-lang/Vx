@@ -42,7 +42,7 @@ pub fn first_bytes(v : &Vec<u8>, n : i32) -> String {
   if n < 0 || n > v.len() {
     return String::new();
   }
-  match String::from_bytes(v.as_mut_ptr() as *const u8, n) {
+  match String::from_bytes(v.as_ptr(), n) {
     Result::Ok(s) => {
       return s;
     }

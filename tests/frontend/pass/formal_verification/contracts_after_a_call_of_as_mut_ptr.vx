@@ -1,0 +1,69 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `v.as_mut_ptr()` takes `&mut self`, and it changes nothing. So the facts about `v` stay after the
+// call: its length, its elements and the other fields of a struct that holds it. The `ensures` of
+// `as_mut_ptr` also hold after the call, so the pointer is valid for `v.len()` elements. The
+// prover proves each `ensures` and `requires` below.
+
+import std::vec;
+
+struct Buffer {
+  bytes : Vec<u8>,
+  used : i32,
+}
+
+fn _needs_valid(p : *mut i64, n : i32) -> i32
+requires valid(p, n) {
+  return 0i32;
+}
+
+fn _needs_valid_bytes(p : *mut u8, n : i32) -> i32
+requires valid(p, n) {
+  return 0i32;
+}
+
+fn _the_length(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  let _p = v.as_mut_ptr();
+  return v.len();
+}
+
+fn _an_element(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  let _p = v.as_mut_ptr();
+  return v[0i32];
+}
+
+fn _the_pointer_in_the_same_call(v : &mut Vec<i64>) -> i32 {
+  return _needs_valid(v.as_mut_ptr(), v.len());
+}
+
+fn _the_pointer_after_the_call(v : &mut Vec<i64>) -> i32 {
+  let p = v.as_mut_ptr();
+  return _needs_valid(p, v.len());
+}
+
+fn _the_other_field(b : &mut Buffer) -> i32
+requires b.used == 4i32
+ensures return == 4i32 {
+  let _p = b.bytes.as_mut_ptr();
+  return b.used;
+}
+
+fn _the_length_of_a_field(b : &mut Buffer) -> i32
+requires b.bytes.len() == 8i32
+ensures return == 8i32 {
+  let _p = b.bytes.as_mut_ptr();
+  return b.bytes.len();
+}
+
+fn _the_pointer_of_a_field(b : &mut Buffer) -> i32 {
+  return _needs_valid_bytes(b.bytes.as_mut_ptr(), b.bytes.len());
+}
+
+fn main() -> i32 {
+  return 0;
+}

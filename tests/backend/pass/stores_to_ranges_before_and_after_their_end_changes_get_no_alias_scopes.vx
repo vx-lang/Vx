@@ -1,0 +1,89 @@
+//===- stores_to_ranges_before_and_after_their_end_changes_get_no_alias_scopes.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function below writes a row of `q` through a view whose ends use `k`. Then it adds 1 to `k`
+// and writes the same row through a second view. `first_rows` uses `q[0..k]` for both views.
+// `ranges_that_look_apart` uses `q[k..8]` and then `q[0..k]`. The two ranges look apart, but both
+// views hold row `start`.
+//
+// So the two stores must not get alias scopes that tell the optimizer that they write different
+// memory. Today the default code generator gives no tensor store an alias scope. So the checks
+// guard a later change that adds them. `two_fields` writes two fields through two `&mut` borrows.
+// Its stores get alias scopes, so the checks below can see them.
+//
+// Default code generator only: the legacy one refuses a range with variable ends.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s --action emit-mlir > %t.mlir 2>&1
+// RUN: FileCheck %s --input-file=%t.mlir --check-prefix=FIRST
+// RUN: FileCheck %s --input-file=%t.mlir --check-prefix=APART
+// RUN: FileCheck %s --input-file=%t.mlir --check-prefix=FIELDS
+// RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=EXEC --implicit-check-not=Error
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --check-prefix=EXEC --implicit-check-not=Error
+//
+// The code generator puts the functions in any order. So each check reads one function, up to
+// the `}` that ends it.
+//
+// FIRST: func.func @first_rows(
+// FIRST-NOT: alias_scopes
+// FIRST: {{^  }$}}
+//
+// APART: func.func @ranges_that_look_apart(
+// APART-NOT: alias_scopes
+// APART: {{^  }$}}
+//
+// FIELDS: func.func @two_fields(
+// FIELDS: llvm.store {{.*}} {alias_scopes = [#[[A:.*]]], noalias_scopes = [#[[B:.*]]]}
+// FIELDS: llvm.store {{.*}} {alias_scopes = [#[[B]]], noalias_scopes = [#[[A]]]}
+// FIELDS: {{^  }$}}
+//
+// EXEC: {{^}}first_rows: row 2 holds 2{{$}}
+// EXEC: {{^}}ranges_that_look_apart: row 3 holds 2{{$}}
+// EXEC: {{^}}two_fields: 3{{$}}
+
+struct Pair {
+  a : i32,
+  b : i32,
+}
+
+fn first_rows(start : i64) -> i32 {
+  let mut q = Tensor<i32, [8, 2]>::fill(0);
+  let mut k = start + 1;
+  let mut before = q[0..k];
+  before[k - 1][0] = 1;
+  k = k + 1;
+  let mut after = q[0..k];
+  after[k - 2][0] = 2;
+  return q[start][0];
+}
+
+fn ranges_that_look_apart(start : i64) -> i32 {
+  let mut q = Tensor<i32, [8, 2]>::fill(0);
+  let mut k = start;
+  let mut before = q[k..8];
+  before[0][0] = 1;
+  k = k + 1;
+  let mut after = q[0..k];
+  after[k - 1][0] = 2;
+  return q[start][0];
+}
+
+fn two_fields() -> i32 {
+  let mut p = Pair { a: 0, b: 0 };
+  let x = &mut p.a;
+  let y = &mut p.b;
+  *x = 1;
+  *y = 2;
+  return p.a + p.b;
+}
+
+fn main() -> i32 {
+  println!("first_rows: row 2 holds {}", first_rows(2));
+  println!("ranges_that_look_apart: row 3 holds {}", ranges_that_look_apart(3));
+  println!("two_fields: {}", two_fields());
+  return 0;
+}

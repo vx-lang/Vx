@@ -9,11 +9,12 @@
 // element 200 or 33000, not a negative element before the start of the tensor or the buffer.
 // The program reads and writes a tensor, a 2-D tensor and a raw pointer through such indexes,
 // makes a tensor whose size is a `u8` of 200, and reads through the variable of a `u8` loop.
-// The third RUN line turns the bounds checks on, so an index outside the tensor stops it.
+// The first two RUN lines check each index, the default, so an index outside the tensor stops
+// the program. The third RUN line has no checks.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
-// RUN: vxc %s -fbounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -fno-bounds-checks 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}read through u8: 7{{$}}
 // CHECK-NEXT: {{^}}read through u16: 9{{$}}
 // CHECK-NEXT: {{^}}write through u8: 5{{$}}
@@ -40,7 +41,7 @@ fn main() -> i32 {
   m[1u8][b] = 4;
   println!("2-D write through u16: {}", m[1][33000]);
 
-  let buffer = unsafe { Vec<u8>::zeroed(300) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(300) };
   let p = buffer.as_mut_ptr();
   unsafe { p[a] = 3u8; }
   println!("pointer write through u8: {}", buffer.get(200));

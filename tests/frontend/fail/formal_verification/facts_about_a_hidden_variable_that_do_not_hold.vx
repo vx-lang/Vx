@@ -1,0 +1,182 @@
+//===- facts_about_a_hidden_variable_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A variable that a `let` hides keeps its facts, but they are not facts about the new variable.
+// Code can change the hidden variable only through a `&mut` or a closure from before the `let`,
+// and each one ends the facts of the variable. A change of the outer variable before a `let` of
+// its name also ends them. So the compiler must refuse each proof below.
+// `facts_about_a_variable_that_a_let_hides.vx` has the proofs that it makes.
+
+fn need_positive(n : i32) -> i32
+requires n > 0 {
+  return n;
+}
+
+fn set_to(r : &mut i32, v : i32) -> void {
+  *r = v;
+}
+
+struct Holder {
+  p : &mut i32,
+}
+
+// The inner `x` is `v`.
+fn the_new_variable(b : bool, v : i32) -> i32 {
+  let x = 5;
+  if b {
+    let x = v;
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition
+    return need_positive(x);
+  }
+  return 0;
+}
+
+// The same in one block.
+fn the_new_variable_in_one_block(v : i32) -> i32 {
+  let x = 5;
+  let x = v;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn a_write_through_a_reference(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let r = &mut x;
+    let x = 1;
+    *r = v;
+    print(x);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn a_write_in_a_call(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let r = &mut x;
+    let x = 1;
+    set_to(r, v);
+    print(x);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn a_write_in_a_closure(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let mut set = |w : i32| {
+      x = w;
+    };
+    let x = 1;
+    set(v);
+    print(x);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn a_write_through_a_field(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let h = Holder { p : &mut x };
+    let x = 1;
+    *h.p = v;
+    print(x);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn a_write_through_a_raw_pointer(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let p = &mut x as *mut i32;
+    let x = 1;
+    unsafe { *p = v; }
+    print(x);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+// The outer `k` is 2, but `a` holds the rows `0..k` of the inner `k`, which can be 8. So `q[5]`
+// can be in `a`.
+fn a_view_of_the_new_variable(c : bool, n : i32) -> i32 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let k = 2;
+  if c && n >= 0 && n <= 8 {
+    let k = n;
+    let a = q[0..k];
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:6: `q[5]` is assigned while it is borrowed
+    q[5] = 1;
+    return a.extent(0);
+  }
+  return k;
+}
+
+// `a` holds the rows `0..6` of the outer `k`. The inner `k` is 1, so `j >= k` does not keep
+// `q[j]` out of `a`.
+fn a_view_of_the_hidden_variable(j : i32) -> i32 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let k = 6;
+  let a = q[0..k];
+  if j >= 1 && j < 8 {
+    let k = 1;
+    if j >= k {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:8: `q[j]` is assigned while it is borrowed
+      q[j] = 1;
+    }
+  }
+  return a.extent(0);
+}
+
+// The loop writes the outer `x` before its own `let x`, so a later pass can start with `x == v`.
+fn a_loop_that_writes_the_outer_variable_first(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    x = v;
+    let x = k;
+    print(x);
+  }
+  return 0;
+}
+
+// The same for a call that changes the outer `x`.
+fn a_loop_call_that_changes_the_outer_variable_first(v : i32) -> i32 {
+  let mut x = 5;
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(x));
+    set_to(&mut x, v);
+    let mut x = k;
+    x = x + 1;
+    print(x);
+  }
+  return 0;
+}
+
+// A call in a block changes the outer `x`, beside a variable of the block.
+fn a_call_in_a_block_that_changes_the_outer_variable(b : bool, v : i32) -> i32 {
+  let mut x = 5;
+  if b {
+    let m = 1;
+    set_to(&mut x, v);
+    print(m);
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+fn main() -> i32 {
+  return 0;
+}

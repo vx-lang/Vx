@@ -13,6 +13,9 @@
 //   `send` holds it only when the send fails, so the total is 4096 bytes.
 // - `free_then_place`: `free(a)` moves `a`, so `a` and `b` are never in `W` at the same time.
 // - `free_then_call`: `a` is not in `W` while `place_big` places its own tensor.
+// - `free_after_a_block_that_hides_it`: the `if` block hides `a` with a tensor of its own.
+//   `free(a)` after the block moves the first `a`, so it and `b` are never in `W` at the same
+//   time.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //===----------------------------------------------------------------------===//
@@ -59,6 +62,20 @@ fn free_then_call() -> f32 {
   return place_big();
 }
 
+fn free_after_a_block_that_hides_it(hide : bool) -> f32 {
+  let a = transfer(Tensor<f32, [800]>::fill(1.0), Memory::W);
+  let mut inner = 0.0;
+  if hide {
+    let a = transfer(Tensor<f32, [128]>::fill(2.0), Memory::W);
+    let h = transfer(a, Memory::CPU_DRAM);
+    inner = h[0];
+  }
+  free(a);
+  let b = transfer(Tensor<f32, [800]>::fill(6.0), Memory::W);
+  let c = transfer(b, Memory::CPU_DRAM);
+  return c[0] + inner;
+}
+
 fn give_back() -> f32 {
   let big = transfer(Tensor<f32, [800]>::fill(1.0), Memory::W);
   let a = transfer(Tensor<f32, [128]>::fill(2.0), Memory::W);
@@ -76,8 +93,9 @@ fn send_one() -> i32 {
 }
 
 fn main() -> i32 {
-  print!("{} {} {} {}", give_back(), send_one(), free_then_place(), free_then_call());
+  print!("{} {} {} {} {}", give_back(), send_one(), free_then_place(), free_then_call(),
+    free_after_a_block_that_hides_it(true));
   return 0;
 }
 
-// CHECK: {{^}}3 1 5 4{{$}}
+// CHECK: {{^}}3 1 5 4 8{{$}}
