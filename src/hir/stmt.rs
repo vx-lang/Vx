@@ -2913,11 +2913,14 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let root = Self::extract_base_and_path(place).map(|(root, _)| root);
+        let root_var = (root.as_ref())
+            .and_then(|_| crate::hir::places::root_use(place))
+            .map(|id| self.borrowed_var_of_use(id));
         let reads_place = self.view_of(rhs, rhs_ty).is_some_and(|view| {
             view.owners
                 .iter()
                 .chain(&view.behind)
-                .any(|(owner, _)| Some(owner) == root.as_ref())
+                .any(|(owner, _)| Some(owner) == root_var.as_ref())
         });
         if reads_place {
             if !self.speculating {
