@@ -1081,6 +1081,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             AssignmentTarget::BorrowHolder {
                 name: name.clone(),
+                local: Some(declared),
                 depth: target_depth,
             }
         };
@@ -3132,7 +3133,7 @@ impl<'a> TypeChecker<'a> {
                     through_reference: false,
                     is_mut: true,
                     scope_depth: depth,
-                    borrower_name: holder.map(str::to_string),
+                    borrower: holder.map(|h| self.holder_of(h)),
                     path,
                 },
             );
@@ -3178,7 +3179,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .added_copies_since(before_rhs)
             .into_iter()
-            .filter(|(_, r)| r.borrower_name.as_deref() == Some(target))
+            .filter(|(_, r)| r.holder_name() == Some(target))
             .collect();
         if stored.is_empty() {
             return;
@@ -3186,6 +3187,7 @@ impl<'a> TypeChecker<'a> {
         let mut copies = Vec::new();
         for StoreHolder {
             name: holder,
+            local,
             depth,
             for_caller,
             ..
@@ -3200,7 +3202,10 @@ impl<'a> TypeChecker<'a> {
             for (base, record) in &stored {
                 if base.name != holder {
                     let held = BorrowRecord {
-                        borrower_name: Some(holder.to_string()),
+                        borrower: Some(crate::hir::env::Holder {
+                            name: holder.to_string(),
+                            local,
+                        }),
                         scope_depth: depth,
                         carried_from: None,
                         ..record.clone()
@@ -3305,7 +3310,7 @@ impl<'a> TypeChecker<'a> {
             .into_iter()
             .filter(|(base, r)| {
                 base.name.as_ref() == root
-                    && r.borrower_name.as_deref() == Some(target)
+                    && r.holder_name() == Some(target)
                     && self.places_may_alias(&path, &r.path)
             })
             .find(
@@ -3403,7 +3408,7 @@ impl<'a> TypeChecker<'a> {
             // A borrow with no borrower is a temporary, `f(&x)`, over by the end of its statement.
             .find(|b| {
                 !(b.is_mut || (writes_whole_variable && b.through_reference))
-                    && b.borrower_name.as_deref().is_some_and(|n| {
+                    && b.holder_name().is_some_and(|n| {
                         !joined
                             .iter()
                             .any(|t| n.split('/').next() == Some(t.as_str()))
@@ -3570,6 +3575,7 @@ impl<'a> TypeChecker<'a> {
                     .unwrap_or(self.scopes.len());
                 AssignmentTarget::BorrowHolder {
                     name: id.name.clone(),
+                    local: self.local_of(&id.name),
                     depth,
                 }
             };
@@ -3591,8 +3597,11 @@ impl<'a> TypeChecker<'a> {
                 let depth = self
                     .declared_holder_depth(&root)
                     .unwrap_or(self.scopes.len());
-                self.current_assignment_target =
-                    AssignmentTarget::BorrowHolder { name: root, depth };
+                self.current_assignment_target = AssignmentTarget::BorrowHolder {
+                    local: self.local_of(&root),
+                    name: root,
+                    depth,
+                };
             }
         } else if matches!(&*lhs, Expr::MemberAccess(_)) {
             // In `first(&mut a, &mut b).r = &x`, a call gives the `&mut` reference. An `if`, a
@@ -3614,7 +3623,11 @@ impl<'a> TypeChecker<'a> {
                 self.current_assignment_target = if reference_free {
                     AssignmentTarget::ValueOnly(root)
                 } else {
-                    AssignmentTarget::BorrowHolder { name: root, depth }
+                    AssignmentTarget::BorrowHolder {
+                        local: self.local_of(&root),
+                        name: root,
+                        depth,
+                    }
                 };
             }
         }

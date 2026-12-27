@@ -765,11 +765,19 @@ impl<'a> GlobalAstEnv<'a> {
     }
 }
 
+/// What holds a borrow: a variable, a task, or the hold of a task on what it copied
+/// (`task/suffix`). A variable of the function has its ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Holder {
+    pub name: String,
+    pub local: Option<crate::syntax::LocalId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BorrowRecord {
     pub is_mut: bool,
     pub scope_depth: usize,
-    pub borrower_name: Option<String>,
+    pub borrower: Option<Holder>,
     pub path: Vec<String>,
     /// A borrow that the previous pass of a loop may have left: the block of that loop's body
     /// in the borrow context. `None` for a borrow the checker saw being made.
@@ -780,9 +788,14 @@ pub struct BorrowRecord {
 }
 
 impl BorrowRecord {
+    /// The name of what holds the borrow.
+    pub fn holder_name(&self) -> Option<&str> {
+        self.borrower.as_ref().map(|h| h.name.as_str())
+    }
+
     /// Whether the two records are the same borrow, made at any scope depth or pass.
     pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
-        self.borrower_name == other.borrower_name
+        self.borrower == other.borrower
             && self.path == other.path
             && self.is_mut == other.is_mut
             && self.through_reference == other.through_reference
@@ -796,9 +809,11 @@ pub(crate) enum AssignmentTarget {
     /// Not stored into a binding or match scrutinee (for example, a standalone expression).
     #[default]
     None,
-    /// A binding or place root that can hold a reference, with the scope depth of that holder.
+    /// A binding or place root that can hold a reference, with its ID and the scope depth of that
+    /// holder.
     BorrowHolder {
         name: crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
         depth: usize,
     },
     /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
@@ -824,6 +839,17 @@ impl AssignmentTarget {
         }
     }
 
+    /// The variable that holds the borrows of the value.
+    pub(crate) fn holder(&self) -> Option<Holder> {
+        match self {
+            Self::BorrowHolder { name, local, .. } => Some(Holder {
+                name: name.to_string(),
+                local: *local,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn collects_borrows(&self) -> bool {
         matches!(self, Self::BorrowHolder { .. } | Self::Scrutinee(_))
     }
@@ -837,7 +863,7 @@ impl AssignmentTarget {
 
     pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
         match self {
-            Self::BorrowHolder { name, depth } if name.as_ref() == holder => Some(*depth),
+            Self::BorrowHolder { name, depth, .. } if name.as_ref() == holder => Some(*depth),
             _ => None,
         }
     }
@@ -1547,14 +1573,13 @@ impl<'a> TypeChecker<'a> {
         for (base, mut record) in added {
             // A task's borrows last until its join, past the statement that starts it.
             if record
-                .borrower_name
-                .as_deref()
+                .holder_name()
                 .is_some_and(|n| self.borrow.is_running_task(n))
             {
                 self.borrow.record_again(&base, record);
                 continue;
             }
-            if record.borrower_name.is_none()
+            if record.borrower.is_none()
                 && matches!(
                     self.current_assignment_target,
                     AssignmentTarget::Scrutinee(scrutinee_depth)
@@ -1565,8 +1590,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             let Some(held_at) = record
-                .borrower_name
-                .as_deref()
+                .holder_name()
                 .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
             else {
                 continue;
@@ -1597,7 +1621,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .added_copies_since(before)
             .into_iter()
-            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .filter(|(_, r)| !r.holder_name().is_some_and(held))
             .collect();
         self.borrow.forget_one_copy_each(unheld);
     }
@@ -1633,6 +1657,19 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// The holder of a borrow that `name` names here. The variable of a `let` whose value the
+    /// checker checks now is not in scope yet, so it gets the ID of that `let`. A task has no ID.
+    pub(crate) fn holder_of(&self, name: &str) -> Holder {
+        let local = match &self.current_let_local {
+            Some((n, local)) if n.as_ref() == name => Some(*local),
+            _ => self.local_of(name),
+        };
+        Holder {
+            name: name.to_string(),
+            local,
+        }
     }
 
     /// What `name` finds here, as a key of the borrow table.

@@ -644,8 +644,7 @@ impl<'a> TypeChecker<'a> {
             .added_since(&HashMap::new())
             .into_iter()
             .filter(|(_, r)| {
-                r.borrower_name
-                    .as_deref()
+                r.holder_name()
                     .is_some_and(|b| names.iter().any(|n| n.as_ref() == b))
             })
             .collect()
@@ -1690,6 +1689,7 @@ impl<'a> TypeChecker<'a> {
         let depth = self.scopes.len();
         let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for binder in bound {
+            let binder_local = binder.local;
             let name = binder.name;
             if let Some(from) = &root {
                 self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
@@ -1703,7 +1703,10 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
-                            borrower_name: Some(name.to_string()),
+                            borrower: Some(crate::hir::env::Holder {
+                                name: name.to_string(),
+                                local: binder_local,
+                            }),
                             scope_depth: depth,
                             carried_from: None,
                             ..record.clone()
@@ -1744,6 +1747,7 @@ impl<'a> TypeChecker<'a> {
             let Some(ty) = self.lookup_local(&binder).map(|(t, _)| t.clone()) else {
                 continue;
             };
+            let binder_local = binder.local;
             let name = binder.name;
             if !self.type_can_hold_reference(&ty)
                 && !self.holds_a_tensor(&ty, &mut std::collections::HashSet::new(), 0)
@@ -1766,7 +1770,10 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
-                            borrower_name: Some(name.to_string()),
+                            borrower: Some(crate::hir::env::Holder {
+                                name: name.to_string(),
+                                local: binder_local,
+                            }),
                             scope_depth: depth,
                             carried_from: None,
                             ..record.clone()
@@ -2055,7 +2062,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow
                         .added_copies_since(&borrows_before_scrutinee)
                         .into_iter()
-                        .filter(|(_, r)| r.borrower_name.is_none())
+                        .filter(|(_, r)| r.borrower.is_none())
                         .collect()
                 };
                 if !self.speculating && !self.has_borrowing_temporary_drop(match_expr) {
@@ -2924,7 +2931,7 @@ impl<'a> TypeChecker<'a> {
                                     through_reference: false,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
-                                    borrower_name: holder.clone(),
+                                    borrower: holder.as_deref().map(|h| self.holder_of(h)),
                                     path: Vec::new(),
                                 },
                             );
