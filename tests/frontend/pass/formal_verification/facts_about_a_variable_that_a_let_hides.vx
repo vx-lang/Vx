@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: 5 7 2 5 6 2 7 8 45
+// CHECK: 5 7 2 5 6 2 7 8 45 9
 //
 // A `let`, a `for` loop or a closure parameter in a block can make a variable with the name of
 // an outer variable. The new variable hides the outer one until the block ends, and the outer one
@@ -98,6 +98,22 @@ fn a_loop_that_writes_its_own_variable() -> i32 {
   return need_positive(x);
 }
 
+fn apply<F>(f : F) -> i32 {
+  return f();
+}
+
+// The same for a closure argument that changes its own `x`.
+fn a_closure_argument_that_changes_its_own_variable() -> i32 {
+  let x = 9;
+  let r = apply(| | -> i32 {
+    let mut x = 1;
+    x = x + 1;
+    x
+  });
+  print(r);
+  return need_positive(x);
+}
+
 fn take(i : i32) -> i32
 requires 0 <= i && i < 10 {
   return i;
@@ -119,9 +135,9 @@ fn a_loop_variable_that_a_let_hides() -> i32 {
 }
 
 fn main() -> i32 {
-  println!("{} {} {} {} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
+  println!("{} {} {} {} {} {} {} {} {} {}", after_a_block(true), after_a_loop(), a_parameter(2, true),
     a_mut_variable_with_a_new_value(true), after_a_closure(), a_mut_parameter(2, true),
     a_call_that_changes_the_new_variable(true), a_loop_that_writes_its_own_variable(),
-    a_loop_variable_that_a_let_hides());
+    a_loop_variable_that_a_let_hides(), a_closure_argument_that_changes_its_own_variable());
   return 0;
 }

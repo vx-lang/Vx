@@ -1345,16 +1345,17 @@ fn scan_expr(e: &Expr, in_closure: bool, out: &mut RawScan) {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// Overwrite every recorded prover fact that mentions `name` with `0 == 0`.
-    /// Called when `name` is rebound (a shadowing `let`, a loop induction variable, an assignment):
-    /// facts are keyed by bare symbol name, so a fact about the OUTER binding would
-    /// otherwise keep "proving" things about the inner one -- reviewed and reproduced
-    /// as a forged out-of-bounds proof. Overwritten in place rather than removed so
-    /// the scope-exit truncation (`constraints.truncate(prev_len)`) keeps its meaning.
+    /// Ends each fact about the variable that `name` finds here, as `neutralize_facts_of` does.
     pub(crate) fn neutralize_facts_mentioning(&mut self, name: &str) {
         let var = self.var(&name.into());
-        self.pointer_facts.forget_var(&var);
-        self.forget_value_facts_about(&var);
+        self.neutralize_facts_of(&var);
+    }
+
+    /// Ends each prover fact and each pointer fact about `var`. A prover fact becomes `0 == 0` in
+    /// its place, so the truncation of the facts at the end of a scope keeps its meaning.
+    pub(crate) fn neutralize_facts_of(&mut self, var: &crate::hir::prover::Var) {
+        self.pointer_facts.forget_var(var);
+        self.forget_value_facts_about(var);
     }
 
     /// Overwrite each prover fact that names `var`, as `neutralize_facts_mentioning` does, but
@@ -1645,7 +1646,7 @@ impl<'a> TypeChecker<'a> {
         changed.extend(calls_change);
         behind.extend(calls_write_behind);
         for name in behind.difference(&changed) {
-            self.neutralize_facts_behind(name);
+            self.neutralize_facts_behind(self.var(&name.as_str().into()));
         }
         for name in changed {
             if not_only_elements.contains(&name) {
@@ -1742,20 +1743,19 @@ impl<'a> TypeChecker<'a> {
     /// later write through a reference needs no rule: the `&mut` that made the reference ended
     /// the facts, and the borrow checker refuses a read that could start a new one.
     pub(crate) fn note_a_change_to(&mut self, place: &Expr) {
-        if let Some((root, _)) = Self::arg_reborrow_base(place) {
-            self.note_a_change_to_variable(root);
-        } else if let Some((root, true)) = Self::place_root_through(place) {
+        if let Some(root) = crate::hir::places::reborrow_base_use(place) {
+            self.note_a_change_to_var(self.var_of_use_without_assert(root));
+        } else if let Some((root, true)) = crate::hir::places::root_use_through(place) {
             // `&mut *c` and `&mut (*c).n` change what `c` points at.
-            self.note_a_change_behind(root.to_string());
+            self.note_a_change_behind_var(self.var_of_use_without_assert(root));
         }
     }
 
-    /// The callee can change the memory behind the argument `name`, but not the argument: the
-    /// facts about `name` end, and its pointer value stays.
-    fn neutralize_facts_behind(&mut self, name: &str) {
-        let var = self.pointer_var(name);
+    /// The callee can change the memory behind the argument `var`, but not the argument: the
+    /// facts about `var` end, and its pointer value stays.
+    fn neutralize_facts_behind(&mut self, var: crate::hir::prover::Var) {
         let value = self.pointer_facts.entry_of(&var);
-        self.neutralize_facts_mentioning(name);
+        self.neutralize_facts_of(&var);
         self.note_pointer_value(var, value);
     }
 
@@ -2175,19 +2175,33 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A write through the raw pointer `root`, such as `root[i] = v`: the facts about the memory
-    /// end, and the pointer keeps its value.
+    /// A write through the raw pointer that `root` finds here, such as `root[i] = v`, as
+    /// `note_a_change_behind_var` notes it.
     pub(crate) fn note_a_change_behind(&mut self, root: String) {
+        self.note_a_change_behind_var(self.var(&root.as_str().into()));
+    }
+
+    /// A write through the raw pointer `var`: the facts about the memory end, and the pointer
+    /// keeps its value.
+    pub(crate) fn note_a_change_behind_var(&mut self, var: crate::hir::prover::Var) {
         match self.fact_change_frames.last_mut() {
-            Some(frame) => frame.push((root, true)),
-            None => self.neutralize_facts_behind(&root),
+            Some(frame) => frame.push((var, true)),
+            None => self.neutralize_facts_behind(var),
         }
     }
 
+    /// A change of the variable that `root` finds here, as `note_a_change_to_var` notes it.
     pub(crate) fn note_a_change_to_variable(&mut self, root: String) {
+        self.note_a_change_to_var(self.var(&root.as_str().into()));
+    }
+
+    /// A change of `var`: its facts end, after the call when a call is being checked. The call
+    /// keeps `var` by its ID, so a variable of the same name in a closure argument does not
+    /// end the facts of `var`.
+    pub(crate) fn note_a_change_to_var(&mut self, var: crate::hir::prover::Var) {
         match self.fact_change_frames.last_mut() {
-            Some(frame) => frame.push((root, false)),
-            None => self.neutralize_facts_mentioning(&root),
+            Some(frame) => frame.push((var, false)),
+            None => self.neutralize_facts_of(&var),
         }
     }
 
@@ -2239,7 +2253,8 @@ impl<'a> TypeChecker<'a> {
                 .partition(|arg| this.is_a_pointer_field(arg));
             let written = written
                 .into_iter()
-                .filter_map(|arg| Self::arg_reborrow_base(arg).map(|(root, _)| (root, true)))
+                .filter_map(crate::hir::places::reborrow_base_use)
+                .map(|root| (this.var_of_use_without_assert(root), true))
                 .collect::<Vec<_>>();
             // The callee writes behind the pointer that the field holds, not the other fields.
             for field in pointer_fields {
@@ -2257,11 +2272,11 @@ impl<'a> TypeChecker<'a> {
             // changes nothing. A call can note `v` more than once.
             let mut vec_change = this.vec_change(expr);
             let mut changed_vec = None;
-            for (name, behind) in changes {
-                if changed_vec.as_ref() == Some(&name) {
+            for (var, behind) in changes {
+                if changed_vec.as_ref() == Some(&var) {
                     continue;
                 }
-                if let Some(change) = vec_change.take_if(|c| c.vec().as_ref() == name.as_str()) {
+                if let Some(change) = vec_change.take_if(|c| this.var(c.vec()) == var) {
                     let kept = match &change {
                         VecChange::Set(v, index, value) => {
                             let known = !this.a_call_that_changes_an_argument(value);
@@ -2283,20 +2298,20 @@ impl<'a> TypeChecker<'a> {
                     if let Some(facts) = kept {
                         this.add_facts(facts);
                         if gives_back {
-                            this.assume_invariants_of(&name);
+                            this.assume_invariants_of_var(&var);
                         }
-                        changed_vec = Some(name);
+                        changed_vec = Some(var);
                         continue;
                     }
                 }
                 if behind {
-                    this.neutralize_facts_behind(&name);
+                    this.neutralize_facts_behind(var.clone());
                 } else {
-                    this.neutralize_facts_mentioning(&name);
+                    this.neutralize_facts_of(&var);
                 }
                 // The callee gives the invariant back.
                 if gives_back {
-                    this.assume_invariants_of(&name);
+                    this.assume_invariants_of_var(&var);
                 }
             }
         });

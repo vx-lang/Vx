@@ -412,7 +412,7 @@ pub(crate) struct CheckerSnapshot {
     literal_typed_lets: Vec<std::rc::Rc<HashSet<crate::syntax::LocalId>>>,
     string_literal_lets: Vec<std::rc::Rc<HashMap<crate::syntax::LocalId, usize>>>,
     changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
-    fact_change_frames: Vec<Vec<(String, bool)>>,
+    fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,

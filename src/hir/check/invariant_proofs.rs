@@ -489,14 +489,21 @@ impl<'a> TypeChecker<'a> {
     /// adds them after a call that can change the variable, and for the result of a call, because
     /// each function of the file gives the invariant back.
     pub(crate) fn assume_invariants_of(&mut self, name: &str) {
-        let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
+        let var = self.var(&name.into());
+        self.assume_invariants_of_var(&var);
+    }
+
+    /// As `assume_invariants_of`, for `var`. A variable whose scope ended gets no facts.
+    pub(crate) fn assume_invariants_of_var(&mut self, var: &crate::hir::prover::Var) {
+        let root = IdentifierExpr {
+            local: var.local,
+            name: var.name.clone(),
+            span: Span::default(),
+        };
+        let Some(ty) = self.type_of_local(&root).cloned() else {
             return;
         };
-        let root = Expr::Identifier(IdentifierExpr {
-            local: None,
-            name: name.into(),
-            span: Span::default(),
-        });
+        let root = Expr::Identifier(root);
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         self.add_invariant_facts(places);

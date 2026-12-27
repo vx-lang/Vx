@@ -1087,10 +1087,10 @@ pub struct TypeChecker<'a> {
     /// The copy gets no W1004, and a change of the copy is a change of that variable.
     pub(crate) task_copies:
         std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
-    /// One frame for each call being checked: the variables that the call can change. Their
-    /// prover facts end after the call, because its `requires` is proved before it runs.
+    /// One frame for each call being checked: the variables that the call can change, by ID.
+    /// Their prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
-    pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
+    pub(crate) fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     /// The locals that hold a `&mut` made from a raw pointer, as `r` after
     /// `let r = unsafe { &mut *p }`. A write through one ends the facts about elements.
     pub(crate) references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
@@ -1753,6 +1753,16 @@ impl<'a> TypeChecker<'a> {
         crate::hir::prover::Var {
             name: id.name.clone(),
             local: self.local_of_use(id),
+        }
+    }
+
+    /// As `var_of_use`, but a use whose local no open scope declares keeps that local, with no
+    /// assert. A probe can check an expression before the scope of its variables opens, as
+    /// `check_spawn` does for the last value of a task. Such a variable has no facts here.
+    pub(crate) fn var_of_use_without_assert(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: id.local.or_else(|| self.local_of(id.name.as_ref())),
         }
     }
 

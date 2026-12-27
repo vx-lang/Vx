@@ -2291,7 +2291,11 @@ impl<'a> TypeChecker<'a> {
         // The value of `i` where the loop ends gets a new name, so that a fact about it stays
         // after the end of the scope of `i`.
         let exit = self.exit_value_of(&var_ty);
-        let renamed = exit.as_ref().map(|e| (iter.as_str(), e));
+        let iter_var = hir::prover::Var {
+            name: iter.as_str().into(),
+            local: Some(local),
+        };
+        let renamed = exit.as_ref().map(|e| (iter_var, e));
         self.pointer_facts_after_a_loop(Some(pointers_at_head), renamed);
         if let Some(c) = self.unroll_candidates.pop().filter(|c| c.used) {
             *unroll = c.bounds;
@@ -3946,19 +3950,18 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         if let Some(root_use) = crate::hir::places::root_use(lhs) {
-            let root = &root_use.name;
             // A write through a raw pointer changes the memory, but the pointer keeps its value.
             let through_a_pointer = !matches!(lhs, Expr::Identifier(_))
                 && matches!(self.lookup_local(root_use), Some((Type::Pointer(..), _)));
             if through_a_pointer {
-                self.note_a_change_behind(root.to_string());
+                self.note_a_change_behind_var(self.var_of_use(root_use));
             } else if let Some(names) = &renamed {
-                self.pointer_facts_name_the_old_value(root.as_ref(), names);
+                self.pointer_facts_name_the_old_value(root_use, &names[&root_use.name]);
             } else if field_fact.is_none()
                 && element_fact.is_none()
                 && !self.end_the_facts_of_a_field(lhs)
             {
-                self.note_a_change_to_variable(root.to_string());
+                self.note_a_change_to_var(self.var_of_use(root_use));
             }
         }
         if self.writes_through_a_raw_pointer(lhs) {
