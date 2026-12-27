@@ -344,27 +344,20 @@ fn task_of_holder(name: &str) -> &str {
 /// Whether `b` is the hold of a task on a tensor that the task changes only with atomic
 /// operations.
 pub(crate) fn is_atomic_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
+    b.holder_name()
         .is_some_and(|n| n.starts_with(TASK_PREFIX) && n.ends_with(ATOMIC_SUFFIX))
 }
 
 /// Whether `b` is the hold of a task.
 pub(crate) fn is_task_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
-        .is_some_and(|n| n.starts_with(TASK_PREFIX))
+    b.holder_name().is_some_and(|n| n.starts_with(TASK_PREFIX))
 }
 
 impl TypeChecker<'_> {
     /// Sentences to add to a borrow error on `var` when the borrow `b` belongs to a task. They
     /// name the `spawn` of the task, the line where it uses `var`, and the join that ends it.
     fn held_by_task_note(&self, b: &crate::hir::env::BorrowRecord, var: &str) -> String {
-        let Some(task) = b
-            .borrower_name
-            .as_deref()
-            .filter(|n| n.starts_with(TASK_PREFIX))
-        else {
+        let Some(task) = b.holder_name().filter(|n| n.starts_with(TASK_PREFIX)) else {
             return String::new();
         };
         let copied = task.ends_with(COPY_SUFFIX);
@@ -424,7 +417,7 @@ impl TypeChecker<'_> {
                  after them."
             );
         }
-        let Some(holder) = b.borrower_name.as_deref() else {
+        let Some(holder) = b.holder_name() else {
             return String::new();
         };
         match self.lookup(holder) {
@@ -1153,7 +1146,10 @@ impl TypeChecker<'_> {
                         through_reference: false,
                         is_mut,
                         scope_depth: tasks_scope_len.max(var_depth + 1),
-                        borrower_name: Some(holder),
+                        borrower: Some(crate::hir::env::Holder {
+                            name: holder,
+                            local: None,
+                        }),
                         path: Vec::new(),
                     },
                 );
@@ -1188,7 +1184,10 @@ impl TypeChecker<'_> {
                     through_reference: false,
                     is_mut: writes || only_atomic,
                     scope_depth: tasks_scope_len,
-                    borrower_name: Some(holder),
+                    borrower: Some(crate::hir::env::Holder {
+                        name: holder,
+                        local: None,
+                    }),
                     path: Vec::new(),
                 },
             );
@@ -1393,12 +1392,18 @@ impl TypeChecker<'_> {
                     .or_insert_with(|| name.into());
             }
         }
+        // A task is no variable, so it has no ID.
+        let holder = crate::hir::env::Holder {
+            name: if atomic {
+                format!("{task}{ATOMIC_SUFFIX}")
+            } else {
+                task.to_string()
+            },
+            local: None,
+        };
+        self.borrow.copy_borrows(name, &holder, tasks_scope_len);
         if atomic {
-            let holder = format!("{task}{ATOMIC_SUFFIX}");
-            self.borrow.copy_borrows(name, &holder, tasks_scope_len);
-            self.borrow.make_borrows_mut(&holder);
-        } else {
-            self.borrow.copy_borrows(name, task, tasks_scope_len);
+            self.borrow.make_borrows_mut(&holder.name);
         }
     }
 

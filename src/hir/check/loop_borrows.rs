@@ -58,7 +58,11 @@ pub(crate) enum LoopEvent {
     /// An assignment gave the holder a new value, so the borrows it held end.
     KillHolder(HolderKey),
     /// `to` got a copy of the borrows of `from`, as in `b = a`.
-    Copy { from: HolderKey, to: HolderKey },
+    Copy {
+        from: HolderKey,
+        to: HolderKey,
+        to_local: Option<crate::syntax::LocalId>,
+    },
     /// A group of branches starts: an `if`, a `match`, or an inner loop.
     BranchStart,
     /// The next branch of the group starts. `prev_ended_early` says that the branch before it
@@ -108,7 +112,7 @@ struct OpenBranches {
 fn carried_key(base: &crate::hir::borrow_cx::BorrowedVar, record: &BorrowRecord) -> CarriedKey {
     (
         base.clone(),
-        record.borrower_name.clone(),
+        record.holder_name().map(str::to_string),
         record.is_mut,
         record.path.clone(),
         record.through_reference,
@@ -177,7 +181,7 @@ fn walk_loop_events(
                 active.remove(key);
             }
             _ if inner_loops > 0 => {}
-            LoopEvent::Copy { from, to } => {
+            LoopEvent::Copy { from, to, to_local } => {
                 if let Some(items) = active.get(from).cloned() {
                     let entry = active.entry(to.clone()).or_default();
                     for (base, mut record) in items {
@@ -185,7 +189,10 @@ fn walk_loop_events(
                         if base.name == to.0 {
                             continue;
                         }
-                        record.borrower_name = Some(to.0.to_string());
+                        record.borrower = Some(crate::hir::env::Holder {
+                            name: to.0.to_string(),
+                            local: *to_local,
+                        });
                         record.scope_depth = to.1;
                         push_unique_carried(entry, base, record);
                     }
@@ -309,7 +316,8 @@ impl<'a> TypeChecker<'a> {
 
     /// `BorrowCx::copy_borrows`, with a `Copy` event in the log of each open loop.
     pub(crate) fn copy_borrows_tracked(&mut self, from: &str, to: &str, scope_depth: usize) {
-        self.borrow.copy_borrows(from, to, scope_depth);
+        let holder = self.holder_of(to);
+        self.borrow.copy_borrows(from, &holder, scope_depth);
         self.record_loop_copy(from, to);
     }
 
@@ -320,7 +328,8 @@ impl<'a> TypeChecker<'a> {
         to: &str,
         scope_depth: usize,
     ) {
-        let reached = self.borrow.copy_borrows_through(from, to, scope_depth);
+        let holder = self.holder_of(to);
+        let reached = self.borrow.copy_borrows_through(from, &holder, scope_depth);
         for var in reached {
             self.record_loop_copy(&var, to);
         }
@@ -334,7 +343,10 @@ impl<'a> TypeChecker<'a> {
         to: Option<&str>,
         scope_depth: usize,
     ) {
-        let reached = self.borrow.copy_borrows_through_to(from, to, scope_depth);
+        let holder = to.map(|to| self.holder_of(to));
+        let reached = self
+            .borrow
+            .copy_borrows_through_to(from, holder.as_ref(), scope_depth);
         if let Some(to) = to {
             for var in reached {
                 self.record_loop_copy(&var, to);
@@ -350,9 +362,10 @@ impl<'a> TypeChecker<'a> {
         to: Option<&str>,
         scope_depth: usize,
     ) {
-        let reached = self
-            .borrow
-            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        let holder = to.map(|to| self.holder_of(to));
+        let reached =
+            self.borrow
+                .copy_borrows_through_to_coarsened(from, holder.as_ref(), scope_depth);
         if let Some(to) = to {
             for var in reached {
                 self.record_loop_copy(&var, to);
@@ -388,11 +401,13 @@ impl<'a> TypeChecker<'a> {
         }
         let from_key: HolderKey = (from.into(), from_depth);
         let to_key: HolderKey = (to.into(), to_depth);
+        let to_local = self.holder_of(to).local;
         for log in &mut self.borrow.loop_logs {
             log.has_copies = true;
             log.events.push(LoopEvent::Copy {
                 from: from_key.clone(),
                 to: to_key.clone(),
+                to_local,
             });
         }
     }
@@ -491,7 +506,7 @@ impl<'a> TypeChecker<'a> {
     /// the body has the name of the holder, the depth of the borrow tells which of the two
     /// holds it.
     fn holder_is_outer(&self, record: &BorrowRecord, outer_depth: usize) -> bool {
-        let Some(holder) = record.borrower_name.as_deref() else {
+        let Some(holder) = record.holder_name() else {
             return false;
         };
         match Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder) {
@@ -556,7 +571,7 @@ impl<'a> TypeChecker<'a> {
             .into_iter()
             .filter(|(base, r)| {
                 let base_outer = self.outer_type_of(&base.name, outer_depth).is_some();
-                let can_hold = r.borrower_name.as_deref().is_some_and(|n| {
+                let can_hold = r.holder_name().is_some_and(|n| {
                     self.outer_type_of(n, outer_depth)
                         .is_some_and(|t| self.type_can_hold_reference(t))
                 });
@@ -573,7 +588,7 @@ impl<'a> TypeChecker<'a> {
     ) -> ActiveCarried {
         let mut active: ActiveCarried = HashMap::new();
         for (base, record) in carried_list {
-            let Some(holder) = record.borrower_name.as_deref() else {
+            let Some(holder) = record.holder_name() else {
                 continue;
             };
             let Some(depth) = self.outer_decl_depth(holder, outer_depth) else {

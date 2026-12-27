@@ -865,7 +865,7 @@ impl<'a> TypeChecker<'a> {
         let mut places = Vec::new();
         for (borrowed, records) in snapshots {
             for record in records.iter().flatten() {
-                if record.borrower_name.as_deref() == Some(holder) {
+                if record.holder_name() == Some(holder) {
                     places.push((borrowed.clone(), record.path.clone(), false));
                 }
             }
@@ -885,9 +885,11 @@ impl<'a> TypeChecker<'a> {
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
     ) {
         for var in held {
-            let is_mut = snapshots.values().flatten().flatten().any(|record| {
-                record.borrower_name.as_deref() == Some(var.as_str()) && record.is_mut
-            });
+            let is_mut = snapshots
+                .values()
+                .flatten()
+                .flatten()
+                .any(|record| record.holder_name() == Some(var.as_str()) && record.is_mut);
             borrows.push((var.clone(), Vec::new(), is_mut));
         }
     }
@@ -922,7 +924,7 @@ impl<'a> TypeChecker<'a> {
                 let mut places = vec![(base.clone(), direct_path, *is_mut)];
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
-                        if record.borrower_name.as_deref() == Some(base.as_str()) {
+                        if record.holder_name() == Some(base.as_str()) {
                             let through = crate::hir::places::join_paths(&record.path, path);
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }

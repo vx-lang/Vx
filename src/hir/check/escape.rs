@@ -1044,6 +1044,7 @@ impl<'a> TypeChecker<'a> {
             is_direct,
             StoreHolder {
                 name: holder,
+                local,
                 depth,
                 for_caller,
                 ..
@@ -1053,7 +1054,10 @@ impl<'a> TypeChecker<'a> {
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
                 scope_depth: depth,
-                borrower_name: Some(holder.to_string()),
+                borrower: Some(crate::hir::env::Holder {
+                    name: holder.to_string(),
+                    local,
+                }),
                 path,
                 carried_from: None,
                 through_reference: false,
@@ -1238,6 +1242,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn store_holder(&self, name: &crate::symbol::Symbol) -> StoreHolder {
         StoreHolder {
             name: name.clone(),
+            local: self.local_of(name),
             depth: self.scope_depth_of(name) + 1,
             holds_references: self
                 .lookup(name)

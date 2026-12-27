@@ -2394,7 +2394,7 @@ impl<'a> TypeChecker<'a> {
                 through_reference: false,
                 is_mut: true,
                 scope_depth: self.target_borrow_depth(holder),
-                borrower_name: holder.map(str::to_string),
+                borrower: holder.map(|h| self.holder_of(h)),
                 path: Vec::new(),
             },
         );
@@ -2479,7 +2479,7 @@ impl<'a> TypeChecker<'a> {
                 through_reference,
                 is_mut,
                 scope_depth: depth,
-                borrower_name: borrower.map(|name| name.to_string()),
+                borrower: self.current_assignment_target.holder(),
                 path,
             },
         );
@@ -2711,9 +2711,8 @@ impl<'a> TypeChecker<'a> {
             b.is_mut
                 && !self.borrow.held_by_pending_let(b)
                 && !b
-                    .borrower_name
-                    .as_ref()
-                    .is_some_and(|n| copy_tokens.contains(n))
+                    .holder_name()
+                    .is_some_and(|n| copy_tokens.iter().any(|t| t == n))
                 && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()
@@ -2744,7 +2743,7 @@ impl<'a> TypeChecker<'a> {
         for (base, path) in self.borrow.borrowed_by(name) {
             for b in &self.borrow.live_borrows(&base).to_vec() {
                 let plain_read = !b.is_mut
-                    && b.borrower_name.as_deref() != Some(name)
+                    && b.holder_name() != Some(name)
                     && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
@@ -3833,7 +3832,7 @@ impl<'a> TypeChecker<'a> {
         let record = crate::hir::env::BorrowRecord {
             is_mut: false,
             scope_depth: self.scopes.len(),
-            borrower_name: None,
+            borrower: None,
             path: path.clone(),
             carried_from: None,
             through_reference: false,
@@ -4267,7 +4266,7 @@ impl<'a> TypeChecker<'a> {
             crate::hir::places::push_whole(&mut coarsened);
             let Some(at) = added.iter().position(|(base, r)| {
                 base.name.as_ref() == root
-                    && r.borrower_name.as_deref() == Some(holder.as_ref())
+                    && r.holder_name() == Some(holder.as_ref())
                     && (r.path == path || r.path == coarsened)
                     && r.carried_from.is_none()
                     && !r.through_reference

@@ -424,7 +424,7 @@ impl<'a> TypeChecker<'a> {
                     through_reference: false,
                     is_mut,
                     scope_depth: self.scopes.len(),
-                    borrower_name: Some(borrower.to_string()),
+                    borrower: Some(self.holder_of(borrower)),
                     path: path.clone(),
                 },
             );
