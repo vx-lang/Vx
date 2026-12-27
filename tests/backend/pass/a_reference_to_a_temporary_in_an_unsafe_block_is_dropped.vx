@@ -23,9 +23,7 @@ impl Drop for Count {
 
 fn make(n : i64) -> Count {
   println!("make {}", n);
-  return Count {
-    n : n
-  };
+  return Count { n : n };
 }
 
 fn show(c : &Count) -> i64 {
