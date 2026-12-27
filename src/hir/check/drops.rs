@@ -1825,10 +1825,10 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
-    /// The owner that `name` means now: its frame, and its position in the `owners` of that
-    /// frame. `None` when a variable of an inner block has the name.
-    fn drops_owner_position(&self, name: &str) -> Option<(usize, usize)> {
-        self.drops_owner_pos_at(self.local_of(name)?, OwnerBoundary::CrossSpawn)
+    /// The owner of the variable of the use `id`: its frame, and its position in the `owners` of
+    /// that frame.
+    fn drops_owner_position(&self, id: &IdentifierExpr) -> Option<(usize, usize)> {
+        self.drops_owner_pos_at(self.local_of_use(id)?, OwnerBoundary::CrossSpawn)
     }
 
     /// Run after each statement, and before the drops of a `return`. It reads the borrows
@@ -2205,11 +2205,14 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let Some((name, _)) = Self::extract_base_and_path(value) else {
+        let (Some((name, _)), Some(root)) = (
+            Self::extract_base_and_path(value),
+            crate::hir::places::root_use(value),
+        ) else {
             return;
         };
         if !matches!(value, Expr::Identifier(_) | Expr::MemberAccess(_))
-            || !self.drops_owner_outside_spawn(&name)
+            || !self.drops_owner_outside_spawn(root)
         {
             return;
         }
@@ -2224,9 +2227,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// Whether `name` is an owner from outside a `spawn` region that the code is in.
-    fn drops_owner_outside_spawn(&self, name: &str) -> bool {
-        let Some((k, i)) = self.drops_owner_position(name) else {
+    /// Whether the variable of the use `id` is an owner from outside a `spawn` region that the
+    /// code is in.
+    fn drops_owner_outside_spawn(&self, id: &IdentifierExpr) -> bool {
+        let Some((k, i)) = self.drops_owner_position(id) else {
             return false;
         };
         let FrameKind::Block(block) = &self.borrow.drops.frames[k] else {
@@ -2241,7 +2245,10 @@ impl<'a> TypeChecker<'a> {
 
     /// `obj.as_ptr()`: the owner behind `obj` now waits for the end of its block.
     pub(crate) fn drops_note_raw_pointer(&mut self, obj: &Expr) {
-        let Some((root, _)) = Self::extract_base_and_path(obj) else {
+        let (Some((root, _)), Some(root_use)) = (
+            Self::extract_base_and_path(obj),
+            crate::hir::places::root_use(obj),
+        ) else {
             return;
         };
         let mut names = vec![root.clone()];
@@ -2255,7 +2262,7 @@ impl<'a> TypeChecker<'a> {
         }
         names.extend(
             self.borrow
-                .borrowed_by(&self.visible_holder(&root))
+                .borrowed_by(&self.holder_of_use(root_use))
                 .into_iter()
                 .map(|(o, _)| o.name.to_string()),
         );
@@ -2324,8 +2331,8 @@ impl<'a> TypeChecker<'a> {
         self.drops_owner(self.local_of_use(id)?).map(|o| o.moved)
     }
 
-    pub(crate) fn drops_owner_reads_borrows(&self, name: &str) -> bool {
-        (self.local_of(name).and_then(|l| self.drops_owner(l)))
+    pub(crate) fn drops_owner_reads_borrows(&self, id: &IdentifierExpr) -> bool {
+        (self.local_of_use(id).and_then(|l| self.drops_owner(l)))
             .is_some_and(|o| o.drop_reads_borrows && o.moved != Moved::Yes)
     }
 

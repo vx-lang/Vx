@@ -624,14 +624,6 @@ impl<'a> TypeChecker<'a> {
         self.pointer_fact_ids
     }
 
-    /// The variable that `name` names here.
-    pub(crate) fn pointer_var(&self, name: &str) -> Var {
-        Var {
-            name: name.into(),
-            local: self.local_of(name),
-        }
-    }
-
     /// The variable that `id` names.
     pub(crate) fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
         Var {
@@ -1368,9 +1360,17 @@ impl<'a> TypeChecker<'a> {
             .push((self.pointer_fact_ids, None, at));
     }
 
-    /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`.
-    pub(crate) fn pointer_facts_name_the_task(&mut self, name: &str) {
-        let var = self.pointer_var(name);
+    /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`, the
+    /// variable `local` of the `let`.
+    pub(crate) fn pointer_facts_name_the_task(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+    ) {
+        let var = Var {
+            name: name.clone(),
+            local,
+        };
         if let Some(t) = self
             .pointer_facts
             .tasks
