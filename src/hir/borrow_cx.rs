@@ -103,7 +103,7 @@ pub(crate) struct BorrowCx {
     pub(crate) closure_bodies: Vec<usize>,
     /// Every borrower each variable has had in the function, kept after the borrow ends: a
     /// drop point is after the last use of all of them.
-    borrowers_ever: HashMap<String, HashSet<String>>,
+    borrowers_ever: HashMap<BorrowedVar, HashSet<Holder>>,
     /// The variables that a newer `let` of the same name hides, with the depth of the new
     /// variable's scope. Their borrows stay in the table.
     shadowed: Vec<ShadowedBorrows>,
@@ -982,8 +982,9 @@ impl BorrowCx {
             records.extend(copies);
         }
         for (base, borrowers) in &mut self.borrowers_ever {
-            if base != to_name && borrowers.contains(&from.name) {
-                borrowers.insert(to.name.clone());
+            let is_to = base.name.as_ref() == to_name && base.local == to.local;
+            if !is_to && borrowers.contains(from) {
+                borrowers.insert(to.clone());
             }
         }
     }
@@ -1035,7 +1036,6 @@ impl BorrowCx {
         scope_depth: usize,
         coarsen: bool,
     ) -> Vec<Holder> {
-        let to = to_holder.map(|h| h.name.as_str());
         let field_value = to_holder.is_some_and(|holder| self.is_field_value(holder));
         let mut reached: Vec<Holder> = Vec::new();
         let mut pending = vec![from.clone()];
@@ -1089,44 +1089,53 @@ impl BorrowCx {
             }
             records.extend(copies);
         }
-        if let Some(name) = to {
+        if let Some(to) = to_holder {
             for borrowers in self.borrowers_ever.values_mut() {
-                if reached.iter().any(|v| borrowers.contains(&v.name)) {
-                    borrowers.insert(name.to_string());
+                if reached.iter().any(|v| borrowers.contains(v)) {
+                    borrowers.insert(to.clone());
                 }
             }
         }
         reached
     }
 
-    /// Every variable that has borrowed `base` in this function.
-    pub(crate) fn borrowers_of(&self, base: &str) -> Vec<String> {
+    /// Every holder that has borrowed `base` in this function.
+    pub(crate) fn borrowers_of(&self, base: &BorrowedVar) -> Vec<Holder> {
         self.borrowers_ever
             .get(base)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    pub(crate) fn has_borrowed(&self, base: &str, name: &str) -> bool {
-        self.borrowers_ever
-            .get(base)
-            .is_some_and(|s| s.contains(name))
+    /// Every holder that has borrowed a variable named `name`, for a holder with no ID: the
+    /// handle of a task.
+    pub(crate) fn borrowers_of_any_named(&self, name: &str) -> Vec<Holder> {
+        (self.borrowers_ever.iter())
+            .filter(|(base, _)| base.name.as_ref() == name)
+            .flat_map(|(_, s)| s.iter().cloned())
+            .collect()
     }
 
-    /// `name` was never a borrower of `base` after all, such as `s` in `let s = f(&a)` when `f`
-    /// returns a number.
-    pub(crate) fn forget_borrower(&mut self, base: &str, name: &str) {
+    pub(crate) fn has_borrowed(&self, base: &BorrowedVar, holder: &Holder) -> bool {
+        self.borrowers_ever
+            .get(base)
+            .is_some_and(|s| s.contains(holder))
+    }
+
+    /// `holder` was never a borrower of `base` after all, such as `s` in `let s = f(&a)` when
+    /// `f` returns a number.
+    pub(crate) fn forget_borrower(&mut self, base: &BorrowedVar, holder: &Holder) {
         if let Some(s) = self.borrowers_ever.get_mut(base) {
-            s.remove(name);
+            s.remove(holder);
         }
     }
 
     /// Start a function's list of borrowers, returning the enclosing function's.
-    pub(crate) fn take_borrowers(&mut self) -> HashMap<String, HashSet<String>> {
+    pub(crate) fn take_borrowers(&mut self) -> HashMap<BorrowedVar, HashSet<Holder>> {
         std::mem::take(&mut self.borrowers_ever)
     }
 
-    pub(crate) fn restore_borrowers(&mut self, saved: HashMap<String, HashSet<String>>) {
+    pub(crate) fn restore_borrowers(&mut self, saved: HashMap<BorrowedVar, HashSet<Holder>>) {
         self.borrowers_ever = saved;
     }
 
@@ -1149,11 +1158,11 @@ impl BorrowCx {
     /// borrow: the code that made it is checked, and the names in it can mean other variables
     /// by now.
     pub(crate) fn record_again(&mut self, base: &BorrowedVar, record: BorrowRecord) {
-        if let Some(b) = record.holder_name() {
+        if let Some(b) = &record.borrower {
             self.borrowers_ever
-                .entry(base.name.to_string())
+                .entry(base.clone())
                 .or_default()
-                .insert(b.to_string());
+                .insert(b.clone());
         }
         self.active_borrows
             .entry(base.clone())
