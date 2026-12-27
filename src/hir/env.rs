@@ -1087,10 +1087,10 @@ pub struct TypeChecker<'a> {
     /// The copy gets no W1004, and a change of the copy is a change of that variable.
     pub(crate) task_copies:
         std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
-    /// One frame for each call being checked: the variables that the call can change. Their
-    /// prover facts end after the call, because its `requires` is proved before it runs.
+    /// One frame for each call being checked: the variables that the call can change, by ID.
+    /// Their prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
-    pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
+    pub(crate) fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     /// The locals that hold a `&mut` made from a raw pointer, as `r` after
     /// `let r = unsafe { &mut *p }`. A write through one ends the facts about elements.
     pub(crate) references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,

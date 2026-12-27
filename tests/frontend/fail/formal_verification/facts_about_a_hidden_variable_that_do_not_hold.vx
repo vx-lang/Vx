@@ -177,6 +177,24 @@ fn a_call_in_a_block_that_changes_the_outer_variable(b : bool, v : i32) -> i32 {
   return need_positive(x);
 }
 
+fn apply<F>(f : F) -> i32 {
+  return f();
+}
+
+// A closure argument writes the outer `x`, then declares its own `x`.
+fn a_closure_argument_that_changes_the_outer_variable(v : i32) -> i32 {
+  let mut x = 5;
+  let r = apply(| | -> i32 {
+    x = v;
+    let mut x = 1;
+    x = x + 1;
+    x
+  });
+  print(r);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
 fn main() -> i32 {
   return 0;
 }

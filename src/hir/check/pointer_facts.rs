@@ -664,15 +664,11 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
-    /// Before an assignment to the number `name`, after the prover's facts gave its old value
-    /// the new name in `names`: the pointer facts name the old value in the same way. A fact
-    /// that changes gets a new id, so the end of an `if` keeps it only when both branches have
-    /// it. A fact that still names `name` ends.
-    pub(crate) fn pointer_facts_name_the_old_value(
-        &mut self,
-        name: &str,
-        names: &HashMap<crate::symbol::Symbol, Expr>,
-    ) {
+    /// Before an assignment to the number `target`, after the prover's facts gave its old value
+    /// the new name `old`: the pointer facts name the old value in the same way. A fact that
+    /// changes gets a new id, so the end of an `if` keeps it only when both branches have it. A
+    /// fact that still names the variable of `target` ends.
+    pub(crate) fn pointer_facts_name_the_old_value(&mut self, target: &IdentifierExpr, old: &Expr) {
         // Renames each term that names `var`, and says whether one did.
         fn rename<'e>(
             terms: impl Iterator<Item = &'e mut Expr>,
@@ -686,8 +682,8 @@ impl<'a> TypeChecker<'a> {
             }
             changed
         }
-        let var = self.pointer_var(name);
-        let old = [(var.clone(), names[name].clone())];
+        let var = self.pointer_var_of(target);
+        let old = [(var.clone(), old.clone())];
         let mut ids = self.pointer_fact_ids;
         let facts = &mut self.pointer_facts;
         for v in facts.entries.values_mut() {
@@ -1549,13 +1545,13 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn pointer_facts_after_a_loop(
         &mut self,
         head: Option<PointerFacts>,
-        renamed: Option<(&str, &Expr)>,
+        renamed: Option<(Var, &Expr)>,
     ) {
         let exit = self
             .pointer_loops
             .pop()
             .expect("pushed at the start of the loop");
-        let vars = renamed.map(|(var, value)| [(self.pointer_var(var), value.clone())]);
+        let vars = renamed.map(|(var, value)| [(var, value.clone())]);
         let rename = |mut facts: PointerFacts| {
             if let Some(vars) = &vars {
                 facts.rename_terms(|t| crate::hir::prover::substitute_vars(t, vars));
