@@ -1487,7 +1487,7 @@ impl TypeChecker<'_> {
         let Some((task, result)) = self.tasks.last_spawn.take() else {
             return;
         };
-        self.pointer_facts_name_the_task(decl.name.as_ref());
+        self.pointer_facts_name_the_task(&decl.name, decl.local);
         if let Some(ann) = annotation {
             let matches = match &ann {
                 Type::GenericInstance(base, args) => {

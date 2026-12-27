@@ -2125,8 +2125,7 @@ impl<'a> TypeChecker<'a> {
         if self.references_from_raw_pointers.is_empty() {
             return false;
         }
-        let local = id.local.or_else(|| self.local_of(id.name.as_ref()));
-        local.is_some_and(|l| self.references_from_raw_pointers.contains(&l))
+        (id.local).is_some_and(|l| self.references_from_raw_pointers.contains(&l))
     }
 
     /// After `let name = value`, `name = value`, `for name in value`, a `match` arm that binds

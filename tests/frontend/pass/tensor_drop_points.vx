@@ -126,6 +126,15 @@ fn made_in_an_arm(c : bool) -> f32 {
   return s;
 }
 
+// A raw pointer taken through a reference: the tensor that the reference borrows waits for the
+// end of its block.
+fn raw_pointer_through_a_reference() -> void {
+  let q = Tensor<f32, [4]>::new();
+  let r = &q;
+  let p = r.as_ptr();
+  let x = 1.0;
+}
+
 fn main() -> i32 {
   return 0;
 }
@@ -148,6 +157,7 @@ fn main() -> i32 {
 
 // CHECK-DAG: drop in raw_pointer_taken: a, before the return on line 108
 // CHECK-DAG: drop in raw_pointer_from_a_row: q, at the end of its block
+// CHECK-DAG: drop in raw_pointer_through_a_reference: q, at the end of its block
 // CHECK-DAG: drop in made_in_an_arm: a, after the statement on line 123
 
 // NONE-NOT: drop in moved:

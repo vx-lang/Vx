@@ -1991,10 +1991,10 @@ impl<'a> TypeChecker<'a> {
                             );
 
                             let mut new_args = vec![Expr::Borrow(BorrowExpr {
-                                expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                    resolved_name.clone(),
-                                    Span::default(),
-                                ))),
+                                expr: Box::new(Expr::Identifier(IdentifierExpr {
+                                    local: callee_var.local,
+                                    ..IdentifierExpr::new(resolved_name.clone(), Span::default())
+                                })),
                                 is_mut: true,
                                 span: Span::default(),
                             })];
