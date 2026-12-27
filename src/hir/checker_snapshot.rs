@@ -416,6 +416,7 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
+    places_behind_references: std::collections::HashMap<crate::syntax::LocalId, Expr>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,
@@ -526,6 +527,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             references_from_raw_pointers,
+            places_behind_references,
             old_values,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
@@ -621,6 +623,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             references_from_raw_pointers: references_from_raw_pointers.clone(),
+            places_behind_references: places_behind_references.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             invariant_goals: invariant_goals.clone(),
             invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
@@ -705,6 +708,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             references_from_raw_pointers,
+            places_behind_references,
             old_values,
             invariant_goals,
             invariants_a_loop_keeps,
@@ -785,6 +789,7 @@ impl<'a> TypeChecker<'a> {
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.references_from_raw_pointers = references_from_raw_pointers;
+        self.places_behind_references = places_behind_references;
         self.old_values.restore(old_values);
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;

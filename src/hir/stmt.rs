@@ -1336,6 +1336,8 @@ impl<'a> TypeChecker<'a> {
         // an unlowerable fact and every bound written against `n` would be unprovable
         // (Vx#353). An `unsafe` block holding only a value is that value.
         let value = self.fold_raw_extent(&read);
+        // After `let r = &x;`, the prover reads `*r` as `x`. It cannot read the fact `r == &x`.
+        let reference = self.note_the_place_behind_a_reference(declared, *_is_mut, &value);
         // `let v = if c { x } else { y }` gives `(c && v == x) || (!c && v == y)`.
         let branch_fact = match &value {
             Expr::If(_) => {
@@ -1380,7 +1382,7 @@ impl<'a> TypeChecker<'a> {
             self.copy_the_facts_of_a_struct(&from, name);
         } else if let Some(fact) = branch_fact {
             self.add_fact(fact);
-        } else if crate::hir::check::raw::names_are_visible_in(&value) {
+        } else if !reference && crate::hir::check::raw::names_are_visible_in(&value) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
             let changes_an_argument = self.a_call_that_changes_an_argument(&value);
