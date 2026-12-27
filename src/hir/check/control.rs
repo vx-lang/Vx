@@ -612,11 +612,14 @@ impl<'a> TypeChecker<'a> {
     /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. So its borrows stay after the scope,
     /// for the `let` to copy. They end when nothing uses the name.
     pub(crate) fn pop_branch_scope(&mut self, block: &[Statement]) {
-        let names = match block.last() {
+        let holders: Vec<_> = match block.last() {
             Some(Statement::ExprStmt(e)) if !e.has_semi => Self::value_variables(&e.expr),
             _ => Vec::new(),
-        };
-        let kept = self.borrows_held_by(&names);
+        }
+        .iter()
+        .map(|id| self.holder_of_use(id))
+        .collect();
+        let kept = self.borrows_held_by(&holders);
         self.pop_scope();
         let depth = self.scopes.len();
         let kept = kept
@@ -629,24 +632,21 @@ impl<'a> TypeChecker<'a> {
         self.borrow.add_back(kept);
     }
 
-    /// Each borrow that one of `names` holds.
+    /// Each borrow that one of `holders` holds.
     pub(crate) fn borrows_held_by(
         &self,
-        names: &[crate::symbol::Symbol],
+        holders: &[crate::hir::env::Holder],
     ) -> Vec<(
         crate::hir::borrow_cx::BorrowedVar,
         crate::hir::env::BorrowRecord,
     )> {
-        if names.is_empty() {
+        if holders.is_empty() {
             return Vec::new();
         }
         self.borrow
             .added_since(&HashMap::new())
             .into_iter()
-            .filter(|(_, r)| {
-                r.holder_name()
-                    .is_some_and(|b| names.iter().any(|n| n.as_ref() == b))
-            })
+            .filter(|(_, r)| holders.iter().any(|h| r.is_held_by(h)))
             .collect()
     }
 
@@ -929,7 +929,8 @@ impl<'a> TypeChecker<'a> {
                 .as_ref()
                 .filter(|n| !Self::branch_reads_or_exits(&if_expr.then_block, n))
             {
-                self.borrow.end_reassigned_borrows(name, false);
+                self.borrow
+                    .end_reassigned_borrows(&self.visible_holder(name), false);
                 self.record_loop_kill_holder(name);
             }
             self.value_unused = unused;
@@ -981,7 +982,8 @@ impl<'a> TypeChecker<'a> {
                         .as_ref()
                         .filter(|n| !Self::branch_reads_or_exits(else_b, n))
                     {
-                        self.borrow.end_reassigned_borrows(name, false);
+                        self.borrow
+                            .end_reassigned_borrows(&self.visible_holder(name), false);
                         self.record_loop_kill_holder(name);
                     }
                     self.value_unused = unused;
@@ -1687,13 +1689,14 @@ impl<'a> TypeChecker<'a> {
         let mut bound = Vec::new();
         pattern_binders(pattern, &mut bound);
         let depth = self.scopes.len();
-        let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
+        let root = crate::hir::places::root_use_through(scrutinee).map(|(r, _)| r.clone());
         for binder in bound {
             let binder_local = binder.local;
             let name = binder.name;
             if let Some(from) = &root {
-                self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
-                self.reborrow_mut_variable(from.as_ref(), name.as_ref(), None);
+                let source = self.holder_of_use(from);
+                self.copy_borrows_through_tracked(&source, name.as_ref(), depth);
+                self.reborrow_mut_variable(from, name.as_ref(), None);
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
@@ -1738,9 +1741,12 @@ impl<'a> TypeChecker<'a> {
         pattern_binders(pattern, &mut bound);
         let depth = self.scopes.len();
         let mut sources = Self::value_variables(scrutinee);
-        if let Some((root, _)) = Self::place_root_through(scrutinee) {
-            if !sources.contains(&root) {
-                sources.push(root);
+        if let Some((root, _)) = crate::hir::places::root_use_through(scrutinee) {
+            if !sources
+                .iter()
+                .any(|s| s.name == root.name && s.local == root.local)
+            {
+                sources.push(root.clone());
             }
         }
         for binder in bound {
@@ -1755,10 +1761,11 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             for from in &sources {
-                if from != &name {
-                    self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
+                let source = self.holder_of_use(from);
+                if source.local != binder_local || source.name != name.as_ref() {
+                    self.copy_borrows_through_tracked(&source, name.as_ref(), depth);
                     if matches!(ty, Type::Borrow { is_mut: true, .. }) {
-                        self.reborrow_mut_variable(from.as_ref(), name.as_ref(), Some(&ty));
+                        self.reborrow_mut_variable(from, name.as_ref(), Some(&ty));
                     }
                 }
             }
@@ -2238,7 +2245,8 @@ impl<'a> TypeChecker<'a> {
                             .as_ref()
                             .filter(|n| !Self::branch_reads_or_exits(&arm.body, n))
                         {
-                            self.borrow.end_reassigned_borrows(name, false);
+                            self.borrow
+                                .end_reassigned_borrows(&self.visible_holder(name), false);
                             self.record_loop_kill_holder(name);
                         }
                     }

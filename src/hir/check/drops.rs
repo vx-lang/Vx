@@ -1846,7 +1846,7 @@ impl<'a> TypeChecker<'a> {
             // A borrow that ended with its call is not held.
             if !self
                 .borrow
-                .holds_borrow(&self.borrowed_var(&base), &borrower)
+                .holds_borrow(&self.borrowed_var(&base), &self.visible_holder(&borrower))
             {
                 continue;
             }
@@ -1857,7 +1857,10 @@ impl<'a> TypeChecker<'a> {
             let mut reached = vec![base];
             let mut next = 0;
             while next < reached.len() {
-                for (behind, _) in self.borrow.borrowed_by(&reached[next]) {
+                for (behind, _) in self
+                    .borrow
+                    .borrowed_by(&self.visible_holder(&reached[next]))
+                {
                     let behind = behind.name.to_string();
                     if !reached.contains(&behind) {
                         reached.push(behind);
@@ -2248,7 +2251,7 @@ impl<'a> TypeChecker<'a> {
         }
         names.extend(
             self.borrow
-                .borrowed_by(&root)
+                .borrowed_by(&self.visible_holder(&root))
                 .into_iter()
                 .map(|(o, _)| o.name.to_string()),
         );
