@@ -1756,6 +1756,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// As `var_of_use`, but a use whose local no open scope declares keeps that local, with no
+    /// assert. A probe can check an expression before the scope of its variables opens, as
+    /// `check_spawn` does for the last value of a task. Such a variable has no facts here.
+    pub(crate) fn var_of_use_without_assert(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: id.local.or_else(|| self.local_of(id.name.as_ref())),
+        }
+    }
+
     /// `e` for the prover: each name in it with no ID gets the local that the name is here. A
     /// name that a closure in `e` declares gets none.
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {

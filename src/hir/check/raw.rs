@@ -1744,10 +1744,10 @@ impl<'a> TypeChecker<'a> {
     /// the facts, and the borrow checker refuses a read that could start a new one.
     pub(crate) fn note_a_change_to(&mut self, place: &Expr) {
         if let Some(root) = crate::hir::places::reborrow_base_use(place) {
-            self.note_a_change_to_var(self.var_of_use(root));
+            self.note_a_change_to_var(self.var_of_use_without_assert(root));
         } else if let Some((root, true)) = crate::hir::places::root_use_through(place) {
             // `&mut *c` and `&mut (*c).n` change what `c` points at.
-            self.note_a_change_behind_var(self.var_of_use(root));
+            self.note_a_change_behind_var(self.var_of_use_without_assert(root));
         }
     }
 
@@ -2254,7 +2254,7 @@ impl<'a> TypeChecker<'a> {
             let written = written
                 .into_iter()
                 .filter_map(crate::hir::places::reborrow_base_use)
-                .map(|root| (this.var_of_use(root), true))
+                .map(|root| (this.var_of_use_without_assert(root), true))
                 .collect::<Vec<_>>();
             // The callee writes behind the pointer that the field holds, not the other fields.
             for field in pointer_fields {
