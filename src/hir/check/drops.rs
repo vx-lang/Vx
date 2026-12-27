@@ -2257,7 +2257,7 @@ impl<'a> TypeChecker<'a> {
                 view.owners
                     .iter()
                     .chain(&view.behind)
-                    .map(|(o, _)| o.clone()),
+                    .map(|(o, _)| o.name.to_string()),
             );
         }
         names.extend(

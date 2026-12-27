@@ -2616,11 +2616,13 @@ impl<'a> TypeChecker<'a> {
                         // `&v[1]` with `v` a view points into what `v` views, and keeps it
                         // borrowed after the last use of `v`. Conflicts are checked on `v`,
                         // which holds its own borrow of it.
-                        if self.view_for(name.as_str()).is_some() {
-                            let view = self.view_into(name.clone(), path.clone());
+                        let root = crate::hir::places::root_use(inner)
+                            .filter(|root| root.name.as_ref() == name.as_str());
+                        if let Some(root) = root.filter(|root| self.view_for_use(root).is_some()) {
+                            let view = self.view_into(root, path.clone());
                             for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
                                 self.record_result_borrow(
-                                    &self.borrowed_var(owner),
+                                    owner,
                                     owner_path.clone(),
                                     *is_mut,
                                     false,
@@ -2779,9 +2781,24 @@ impl<'a> TypeChecker<'a> {
         operand_of: Option<usize>,
         span: &crate::syntax::Span,
     ) {
+        let var = self.borrowed_var(name);
+        self.check_borrow_conflicts_of(&var, path, is_mut, operand_of, span);
+    }
+
+    /// [`Self::check_borrow_conflicts`] for the variable `var`, also when a later `let` hid its
+    /// name.
+    pub(crate) fn check_borrow_conflicts_of(
+        &mut self,
+        var: &crate::hir::borrow_cx::BorrowedVar,
+        path: &[String],
+        is_mut: bool,
+        operand_of: Option<usize>,
+        span: &crate::syntax::Span,
+    ) {
         if self.speculating {
             return;
         }
+        let name = var.name.as_ref();
         // NLL: `live_borrows` sweeps dead borrows first, so a borrow whose borrower is no longer
         // used does not block a new one (#276).
         // One error: E4004 over E4003, and of the borrows it conflicts with, the one with the
@@ -2793,9 +2810,9 @@ impl<'a> TypeChecker<'a> {
         let atomic = self.tasks.atomic_operand;
         let outside = atomic
             && self
-                .lookup_with_depth(name)
+                .local_with_depth(&var.as_use())
                 .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
-        let base = self.borrowed_var(name);
+        let base = var.clone();
         for b in &self.borrow.live_borrows(&base).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !self.places_may_alias(path, &b.path) {

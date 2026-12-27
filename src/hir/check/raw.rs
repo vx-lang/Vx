@@ -2205,11 +2205,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A change of the variable that `root` finds here, as `note_a_change_to_var` notes it.
-    pub(crate) fn note_a_change_to_variable(&mut self, root: String) {
-        self.note_a_change_to_var(self.var(&root.as_str().into()));
-    }
-
     /// A change of `var`: its facts end, after the call when a call is being checked. The call
     /// keeps `var` by its ID, so a variable of the same name in a closure argument does not
     /// end the facts of `var`.

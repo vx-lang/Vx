@@ -35,6 +35,17 @@ pub(crate) struct BorrowedVar {
     pub(crate) local: Option<LocalId>,
 }
 
+impl BorrowedVar {
+    /// A use of this variable, for the lookups that take a use.
+    pub(crate) fn as_use(&self) -> crate::syntax::IdentifierExpr {
+        crate::syntax::IdentifierExpr {
+            local: self.local,
+            name: self.name.clone(),
+            span: crate::syntax::Span::default(),
+        }
+    }
+}
+
 impl std::fmt::Display for BorrowedVar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.name)
