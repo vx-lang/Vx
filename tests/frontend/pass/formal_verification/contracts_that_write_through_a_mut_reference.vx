@@ -1,0 +1,132 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// After `let r = &mut x;`, only a write through `r` can change `x` while `r` lives. Each function
+// below uses `r` only as `*r` and `r[i]`. So the prover reads `*r = v` as `x = v`, and proves each
+// `ensures` and `requires` with no warning. The last three functions read through a shared
+// reference: the old value of `k`, and the argument of a call with a `requires`.
+// `contracts_that_write_through_a_mut_reference_that_do_not_hold.vx` has the proofs that the
+// prover must refuse.
+
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+fn _twice(x : i64) -> i64
+ensures return == x + x {
+  return x + x;
+}
+
+fn _needs_one(v : i64) -> i64
+requires v == 1i64 {
+  return v;
+}
+
+fn _a_write_to_a_variable() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  return x;
+}
+
+fn _a_write_to_an_element(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let r = &mut u;
+  r[0] = 3i64;
+  return u[0];
+}
+
+fn _a_write_through_a_reference_to_an_element(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let r = &mut u[0];
+  *r = 3i64;
+  return u[0];
+}
+
+fn _a_write_to_a_field(p : Point) -> i64
+requires p.y == 2i64
+ensures return == 5i64 {
+  let mut q = p;
+  let r = &mut q.x;
+  *r = 3i64;
+  return q.x + q.y;
+}
+
+fn _a_read_after_a_write() -> i64
+ensures return == 8i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  return _twice(*r);
+}
+
+fn _a_call_with_a_requires() -> i64 {
+  let mut x = 0i64;
+  let r = &mut x;
+  *r = 1i64;
+  return _needs_one(*r);
+}
+
+fn _a_value_that_reads_the_old_value() -> i64
+ensures return == 7i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  *r = *r + 1i64;
+  *r += 2i64;
+  return x;
+}
+
+fn _a_write_in_each_branch(c : bool) -> i64
+ensures return >= 5i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  if c {
+    *r = 5i64;
+  } else {
+    *r = 6i64;
+  }
+  return x;
+}
+
+fn _a_write_after_a_loop() -> i64
+ensures return == 7i64 {
+  let mut x = 0i64;
+  let r = &mut x;
+  for _i in 0..3 {
+    *r = *r + 1i64;
+  }
+  *r = 7i64;
+  return x;
+}
+
+fn _an_assignment_that_reads_the_old_value_through_a_shared_reference() -> i64
+ensures return == 2i64 {
+  let mut k = 1i64;
+  let r = &k;
+  k = *r + 1i64;
+  return k;
+}
+
+fn _a_call_that_reads_the_old_value_through_a_shared_reference() -> i64
+ensures return == 6i64 {
+  let mut k = 3i64;
+  let r = &k;
+  k = _twice(*r);
+  return k;
+}
+
+fn _a_call_with_a_requires_through_a_shared_reference() -> i64 {
+  let x = 1i64;
+  let r = &x;
+  return _needs_one(*r);
+}
+
+fn main() -> i32 {
+  return 0;
+}

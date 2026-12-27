@@ -1606,6 +1606,8 @@ impl<'a> TypeChecker<'a> {
         {
             through_a_raw_pointer |=
                 place.is_some_and(|p| self.a_write_through_a_pointer(p, &locals));
+            // A write through `r` after `let r = &mut x;` writes `x`.
+            let root = self.var_behind_a_reference(&root).unwrap_or(root);
             // A variable that the body declares gets its facts in the body, so a write to it ends
             // no fact from before the loop.
             if root.local.is_some_and(|l| !self.is_a_local_in_scope(l)) {

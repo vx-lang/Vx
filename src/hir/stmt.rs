@@ -1337,7 +1337,8 @@ impl<'a> TypeChecker<'a> {
         // (Vx#353). An `unsafe` block holding only a value is that value.
         let value = self.fold_raw_extent(&read);
         // After `let r = &x;`, the prover reads `*r` as `x`. It cannot read the fact `r == &x`.
-        let reference = self.note_the_place_behind_a_reference(declared, *_is_mut, &value);
+        let reference =
+            self.note_the_place_behind_a_reference(declared, *_is_mut, &value, &binding_ty);
         // `let v = if c { x } else { y }` gives `(c && v == x) || (!c && v == y)`.
         let branch_fact = match &value {
             Expr::If(_) => {
@@ -3885,7 +3886,13 @@ impl<'a> TypeChecker<'a> {
             }),
             None => rhs.clone(),
         };
-        let renamed = self.name_the_old_value(lhs, &lhs_ty);
+        // `*r = v` after `let r = &mut x;` is `x = v` for the prover. A `*r` in the value reads
+        // `x` before the old value of `x` gets its new name.
+        let place_read = self.read_through_references_in(lhs);
+        let place: &Expr = place_read.as_ref().unwrap_or(lhs);
+        let value_read = self.read_through_references_in(&assigned);
+        let value: &Expr = value_read.as_ref().unwrap_or(&assigned);
+        let renamed = self.name_the_old_value(place, &lhs_ty);
         // As in a `let`: a call that can change an argument gives no equation, because a later
         // proof would evaluate the call again with the new value.
         let changes_an_argument = matches!(crate::syntax::bare_unsafe_value(&assigned),
@@ -3893,12 +3900,12 @@ impl<'a> TypeChecker<'a> {
         let new_fact = renamed
             .as_ref()
             .filter(|_| !changes_an_argument)
-            .and_then(|names| Self::fact_of_an_assignment(lhs, &assigned, names));
+            .and_then(|names| Self::fact_of_an_assignment(place, value, names));
         // `x = f(x)`: the `x` in the argument is the old value.
-        let call_result = match (op, &*lhs, &renamed) {
+        let call_result = match (op, place, &renamed) {
             (None, Expr::Identifier(id), Some(names)) => Some((
                 id.name.clone(),
-                hir::prover::substitute_names(crate::syntax::bare_unsafe_value(rhs), names),
+                hir::prover::substitute_names(crate::syntax::bare_unsafe_value(value), names),
             )),
             _ => None,
         };
@@ -3908,18 +3915,18 @@ impl<'a> TypeChecker<'a> {
         let field_fact = match renamed {
             Some(_) => None,
             None => self
-                .name_the_old_value_of_a_field(lhs, &lhs_ty, &assigned)
+                .name_the_old_value_of_a_field(place, &lhs_ty, value)
                 .map(|fact| fact.filter(|_| !changes_an_argument)),
         };
-        let names_the_field_variable = crate::hir::check::raw::field_path(lhs)
-            .is_some_and(|(root, _)| crate::hir::check::raw::expr_mentions(rhs, root.as_ref()));
+        let names_the_field_variable = crate::hir::check::raw::field_path(place)
+            .is_some_and(|(root, _)| crate::hir::check::raw::expr_mentions(value, root.as_ref()));
         if changes_an_argument && field_fact.is_some() && !names_the_field_variable {
-            self.keep_call_result_ensures_at(lhs, rhs);
+            self.keep_call_result_ensures_at(place, value);
         }
         // A write to one element of a tensor keeps the facts about the other elements.
         let element_fact = match (&renamed, &field_fact) {
             (None, None) => {
-                self.keep_facts_over_an_element_write(lhs, &lhs_ty, &assigned, !changes_an_argument)
+                self.keep_facts_over_an_element_write(place, &lhs_ty, value, !changes_an_argument)
             }
             _ => None,
         };
@@ -3944,7 +3951,7 @@ impl<'a> TypeChecker<'a> {
             matches!(self.lookup_local(id),
                 Some((Type::Borrow { inner, .. }, _)) if matches!(**inner, Type::Tensor(..)))
         };
-        let copied_to = match (op, &*lhs) {
+        let copied_to = match (op, place) {
             (None, Expr::Identifier(id)) if matches!(lhs_ty, Type::Tensor(..)) => Some(id),
             (None, Expr::Dereference(d)) => match &*d.expr {
                 Expr::Identifier(id) if reference_to_a_tensor(id) => Some(id),
@@ -3979,13 +3986,13 @@ impl<'a> TypeChecker<'a> {
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
-        let pointer = match lhs {
+        let pointer = match &*lhs {
             Expr::Identifier(id) => self.pointer_value_for(id, rhs),
             _ => None,
         };
-        if let Some(root_use) = crate::hir::places::root_use(lhs) {
+        if let Some(root_use) = crate::hir::places::root_use(place) {
             // A write through a raw pointer changes the memory, but the pointer keeps its value.
-            let through_a_pointer = !matches!(lhs, Expr::Identifier(_))
+            let through_a_pointer = !matches!(place, Expr::Identifier(_))
                 && matches!(self.lookup_local(root_use), Some((Type::Pointer(..), _)));
             if through_a_pointer {
                 self.note_a_change_behind_var(self.var_of_use(root_use));
@@ -3993,7 +4000,7 @@ impl<'a> TypeChecker<'a> {
                 self.pointer_facts_name_the_old_value(root_use, &names[&root_use.name]);
             } else if field_fact.is_none()
                 && element_fact.is_none()
-                && !self.end_the_facts_of_a_field(lhs)
+                && !self.end_the_facts_of_a_field(place)
             {
                 self.note_a_change_to_var(self.var_of_use(root_use));
             }
