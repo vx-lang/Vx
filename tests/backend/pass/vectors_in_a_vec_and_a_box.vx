@@ -50,7 +50,7 @@ fn eight_buffers_aligned<T>() -> bool {
   let mut all = Vec<Vec<T>>::with_capacity(8);
   let mut aligned = true;
   for _ in 0..8 {
-    let one = Vec<T>::with_capacity(1);
+    let mut one = Vec<T>::with_capacity(1);
     let p : *mut i8 = one.as_mut_ptr();
     aligned = aligned && aligned_32(p);
     all.push(one);

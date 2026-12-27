@@ -134,6 +134,15 @@ impl ScopeValues {
     }
 }
 
+#[cfg(test)]
+impl ScopeValues {
+    /// Whether the two copies share every shard.
+    pub(crate) fn shares_every_shard_with(&self, other: &ScopeValues) -> bool {
+        self.shards.len() == other.shards.len()
+            && (self.shards.iter().zip(&other.shards)).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 impl std::fmt::Debug for ScopeValues {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()

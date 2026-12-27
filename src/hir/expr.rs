@@ -167,7 +167,8 @@ impl<'a> TypeChecker<'a> {
         let mut type_at_end = None;
         let mut state_at_end = None;
         let mut never_statement = false;
-        let last = stmts.len().saturating_sub(1);
+        let stmt_count = stmts.len();
+        let last = stmt_count.saturating_sub(1);
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
         self.drops_enter_block(stmts, tail);
@@ -263,7 +264,9 @@ impl<'a> TypeChecker<'a> {
                     terminated = true;
                     terminated_at = Some(i);
                     type_at_end = Some(ret_ty.clone());
-                    state_at_end = Some(self.save_flow_state());
+                    if Self::exit_leaves_code_after(i, stmt_count, has_value) {
+                        state_at_end = Some(self.save_flow_state());
+                    }
                 }
                 _ => {}
             }

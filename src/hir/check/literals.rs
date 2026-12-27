@@ -335,8 +335,8 @@ impl<'a> TypeChecker<'a> {
         };
         let is_int = |t: &ElementType| *t != ElementType::Bool && t.int_bits().is_some();
         let same_kind = (g.is_float() && w.is_float()) || (is_int(g) && is_int(w));
-        let depth = self.literal_typed_lets.get(id.name.as_ref())?;
-        (same_kind && *depth == self.scope_depth_of(&id.name)).then(|| {
+        let scope = self.scope_of(&id.name)?;
+        (same_kind && self.literal_typed_lets[scope].contains(id.name.as_ref())).then(|| {
             format!(
                 "`{0}` is {g} because its `let` has no type and starts from a literal; write \
                  `let {0} : {w} = ...`",

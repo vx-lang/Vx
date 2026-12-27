@@ -30,7 +30,7 @@ fn sum_get(a : &Vec<i64>, n : i32) -> i64 {
 }
 
 fn sum_raw(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + unsafe { q[i] };

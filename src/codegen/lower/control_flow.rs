@@ -282,14 +282,11 @@ impl<'c> LowerToMelior<'c> for ForLoopStmt {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let depth = gen.open_block();
-        gen.note_shadow(self.iter.as_str());
-        gen.allocs.remove(self.iter.as_str());
+        let local = gen.declare(&self.iter.as_str().into(), self.local);
         // A range's variable has the range's type, so an index `t[k]` of a `u8` range is
         // widened as an unsigned number.
         if let Some(ty) = range_type(gen, self) {
-            gen.ast_env.insert(self.iter.clone().into(), ty);
-        } else {
-            gen.ast_env.remove(self.iter.as_str());
+            gen.ast_env.insert(local, ty);
         }
         let kind = self.across.as_ref().and_then(|a| a.kind);
         gen.across_kinds.extend(kind);
@@ -474,9 +471,9 @@ pub(super) fn lower_marked_range_loop<'c>(
             .build()?,
     );
 
-    gen.env
-        .insert(for_loop.iter.clone().into(), (counter, slot_ty));
-    gen.allocs.insert(for_loop.iter.to_string());
+    let local = for_loop.local.expect("a `for` variable has an ID");
+    gen.env.insert(local, (counter, slot_ty));
+    gen.allocs.insert(local);
     gen.break_blocks.push(&*merge_block as *const _);
     gen.continue_blocks.push(&*latch_block as *const _);
     let body_end = super::across::lower_level_statements(gen, &for_loop.body, body_block)?;
@@ -533,8 +530,8 @@ fn lower_for_loop<'c>(
     let in_spirv_kernel = gen.in_spirv_region();
     {
         let ForLoopStmt {
-            local: _,
-            iter,
+            local,
+            iter: _,
             iterable,
             invariants: _,
             body,
@@ -690,7 +687,8 @@ fn lower_for_loop<'c>(
                 } else {
                     (current_idx, ty_index)
                 };
-            gen.env.insert(iter.clone().into(), iter_binding);
+            let local = local.expect("a `for` variable has an ID");
+            gen.env.insert(local, iter_binding);
             // `continue` must still advance the loop index, so it targets a
             // dedicated latch block rather than branching to the condition
             // block directly (which would skip the increment and, since the
@@ -848,7 +846,8 @@ fn lower_for_loop<'c>(
 
             let el_val = body_block.append_operation(extract_op).result(0)?.into();
 
-            gen.env.insert(iter.clone().into(), (el_val, el_ty));
+            let local = local.expect("a `for` variable has an ID");
+            gen.env.insert(local, (el_val, el_ty));
             // `continue` must still advance the loop index, so it targets a
             // dedicated latch block rather than branching to the condition
             // block directly (which would skip the increment and, since the
@@ -938,8 +937,8 @@ fn lower_for_loop<'c>(
         // A loop over a variable advances that variable, so what it has not handed out is
         // still there for its drop after the loop. Any other iterator gets a slot of its own.
         let in_place = match &**iterable {
-            Expr::Identifier(id) if gen.allocs.contains(id.name.as_ref()) => {
-                gen.env.get(&id.name).map(|(slot, _)| *slot)
+            Expr::Identifier(id) if gen.in_a_slot(gen.local_of(id)) => {
+                gen.value_of(id).map(|(slot, _)| slot)
             }
             _ => None,
         };
@@ -978,9 +977,9 @@ fn lower_for_loop<'c>(
 
         let tmp_iter_name = format!("__iter_ptr_{}", gen.string_counter);
         gen.string_counter += 1;
-        gen.env
-            .insert(tmp_iter_name.clone().into(), (ptr_val, iter_ty));
-        gen.allocs.insert(tmp_iter_name.clone());
+        let tmp_iter = gen.declare_new(&tmp_iter_name);
+        gen.env.insert(tmp_iter, (ptr_val, iter_ty));
+        gen.allocs.insert(tmp_iter);
 
         let parent_region = block.parent_region().unwrap();
         let cond_block = parent_region.append_block(melior::ir::Block::new(&[]));
@@ -999,7 +998,7 @@ fn lower_for_loop<'c>(
             type_args: None,
             args: vec![Expr::Borrow(BorrowExpr {
                 expr: Box::new(Expr::Identifier(IdentifierExpr {
-                    local: None,
+                    local: Some(tmp_iter),
                     name: tmp_iter_name.clone().into(),
                     span: Span::default(),
                 })),
@@ -1050,8 +1049,8 @@ fn lower_for_loop<'c>(
             .result(0)?
             .into();
 
-        gen.env
-            .insert(iter.clone().into(), (payload_val, payload_ty));
+        let local = local.expect("a `for` variable has an ID");
+        gen.env.insert(local, (payload_val, payload_ty));
         gen.break_blocks.push(&*merge_block as *const _);
         gen.continue_blocks.push(&*cond_block as *const _);
 

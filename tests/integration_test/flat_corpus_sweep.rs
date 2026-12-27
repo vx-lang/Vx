@@ -174,6 +174,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/gpu_kernel_in_main_on_the_ast_code_generator.vx", // needs --machine
         "optimizations/pass/gpu_register_tensor_stays_in_registers.vx",       // needs --machine
         "optimizations/pass/register_tensor_loops_are_unrolled.vx",           // needs --machine
+        "optimizations/pass/for_loop_range_bound_shadowed_by_loop_variable_unrolls.vx", // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine
@@ -238,6 +239,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_stores_of_neighbouring_bf16_join_into_one.vx", // needs --machine
         "optimizations/pass/lane_matmul_result_goes_from_registers_to_the_tensor.vx", // needs --machine
         "optimizations/pass/lane_copies_with_tma.vx",                         // needs --machine
+        "optimizations/pass/a_gpu_kernel_has_no_bounds_checks.vx",            // needs --machine
         "optimizations/pass/lane_argmax_on_the_cpu.vx",                       // needs --machine
         "optimizations/pass/if_values_that_read_a_tensor.vx",                 // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_on_the_lanes_of_one_block.vx", // needs --machine
@@ -282,6 +284,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem.vx",         // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem_with_random_keys.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package

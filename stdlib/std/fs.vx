@@ -276,7 +276,7 @@ impl File {
     let mut native_code : i32 = 0;
     let mut has_native_code = false;
     let status = unsafe {
-      _vx_file_try_write(self.ptr, buffer.as_mut_ptr() as *const u8, len,
+      _vx_file_try_write(self.ptr, buffer.as_ptr(), len,
         (&mut count) as *mut u64, (&mut native_code) as *mut i32,
         (&mut has_native_code) as *mut bool)
     };

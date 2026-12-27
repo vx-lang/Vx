@@ -28,6 +28,67 @@ impl FnEmit<'_> {
         m.space().filter(|&s| s == self.shared_addrspace())
     }
 
+    /// With `-fbounds-checks`, stops the program unless `ic` is a row of `base`. The check
+    /// comes before the offset `ic * stride`, which can wrap to the offset of another row.
+    fn check_row_index(&mut self, idx: usize, base: &str, base_memty: &MemrefTy, ic: &str) {
+        if !self.ctx.bounds_checks {
+            return;
+        }
+        let p = format!("%bc{idx}");
+        self.body += &format!(
+            "  {p}zero = arith.constant 0 : index
+  \
+             {p}rows = memref.dim {base}, {p}zero : {base_memty}
+  \
+             {p}ok = arith.cmpi ult, {ic}, {p}rows : index
+  \
+             cf.assert {p}ok, \"{}\" {{vx.bounds_check}}\n",
+            crate::codegen::INDEX_OUT_OF_BOUNDS
+        );
+    }
+
+    /// With `-fbounds-checks`, stops the program unless the `count` rows from row `ic` are rows
+    /// of `base`: `ic <= rows` and `count <= rows - ic`, as Rust checks a slice. Both compare
+    /// without a sign, so a negative start or count fails too.
+    fn check_range(
+        &mut self,
+        idx: usize,
+        base: &str,
+        base_memty: &MemrefTy,
+        ic: &str,
+        count: &str,
+    ) {
+        if !self.ctx.bounds_checks {
+            return;
+        }
+        let p = format!("%bc{idx}");
+        let count = if count.parse::<i64>().is_ok() {
+            self.body += &format!(
+                "  {p}count = arith.constant {count} : index
+"
+            );
+            format!("{p}count")
+        } else {
+            count.to_string()
+        };
+        self.body += &format!(
+            "  {p}zero = arith.constant 0 : index
+  \
+             {p}rows = memref.dim {base}, {p}zero : {base_memty}
+  \
+             {p}starts = arith.cmpi ule, {ic}, {p}rows : index
+  \
+             {p}room = arith.subi {p}rows, {ic} : index
+  \
+             {p}fits = arith.cmpi ule, {count}, {p}room : index
+  \
+             {p}ok = arith.andi {p}starts, {p}fits : i1
+  \
+             cf.assert {p}ok, \"{}\" {{vx.bounds_check}}\n",
+            crate::codegen::INDEX_OUT_OF_BOUNDS
+        );
+    }
+
     /// Sets the mark of `FnEmit::off_grid` for register `idx`, a view of the tensor in register
     /// `base`. The view starts a multiple of `step` bytes after the start of the tensor, and
     /// `None` means that the step is not known.
@@ -1302,6 +1363,7 @@ impl FnEmit<'_> {
             // Row sub-view: reinterpret the contiguous base as the row at flat offset
             // `index * product(row dims)`, with row-major strides over the remaining dims.
             self.mark_view(idx, ins.operand1.0 as usize, row_step_bytes(&base_memty));
+            self.check_row_index(idx, &base, &base_memty, &ic);
             // A row of a row: the base is already a strided view, so its own offset, sizes and
             // strides come back through `memref.extract_strided_metadata`, and the next row is
             // that offset plus the index times the leading stride.
@@ -1449,6 +1511,7 @@ impl FnEmit<'_> {
             .clone();
         let ic = format!("%ic{idx}");
         self.body += &format!("  {ic} = {icast} {start} : {imt} to index\n");
+        self.check_range(idx, &base, &base_memty, &ic, &rows);
         let row_stride = match strides[0] {
             None => value(None, 2 + rank),
             Some(s) => {

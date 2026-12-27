@@ -37,6 +37,11 @@ use crate::syntax::*;
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
 
+/// What `-fbounds-checks` prints for an index outside a tensor. The pass `vx-check-tensor-indices`
+/// prints the same.
+pub(crate) const INDEX_OUT_OF_BOUNDS: &str =
+    "index out of bounds: an index is outside the shape of the tensor";
+
 /// What a program prints when a view that repeats elements gets where the elements of a tensor
 /// must be in one block of memory. The checker refuses each case it can see (E4018).
 pub(crate) const VIEW_NOT_IN_ONE_BLOCK: &str = "a view that repeats elements, such as a \

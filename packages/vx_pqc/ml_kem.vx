@@ -1,0 +1,670 @@
+//===- ml_kem.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// ML-KEM of FIPS 203: the parameter sets ML-KEM-512, ML-KEM-768 and ML-KEM-1024.
+//
+// K-PKE encrypts a message of 32 bytes with a public key: a matrix A of polynomials, which a
+// seed gives, times a secret vector s, plus a small error e. ML-KEM turns K-PKE into a key
+// exchange. Encapsulation encrypts a random message, and both sides hash it into a shared
+// secret. Decapsulation decrypts and encrypts again, and it gives a hash of a secret value
+// instead when the ciphertext changed (implicit rejection).
+//
+// The functions have the names and the steps of the algorithms of FIPS 203. The number of each
+// algorithm is in the comment above its function.
+//
+// A vector of polynomials is a `Tensor<i16, [4, 256]>`, with one row for each of its k
+// polynomials. Each step reads a row into a tensor of its own, and reduces each coefficient
+// modulo q on the way. So the prover knows the range of each coefficient that a step uses.
+//
+// The seeds, the decapsulation key, the message and the shared secret are `Secret<u8>` bytes, so
+// a caller cannot branch on them or print them. The arithmetic of K-PKE uses plain integers,
+// because the prover proves their ranges. It has no branch, no division and no index that
+// depends on a secret. `declassify_bytes` turns secret bytes into plain ones where that
+// arithmetic starts, and `vxc --audit` lists it. Decapsulation compares the ciphertexts with
+// `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::ct;
+import core::iter;
+import core::option;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::vec;
+import vx_pqc::field;
+import vx_pqc::ntt_kem;
+import vx_pqc::poly;
+import vx_pqc::sha3;
+
+/// A parameter set of ML-KEM, from table 2 of FIPS 203. Make one with `ml_kem_512`,
+/// `ml_kem_768` or `ml_kem_1024`.
+pub struct MlKem {
+  // The number of polynomials in a vector, and the rows and columns of the matrix A.
+  k : i32,
+  // The range of the coefficients of s, e and y: from -eta1 to eta1.
+  eta1 : i32,
+  // The range of the coefficients of e1 and e2.
+  eta2 : i32,
+  // The bits of each coefficient of u and of v in a ciphertext.
+  du : i32,
+  dv : i32,
+}
+
+impl MlKem {
+  /// ML-KEM-512: security category 1.
+  pub fn ml_kem_512() -> MlKem {
+    return MlKem {
+      k : 2, eta1 : 3, eta2 : 2, du : 10, dv : 4
+    };
+  }
+
+  /// ML-KEM-768: security category 3.
+  pub fn ml_kem_768() -> MlKem {
+    return MlKem {
+      k : 3, eta1 : 2, eta2 : 2, du : 10, dv : 4
+    };
+  }
+
+  /// ML-KEM-1024: security category 5.
+  pub fn ml_kem_1024() -> MlKem {
+    return MlKem {
+      k : 4, eta1 : 2, eta2 : 2, du : 11, dv : 5
+    };
+  }
+
+  // k, from 2 to 4. A loop over the polynomials of a vector needs the bounds.
+  fn rank(self : &MlKem) -> i32
+  ensures 2 <= return && return <= 4 {
+    if self.k < 2 || self.k > 4 {
+      panic("ML-KEM: k is 2, 3 or 4");
+    }
+    return self.k;
+  }
+
+  /// The bytes of an encapsulation key: 384 for each polynomial of t, and the 32 bytes of rho.
+  pub fn encapsulation_key_bytes(self : &MlKem) -> i32 {
+    return 384 * self.k + 32;
+  }
+
+  /// The bytes of a decapsulation key: the secret vector, the encapsulation key, its hash and z.
+  pub fn decapsulation_key_bytes(self : &MlKem) -> i32 {
+    return 768 * self.k + 96;
+  }
+
+  /// The bytes of a ciphertext: du bits for each coefficient of u, and dv bits for each one of v.
+  pub fn ciphertext_bytes(self : &MlKem) -> i32 {
+    return 32 * (self.du * self.k + self.dv);
+  }
+
+  /// Algorithm 19, ML-KEM.KeyGen: a key pair from 64 random bytes of `entropy`. The
+  /// encapsulation key is public, and the decapsulation key is secret.
+  pub fn keygen(self : &MlKem, entropy : &Entropy) -> (Vec<u8>, Vec<Secret<u8>>) {
+    let seeds = secret_bytes(&entropy.bytes(64).slice(0, 64));
+    return self.keygen_internal(&seeds.slice(0, 32), &seeds.slice(32, 64));
+  }
+
+  /// Algorithm 16, ML-KEM.KeyGen_internal: the encapsulation key and the decapsulation key from
+  /// the seeds `d` and `z` of 32 bytes each.
+  pub fn keygen_internal(self : &MlKem, d : &Slice<Secret<u8>>, z : &Slice<Secret<u8>>) -> (Vec<u8>, Vec<Secret<u8>>) {
+    if d.len() != 32 || z.len() != 32 {
+      panic("ML-KEM: each seed of a key pair has 32 bytes");
+    }
+    let (ek, dk_pke) = self.kpke_keygen(&declassify_bytes(d).slice(0, 32));
+    let h = sha3_256(&ek.slice(0, ek.len()));
+    let mut dk = Vec<Secret<u8>>::with_capacity(self.decapsulation_key_bytes());
+    append_secret(&mut dk, &dk_pke.slice(0, dk_pke.len()));
+    append_secret(&mut dk, &ek.slice(0, ek.len()));
+    append_secret(&mut dk, &h.slice(0, 32));
+    for i in 0..32 {
+      dk.push(z[i]);
+    }
+    return (ek, dk);
+  }
+
+  /// Algorithm 20, ML-KEM.Encaps: a shared secret and its ciphertext for the encapsulation key
+  /// `ek`, from 32 random bytes of `entropy`. `None` when `ek` fails the check of section 7.2.
+  pub fn encaps(self : &MlKem, entropy : &Entropy, ek : &Slice<u8>) -> Option<(Vec<Secret<u8>>, Vec<u8>)> {
+    if !self.check_encapsulation_key(ek) {
+      return Option<(Vec<Secret<u8>>, Vec<u8>)>::None();
+    }
+    let m = secret_bytes(&entropy.bytes(32).slice(0, 32));
+    return Option<(Vec<Secret<u8>>, Vec<u8>)>::Some(self.encaps_internal(ek, &m.slice(0, 32)));
+  }
+
+  /// Algorithm 17, ML-KEM.Encaps_internal: the shared secret and the ciphertext for the
+  /// encapsulation key `ek` and the message `m` of 32 bytes.
+  pub fn encaps_internal(self : &MlKem, ek : &Slice<u8>, m : &Slice<Secret<u8>>) -> (Vec<Secret<u8>>, Vec<u8>) {
+    if ek.len() != self.encapsulation_key_bytes() || m.len() != 32 {
+      panic("ML-KEM: an encapsulation key or a message of the wrong length");
+    }
+    let message = declassify_bytes(m);
+    // (K, r) = G(m || H(ek))
+    let h = sha3_256(ek);
+    let mut g = Keccak::sha3_512();
+    g.absorb(&message.slice(0, 32));
+    g.absorb(&h.slice(0, 32));
+    let mut kr = Vec<u8>::with_capacity(64);
+    g.squeeze(&mut kr, 64);
+    let c = self.kpke_encrypt(ek, &message.slice(0, 32), &kr.slice(32, 64));
+    return (secret_bytes(&kr.slice(0, 32)), c);
+  }
+
+  /// Algorithm 21, ML-KEM.Decaps: the shared secret for the decapsulation key `dk` and the
+  /// ciphertext `c`. `None` when `c` or `dk` fails the checks of section 7.3.
+  pub fn decaps(self : &MlKem, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> Option<Vec<Secret<u8>>> {
+    if c.len() != self.ciphertext_bytes() || !self.check_decapsulation_key(dk) {
+      return Option<Vec<Secret<u8>>>::None();
+    }
+    return Option<Vec<Secret<u8>>>::Some(self.decaps_internal(dk, c));
+  }
+
+  /// Algorithm 18, ML-KEM.Decaps_internal: the shared secret for the decapsulation key `dk` and
+  /// the ciphertext `c`. A ciphertext that encryption did not make gives a hash of z and `c`.
+  pub fn decaps_internal(self : &MlKem, dk_secret : &Slice<Secret<u8>>, c : &Slice<u8>) -> Vec<Secret<u8>> {
+    if dk_secret.len() != self.decapsulation_key_bytes() || c.len() != self.ciphertext_bytes() {
+      panic("ML-KEM: a decapsulation key or a ciphertext of the wrong length");
+    }
+    let dk = declassify_bytes(dk_secret);
+    let k = self.rank();
+    let dk_pke = dk.slice(0, 384 * k);
+    let ek_pke = dk.slice(384 * k, 768 * k + 32);
+    let h = dk.slice(768 * k + 32, 768 * k + 64);
+    let z = dk.slice(768 * k + 64, 768 * k + 96);
+    let m = self.kpke_decrypt(&dk_pke, c);
+    // (K', r') = G(m' || h)
+    let mut g = Keccak::sha3_512();
+    g.absorb(&m.slice(0, 32));
+    g.absorb(&h);
+    let mut kr = Vec<u8>::with_capacity(64);
+    g.squeeze(&mut kr, 64);
+    // K-bar = J(z || c)
+    let mut j = Keccak::shake256();
+    j.absorb(&z);
+    j.absorb(c);
+    let mut rejected = Vec<u8>::with_capacity(32);
+    j.squeeze(&mut rejected, 32);
+    let c_again = self.kpke_encrypt(&ek_pke, &m.slice(0, 32), &kr.slice(32, 64));
+    let same = ct_eq_bytes(c, &c_again.slice(0, c_again.len()));
+    let key = secret_bytes(&kr.slice(0, 32));
+    let key_of_rejection = secret_bytes(&rejected.slice(0, 32));
+    return ct_select_bytes(same, &key.slice(0, 32), &key_of_rejection.slice(0, 32));
+  }
+
+  /// The check of an encapsulation key in section 7.2 of FIPS 203: its length, and each
+  /// coefficient of t below q.
+  pub fn check_encapsulation_key(self : &MlKem, ek : &Slice<u8>) -> bool {
+    if ek.len() != self.encapsulation_key_bytes() {
+      return false;
+    }
+    let mut bytes : Tensor<u8, [384]> = Tensor<u8, [384]>::new();
+    let mut reduced = 1u32;
+    for i in 0..self.rank() {
+      read_384(ek, 384 * i, &mut bytes);
+      reduced = reduced & poly_is_reduced(&bytes);
+    }
+    return reduced == 1u32;
+  }
+
+  /// The check of a decapsulation key in section 7.3 of FIPS 203: its length, and the hash of the
+  /// encapsulation key in it. Both are public parts of the key.
+  pub fn check_decapsulation_key(self : &MlKem, dk : &Slice<Secret<u8>>) -> bool {
+    if dk.len() != self.decapsulation_key_bytes() {
+      return false;
+    }
+    let k = self.rank();
+    let public = declassify_bytes(&dk.slice(384 * k, 768 * k + 64));
+    let h = sha3_256(&public.slice(0, 384 * k + 32));
+    for i in 0..32 {
+      if h[i] != public[384 * k + 32 + i] {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Algorithm 13, K-PKE.KeyGen: the encryption key and the decryption key of K-PKE from the seed
+  /// `d`.
+  fn kpke_keygen(self : &MlKem, d : &Slice<u8>) -> (Vec<u8>, Vec<u8>) {
+    let k = self.rank();
+    // (rho, sigma) = G(d || k)
+    let mut g = Keccak::sha3_512();
+    g.absorb(d);
+    let mut k_byte = Vec<u8>::with_capacity(1);
+    k_byte.push(k as u8);
+    g.absorb(&k_byte.slice(0, 1));
+    let mut rho_sigma = Vec<u8>::with_capacity(64);
+    g.squeeze(&mut rho_sigma, 64);
+    let rho = rho_sigma.slice(0, 32);
+    let sigma = rho_sigma.slice(32, 64);
+    // s-hat = NTT(s), with s from the PRF numbers 0 to k - 1.
+    let mut s_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+    let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    for i in 0..k {
+      sample_poly_cbd(&prf(&sigma, i as u8, self.eta1), self.eta1, &mut f);
+      ntt(&mut f);
+      copy_poly(&f, &mut s_hat[i as usize]);
+    }
+    // t-hat = A-hat * s-hat + e-hat, with e from the PRF numbers k to 2k - 1.
+    let mut bytes : Tensor<u8, [384]> = Tensor<u8, [384]>::new();
+    let mut ek = Vec<u8>::with_capacity(self.encapsulation_key_bytes());
+    for i in 0..k {
+      let mut t : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+      self.matrix_row_times(&rho, i, false, &s_hat, &mut t);
+      to_montgomery(&mut t);
+      sample_poly_cbd(&prf(&sigma, (k + i) as u8, self.eta1), self.eta1, &mut f);
+      ntt(&mut f);
+      add_small(&mut t, &f);
+      poly_to_bytes(&t, &mut bytes);
+      append_384(&mut ek, &bytes);
+    }
+    append(&mut ek, &rho);
+    let mut dk = Vec<u8>::with_capacity(384 * k);
+    for i in 0..k {
+      poly_to_bytes(&s_hat[i as usize], &mut bytes);
+      append_384(&mut dk, &bytes);
+    }
+    return (ek, dk);
+  }
+
+  /// Algorithm 14, K-PKE.Encrypt: the ciphertext of the message `m` with the encryption key `ek`
+  /// and the randomness `r`.
+  fn kpke_encrypt(self : &MlKem, ek : &Slice<u8>, m : &Slice<u8>, r : &Slice<u8>) -> Vec<u8> {
+    let k = self.rank();
+    let rho = ek.slice(384 * k, 384 * k + 32);
+    let mut bytes : Tensor<u8, [384]> = Tensor<u8, [384]>::new();
+    // t-hat = ByteDecode_12(ek[0 : 384k])
+    let mut t_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+    for i in 0..k {
+      read_384(ek, 384 * i, &mut bytes);
+      poly_from_bytes(&bytes, &mut t_hat[i as usize]);
+    }
+    // y-hat = NTT(y), with y from the PRF numbers 0 to k - 1.
+    let mut y_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+    let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    for i in 0..k {
+      sample_poly_cbd(&prf(r, i as u8, self.eta1), self.eta1, &mut f);
+      ntt(&mut f);
+      copy_poly(&f, &mut y_hat[i as usize]);
+    }
+    let mut c = Vec<u8>::with_capacity(self.ciphertext_bytes());
+    // u = NTT^-1(A-hat^T * y-hat) + e1, with e1 from the PRF numbers k to 2k - 1.
+    for i in 0..k {
+      let mut u : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+      self.matrix_row_times(&rho, i, true, &y_hat, &mut u);
+      inv_ntt_to_montgomery(&mut u);
+      sample_poly_cbd(&prf(r, (k + i) as u8, self.eta2), self.eta2, &mut f);
+      add_small(&mut u, &f);
+      self.append_compressed(&mut c, &u, self.du);
+    }
+    // v = NTT^-1(t-hat^T * y-hat) + e2 + mu, with e2 from the PRF number 2k.
+    let mut v : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    dot(k, &t_hat, &y_hat, &mut v);
+    inv_ntt_to_montgomery(&mut v);
+    sample_poly_cbd(&prf(r, (2 * k) as u8, self.eta2), self.eta2, &mut f);
+    add_small(&mut v, &f);
+    let mut msg : Tensor<u8, [32]> = Tensor<u8, [32]>::new();
+    for i in 0..32 {
+      msg[i] = m[i];
+    }
+    poly_from_msg(&msg, &mut f);
+    add_reduced(&mut v, &f);
+    self.append_compressed(&mut c, &v, self.dv);
+    return c;
+  }
+
+  /// Algorithm 15, K-PKE.Decrypt: the message of the ciphertext `c` with the decryption key `dk`.
+  fn kpke_decrypt(self : &MlKem, dk : &Slice<u8>, c : &Slice<u8>) -> Vec<u8> {
+    let k = self.rank();
+    // u-hat = NTT(Decompress_du(ByteDecode_du(c1)))
+    let mut u_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+    let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    for i in 0..k {
+      self.read_compressed(c, 32 * self.du * i, self.du, &mut f);
+      ntt(&mut f);
+      copy_poly(&f, &mut u_hat[i as usize]);
+    }
+    // s-hat = ByteDecode_12(dk)
+    let mut s_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+    let mut bytes : Tensor<u8, [384]> = Tensor<u8, [384]>::new();
+    for i in 0..k {
+      read_384(dk, 384 * i, &mut bytes);
+      poly_from_bytes(&bytes, &mut s_hat[i as usize]);
+    }
+    // w = v' - NTT^-1(s-hat^T * u-hat)
+    let mut w : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    dot(k, &s_hat, &u_hat, &mut w);
+    inv_ntt_to_montgomery(&mut w);
+    self.read_compressed(c, 32 * self.du * k, self.dv, &mut f);
+    subtract_from(&mut w, &f);
+    let mut msg : Tensor<u8, [32]> = Tensor<u8, [32]>::new();
+    poly_to_msg(&w, &mut msg);
+    let mut m = Vec<u8>::with_capacity(32);
+    for i in 0..32 {
+      m.push(msg[i]);
+    }
+    return m;
+  }
+
+  // Row `i` of A-hat, or of its transpose with `transposed`, times the vector `v`, in the NTT
+  // domain and divided by 2^16. Entry (i, j) of A-hat is SampleNTT(rho || j || i).
+  fn matrix_row_times(self : &MlKem, rho : &Slice<u8>, i : i32, transposed : bool, v : &Tensor<i16, [4, 256]>, out : &mut Tensor<i16, [256]>) -> void
+  ensures range(0, 256).all(| x : i64 | 0i16 <= out[x as usize] && out[x as usize] < 3329i16) {
+    let mut a : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    let mut x : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    let mut p : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+    let k = self.rank();
+    zero_poly(out);
+    for j in 0..k
+    invariant range(0, 256).all(| y : i64 | 0i16 <= out[y as usize] && out[y as usize] < 3329i16) {
+      let mut first = j;
+      let mut second = i;
+      if transposed {
+        first = i;
+        second = j;
+      }
+      sample_ntt(rho, first as u8, second as u8, &mut a);
+      reduce_poly(&v[j as usize], &mut x);
+      multiply_ntts_montgomery(&a, &x, &mut p);
+      add_product(out, &p);
+    }
+  }
+
+  // ByteEncode_d(Compress_d(f)) for d = du or dv, added to `out`.
+  fn append_compressed(self : &MlKem, out : &mut Vec<u8>, f : &Tensor<i16, [256]>, d : i32) -> void {
+    if d == 4 {
+      let mut b : Tensor<u8, [128]> = Tensor<u8, [128]>::new();
+      poly_compress_4(f, &mut b);
+      for i in 0..128 {
+        out.push(b[i]);
+      }
+    } else if d == 5 {
+      let mut b : Tensor<u8, [160]> = Tensor<u8, [160]>::new();
+      poly_compress_5(f, &mut b);
+      for i in 0..160 {
+        out.push(b[i]);
+      }
+    } else if d == 10 {
+      let mut b : Tensor<u8, [320]> = Tensor<u8, [320]>::new();
+      poly_compress_10(f, &mut b);
+      for i in 0..320 {
+        out.push(b[i]);
+      }
+    } else {
+      let mut b : Tensor<u8, [352]> = Tensor<u8, [352]>::new();
+      poly_compress_11(f, &mut b);
+      for i in 0..352 {
+        out.push(b[i]);
+      }
+    }
+  }
+
+  // Decompress_d(ByteDecode_d(c[at : at + 32d])) for d = du or dv.
+  fn read_compressed(self : &MlKem, c : &Slice<u8>, at : i32, d : i32, f : &mut Tensor<i16, [256]>) -> void
+  ensures range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 3329i16) {
+    if d == 4 {
+      let mut b : Tensor<u8, [128]> = Tensor<u8, [128]>::new();
+      for i in 0..128 {
+        b[i] = c[at + i];
+      }
+      poly_decompress_4(&b, f);
+      return;
+    }
+    if d == 5 {
+      let mut b : Tensor<u8, [160]> = Tensor<u8, [160]>::new();
+      for i in 0..160 {
+        b[i] = c[at + i];
+      }
+      poly_decompress_5(&b, f);
+      return;
+    }
+    if d == 10 {
+      let mut b : Tensor<u8, [320]> = Tensor<u8, [320]>::new();
+      for i in 0..320 {
+        b[i] = c[at + i];
+      }
+      poly_decompress_10(&b, f);
+      return;
+    }
+    let mut b : Tensor<u8, [352]> = Tensor<u8, [352]>::new();
+    for i in 0..352 {
+      b[i] = c[at + i];
+    }
+    poly_decompress_11(&b, f);
+    return;
+  }
+}
+
+/// Algorithm 7, SampleNTT: a polynomial in the NTT domain from SHAKE128 of the 32 bytes of `rho`
+/// and the bytes `j` and `i`. Each 3 bytes of output give two numbers of 12 bits, and the
+/// polynomial takes each one below q. The bytes are public, so the loop may branch on them.
+fn sample_ntt(rho : &Slice<u8>, j : u8, i : u8, a : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| x : i64 | 0i16 <= a[x as usize] && a[x as usize] < 3329i16) {
+  let mut xof = Keccak::shake128();
+  xof.absorb(rho);
+  let mut ji = Vec<u8>::with_capacity(2);
+  ji.push(j);
+  ji.push(i);
+  xof.absorb(&ji.slice(0, 2));
+  let mut taken : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut n = 0;
+  while n < 256 {
+    let mut block = Vec<u8>::with_capacity(168);
+    xof.squeeze(&mut block, 168);
+    for t in 0..56 {
+      let c0 = block[3 * t] as i32;
+      let c1 = block[3 * t + 1] as i32;
+      let c2 = block[3 * t + 2] as i32;
+      let d1 = c0 + 256 * (c1 % 16);
+      let d2 = c1 / 16 + 16 * c2;
+      if d1 < 3329 && n < 256 {
+        taken[n] = d1 as i16;
+        n = n + 1;
+      }
+      if d2 < 3329 && n < 256 {
+        taken[n] = d2 as i16;
+        n = n + 1;
+      }
+    }
+  }
+  // Each coefficient is below q already, so the reduction keeps it. Its `ensures` gives the
+  // prover the range of each coefficient.
+  reduce_poly(&taken, a);
+}
+
+/// Algorithm 8, SamplePolyCBD_eta: a polynomial with each coefficient from -eta to eta, from
+/// 64 * eta bytes. A coefficient is the sum of eta bits less the sum of the next eta bits.
+fn sample_poly_cbd(b : &Vec<u8>, eta : i32, f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+  // A `return` in each branch, so that the prover checks the `ensures` on each path.
+  if eta == 2 {
+    sample_poly_cbd_2(b, f);
+    return;
+  }
+  sample_poly_cbd_3(b, f);
+  return;
+}
+
+// SamplePolyCBD_2: each byte gives two coefficients of 4 bits each.
+fn sample_poly_cbd_2(b : &Vec<u8>, f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+  for i in 0..128
+  invariant range(0, 2 * i as i64).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+    let t = i32::from(b[i]);
+    f[2 * i] = (bit(t, 0) + bit(t, 1) - bit(t, 2) - bit(t, 3)) as i16;
+    f[2 * i + 1] = (bit(t, 4) + bit(t, 5) - bit(t, 6) - bit(t, 7)) as i16;
+  }
+}
+
+// SamplePolyCBD_3: each 3 bytes give four coefficients of 6 bits each.
+fn sample_poly_cbd_3(b : &Vec<u8>, f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+  for i in 0..64
+  invariant range(0, 4 * i as i64).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+    let t = i32::from(b[3 * i]) + 256 * i32::from(b[3 * i + 1]) + 65536 * i32::from(b[3 * i + 2]);
+    f[4 * i] = (bit(t, 0) + bit(t, 1) + bit(t, 2) - bit(t, 3) - bit(t, 4) - bit(t, 5)) as i16;
+    f[4 * i + 1] = (bit(t, 6) + bit(t, 7) + bit(t, 8) - bit(t, 9) - bit(t, 10) - bit(t, 11)) as i16;
+    f[4 * i + 2] = (bit(t, 12) + bit(t, 13) + bit(t, 14) - bit(t, 15) - bit(t, 16) - bit(t, 17)) as i16;
+    f[4 * i + 3] = (bit(t, 18) + bit(t, 19) + bit(t, 20) - bit(t, 21) - bit(t, 22) - bit(t, 23)) as i16;
+  }
+}
+
+// Bit `k` of `t`, for `t` from 0 to 2^24 - 1.
+fn bit(t : i32, k : i32) -> i32
+requires 0 <= t && t < 16777216
+requires 0 <= k && k < 24
+ensures 0 <= return && return <= 1 {
+  return (t >> k) & 1;
+}
+
+// PRF_eta(s, n) of section 4.1: 64 * eta bytes of SHAKE256(s || n).
+fn prf(s : &Slice<u8>, n : u8, eta : i32) -> Vec<u8> {
+  let mut sponge = Keccak::shake256();
+  sponge.absorb(s);
+  let mut n_byte = Vec<u8>::with_capacity(1);
+  n_byte.push(n);
+  sponge.absorb(&n_byte.slice(0, 1));
+  let mut out = Vec<u8>::with_capacity(64 * eta);
+  sponge.squeeze(&mut out, 64 * eta);
+  return out;
+}
+
+// The sum of the products of the rows of `a` and `b`, in the NTT domain and divided by 2^16.
+fn dot(k : i32, a : &Tensor<i16, [4, 256]>, b : &Tensor<i16, [4, 256]>, out : &mut Tensor<i16, [256]>) -> void
+requires 2 <= k && k <= 4
+ensures range(0, 256).all(| i : i64 | 0i16 <= out[i as usize] && out[i as usize] < 3329i16) {
+  let mut x : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut y : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  let mut p : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  zero_poly(out);
+  for j in 0..k
+  invariant range(0, 256).all(| i : i64 | 0i16 <= out[i as usize] && out[i as usize] < 3329i16) {
+    reduce_poly(&a[j as usize], &mut x);
+    reduce_poly(&b[j as usize], &mut y);
+    multiply_ntts_montgomery(&x, &y, &mut p);
+    add_product(out, &p);
+  }
+}
+
+// 0 in each coefficient.
+fn zero_poly(f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 3329i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 3329i16) {
+    f[i] = 0i16;
+  }
+}
+
+// Each coefficient of `src` modulo q, in [0, q), into `dst`.
+fn reduce_poly(src : &Tensor<i16, [256]>, dst : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| i : i64 | 0i16 <= dst[i as usize] && dst[i as usize] < 3329i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= dst[x as usize] && dst[x as usize] < 3329i16) {
+    dst[i] = barrett_reduce(src[i]);
+  }
+}
+
+// A copy of `src` in `dst`.
+fn copy_poly(src : &Tensor<i16, [256]>, dst : &mut Tensor<i16, [256]>) -> void {
+  for i in 0..256 {
+    dst[i] = src[i];
+  }
+}
+
+// `acc + p` modulo q, for a product `p` of two polynomials in the NTT domain.
+fn add_product(acc : &mut Tensor<i16, [256]>, p : &Tensor<i16, [256]>) -> void
+requires range(0, 256).all(| i : i64 | 0i16 <= acc[i as usize] && acc[i as usize] < 3329i16)
+requires range(0, 256).all(| i : i64 | -6658i16 < p[i as usize] && p[i as usize] < 6658i16)
+ensures range(0, 256).all(| i : i64 | 0i16 <= acc[i as usize] && acc[i as usize] < 3329i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= acc[x as usize] && acc[x as usize] < 3329i16)
+  invariant range(i as i64, 256).all(| x : i64 | 0i16 <= acc[x as usize] && acc[x as usize] < 3329i16) {
+    acc[i] = barrett_reduce(acc[i] + p[i]);
+  }
+}
+
+// `f * 2^16` modulo q: a Montgomery reduction of `f * (2^32 mod q)`.
+fn to_montgomery(f : &mut Tensor<i16, [256]>) -> void
+requires range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 3329i16)
+ensures range(0, 256).all(| i : i64 | -3329i16 < f[i as usize] && f[i as usize] < 3329i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | -3329i16 < f[x as usize] && f[x as usize] < 3329i16)
+  invariant range(i as i64, 256).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 3329i16) {
+    f[i] = montgomery_reduce(i32::from(f[i]) * 1353i32);
+  }
+}
+
+// `f + g` modulo q, for `g` below q in size.
+fn add_small(f : &mut Tensor<i16, [256]>, g : &Tensor<i16, [256]>) -> void
+requires range(0, 256).all(| i : i64 | -3329i16 < f[i as usize] && f[i as usize] < 3329i16)
+requires range(0, 256).all(| i : i64 | -3329i16 < g[i as usize] && g[i as usize] < 3329i16)
+ensures range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 3329i16) {
+  for i in 0..256
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 3329i16)
+  invariant range(i as i64, 256).all(| x : i64 | -3329i16 < f[x as usize] && f[x as usize] < 3329i16) {
+    f[i] = barrett_reduce(f[i] + g[i]);
+  }
+}
+
+// `f + g` modulo q, for `f` and `g` in [0, q).
+fn add_reduced(f : &mut Tensor<i16, [256]>, g : &Tensor<i16, [256]>) -> void
+requires range(0, 256).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 3329i16)
+requires range(0, 256).all(| i : i64 | 0i16 <= g[i as usize] && g[i as usize] < 3329i16) {
+  for i in 0..256 {
+    f[i] = barrett_reduce(f[i] + g[i]);
+  }
+}
+
+// `g - f` modulo q in `f`, for `f` and `g` below q in size.
+fn subtract_from(f : &mut Tensor<i16, [256]>, g : &Tensor<i16, [256]>) -> void
+requires range(0, 256).all(| i : i64 | -3329i16 < f[i as usize] && f[i as usize] < 3329i16)
+requires range(0, 256).all(| i : i64 | 0i16 <= g[i as usize] && g[i as usize] < 3329i16) {
+  for i in 0..256 {
+    f[i] = barrett_reduce(g[i] - f[i]);
+  }
+}
+
+// The 384 bytes of `src` from `at` on.
+fn read_384(src : &Slice<u8>, at : i32, dst : &mut Tensor<u8, [384]>) -> void {
+  for i in 0..384 {
+    dst[i] = src[at + i];
+  }
+}
+
+fn append_384(out : &mut Vec<u8>, src : &Tensor<u8, [384]>) -> void {
+  for i in 0..384 {
+    out.push(src[i]);
+  }
+}
+
+fn append(out : &mut Vec<u8>, bytes : &Slice<u8>) -> void {
+  for i in 0..bytes.len() {
+    out.push(bytes[i]);
+  }
+}
+
+// The values of secret bytes, where the arithmetic of K-PKE starts. `vxc --audit` lists this
+// call of `declassify`.
+fn declassify_bytes(s : &Slice<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(s.len());
+  for i in 0..s.len() {
+    out.push(s[i].declassify());
+  }
+  return out;
+}
+
+// Each byte of `v` as a secret.
+fn secret_bytes(v : &Slice<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  append_secret(&mut out, v);
+  return out;
+}
+
+fn append_secret(out : &mut Vec<Secret<u8>>, bytes : &Slice<u8>) -> void {
+  for i in 0..bytes.len() {
+    out.push(secret(bytes[i]));
+  }
+}

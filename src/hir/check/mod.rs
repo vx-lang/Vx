@@ -48,6 +48,7 @@ pub mod operators;
 pub mod parallel;
 pub mod pointer_clauses;
 pub mod pointer_facts;
+pub mod program_graph;
 pub mod projection;
 pub mod range_facts;
 pub mod range_quantifiers;

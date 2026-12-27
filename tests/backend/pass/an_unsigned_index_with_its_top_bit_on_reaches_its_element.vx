@@ -40,7 +40,7 @@ fn main() -> i32 {
   m[1u8][b] = 4;
   println!("2-D write through u16: {}", m[1][33000]);
 
-  let buffer = unsafe { Vec<u8>::zeroed(300) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(300) };
   let p = buffer.as_mut_ptr();
   unsafe { p[a] = 3u8; }
   println!("pointer write through u8: {}", buffer.get(200));

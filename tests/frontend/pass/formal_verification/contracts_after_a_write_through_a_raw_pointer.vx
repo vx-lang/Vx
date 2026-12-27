@@ -1,0 +1,61 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A write through a raw pointer ends the facts about elements, and the other facts stay: the
+// length of a `Vec`, a number, and the part of a fact without an element. A call that gets no raw
+// pointer keeps the facts about elements, also a call that gets a `Vec`. The prover proves each
+// `ensures` below. `contracts_after_a_write_through_a_raw_pointer_that_do_not_hold.vx` has the
+// proofs that it must refuse.
+
+import std::vec;
+
+fn _length(v : &Vec<i64>) -> i32
+ensures return == v.len() {
+  return v.len();
+}
+
+fn _twice(x : i64) -> i64 {
+  return x + x;
+}
+
+fn _the_length(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return v.len();
+}
+
+fn _a_number(v : &mut Vec<i64>, k : i64) -> i64
+requires 0i32 < v.len() && k == 3i64
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return k;
+}
+
+fn _the_part_without_an_element(v : &mut Vec<i64>, k : i64) -> i64
+requires 0i32 < v.len() && v[0i32] == 5i64 && k == 3i64
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return k;
+}
+
+fn _a_call_with_a_number(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  _twice(5i64);
+  return v[0i32];
+}
+
+fn _a_call_with_a_vec(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  _length(&*v);
+  return v[0i32];
+}
+
+fn main() -> i32 {
+  return 0;
+}

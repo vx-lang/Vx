@@ -695,7 +695,7 @@ impl Session {
     self.text.clear();
     if text.len() > 0 {
       let _copied = unsafe {
-        self.text.extend_from_raw(text.as_mut_ptr() as *const u8, text.len())
+        self.text.extend_from_raw(text.as_ptr(), text.len())
       };
     }
     self.run_input(out);

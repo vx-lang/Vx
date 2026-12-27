@@ -212,7 +212,7 @@ impl Stdout {
   /// Write all of `bytes` and give their number. It keeps its order with `print!`.
   pub fn write_all(self : &mut Stdout, bytes : &Vec<u8>) -> Result<u64, StdioError> {
     let status = unsafe {
-      vx_stdio_write_all(0, bytes.as_mut_ptr() as *const u8, bytes.len() as u64)
+      vx_stdio_write_all(0, bytes.as_ptr(), bytes.len() as u64)
     };
     if status != 0 {
       return Result<u64, StdioError>::Err(stdio_error(status));
@@ -230,7 +230,7 @@ impl Stderr {
   /// Write all of `bytes` and give their number.
   pub fn write_all(self : &mut Stderr, bytes : &Vec<u8>) -> Result<u64, StdioError> {
     let status = unsafe {
-      vx_stdio_write_all(1, bytes.as_mut_ptr() as *const u8, bytes.len() as u64)
+      vx_stdio_write_all(1, bytes.as_ptr(), bytes.len() as u64)
     };
     if status != 0 {
       return Result<u64, StdioError>::Err(stdio_error(status));
