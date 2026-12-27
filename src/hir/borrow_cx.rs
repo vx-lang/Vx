@@ -172,7 +172,7 @@ pub(crate) struct BorrowCx {
     /// For each call whose operands the checker is checking now, innermost last: the
     /// variables that the call uses after the current operand. Those are the later arguments,
     /// the receiver and the function that the call calls.
-    pub(crate) used_later_by_calls: Vec<HashSet<String>>,
+    pub(crate) used_later_by_calls: Vec<HashSet<Use>>,
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     /// The value holds what it borrows while the rest of it is checked.
@@ -816,13 +816,12 @@ impl BorrowCx {
             .unwrap_or(&[])
     }
 
-    /// Whether a call that the checker is checking now uses `borrower` after the operand being
+    /// Whether a call that the checker is checking now uses `holder` after the operand being
     /// checked. The statement uses it then, even when no later statement does.
-    fn used_later_in_a_call(&self, borrower: &str) -> bool {
-        let name = borrower.split_once('/').map_or(borrower, |(name, _)| name);
-        self.used_later_by_calls
-            .iter()
-            .any(|names| names.contains(name))
+    fn used_later_in_a_call(&self, holder: &Holder) -> bool {
+        let name = (holder.name.split_once('/')).map_or(holder.name.as_str(), |(name, _)| name);
+        (self.used_later_by_calls.iter().flatten())
+            .any(|u| u.name.as_ref() == name && same_variable(u.local, holder))
     }
 
     /// A `let` starts: its value holds the borrows that it makes while the checker checks it.
@@ -853,7 +852,7 @@ impl BorrowCx {
             .iter()
             .map(|b| match (b.borrower.as_ref(), b.carried_from) {
                 _ if self.held_by_pending_let(b) => false,
-                (Some(holder), _) if self.used_later_in_a_call(&holder.name) => false,
+                (Some(holder), _) if self.used_later_in_a_call(holder) => false,
                 (Some(holder), Some(root)) => !self.carried_borrow_live(holder, root),
                 (Some(holder), None) => !self.is_variable_used_after(holder),
                 (None, _) => false,
