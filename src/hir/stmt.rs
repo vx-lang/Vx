@@ -8112,7 +8112,11 @@ mod facts_of_two_variables_of_one_name {
                 operand_ty: Some(ElementType::I32),
             });
             let index = [number(1, ElementType::USize)];
-            let a: crate::symbol::Symbol = "a".into();
+            let a = IdentifierExpr {
+                local: Some(LocalId(1)),
+                name: "a".into(),
+                span: Span::default(),
+            };
             checker.keep_facts_over_a_write_to(&a, &index, &int(), &value, true, false);
             let copies = (checker.consteval.constraints.iter())
                 .filter(|fact| fact.mentions("$tensor_0"))
