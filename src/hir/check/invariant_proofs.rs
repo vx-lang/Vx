@@ -485,15 +485,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The facts of the invariant for each value that the variable `name` holds. The checker
+    /// The facts of the invariant for each value that the variable `var` holds. The checker
     /// adds them after a call that can change the variable, and for the result of a call, because
-    /// each function of the file gives the invariant back.
-    pub(crate) fn assume_invariants_of(&mut self, name: &str) {
-        let var = self.var(&name.into());
-        self.assume_invariants_of_var(&var);
-    }
-
-    /// As `assume_invariants_of`, for `var`. A variable whose scope ended gets no facts.
+    /// each function of the file gives the invariant back. A variable whose scope ended gets no
+    /// facts.
     pub(crate) fn assume_invariants_of_var(&mut self, var: &crate::hir::prover::Var) {
         let root = IdentifierExpr {
             local: var.local,

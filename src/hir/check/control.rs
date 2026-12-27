@@ -2763,13 +2763,13 @@ impl<'a> TypeChecker<'a> {
                             self.consume_use(&capture_at(name));
                         }
                     }
-                    let copied: Vec<String> = captured_vars
+                    let copied: Vec<crate::syntax::LocalId> = captured_vars
                         .iter()
                         .filter(|(name, ty)| {
                             !borrows.contains_key(name)
                                 && !matches!(ty, Type::Struct(_, _) | Type::Tensor(_, _, _))
                         })
-                        .map(|(name, _)| name.to_string())
+                        .map(|(name, _)| capture_local[name])
                         .collect();
                     if let Some((at, closure)) = in_let {
                         self.note_closure_copies(closure, &copied, &at);

@@ -1407,7 +1407,10 @@ impl<'a> TypeChecker<'a> {
         }
         // Each function of the file of a type gives back the invariant of the value it returns.
         if a_call {
-            self.assume_invariants_of(name.as_ref());
+            self.assume_invariants_of_var(&hir::prover::Var {
+                name: name.clone(),
+                local: Some(declared),
+            });
         }
     }
 
