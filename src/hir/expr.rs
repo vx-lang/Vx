@@ -860,8 +860,13 @@ impl<'a> TypeChecker<'a> {
                     let Some(es) = ds.as_static() else {
                         return false;
                     };
-                    let vt = self.eval_expr(et, &empty_env);
-                    let vs = self.eval_expr(es, &empty_env);
+                    // A variable that keeps its value gives that value.
+                    let vt = self
+                        .eval_expr(et, &empty_env)
+                        .or_else(|| self.fixed_extent_value(et));
+                    let vs = self
+                        .eval_expr(es, &empty_env)
+                        .or_else(|| self.fixed_extent_value(es));
                     if vt.is_some() && vs.is_some() {
                         if vt != vs {
                             return false;

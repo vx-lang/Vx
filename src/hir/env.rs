@@ -2684,16 +2684,32 @@ impl<'a> TypeChecker<'a> {
         dim: &Expr,
         id: &crate::syntax::IdentifierExpr,
     ) -> Option<Type> {
-        let Some(local) = self.local_of(&id.name) else {
+        if self.local_of(&id.name).is_none() {
             return Some(Type::Generic(id.name.clone(), None));
-        };
-        if id.local != Some(local) || self.is_mutable_use(id) {
-            return None;
         }
-        match self.eval_with_known_values(dim) {
+        match self.fixed_extent_value(dim) {
             Some(Value::Int(v)) => Some(Type::Generic(v.to_string().into(), None)),
             _ => None,
         }
+    }
+
+    /// The value of an extent that names variables, when each of them keeps its value: it is not
+    /// `mut`, no later `let` hid it, and the checker knows its value. Then `[k]` after
+    /// `let k = 4` is `[4]`. A use with no ID gives nothing. A name that is not a variable, such
+    /// as a module `const`, is left to the evaluation.
+    pub(crate) fn fixed_extent_value(&self, dim: &Expr) -> Option<Value> {
+        let mut fixed = true;
+        crate::syntax::visit_expr(dim, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                if let Some(local) = self.local_of(&id.name) {
+                    fixed &= id.local == Some(local) && !self.is_mutable_use(id);
+                }
+            }
+        });
+        if !fixed {
+            return None;
+        }
+        self.eval_with_known_values(dim)
     }
 
     /// Bind a dimension name in a pattern (the `N` of `Tensor<f32, [N]>`) to the extent the
