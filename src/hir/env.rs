@@ -975,6 +975,11 @@ pub struct TypeChecker<'a> {
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
     pub(crate) closure_body_next: bool,
+    /// The next block keeps the type of its last statement in `last_statement_type`. The body
+    /// of a task that is a statement asks for it: the last value of the body is a statement
+    /// there, and E3060 needs its type.
+    pub(crate) last_statement_type_next: bool,
+    pub(crate) last_statement_type: Option<Type>,
     /// Whether a statement of the block that the checker finished last has the type `!`, as a
     /// call of a `-> !` method has. No path reaches the end of such a block.
     pub(crate) last_block_has_a_never_statement: bool,
@@ -1243,6 +1248,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: false,
             tokens: Vec::new(),
             closure_body_next: false,
+            last_statement_type_next: false,
+            last_statement_type: None,
             last_block_has_a_never_statement: false,
             in_unsafe_fn: false,
             in_written_unsafe_block: false,

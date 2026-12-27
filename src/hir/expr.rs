@@ -157,6 +157,7 @@ impl<'a> TypeChecker<'a> {
         let has_value = value.is_some();
         // Taken here, so that a block inside this one does not see it.
         let closure_body = std::mem::take(&mut self.closure_body_next);
+        let keeps_last_type = std::mem::take(&mut self.last_statement_type_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
         Self::name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
@@ -220,6 +221,9 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                if keeps_last_type && i == last {
+                    self.last_statement_type = Some(ty.clone());
+                }
                 if is_value && target.collects_borrows() {
                     self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
                 }
