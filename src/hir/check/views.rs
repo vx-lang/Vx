@@ -257,7 +257,7 @@ impl<'a> TypeChecker<'a> {
                 .borrow
                 .borrowed_by(&root)
                 .into_iter()
-                .map(|(o, p)| (o, places::join_paths(&p, &path)))
+                .map(|(o, p)| (o.name.to_string(), places::join_paths(&p, &path)))
                 .collect();
             let mut owner_path = path;
             if repeats {
@@ -418,7 +418,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             self.borrow.record(
-                owner,
+                &self.borrowed_var(owner),
                 BorrowRecord {
                     carried_from: None,
                     through_reference: false,

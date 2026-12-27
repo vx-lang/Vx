@@ -969,7 +969,7 @@ impl<'a> TypeChecker<'a> {
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
                             if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
-                                let records = self.borrow.snapshot_base(&base);
+                                let records = self.borrow.snapshot_base(&self.borrowed_var(&base));
                                 snapshots.entry(base).or_insert(records);
                             }
                         }

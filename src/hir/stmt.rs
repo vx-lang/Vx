@@ -96,7 +96,7 @@ pub(crate) enum ValuesBeforeALoop {
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
     moved: crate::hir::borrow_cx::MovedMarks,
-    borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    borrows: crate::hir::borrow_cx::BorrowTable,
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
@@ -3122,7 +3122,7 @@ impl<'a> TypeChecker<'a> {
         self.copy_borrows_through_to_tracked(&root, holder, depth);
         if holder != Some(root.as_str()) && matches!(ty, Type::Borrow { is_mut: true, .. }) {
             self.borrow.record(
-                &root,
+                &self.borrowed_var(&root),
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
                     through_reference: false,
@@ -3167,7 +3167,7 @@ impl<'a> TypeChecker<'a> {
     fn note_assignment_borrows(
         &mut self,
         target: &str,
-        before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        before_rhs: &crate::hir::borrow_cx::BorrowTable,
         holders: Vec<StoreHolder>,
     ) {
         let mut stored: Vec<_> = self
@@ -3194,7 +3194,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             for (base, record) in &stored {
-                if base != &holder {
+                if base.name != holder {
                     let held = BorrowRecord {
                         borrower_name: Some(holder.to_string()),
                         scope_depth: depth,
@@ -3270,7 +3270,7 @@ impl<'a> TypeChecker<'a> {
         lhs_ty: &Type,
         rhs: &Expr,
         target: &str,
-        before_rhs: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+        before_rhs: &crate::hir::borrow_cx::BorrowTable,
     ) {
         if self.speculating
             || self.borrow.skip_borrow_check
@@ -3300,7 +3300,7 @@ impl<'a> TypeChecker<'a> {
             .added_copies_since(before_rhs)
             .into_iter()
             .filter(|(base, r)| {
-                base.as_ref() == root
+                base.name.as_ref() == root
                     && r.borrower_name.as_deref() == Some(target)
                     && self.places_may_alias(&path, &r.path)
             })
@@ -3392,7 +3392,8 @@ impl<'a> TypeChecker<'a> {
         let Some((root, path)) = direct.or_else(|| self.reborrow_base_and_path(lhs)) else {
             return;
         };
-        let live = self.borrow.live_borrows(&root).to_vec();
+        let base = self.borrowed_var(&root);
+        let live = self.borrow.live_borrows(&base).to_vec();
         let shared = live
             .iter()
             // A borrow with no borrower is a temporary, `f(&x)`, over by the end of its statement.
@@ -3405,7 +3406,7 @@ impl<'a> TypeChecker<'a> {
                     })
                     && self.places_may_alias(&path, &b.path)
             })
-            .map(|b| self.held_by_note(b, root.as_ref()));
+            .map(|b| self.held_by_note(b, &base));
         let mut place = crate::hir::places::display_place(&root, &path);
         if through_deref {
             place = format!("*{place}");
@@ -3656,7 +3657,7 @@ impl<'a> TypeChecker<'a> {
                         .borrow
                         .borrowed_by(&id.name)
                         .into_iter()
-                        .map(|(base, _)| base)
+                        .map(|(base, _)| base.name.to_string())
                         .collect();
                     if Self::only_keeps_the_target_in_a_branch(rhs, &id.name, &held) {
                         self.borrow.overwritten_on_branch = Some(id.name.clone());
@@ -3727,8 +3728,10 @@ impl<'a> TypeChecker<'a> {
                 if !self.speculating {
                     // After the value is checked, so `m = &mut *m` still conflicts with an
                     // older `&mut *m`.
-                    self.borrow
-                        .end_borrows_through(&id.name, self.declared_once(&id.name));
+                    self.borrow.end_borrows_through(
+                        &self.borrowed_var(&id.name),
+                        self.declared_once(&id.name),
+                    );
                     let depth = self.borrow_holder_depth(&id.name);
                     for from in Self::value_variables(rhs) {
                         self.copy_borrows_tracked(from.as_ref(), id.name.as_ref(), depth);

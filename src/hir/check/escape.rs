@@ -1124,7 +1124,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.held_until_return.insert(holder.to_string());
                 }
                 for (base, record) in records {
-                    self.borrow.record(&base, record);
+                    self.borrow.record(&self.borrowed_var(&base), record);
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {

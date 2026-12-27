@@ -63,12 +63,15 @@ struct ReborrowPlan {
     /// The whole borrow table before the arguments, when the result cannot hold a reference.
     /// The per-argument snapshots key on a base, and a reference argument that is itself a call
     /// (`BigInt::clone(c.get_ref(0))`) has none. This lets the call release every base it added.
-    borrows_before: Option<HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>>,
+    borrows_before: Option<crate::hir::borrow_cx::BorrowTable>,
     /// (arg index, borrows) for each argument that names no place, such as a call: the borrows
     /// that it gave the variable the call's value goes to. When the result derives from the
     /// argument, the revert of another argument's base keeps them: in
     /// `let r = first(first(&x, &y), &x)`, `r` holds the `&x` of the inner call.
-    kept_by_arguments: Vec<(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)>,
+    kept_by_arguments: Vec<(
+        usize,
+        Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
+    )>,
 }
 
 impl ReborrowPlan {
@@ -385,7 +388,8 @@ impl<'a> TypeChecker<'a> {
         if self.borrow.skip_borrow_check || self.speculating {
             return;
         }
-        for b in &self.borrow.live_borrows(closure).to_vec() {
+        let base = self.borrowed_var(closure);
+        for b in &self.borrow.live_borrows(&base).to_vec() {
             let (code, message) = match writes {
                 _ if b.is_mut => (
                     crate::diagnostic::DiagnosticCode::E4004,
@@ -401,7 +405,7 @@ impl<'a> TypeChecker<'a> {
                 ),
                 None => continue,
             };
-            let note = self.held_by_note(b, closure);
+            let note = self.held_by_note(b, &base);
             self.errors.error_with_code(
                 code,
                 format!("{message}{note}"),
@@ -484,6 +488,7 @@ impl<'a> TypeChecker<'a> {
             .remove(&name)
             .unwrap_or_default()
         {
+            let base = self.borrowed_var(&base);
             self.borrow.forget_unheld_borrow(&base, is_mut);
         }
         Some(closure_ty)
@@ -726,9 +731,9 @@ impl<'a> TypeChecker<'a> {
                         }
                         match Self::arg_reborrow_base(arg) {
                             Some((base, path)) => {
-                                base_snapshots
-                                    .entry(base.clone())
-                                    .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                                base_snapshots.entry(base.clone()).or_insert_with(|| {
+                                    self.borrow.snapshot_base(&self.borrowed_var(base.as_str()))
+                                });
                                 if let Some(target) = self.current_assignment_target.borrower() {
                                     if self.borrow.has_borrowed(&base, &target) {
                                         borrowed_before.insert(base.clone());
@@ -994,7 +999,10 @@ impl<'a> TypeChecker<'a> {
         params: &[(crate::symbol::Symbol, Type)],
         summary: &crate::hir::provenance::ReturnProvenance,
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
-        kept_by_arguments: &[(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)],
+        kept_by_arguments: &[(
+            usize,
+            Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
+        )],
         result: (bool, bool),
         span: &Span,
     ) {
@@ -1046,11 +1054,17 @@ impl<'a> TypeChecker<'a> {
             let derives = |i: usize| summary.includes(i + 1);
             prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
             if deriving.contains(&base) {
-                self.borrow
-                    .coarsen_new_borrows(base.as_str(), &prev, target.as_deref());
+                self.borrow.coarsen_new_borrows(
+                    &self.borrowed_var(base.as_str()),
+                    &prev,
+                    target.as_deref(),
+                );
             } else {
-                self.borrow
-                    .retain_present(base.as_str(), &prev, target.as_deref());
+                self.borrow.retain_present(
+                    &self.borrowed_var(base.as_str()),
+                    &prev,
+                    target.as_deref(),
+                );
             }
         }
     }
@@ -1060,7 +1074,7 @@ impl<'a> TypeChecker<'a> {
     fn borrows_of_the_result_before(
         &self,
         arg: &Expr,
-    ) -> Option<Vec<(crate::symbol::Symbol, BorrowRecord)>> {
+    ) -> Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>> {
         if self.speculating || Self::arg_reborrow_base(arg).is_some() {
             return None;
         }
@@ -1073,8 +1087,8 @@ impl<'a> TypeChecker<'a> {
     /// [`Self::borrows_of_the_result_before`].
     fn borrows_the_argument_gave_the_result(
         &self,
-        before: Option<Vec<(crate::symbol::Symbol, BorrowRecord)>>,
-    ) -> Option<Vec<(crate::symbol::Symbol, BorrowRecord)>> {
+        before: Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>>,
+    ) -> Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>> {
         let mut before = before?;
         let target = self.current_assignment_target.borrower()?;
         // Count the copies: `&x` in an earlier argument can give the result the same record.
@@ -1096,14 +1110,17 @@ impl<'a> TypeChecker<'a> {
     /// The borrows of `base` that an argument gave the result, among the arguments for which
     /// `derives` holds.
     fn kept_for<'k>(
-        kept: &'k [(usize, Vec<(crate::symbol::Symbol, BorrowRecord)>)],
+        kept: &'k [(
+            usize,
+            Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>,
+        )],
         derives: impl Fn(usize) -> bool + 'k,
         base: &'k str,
     ) -> impl Iterator<Item = BorrowRecord> + 'k {
         kept.iter()
             .filter(move |(i, _)| derives(*i))
             .flat_map(|(_, records)| records.iter())
-            .filter(move |(b, _)| b.as_ref() == base)
+            .filter(move |(b, _)| b.name.as_ref() == base)
             .map(|(_, r)| r.clone())
     }
 
@@ -1218,7 +1235,7 @@ impl<'a> TypeChecker<'a> {
             prev.extend(Self::kept_for(&plan.kept_by_arguments, persists, base));
             if deriving.contains(base.as_str()) {
                 self.borrow.coarsen_new_borrows(
-                    base.as_str(),
+                    &self.borrowed_var(base.as_str()),
                     &prev,
                     self.current_assignment_target.borrower().as_deref(),
                 );
@@ -1229,7 +1246,7 @@ impl<'a> TypeChecker<'a> {
             // would resurrect borrows the arg loop legitimately NLL-released, firing
             // spurious conflicts later.
             self.borrow.retain_present(
-                base.as_str(),
+                &self.borrowed_var(base.as_str()),
                 &prev,
                 self.current_assignment_target.borrower().as_deref(),
             );
@@ -1244,11 +1261,12 @@ impl<'a> TypeChecker<'a> {
         //     made through a call, as in `BigInt::clone(c.get_ref(0))`. Such an argument has
         //     no base, so (b) does not see it. Release every base this call added.
         if let Some(before) = &plan.borrows_before {
-            let bases: Vec<crate::symbol::Symbol> = self.borrow.snapshot().into_keys().collect();
+            let bases: Vec<crate::hir::borrow_cx::BorrowedVar> =
+                self.borrow.snapshot().into_keys().collect();
             for base in bases {
                 let prev: &[BorrowRecord] = before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
                 self.borrow.retain_present(
-                    base.as_ref(),
+                    &base,
                     prev,
                     self.current_assignment_target.borrower().as_deref(),
                 );
@@ -1615,7 +1633,7 @@ impl<'a> TypeChecker<'a> {
                         args.iter()
                             .filter_map(Self::arg_reborrow_base)
                             .map(|(base, _)| {
-                                let snap = self.borrow.snapshot_base(&base);
+                                let snap = self.borrow.snapshot_base(&self.borrowed_var(&base));
                                 (base, snap)
                             })
                             .collect()
@@ -1785,7 +1803,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 for (base, snap) in &lane_bases {
                     self.borrow.retain_present(
-                        base,
+                        &self.borrowed_var(base),
                         snap.as_deref().unwrap_or(&[]),
                         self.current_assignment_target.borrower().as_deref(),
                     );
@@ -5162,9 +5180,9 @@ impl<'a> TypeChecker<'a> {
                 let mut borrowed_snapshots = HashMap::new();
                 for operand in std::iter::once(&**obj).chain(args.iter()) {
                     if let Some((base, _)) = Self::arg_reborrow_base(operand) {
-                        borrowed_snapshots
-                            .entry(base.clone())
-                            .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                        borrowed_snapshots.entry(base.clone()).or_insert_with(|| {
+                            self.borrow.snapshot_base(&self.borrowed_var(base.as_str()))
+                        });
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
@@ -5572,13 +5590,13 @@ impl<'a> TypeChecker<'a> {
                             && !self.type_can_hold_reference(&ret_ty);
                     if holds_no_reference && !self.speculating {
                         if let Some(before) = &before_operands {
-                            let bases: Vec<crate::symbol::Symbol> =
+                            let bases: Vec<crate::hir::borrow_cx::BorrowedVar> =
                                 self.borrow.snapshot().into_keys().collect();
                             for base in bases {
                                 let prev: &[BorrowRecord] =
                                     before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
                                 self.borrow.retain_present(
-                                    base.as_ref(),
+                                    &base,
                                     prev,
                                     self.current_assignment_target.borrower().as_deref(),
                                 );
