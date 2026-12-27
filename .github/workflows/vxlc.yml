@@ -10,8 +10,8 @@ name: Lean frontend
 # vxc or to the standard library is checked after it merges, by the run on main. The run on main
 # also fills the cache of Lean for the pull requests. The weekly run catches a break that no path
 # filter saw.
-# The tests of the runtime packages need no Lean, so the `test` job of ci.yml runs them on every
-# pull request.
+# The `test` job of ci.yml also runs the tests of the runtime packages on every pull request,
+# without Lean.
 on:
   pull_request:
     branches: [ main ]
@@ -114,3 +114,7 @@ jobs:
 
       - name: Run the test runner
         run: python3 frontends/lean/tests/diff_runner.py
+
+      # Shared<T>, SliceBuf<T> and Lean's division and shifts, in the runtime packages.
+      - name: Run the tests of the runtime packages
+        run: python3 frontends/lean/tests/runtime_runner.py

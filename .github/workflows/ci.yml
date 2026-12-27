@@ -305,11 +305,11 @@ jobs:
           sudo apt-get install -y -qq valgrind
           packages/vx_pqc/tests/valgrind/run.sh target/release/vxc
 
-      # The runtime packages of vxlc, the Lean frontend. These tests need no Lean, so they run
-      # here on every pull request. A stricter checker can refuse the runtime, and vxlc.yml runs
-      # on a pull request only when it changes frontends/lean.
+      # The runtime packages of vxlc, the Lean frontend. A stricter checker can refuse the runtime,
+      # and vxlc.yml runs on a pull request only when it changes frontends/lean. This job has no
+      # Lean, so a test that compares its output with a Lean program is only built.
       - name: Test the runtime packages of the Lean frontend
-        run: python3 frontends/lean/tests/runtime_runner.py
+        run: python3 frontends/lean/tests/runtime_runner.py --no-lean
 
       # Documentation drifts silently, because nothing executes it. An audit found the README's
       # own headline example did not parse, a tutorial teaching a topology syntax that was never
