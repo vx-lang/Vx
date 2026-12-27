@@ -1,0 +1,46 @@
+//===- task_ends_in_an_if_on_its_own_variable.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The last value of a task can read a variable of the task, as `t` in `if t > 0 { .. }`. The
+// compiler gets the type of that last value from the check of the task body, where `t` exists.
+// The last task has its own `r`, which hides an outer `r` that can fail. Its last value is that
+// `i64`, so the task cannot fail and needs no handle.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}t 4{{$}}
+// CHECK: {{^}}r 6{{$}}
+
+import core::result;
+
+fn fetch(n : i32) -> Result<i32, i32> {
+  return Result<i32, i32>::Ok(n);
+}
+
+fn main() -> i32 {
+  tasks {
+    spawn {
+      let t : i64 = 4;
+      if t > 0 {
+        println!("t {}", t);
+      }
+    };
+  };
+  let r = fetch(6);
+  tasks {
+    spawn {
+      let r : i64 = 6;
+      r
+    };
+  };
+  match r {
+    Result<i32, i32>::Ok(v) => {
+      println!("r {}", v);
+    }
+    Result<i32, i32>::Err(_e) => {}
+  }
+  return 0;
+}

@@ -363,6 +363,8 @@ pub(crate) struct CheckerSnapshot {
     in_unsafe_block: bool,
     tokens: Vec<(crate::symbol::Symbol, Span, usize)>,
     closure_body_next: bool,
+    last_statement_type_next: bool,
+    last_statement_type: Option<Type>,
     last_block_has_a_never_statement: bool,
     in_unsafe_fn: bool,
     in_written_unsafe_block: bool,
@@ -477,6 +479,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block,
             tokens,
             closure_body_next,
+            last_statement_type_next,
+            last_statement_type,
             last_block_has_a_never_statement,
             in_unsafe_fn,
             in_written_unsafe_block,
@@ -569,6 +573,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: *in_unsafe_block,
             tokens: tokens.clone(),
             closure_body_next: *closure_body_next,
+            last_statement_type_next: *last_statement_type_next,
+            last_statement_type: last_statement_type.clone(),
             last_block_has_a_never_statement: *last_block_has_a_never_statement,
             in_unsafe_fn: *in_unsafe_fn,
             in_written_unsafe_block: *in_written_unsafe_block,
@@ -654,6 +660,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block,
             tokens,
             closure_body_next,
+            last_statement_type_next,
+            last_statement_type,
             last_block_has_a_never_statement,
             in_unsafe_fn,
             in_written_unsafe_block,
@@ -732,6 +740,8 @@ impl<'a> TypeChecker<'a> {
         self.in_unsafe_block = in_unsafe_block;
         self.tokens = tokens;
         self.closure_body_next = closure_body_next;
+        self.last_statement_type_next = last_statement_type_next;
+        self.last_statement_type = last_statement_type;
         self.last_block_has_a_never_statement = last_block_has_a_never_statement;
         self.in_unsafe_fn = in_unsafe_fn;
         self.in_written_unsafe_block = in_written_unsafe_block;

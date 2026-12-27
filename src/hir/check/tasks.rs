@@ -944,27 +944,8 @@ impl TypeChecker<'_> {
 
         // Nothing reads the result of a task that is a statement, so its last value is a
         // statement too. A statement drops its value. The last value of a block does not.
+        let mut tail_is_a_statement = false;
         if place != Some(SpawnPlace::Let) {
-            // A task that can fail needs a handle, so that its join gives the failure to the
-            // block. The type of a tail that names a variable of the task is not known here, and
-            // the probe can report that variable as undefined. The check of the body below
-            // reports each real error of the tail, so the errors of the probe are dropped.
-            let tail_ty = match &*expr {
-                Expr::TaskBlock(TaskBlockExpr {
-                    ret: Some(tail), ..
-                }) => Some(self.operand_type_without_diagnostics(tail)),
-                _ => None,
-            };
-            if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
-                self.task_error(
-                    DiagnosticCode::E3060,
-                    format!(
-                        "this task can fail with '{err}', so it needs a handle that the `tasks` \
-                         block joins: `let h = spawn {{ .. }};` and then `h.join()`"
-                    ),
-                    &span,
-                );
-            }
             if let Expr::TaskBlock(tb) = &mut *expr {
                 if let Some(tail) = tb.ret.take() {
                     let span = tail.span();
@@ -973,6 +954,7 @@ impl TypeChecker<'_> {
                         has_semi: true,
                         span,
                     }));
+                    tail_is_a_statement = true;
                 }
             }
         }
@@ -1032,7 +1014,23 @@ impl TypeChecker<'_> {
         let outer_ret = self.current_return_type.replace(Type::Unknown);
         let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.drops_enter_task();
-        let mut ty = self.check_task_body(expr, consume, |_| {});
+        let mut ty = self.check_task_body(expr, consume, |this| {
+            this.last_statement_type_next = tail_is_a_statement;
+        });
+        // A task that can fail needs a handle, so that its join gives the failure to the block.
+        // The check of the body gave the type of the last value, which reads the variables of
+        // the task.
+        let tail_ty = self.last_statement_type.take();
+        if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
+            self.task_error(
+                DiagnosticCode::E3060,
+                format!(
+                    "this task can fail with '{err}', so it needs a handle that the `tasks` \
+                     block joins: `let h = spawn {{ .. }};` and then `h.join()`"
+                ),
+                &span,
+            );
+        }
         let holds = self.drops_exit_task();
         if let Expr::TaskBlock(tb) = &mut *expr {
             tb.stmts.splice(0..0, holds);
