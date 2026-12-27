@@ -736,7 +736,7 @@ impl<'a> GlobalAstEnv<'a> {
             // Whatever this one calls can be reached from a compile-time context too.
             let mut uses = std::collections::HashSet::new();
             for stmt in &func.body {
-                TypeChecker::extract_uses_stmt(stmt, &mut uses);
+                TypeChecker::extract_use_names_stmt(stmt, &mut uses);
             }
             pending.extend(uses);
             self.comptime_bodies
@@ -771,6 +771,31 @@ impl<'a> GlobalAstEnv<'a> {
 pub struct Holder {
     pub name: String,
     pub local: Option<crate::syntax::LocalId>,
+}
+
+/// A use of a name in the program, with the variable that it names. `local` is `None` for a
+/// name with no variable, such as a function, and for a call by name, which can call a closure
+/// variable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Use {
+    pub(crate) name: crate::symbol::Symbol,
+    pub(crate) local: Option<crate::syntax::LocalId>,
+}
+
+impl Use {
+    pub(crate) fn of(id: &IdentifierExpr) -> Self {
+        Self {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
+    pub(crate) fn by_name(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            local: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1940,35 +1965,60 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The names of [`Self::extract_uses_block`].
+    pub fn extract_use_names_block(
+        stmts: &[Statement],
+        tail: Option<&Expr>,
+        names: &mut HashSet<String>,
+    ) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_block(stmts, tail, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
+    /// The names of [`Self::extract_uses_stmt`].
+    pub fn extract_use_names_stmt(stmt: &Statement, names: &mut HashSet<String>) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_stmt(stmt, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
+    /// The names of [`Self::extract_uses_expr`].
+    pub fn extract_use_names_expr(expr: &Expr, names: &mut HashSet<String>) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_expr(expr, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
     /// The uses in a block's statements and the value it ends with. After a `let` in the
     /// block, its name is the new variable, so a later use of the name is not a use of a
     /// variable from outside the block.
-    pub fn extract_uses_block(
+    pub(crate) fn extract_uses_block(
         stmts: &[Statement],
         tail: Option<&Expr>,
-        uses: &mut std::collections::HashSet<String>,
+        uses: &mut HashSet<Use>,
     ) {
-        let mut declared = std::collections::HashSet::new();
-        let mut add = |found: std::collections::HashSet<String>,
-                       declared: &std::collections::HashSet<String>| {
-            uses.extend(found.into_iter().filter(|name| !declared.contains(name)));
+        let mut declared = HashSet::new();
+        let mut add = |found: HashSet<Use>, declared: &HashSet<crate::symbol::Symbol>| {
+            uses.extend(found.into_iter().filter(|u| !declared.contains(&u.name)));
         };
         for stmt in stmts {
-            let mut found = std::collections::HashSet::new();
+            let mut found = HashSet::new();
             Self::extract_uses_stmt(stmt, &mut found);
             add(found, &declared);
             if let Statement::LetDecl(l) = stmt {
-                declared.insert(l.name.to_string());
+                declared.insert(l.name.clone());
             }
         }
         if let Some(tail) = tail {
-            let mut found = std::collections::HashSet::new();
+            let mut found = HashSet::new();
             Self::extract_uses_expr(tail, &mut found);
             add(found, &declared);
         }
     }
 
-    pub fn extract_uses_stmt(stmt: &Statement, uses: &mut std::collections::HashSet<String>) {
+    /// The uses in `stmt`, each with the variable that it names.
+    pub(crate) fn extract_uses_stmt(stmt: &Statement, uses: &mut HashSet<Use>) {
         match stmt {
             Statement::ExprStmt(e) => Self::extract_uses_expr(&e.expr, uses),
             Statement::Return(r) => {
@@ -2001,15 +2051,19 @@ impl<'a> TypeChecker<'a> {
             Statement::Assert(a) => Self::extract_uses_expr(&a.expr, uses),
             // A drop uses what it frees, and leaves a mark a body already rewritten is known by.
             Statement::Drop(d) => {
-                uses.insert(d.name.to_string());
-                uses.insert(crate::hir::check::drops::DROP_MARK.to_string());
+                uses.insert(Use {
+                    name: d.name.clone(),
+                    local: d.local,
+                });
+                uses.insert(Use::by_name(crate::hir::check::drops::DROP_MARK));
             }
             _ => {}
         }
     }
 
-    pub fn extract_uses_expr(expr: &Expr, uses: &mut std::collections::HashSet<String>) {
-        fn topology(value: &Topology, uses: &mut std::collections::HashSet<String>) {
+    /// The uses in `expr`, each with the variable that it names.
+    pub(crate) fn extract_uses_expr(expr: &Expr, uses: &mut HashSet<Use>) {
+        fn topology(value: &Topology, uses: &mut HashSet<Use>) {
             match value {
                 Topology::NPU(index)
                 | Topology::AccCore(index)
@@ -2034,7 +2088,7 @@ impl<'a> TypeChecker<'a> {
 
         match expr {
             Expr::Identifier(id) => {
-                uses.insert(id.name.to_string());
+                uses.insert(Use::of(id));
             }
             Expr::MemberAccess(m) => Self::extract_uses_expr(&m.base, uses),
             Expr::MethodCall(m) => {
@@ -2044,7 +2098,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(f) => {
-                uses.insert(f.name.to_string());
+                uses.insert(Use::by_name(&f.name));
                 for a in &f.args {
                     Self::extract_uses_expr(a, uses);
                 }
@@ -2115,7 +2169,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::If(i) => {
-                let walk = |uses: &mut std::collections::HashSet<String>| {
+                let walk = |uses: &mut HashSet<Use>| {
                     crate::hir::check::else_if_uses::count_a_walk();
                     Self::extract_uses_expr(&i.cond, uses);
                     Self::extract_uses_block(&i.then_block, None, uses);
@@ -3930,13 +3984,13 @@ fn seeds_in_expr(expr: &Expr, out: &mut Vec<String>) {
 
 fn push_uses_expr(expr: &Expr, out: &mut Vec<String>) {
     let mut uses = std::collections::HashSet::new();
-    TypeChecker::extract_uses_expr(expr, &mut uses);
+    TypeChecker::extract_use_names_expr(expr, &mut uses);
     out.extend(uses);
 }
 
 fn push_uses_stmt(stmt: &Statement, out: &mut Vec<String>) {
     let mut uses = std::collections::HashSet::new();
-    TypeChecker::extract_uses_stmt(stmt, &mut uses);
+    TypeChecker::extract_use_names_stmt(stmt, &mut uses);
     out.extend(uses);
 }
 

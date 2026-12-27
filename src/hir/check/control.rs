@@ -833,9 +833,9 @@ impl<'a> TypeChecker<'a> {
 
         // A name that a branch declares with its own `let` is a different variable there.
         let mut branch_uses = std::collections::HashSet::new();
-        Self::extract_uses_block(&if_expr.then_block, None, &mut branch_uses);
+        Self::extract_use_names_block(&if_expr.then_block, None, &mut branch_uses);
         if let Some(else_block) = &if_expr.else_block {
-            Self::extract_uses_block(else_block, None, &mut branch_uses);
+            Self::extract_use_names_block(else_block, None, &mut branch_uses);
         }
         // The condition is a `bool`: its borrows end before a branch runs, and the variable of
         // `let x = if ...` does not hold them.
@@ -1637,7 +1637,7 @@ impl<'a> TypeChecker<'a> {
 
     fn branch_reads_or_exits(stmts: &[Statement], var: &str) -> bool {
         let mut uses = std::collections::HashSet::new();
-        Self::extract_uses_block(stmts, None, &mut uses);
+        Self::extract_use_names_block(stmts, None, &mut uses);
         if uses.contains(var) {
             return true;
         }
@@ -2030,7 +2030,7 @@ impl<'a> TypeChecker<'a> {
                 let mut arm_uses = std::collections::HashSet::new();
                 for arm in arms.iter() {
                     let mut uses = std::collections::HashSet::new();
-                    Self::extract_uses_block(&arm.body, None, &mut uses);
+                    Self::extract_use_names_block(&arm.body, None, &mut uses);
                     let mut bound = Vec::new();
                     pattern_names(&arm.pattern, &mut bound);
                     for name in &bound {

@@ -544,7 +544,7 @@ impl<'a> TypeChecker<'a> {
             }
             if let Some(evaluates) = evaluates {
                 let mut names = HashSet::new();
-                Self::extract_uses_expr(evaluates, &mut names);
+                Self::extract_use_names_expr(evaluates, &mut names);
                 for name in names {
                     let sym: crate::symbol::Symbol = name.into();
                     uses.header_reads.insert(sym.clone());
@@ -707,7 +707,7 @@ impl<'a> TypeChecker<'a> {
         let mut last_use = Self::compute_block_liveness(body);
         if let Some(tail) = tail {
             let mut names = HashSet::new();
-            Self::extract_uses_expr(tail, &mut names);
+            Self::extract_use_names_expr(tail, &mut names);
             for name in names {
                 last_use.insert(name.into(), body.len());
             }
@@ -754,7 +754,7 @@ impl<'a> TypeChecker<'a> {
             .collect();
         if let Some(tail) = tail {
             let mut names = HashSet::new();
-            Self::extract_uses_expr(tail, &mut names);
+            Self::extract_use_names_expr(tail, &mut names);
             reads.push(names.into_iter().map(Into::into).collect());
             assigns.push(None);
             breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
@@ -824,12 +824,12 @@ impl<'a> TypeChecker<'a> {
         };
         let mut names = HashSet::new();
         match value {
-            Some(value) => Self::extract_uses_expr(value, &mut names),
-            None => Self::extract_uses_stmt(stmt, &mut names),
+            Some(value) => Self::extract_use_names_expr(value, &mut names),
+            None => Self::extract_use_names_stmt(stmt, &mut names),
         }
         let target = target.filter(|t| !names.contains(t.as_ref()));
         if target.is_none() {
-            Self::extract_uses_stmt(stmt, &mut names);
+            Self::extract_use_names_stmt(stmt, &mut names);
         }
         (names.into_iter().map(Into::into).collect(), target)
     }
@@ -840,7 +840,7 @@ impl<'a> TypeChecker<'a> {
         let mut last_use = HashMap::new();
         for (i, stmt) in body.iter().enumerate() {
             let mut uses = std::collections::HashSet::new();
-            Self::extract_uses_stmt(stmt, &mut uses);
+            Self::extract_use_names_stmt(stmt, &mut uses);
             for var in uses {
                 last_use.insert(var.into(), i);
             }
@@ -2584,7 +2584,7 @@ impl<'a> TypeChecker<'a> {
             };
             if !holds {
                 let mut names = HashSet::new();
-                Self::extract_uses_expr(inv, &mut names);
+                Self::extract_use_names_expr(inv, &mut names);
                 let var = var.as_deref().filter(|v| names.contains(*v));
                 let proof = InvariantProof::Next { at_continue, var };
                 self.report_unproven_invariant(inv, proof, None);

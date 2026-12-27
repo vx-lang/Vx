@@ -405,7 +405,7 @@ impl BlockUseList {
         let mut list = BlockUseList::default();
         for (i, stmt) in body.iter().enumerate() {
             let mut used = HashSet::new();
-            TypeChecker::extract_uses_stmt(stmt, &mut used);
+            TypeChecker::extract_use_names_stmt(stmt, &mut used);
             list.used.push(used);
             let mut assigned = HashSet::new();
             super::across_lanes::visit_stmts(std::slice::from_ref(stmt), &mut |s| {
@@ -425,7 +425,7 @@ impl BlockUseList {
         }
         if let Some(value) = value {
             let mut used = HashSet::new();
-            TypeChecker::extract_uses_expr(value, &mut used);
+            TypeChecker::extract_use_names_expr(value, &mut used);
             list.used.push(used);
         }
         // An empty block still has one position, so a drop has somewhere to go.
@@ -1456,7 +1456,7 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let already = body.iter().any(|s| {
             let mut uses = HashSet::new();
-            Self::extract_uses_stmt(s, &mut uses);
+            Self::extract_use_names_stmt(s, &mut uses);
             uses.contains(DROP_MARK)
         });
         let rewrite = !already;

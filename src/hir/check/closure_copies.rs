@@ -51,9 +51,13 @@ impl TypeChecker<'_> {
         let Some(local) = self.local_of(name) else {
             return;
         };
-        let Some(c) = (self.closure_copies.iter())
-            .find(|c| c.local == local && self.borrow.is_variable_used_after(&c.closure))
-        else {
+        let Some(c) = (self.closure_copies.iter()).find(|c| {
+            let closure = crate::hir::env::Holder {
+                name: c.closure.clone(),
+                local: self.local_of(&c.closure),
+            };
+            c.local == local && self.borrow.is_variable_used_after(&closure)
+        }) else {
             return;
         };
         let message = format!(

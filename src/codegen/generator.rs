@@ -284,7 +284,7 @@ fn flat_emission_order(functions: &[crate::syntax::Function]) -> Vec<usize> {
         order.push(i);
         let mut uses = std::collections::HashSet::new();
         for stmt in &functions[i].body {
-            crate::hir::TypeChecker::extract_uses_stmt(stmt, &mut uses);
+            crate::hir::TypeChecker::extract_use_names_stmt(stmt, &mut uses);
         }
         let mut uses: Vec<_> = uses.into_iter().collect();
         uses.sort();
