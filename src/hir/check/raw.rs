@@ -2751,15 +2751,9 @@ pub(crate) fn body_reassigns(body: &[Statement], var: &crate::hir::prover::Var) 
 }
 
 /// The variables that `body` writes at any depth: the root of each assignment, such as `x` in
-/// `x.f[i] = ..`, each variable that an `mlir!` block clobbers, and the root of each `&mut`.
-pub(crate) fn names_a_body_writes(body: &[Statement]) -> std::collections::HashSet<String> {
-    (body_writes(body).list.into_iter())
-        .map(|w| w.root.name.to_string())
-        .collect()
-}
-
-/// The variables of [`names_a_body_writes`], each with its local. A write of a variable that the
-/// body declares holds the local of that variable, not of an outer variable of its name.
+/// `x.f[i] = ..`, each variable that an `mlir!` block clobbers, and the root of each `&mut`. A
+/// write of a variable that the body declares holds the local of that variable, not of an outer
+/// variable of its name.
 pub(crate) fn vars_a_body_writes(body: &[Statement]) -> Vec<crate::hir::prover::Var> {
     body_writes(body).list.into_iter().map(|w| w.root).collect()
 }
