@@ -876,7 +876,7 @@ impl<'a> TypeChecker<'a> {
                     decl.local,
                     from_a_raw_pointer,
                 );
-                self.note_token_let(&decl.name, decl.span);
+                self.note_token_let(&decl.name, decl.local, decl.span);
             }
             Statement::ForLoop(floop) => self.check_for_loop_stmt(floop, consume, return_type),
             Statement::Loop(lp) => self.check_loop_stmt(lp, return_type),

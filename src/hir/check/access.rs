@@ -2704,14 +2704,15 @@ impl<'a> TypeChecker<'a> {
         }
         // A token of a lane copy holds its borrow with no reference that the code generators
         // keep.
-        let copy_tokens: std::collections::HashSet<String> = self
-            .tokens
-            .iter()
-            .filter(|(t, ..)| {
-                self.lookup(t.as_ref())
-                    .is_some_and(|(ty, _)| crate::syntax::types::is_copy_token(ty))
+        let copy_tokens: Vec<crate::hir::env::Holder> = (self.tokens.iter())
+            .filter(|(t, _)| {
+                self.type_of_local(t)
+                    .is_some_and(crate::syntax::types::is_copy_token)
             })
-            .map(|(t, ..)| t.as_ref().to_string())
+            .map(|(t, _)| crate::hir::env::Holder {
+                name: t.name.to_string(),
+                local: t.local,
+            })
             .collect();
         let base = self.borrowed_var(name);
         let live = self.borrow.live_borrows(&base).to_vec();
@@ -2719,9 +2720,7 @@ impl<'a> TypeChecker<'a> {
             // Overlapping borrows are refused by `check_borrow_conflicts` already.
             b.is_mut
                 && !self.borrow.held_by_pending_let(b)
-                && !b
-                    .holder_name()
-                    .is_some_and(|n| copy_tokens.iter().any(|t| t == n))
+                && !copy_tokens.iter().any(|t| b.is_held_by(t))
                 && !self.places_may_alias(path, &b.path)
                 && path
                     .iter()

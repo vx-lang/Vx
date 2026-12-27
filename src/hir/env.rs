@@ -998,9 +998,9 @@ pub struct TypeChecker<'a> {
     pub(crate) borrow_clause_errors: std::collections::HashSet<(Span, String)>,
     pub errors: crate::diagnostic::DiagnosticsVec,
     pub(crate) in_unsafe_block: bool,
-    /// The variables that hold a token of `transfer_async`, with the place of their `let` and
-    /// the depth of their scope. Each one must be waited before its scope ends (E6036).
-    pub(crate) tokens: Vec<(crate::symbol::Symbol, Span, usize)>,
+    /// The variables that hold a token of `transfer_async`, each as a use at its `let`, with
+    /// the depth of its scope. Each one must be waited before its scope ends (E6036).
+    pub(crate) tokens: Vec<(IdentifierExpr, usize)>,
     /// The next block with a separate value is the body of a closure. Its value then gets the
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
@@ -3524,7 +3524,7 @@ impl<'a> TypeChecker<'a> {
             param_locals.push(local);
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
-            self.note_token_let(name, func.span);
+            self.note_token_let(name, Some(local), func.span);
             self.record_param(local, ty.clone());
             self.set_mutable(local, func.mut_params.contains(name));
         }
