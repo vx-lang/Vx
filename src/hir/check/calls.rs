@@ -1693,7 +1693,8 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     self.holders_in_each(args)
                 };
-                let mut held_names = std::iter::once(resolved_name.to_string()).collect();
+                let mut held_names =
+                    std::iter::once(crate::hir::env::Use::of(&callee_var)).collect();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(std::collections::HashSet::new());
                 let builtin_splat = resolved_name.as_ref() == "splat"
