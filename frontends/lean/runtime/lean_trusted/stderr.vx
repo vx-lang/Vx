@@ -17,7 +17,7 @@ import std::vec;
 /// standard error does not stop the program.
 pub fn write_to_stderr(bytes : &Vec<u8>) -> void {
   let len = bytes.len() as u64;
-  let start : *const u8 = bytes.as_mut_ptr();
+  let start : *const u8 = bytes.as_ptr();
   let mut done : u64 = 0u64;
   while done < len {
     // `start` holds `len` bytes, so `len - done` bytes are left from `done`.
