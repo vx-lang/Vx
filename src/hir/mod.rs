@@ -380,6 +380,11 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         assert_eq!(axis.value.as_ref(), "0", "len() reads the outermost axis");
     }
 
+    /// The last statement that names `name`, for any variable of the name.
+    fn last_use(liveness: &crate::hir::borrow_cx::LastUses, name: &str) -> Option<usize> {
+        liveness.get(name)?.iter().map(|&(_, i)| i).max()
+    }
+
     #[test]
     fn test_sema_liveness_analysis() {
         let input = r#"
@@ -408,21 +413,21 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         // 4: let c = 3;
         // 5: return c;
 
-        let liveness = TypeChecker::compute_block_liveness(body);
+        let liveness = TypeChecker::block_uses(body, None).last_use;
 
         assert_eq!(
-            liveness.get("a"),
-            Some(&2),
+            last_use(&liveness, "a"),
+            Some(2),
             "a is last used in print(a) at index 2"
         );
         assert_eq!(
-            liveness.get("b"),
-            Some(&3),
+            last_use(&liveness, "b"),
+            Some(3),
             "b is last used in print(b) at index 3"
         );
         assert_eq!(
-            liveness.get("c"),
-            Some(&5),
+            last_use(&liveness, "c"),
+            Some(5),
             "c is last used in return c at index 5"
         );
     }
@@ -441,11 +446,11 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().expect("comptime block parses");
 
-        let liveness = TypeChecker::compute_block_liveness(&program.functions[0].body);
+        let liveness = TypeChecker::block_uses(&program.functions[0].body, None).last_use;
 
         assert_eq!(
-            liveness.get("value"),
-            Some(&1),
+            last_use(&liveness, "value"),
+            Some(1),
             "a value used by a comptime block result remains live at that statement"
         );
     }
@@ -464,11 +469,11 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().expect("unsafe block parses");
 
-        let liveness = TypeChecker::compute_block_liveness(&program.functions[0].body);
+        let liveness = TypeChecker::block_uses(&program.functions[0].body, None).last_use;
 
         assert_eq!(
-            liveness.get("value"),
-            Some(&1),
+            last_use(&liveness, "value"),
+            Some(1),
             "a value used by an unsafe block result remains live at that statement"
         );
     }
@@ -484,11 +489,11 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().expect("autodiff program parses");
 
-        let liveness = TypeChecker::compute_block_liveness(&program.functions[1].body);
+        let liveness = TypeChecker::block_uses(&program.functions[1].body, None).last_use;
 
         assert_eq!(
-            liveness.get("x"),
-            Some(&0),
+            last_use(&liveness, "x"),
+            Some(0),
             "an autodiff argument is read by the expression that contains it"
         );
     }
