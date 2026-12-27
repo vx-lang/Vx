@@ -121,7 +121,7 @@ use crate::syntax;
 #[derive(Clone, Copy)]
 pub(crate) struct LoopHeader<'e> {
     /// The variable a `for` loop declares.
-    pub(crate) binds: Option<&'e str>,
+    pub(crate) binds: Option<crate::syntax::LocalId>,
     /// The iterator a `for` loop takes each value from.
     pub(crate) evaluates: Option<&'e Expr>,
 }
@@ -539,17 +539,16 @@ impl<'a> TypeChecker<'a> {
         let mut uses = Self::block_uses(body, None);
         if let Some(LoopHeader { binds, evaluates }) = header {
             uses.is_loop = true;
-            if let Some(name) = binds {
-                uses.declared_from.insert(name.into(), 0);
+            if let Some(local) = binds {
+                uses.declares.insert(local);
             }
             if let Some(evaluates) = evaluates {
-                let mut names = HashSet::new();
-                Self::extract_use_names_expr(evaluates, &mut names);
-                for name in names {
-                    let sym: crate::symbol::Symbol = name.into();
-                    uses.header_reads.insert(sym.clone());
-                    uses.last_use.entry(sym).or_insert(0);
+                let mut found = HashSet::new();
+                Self::extract_uses_expr(evaluates, &mut found);
+                for u in &found {
+                    uses.note_use(u.clone(), 0);
                 }
+                uses.header_reads = crate::hir::borrow_cx::uses_by_name(found);
             }
         }
 
@@ -704,40 +703,46 @@ impl<'a> TypeChecker<'a> {
     /// ends with after its statements, such as an `unsafe` block's result; it counts as one more
     /// statement.
     pub(crate) fn block_uses(body: &[Statement], tail: Option<&Expr>) -> BlockUses {
-        let mut last_use = Self::compute_block_liveness(body);
-        if let Some(tail) = tail {
-            let mut names = HashSet::new();
-            Self::extract_use_names_expr(tail, &mut names);
-            for name in names {
-                last_use.insert(name.into(), body.len());
-            }
-        }
-        let mut declared_from = HashMap::new();
-        for (i, stmt) in body.iter().enumerate() {
-            if let Statement::LetDecl(l) = stmt {
-                declared_from.entry(l.name.clone()).or_insert(i + 1);
-            }
-        }
-        // A call by a name may call a local closure, so its name counts as a use with no local.
-        let mut use_locals: HashMap<crate::symbol::Symbol, HashSet<_>> = HashMap::new();
-        let mut note_use = |e: &Expr| match e {
-            Expr::Identifier(id) => {
-                use_locals
-                    .entry(id.name.clone())
-                    .or_default()
-                    .insert(id.local);
-            }
-            Expr::FunctionCall(c) => {
-                use_locals.entry(c.name.clone()).or_default().insert(None);
-            }
-            _ => {}
+        use crate::hir::borrow_cx::uses_by_name;
+        let mut uses = BlockUses::default();
+        // A use with no ID, such as the call of a closure variable, of a name that an earlier
+        // `let` of the block declares is a use of that variable.
+        let mut lets: HashMap<crate::symbol::Symbol, crate::syntax::LocalId> = HashMap::new();
+        let resolve = |found: HashSet<crate::hir::env::Use>, lets: &HashMap<_, _>| {
+            found
+                .into_iter()
+                .map(|mut u| {
+                    if u.local.is_none() {
+                        u.local = lets.get(&u.name).copied();
+                    }
+                    u
+                })
+                .collect::<HashSet<_>>()
         };
-        syntax::expr::visit_exprs(body, &mut note_use);
-        if let Some(tail) = tail {
-            syntax::expr::visit_expr(tail, &mut note_use);
+        let (mut reads, mut assigns) = (Vec::new(), Vec::new());
+        for (i, stmt) in body.iter().enumerate() {
+            let mut found = HashSet::new();
+            Self::extract_uses_stmt(stmt, &mut found);
+            for u in resolve(found, &lets) {
+                uses.note_use(u, i);
+            }
+            let (read, assign) = Self::reads_and_assigns(stmt);
+            reads.push(uses_by_name(resolve(read, &lets)));
+            assigns.push(assign);
+            if let Statement::LetDecl(l) = stmt {
+                if let Some(local) = l.local {
+                    lets.insert(l.name.clone(), local);
+                    uses.declares.insert(local);
+                }
+            }
         }
-        let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
-            body.iter().map(Self::reads_and_assigns).unzip();
+        let mut tail_uses = HashSet::new();
+        if let Some(tail) = tail {
+            Self::extract_uses_expr(tail, &mut tail_uses);
+            for u in resolve(tail_uses.clone(), &lets) {
+                uses.note_use(u, body.len());
+            }
+        }
         let one = std::slice::from_ref;
         let mut breaks: Vec<bool> = body
             .iter()
@@ -753,9 +758,7 @@ impl<'a> TypeChecker<'a> {
             .map(|s| syntax::expr::holds_a_return(one(s)))
             .collect();
         if let Some(tail) = tail {
-            let mut names = HashSet::new();
-            Self::extract_use_names_expr(tail, &mut names);
-            reads.push(names.into_iter().map(Into::into).collect());
+            reads.push(uses_by_name(resolve(tail_uses, &lets)));
             assigns.push(None);
             breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
             continues.push(syntax::expr::expr_continues_loop(tail));
@@ -766,20 +769,12 @@ impl<'a> TypeChecker<'a> {
         assert_eq!(breaks.len(), reads.len());
         assert_eq!(continues.len(), reads.len());
         assert_eq!(bare_block.len(), reads.len());
-        let mut uses = BlockUses {
-            last_use,
-            use_locals,
-            declared_from,
-            header_reads: HashSet::new(),
-            is_loop: false,
-            reads,
-            assigns,
-            breaks,
-            continues,
-            bare_block,
-            returns,
-            ..Default::default()
-        };
+        uses.reads = reads;
+        uses.assigns = assigns;
+        uses.breaks = breaks;
+        uses.continues = continues;
+        uses.bare_block = bare_block;
+        uses.returns = returns;
         uses.index();
         uses
     }
@@ -810,42 +805,36 @@ impl<'a> TypeChecker<'a> {
     /// What `stmt` reads, and the variable it gives a new value without reading it first.
     fn reads_and_assigns(
         stmt: &Statement,
-    ) -> (
-        HashSet<crate::symbol::Symbol>,
-        Option<crate::symbol::Symbol>,
-    ) {
+    ) -> (HashSet<crate::hir::env::Use>, Option<crate::hir::env::Use>) {
         let (target, value) = match stmt {
             Statement::Assign(a) => match &a.lhs {
-                Expr::Identifier(id) => (Some(id.name.clone()), Some(&a.rhs)),
+                Expr::Identifier(id) => (Some(crate::hir::env::Use::of(id)), Some(&a.rhs)),
                 _ => (None, None),
             },
-            Statement::LetDecl(l) => (Some(l.name.clone()), Some(&l.expr)),
+            Statement::LetDecl(l) => (
+                Some(crate::hir::env::Use {
+                    name: l.name.clone(),
+                    local: l.local,
+                }),
+                Some(&l.expr),
+            ),
             _ => (None, None),
         };
-        let mut names = HashSet::new();
+        let mut uses = HashSet::new();
         match value {
-            Some(value) => Self::extract_use_names_expr(value, &mut names),
-            None => Self::extract_use_names_stmt(stmt, &mut names),
+            Some(value) => Self::extract_uses_expr(value, &mut uses),
+            None => Self::extract_uses_stmt(stmt, &mut uses),
         }
-        let target = target.filter(|t| !names.contains(t.as_ref()));
+        // A value that reads the variable it gives to does not end the old value.
+        let target = target.filter(|t| {
+            !uses.iter().any(|u| {
+                u.name == t.name && (u.local.is_none() || t.local.is_none() || u.local == t.local)
+            })
+        });
         if target.is_none() {
-            Self::extract_use_names_stmt(stmt, &mut names);
+            Self::extract_uses_stmt(stmt, &mut uses);
         }
-        (names.into_iter().map(Into::into).collect(), target)
-    }
-
-    pub(crate) fn compute_block_liveness(
-        body: &[Statement],
-    ) -> HashMap<crate::symbol::Symbol, usize> {
-        let mut last_use = HashMap::new();
-        for (i, stmt) in body.iter().enumerate() {
-            let mut uses = std::collections::HashSet::new();
-            Self::extract_use_names_stmt(stmt, &mut uses);
-            for var in uses {
-                last_use.insert(var.into(), i);
-            }
-        }
-        last_use
+        (uses, target)
     }
 
     /// A `break` or `continue` with no loop around it in its own function or closure (E3064).
@@ -2251,7 +2240,7 @@ impl<'a> TypeChecker<'a> {
             });
         self.drops_enter_loop();
         let header = LoopHeader {
-            binds: Some(iter.as_str()),
+            binds: Some(local),
             evaluates: Some(&**iterable),
         };
         let bounds = match range_bounds {
@@ -3706,8 +3695,7 @@ impl<'a> TypeChecker<'a> {
         if !holders.is_empty() {
             self.borrow.begin_field_value(
                 self.current_assignment_target
-                    .borrower()
-                    .as_deref()
+                    .holder()
                     .expect("a field with a holder has a root"),
             );
         }

@@ -755,13 +755,14 @@ impl<'a> TypeChecker<'a> {
     /// use: the branches run after it, so a borrow they use must not end while it is checked.
     fn check_head_of_branches(
         &mut self,
-        branch_uses: std::collections::HashSet<String>,
+        branch_uses: std::collections::HashSet<crate::hir::env::Use>,
         check: impl FnOnce(&mut Self) -> Type,
     ) -> Type {
-        self.borrow.enter_block(crate::hir::borrow_cx::BlockUses {
-            last_use: branch_uses.into_iter().map(|n| (n.into(), 1)).collect(),
-            ..Default::default()
-        });
+        let mut head = crate::hir::borrow_cx::BlockUses::default();
+        for u in branch_uses {
+            head.note_use(u, 1);
+        }
+        self.borrow.enter_block(head);
         let ty = check(self);
         self.borrow.exit_block();
         ty
@@ -833,9 +834,9 @@ impl<'a> TypeChecker<'a> {
 
         // A name that a branch declares with its own `let` is a different variable there.
         let mut branch_uses = std::collections::HashSet::new();
-        Self::extract_use_names_block(&if_expr.then_block, None, &mut branch_uses);
+        Self::extract_uses_block(&if_expr.then_block, None, &mut branch_uses);
         if let Some(else_block) = &if_expr.else_block {
-            Self::extract_use_names_block(else_block, None, &mut branch_uses);
+            Self::extract_uses_block(else_block, None, &mut branch_uses);
         }
         // The condition is a `bool`: its borrows end before a branch runs, and the variable of
         // `let x = if ...` does not hold them.
@@ -2030,12 +2031,10 @@ impl<'a> TypeChecker<'a> {
                 let mut arm_uses = std::collections::HashSet::new();
                 for arm in arms.iter() {
                     let mut uses = std::collections::HashSet::new();
-                    Self::extract_use_names_block(&arm.body, None, &mut uses);
+                    Self::extract_uses_block(&arm.body, None, &mut uses);
                     let mut bound = Vec::new();
                     pattern_names(&arm.pattern, &mut bound);
-                    for name in &bound {
-                        uses.remove(name.as_ref());
-                    }
+                    uses.retain(|u| !bound.contains(&u.name));
                     arm_uses.extend(uses);
                 }
                 let target = std::mem::replace(
