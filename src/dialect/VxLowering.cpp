@@ -568,8 +568,9 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
   // A plugin reads the operands out of the slots as they stand when the launch
   // is called, which is before any of the region runs. That matches what the
   // loads above would have produced only if nothing in the region writes to an
-  // input's slot first. Nothing does today -- the region holds one matmul and
-  // at most a zero fill -- but the reading is only valid while that is true.
+  // input's slot first. The region can hold one zero fill, one matmul, one
+  // allocation, and one store of the result, so this loop rejects a store into
+  // an input slot.
   for (Block &block : body) {
     for (Operation &opRef : block) {
       if (opRef.getName().getStringRef() != "memref.store" ||
