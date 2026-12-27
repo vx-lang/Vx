@@ -1842,13 +1842,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether `fact` names a local that a nearer variable of its name hides here.
-    pub(crate) fn names_a_hidden_local(&self, fact: &crate::hir::check_state::Fact) -> bool {
-        (fact.vars().into_iter().flatten())
-            .any(|v| v.local.is_some() && self.local_of(&v.name) != v.local)
-    }
-
-    /// The variable `name` here, for the prover.
     /// Whether the local `l` is a variable of an open scope, also a hidden one.
     pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
         self.is_a_local_of_the_first_scopes(l, self.scopes.len())
@@ -1864,6 +1857,7 @@ impl<'a> TypeChecker<'a> {
         (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
     }
 
+    /// The variable `name` here, for the prover.
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
             name: name.clone(),
