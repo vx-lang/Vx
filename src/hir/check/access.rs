@@ -4101,7 +4101,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn track_reference_arg_borrow(
         &mut self,
-        base: &str,
+        var: &crate::hir::borrow_cx::BorrowedVar,
         path: Vec<String>,
         access_is_mut: bool,
         record_is_mut: bool,
@@ -4115,8 +4115,8 @@ impl<'a> TypeChecker<'a> {
         // sweep the access checks run, #276) before the shared-XOR-mutable conflict check.
         // One error, as in `check_borrow_conflicts`.
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
-        let var = self.borrowed_var(base);
-        for b in &self.borrow.live_borrows(&var).to_vec() {
+        let base = &var.name;
+        for b in &self.borrow.live_borrows(var).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !self.places_may_alias(&path, &b.path) {
                 continue;
@@ -4128,20 +4128,20 @@ impl<'a> TypeChecker<'a> {
             // As in `check_borrow_conflicts`.
             if !access_is_mut
                 && self.borrow.held_by_pending_let(b)
-                && (!b.is_mut || self.borrow.made_by_an_open_operand(&var, b))
-                || self.borrow.is_pointer_argument(&var, b)
+                && (!b.is_mut || self.borrow.made_by_an_open_operand(var, b))
+                || self.borrow.is_pointer_argument(var, b)
             {
                 continue;
             }
             let reserved =
-                access_is_mut && self.borrow.receiver_hold(&var, b).is_some_and(|(_, m)| m);
+                access_is_mut && self.borrow.receiver_hold(var, b).is_some_and(|(_, m)| m);
             let found = if b.is_mut || reserved {
                 (
                     crate::diagnostic::DiagnosticCode::E4004,
                     format!(
                         "Cannot borrow '{}' because it is already borrowed as mutable.{}",
                         base,
-                        self.held_by_note(b, &var)
+                        self.held_by_note(b, var)
                     ),
                 )
             } else if access_is_mut {
@@ -4150,7 +4150,7 @@ impl<'a> TypeChecker<'a> {
                     format!(
                         "Cannot borrow '{}' as mutable because it is also borrowed as immutable.{}",
                         base,
-                        self.held_by_note(b, &var)
+                        self.held_by_note(b, var)
                     ),
                 )
             } else {
@@ -4172,7 +4172,7 @@ impl<'a> TypeChecker<'a> {
         if persist {
             let mut path = path;
             crate::hir::places::push_whole(&mut path);
-            self.record_result_borrow(&var, path, record_is_mut, false);
+            self.record_result_borrow(var, path, record_is_mut, false);
         }
     }
 
