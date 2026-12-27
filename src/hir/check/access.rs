@@ -3713,7 +3713,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .map(|e| {
                 let mut names = std::collections::HashSet::new();
-                Self::extract_uses_expr(e, &mut names);
+                Self::extract_use_names_expr(e, &mut names);
                 names.retain(|name| {
                     self.lookup(name)
                         .is_some_and(|(ty, _)| self.can_hold_a_borrow(ty))
@@ -3746,12 +3746,12 @@ impl<'a> TypeChecker<'a> {
                     Expr::Identifier(id) => {
                         kept.insert(id.name.to_string());
                     }
-                    Expr::MacroCall(_) => Self::extract_uses_expr(e, &mut kept),
+                    Expr::MacroCall(_) => Self::extract_use_names_expr(e, &mut kept),
                     _ => {}
                 }
                 true
             },
-            &mut |e| Self::extract_uses_expr(e, &mut cut),
+            &mut |e| Self::extract_use_names_expr(e, &mut cut),
         );
         held.extend(
             names

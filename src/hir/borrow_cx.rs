@@ -458,29 +458,31 @@ impl BorrowCx {
         }
     }
 
-    /// Whether `name` is still used after the statement being checked. The NLL predicate the
+    /// Whether `holder` is still used after the statement being checked. The NLL predicate the
     /// dead-borrow sweep turns on.
     ///
-    /// The blocks are searched from the innermost out. A block that reads `name` in a later
-    /// statement answers yes. A later statement that gives `name` a new value first answers no,
+    /// The blocks are searched from the innermost out. A block that reads `holder` in a later
+    /// statement answers yes. A later statement that gives `holder` a new value first answers no,
     /// unless a `break` or a `continue` can skip it, or a `return` of a closure that captures
-    /// `name`. A block that declares `name` ends the search, since no block around it can see
+    /// `holder`. A block that declares `holder` ends the search, since no block around it can see
     /// that variable. A loop body that reads a variable from outside it before giving it a new
     /// value answers yes too, because its next pass reads it again.
-    pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
-        self.variable_used_after_in(name, self.block_count())
+    pub(crate) fn is_variable_used_after(&self, holder: &Holder) -> bool {
+        self.variable_used_after_in(holder, self.block_count())
     }
 
-    fn variable_used_after_in(&self, name: &str, blocks: usize) -> bool {
+    fn variable_used_after_in(&self, holder: &Holder, blocks: usize) -> bool {
+        let name = holder.name.as_str();
         self.is_running_task(name)
             || self.held_until_return.contains(name)
             || self.is_field_value(name)
             || self.drops.drop_reads_borrows(name)
-            || self.used_after_in(name, blocks)
+            || self.used_after_in(holder, blocks)
     }
 
-    fn hidden_variable_used_after(&self, name: &str, shadow_block: usize) -> bool {
-        if self.variable_used_after_in(name, shadow_block) {
+    fn hidden_variable_used_after(&self, holder: &Holder, shadow_block: usize) -> bool {
+        let name = holder.name.as_str();
+        if self.variable_used_after_in(holder, shadow_block) {
             return true;
         }
         self.block_liveness.get(shadow_block).is_some_and(|block| {
@@ -500,11 +502,12 @@ impl BorrowCx {
         })
     }
 
-    /// Whether a `return` in block `b` leaves a closure that captures `name`. The code after the
-    /// call of the closure can then read the value that `name` had at the `return`. A `return`
-    /// of a function ends `name`, and so does one of a closure that declares `name`. A closure
+    /// Whether a `return` in block `b` leaves a closure that captures `holder`. The code after the
+    /// call of the closure can then read the value that `holder` had at the `return`. A `return`
+    /// of a function ends `holder`, and so does one of a closure that declares `holder`. A closure
     /// cannot give a parameter a new value.
-    fn return_keeps(&self, name: &str, b: usize) -> bool {
+    fn return_keeps(&self, holder: &Holder, b: usize) -> bool {
+        let name = holder.name.as_str();
         let Some(&first) = self.closure_bodies.iter().rev().find(|&&f| f <= b) else {
             return false;
         };
@@ -517,7 +520,8 @@ impl BorrowCx {
     }
 
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
-    fn used_after_in(&self, name: &str, blocks: usize) -> bool {
+    fn used_after_in(&self, holder: &Holder, blocks: usize) -> bool {
+        let name = holder.name.as_str();
         let blocks = self.block_liveness[..blocks]
             .iter()
             .zip(&self.current_stmt_idx)
@@ -566,7 +570,7 @@ impl BorrowCx {
                         || (!declares
                             && (block.jumps_in(current_idx..=j)
                                 || (block.returns_in(current_idx..=j)
-                                    && self.return_keeps(name, b))));
+                                    && self.return_keeps(holder, b))));
                 }
                 NextUse::Neither => {}
             }
@@ -586,18 +590,19 @@ impl BorrowCx {
     }
 
     /// Whether the borrow that the previous pass of the loop with body block `root` left in
-    /// `name` may still be read. It is, unless `name` gets a new value before any read: later
+    /// `holder` may still be read. It is, unless `holder` gets a new value before any read: later
     /// in this pass, or in the next pass before the statement being checked. A statement that
-    /// reads `name` anywhere counts as a read, so a branch is never missed. A `break` or a
+    /// reads `holder` anywhere counts as a read, so a branch is never missed. A `break` or a
     /// `continue` before the new value skips it, so the code that the jump goes to counts too.
-    fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
+    fn carried_borrow_live(&self, holder: &Holder, root: usize) -> bool {
+        let name = holder.name.as_str();
         if self.is_running_task(name)
             || self.held_until_return.contains(name)
             || self.drops.drop_reads_borrows(name)
         {
             return true;
         }
-        self.carried_borrow_read_after(name, root, self.block_liveness.len() - 1, false)
+        self.carried_borrow_read_after(holder, root, self.block_liveness.len() - 1, false)
     }
 
     /// [`Self::carried_borrow_live`] for the code that runs after the statement being checked
@@ -605,11 +610,12 @@ impl BorrowCx {
     /// the reads in that loop do not count.
     fn carried_borrow_read_after(
         &self,
-        name: &str,
+        holder: &Holder,
         root: usize,
         from: usize,
         left_by_break: bool,
     ) -> bool {
+        let name = holder.name.as_str();
         // The walk came out of the condition of an `if` or the value of a `match`. Its branches
         // run after it, so a jump in the statement being checked of the next block counts.
         let mut in_head = false;
@@ -648,10 +654,10 @@ impl BorrowCx {
                     let breaks = block.breaks[i] && !std::mem::replace(&mut saw_break, true);
                     let continues =
                         block.continues[i] && !std::mem::replace(&mut saw_continue, true);
-                    if self.carried_borrow_read_after_jump(name, root, b, breaks, continues) {
+                    if self.carried_borrow_read_after_jump(holder, root, b, breaks, continues) {
                         return true;
                     }
-                    if block.returns[i] && self.return_keeps(name, b) {
+                    if block.returns[i] && self.return_keeps(holder, b) {
                         return true;
                     }
                     if i > at && block.assigns[i].as_deref() == Some(name) {
@@ -668,14 +674,14 @@ impl BorrowCx {
                 return false;
             }
         }
-        self.carried_borrow_read_after_pass(name, root)
+        self.carried_borrow_read_after_pass(holder, root)
     }
 
     /// Whether a `break` (with `breaks`) or a `continue` (with `continues`) in a statement of
-    /// block `b` goes to code that may read the borrow that `name` holds.
+    /// block `b` goes to code that may read the borrow that `holder` holds.
     fn carried_borrow_read_after_jump(
         &self,
-        name: &str,
+        holder: &Holder,
         root: usize,
         b: usize,
         breaks: bool,
@@ -690,21 +696,22 @@ impl BorrowCx {
             .find(|&k| self.block_liveness[k].is_loop)
             .expect("the block `root` is a loop body");
         if body == root {
-            (breaks && self.used_after_in(name, root))
-                || (continues && self.carried_borrow_read_after_pass(name, root))
+            (breaks && self.used_after_in(holder, root))
+                || (continues && self.carried_borrow_read_after_pass(holder, root))
         } else {
             // The inner loop is the statement being checked of the block around its body. A
             // `break` goes to the code after that statement, and a `continue` runs it again.
-            (breaks && self.carried_borrow_read_after(name, root, body - 1, true))
-                || (continues && self.carried_borrow_read_after(name, root, body - 1, false))
+            (breaks && self.carried_borrow_read_after(holder, root, body - 1, true))
+                || (continues && self.carried_borrow_read_after(holder, root, body - 1, false))
         }
     }
 
     /// Whether code that runs after the end of a pass of the loop `root` may read the borrow
-    /// that `name` holds.
-    fn carried_borrow_read_after_pass(&self, name: &str, root: usize) -> bool {
+    /// that `holder` holds.
+    fn carried_borrow_read_after_pass(&self, holder: &Holder, root: usize) -> bool {
+        let name = holder.name.as_str();
         // The loop may end here, and code after it read the borrow.
-        if self.used_after_in(name, root) {
+        if self.used_after_in(holder, root) {
             return true;
         }
         // The next pass, up to the statement being checked.
@@ -819,13 +826,13 @@ impl BorrowCx {
         };
         let dead: Vec<bool> = borrows
             .iter()
-            .map(|b| match (b.holder_name(), b.carried_from) {
+            .map(|b| match (b.borrower.as_ref(), b.carried_from) {
                 _ if self.held_by_pending_let(b) => false,
-                (Some(borrower), _) if self.used_later_in_a_call(borrower) => false,
-                (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
-                (Some(borrower), None) => match self.hidden_borrower(borrower, b.scope_depth) {
-                    Some(shadow) => !self.hidden_variable_used_after(borrower, shadow.outer_blocks),
-                    None => !self.variable_used_after_in(borrower, self.block_count()),
+                (Some(holder), _) if self.used_later_in_a_call(&holder.name) => false,
+                (Some(holder), Some(root)) => !self.carried_borrow_live(holder, root),
+                (Some(holder), None) => match self.hidden_borrower(&holder.name, b.scope_depth) {
+                    Some(shadow) => !self.hidden_variable_used_after(holder, shadow.outer_blocks),
+                    None => !self.variable_used_after_in(holder, self.block_count()),
                 },
                 (None, _) => false,
             })
