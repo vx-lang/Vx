@@ -748,7 +748,7 @@ impl<'a> TypeChecker<'a> {
                                     .entry(base.clone())
                                     .or_insert_with(|| self.borrow.snapshot_base(&base));
                                 if let Some(target) = self.current_assignment_target.borrower() {
-                                    if self.borrow.has_borrowed(&base.name, &target) {
+                                    if self.borrow.has_borrowed(&base, &self.holder_of(&target)) {
                                         borrowed_before.insert(base.clone());
                                     }
                                 }
@@ -1267,7 +1267,7 @@ impl<'a> TypeChecker<'a> {
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
                 if let Some(target) = self.current_assignment_target.borrower() {
-                    self.borrow.forget_borrower(&base.name, &target);
+                    self.borrow.forget_borrower(base, &self.holder_of(&target));
                 }
             }
         }

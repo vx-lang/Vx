@@ -1936,8 +1936,7 @@ impl<'a> TypeChecker<'a> {
     /// do not match it. When something borrows it, its drop can run after the `let`, so it
     /// waits for the end of the block.
     fn drops_hide_owner(&mut self, name: &str) {
-        let borrowed = !self.borrow.borrowers_of(name).is_empty();
-        let Some(FrameKind::Block(block)) = self.borrow.drops.frames.last_mut() else {
+        let Some(FrameKind::Block(block)) = self.borrow.drops.frames.last() else {
             return;
         };
         let Some(i) = block
@@ -1946,6 +1945,14 @@ impl<'a> TypeChecker<'a> {
             .rposition(|o| !o.hidden && o.name == name)
         else {
             return;
+        };
+        let hidden = crate::hir::borrow_cx::BorrowedVar {
+            name: name.into(),
+            local: Some(block.owners[i].local),
+        };
+        let borrowed = !self.borrow.borrowers_of(&hidden).is_empty();
+        let Some(FrameKind::Block(block)) = self.borrow.drops.frames.last_mut() else {
+            unreachable!("the frame of the owner is still the last one");
         };
         let owner = &mut Rc::make_mut(block).owners[i];
         owner.hidden = true;
@@ -2785,14 +2792,29 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `name` and everything that borrows it, or borrows something that does. A task holds its
-    /// borrows until its join, so the handle of a task counts as well.
-    fn drops_users(&self, name: &str) -> Vec<String> {
-        let mut seen = vec![name.to_string()];
+    /// `owner` and everything that borrows it, or borrows something that does. A task holds
+    /// its borrows until its join, so the handle of a task counts as well. A handle has no ID,
+    /// so what borrows any variable of its name counts.
+    fn drops_users(&self, owner: &Owner) -> Vec<Holder> {
+        let mut seen = vec![Holder {
+            name: owner.name.clone(),
+            local: Some(owner.local),
+        }];
         let mut i = 0;
         while i < seen.len() {
-            let mut next = self.borrow.borrowers_of(&seen[i]);
-            next.extend(self.tasks.handles_of(&seen[i]));
+            let mut next = match seen[i].local {
+                Some(local) => self
+                    .borrow
+                    .borrowers_of(&crate::hir::borrow_cx::BorrowedVar {
+                        name: seen[i].name.as_str().into(),
+                        local: Some(local),
+                    }),
+                None => self.borrow.borrowers_of_any_named(&seen[i].name),
+            };
+            next.extend(
+                (self.tasks.handles_of(&seen[i].name).into_iter())
+                    .map(|name| Holder { name, local: None }),
+            );
             for b in next {
                 if !seen.contains(&b) {
                     seen.push(b);
@@ -2805,23 +2827,23 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether a task that is still running borrows `owner`, or something that borrows it.
     fn drops_held_by_running_task(&self, owner: &Owner) -> bool {
-        self.drops_users(&owner.name)
+        self.drops_users(owner)
             .iter()
-            .any(|u| self.borrow.is_running_task(u))
+            .any(|u| self.borrow.is_running_task(&u.name))
     }
 
     /// The last statement of a block that uses `owner` or what borrows it. A later `let` of
     /// the same name hides the owner, so only the statements up to that `let` count. The `let`
     /// itself counts, as `let a = f(a)` reads the owner.
     fn drops_last_use(&self, owner: &Owner, uses: &BlockUseList) -> Option<usize> {
-        let users = self.drops_users(&owner.name);
+        let users = self.drops_users(owner);
         let start = owner.decl.map_or(0, |d| d + 1);
         let end = uses
             .hidden_at(&owner.name, owner.decl)
             .unwrap_or(uses.used.len() - 1);
         (start..=end)
             .rev()
-            .find(|&i| users.iter().any(|n| uses.used[i].contains(n)))
+            .find(|&i| users.iter().any(|u| uses.used[i].contains(&u.name)))
     }
 
     /// Prints the drops that free something or run a `Drop` impl.
