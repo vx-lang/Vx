@@ -17,11 +17,7 @@ fn read(p : &i32) -> i32 {
 }
 
 fn fill_rows(lo : i32, hi : i32, c : bool, out : &mut Tensor<i32, [8], Memory::GPU_HBM>) -> void {
-  let t = if c {
-    5
-  } else {
-    7
-  };
+  let t = if c { 5 } else { 7 };
   let mut total = 0;
   for k in 0..2 {
     total += read(&k) + read(&t);
