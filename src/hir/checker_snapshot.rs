@@ -416,7 +416,7 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
-    places_behind_references: std::collections::HashMap<crate::syntax::LocalId, Expr>,
+    places_behind_references: crate::hir::check::reference_places::ReferencePlaces,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,

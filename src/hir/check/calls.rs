@@ -1362,6 +1362,9 @@ impl<'a> TypeChecker<'a> {
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
             let arg = self.argument_place(arg);
+            // After `let r = &x;`, the argument `*r` is `x`.
+            let read = self.read_through_references_in(arg);
+            let arg = read.as_ref().unwrap_or(arg);
             let value = if crate::hir::prover::is_modelled(arg) {
                 arg.clone()
             } else {
