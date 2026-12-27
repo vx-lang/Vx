@@ -389,19 +389,20 @@ impl<'a> TypeChecker<'a> {
             .map(|(name, _)| name.clone())
     }
 
-    /// A call of the closure in the variable `closure` borrows it: as mutable when the call can
+    /// A call of the closure in the variable `callee` borrows it: as mutable when the call can
     /// write `writes`, a value that the closure captures, and as immutable when not. That borrow
     /// must not overlap a live one unless both are immutable.
     fn check_closure_call_conflicts(
         &mut self,
-        closure: &str,
+        callee: &IdentifierExpr,
         writes: Option<&crate::symbol::Symbol>,
         span: &crate::syntax::Span,
     ) {
         if self.borrow.skip_borrow_check || self.speculating {
             return;
         }
-        let base = self.borrowed_var(closure);
+        let closure = &callee.name;
+        let base = self.borrowed_var_of_use(callee);
         for b in &self.borrow.live_borrows(&base).to_vec() {
             let (code, message) = match writes {
                 _ if b.is_mut => (
@@ -501,7 +502,6 @@ impl<'a> TypeChecker<'a> {
             .remove(&name)
             .unwrap_or_default()
         {
-            let base = self.borrowed_var(&base);
             self.borrow.forget_unheld_borrow(&base, is_mut);
         }
         Some(closure_ty)
@@ -1925,7 +1925,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     if struct_name.starts_with("Closure_") {
                         let writes = self.capture_that_a_closure_call_can_write(&struct_name);
-                        self.check_closure_call_conflicts(&resolved_name, writes.as_ref(), span);
+                        self.check_closure_call_conflicts(&callee_var, writes.as_ref(), span);
                         // A call uses up a closure that runs once.
                         let once = self.mono.closures_that_run_once.get(&struct_name).cloned();
                         if let (Some(moved), false) = (once, self.speculating) {
