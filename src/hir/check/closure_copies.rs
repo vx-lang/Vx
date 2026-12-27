@@ -26,22 +26,20 @@ pub(crate) struct ClosureCopy {
 }
 
 impl TypeChecker<'_> {
-    /// The closure in `let closure = |..| ..` at `at` copied `copied`, the captures that it does
-    /// not move.
+    /// The closure in `let closure = |..| ..` at `at` copied the variables `copied`, the captures
+    /// that it does not move.
     pub(crate) fn note_closure_copies(
         &mut self,
         closure: String,
-        copied: &[String],
+        copied: &[crate::syntax::LocalId],
         at: &crate::syntax::Span,
     ) {
-        for name in copied {
-            if let Some(local) = self.local_of(name) {
-                self.closure_copies.push(ClosureCopy {
-                    closure: closure.clone(),
-                    local,
-                    line: at.line,
-                });
-            }
+        for &local in copied {
+            self.closure_copies.push(ClosureCopy {
+                closure: closure.clone(),
+                local,
+                line: at.line,
+            });
         }
     }
 
