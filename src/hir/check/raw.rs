@@ -1876,16 +1876,20 @@ impl<'a> TypeChecker<'a> {
         if self.may_give_a_reference_from_a_raw_pointer(e, locals) {
             return true;
         }
-        // `&x` and `&*x` give what `x` holds.
+        let holds = |ty: &Type| self.type_holds_a_raw_pointer(ty, &mut Default::default());
+        let may = |e: &Expr| self.may_give_a_raw_pointer(e, locals);
+        // `&x` and `&*x` give what `x` holds. For a raw pointer `p`, `&*p` is a `&T`, so it holds
+        // what a `T` holds. The check above finds `&mut *p`.
         let mut e = e;
         while let Expr::Borrow(b) = e {
             e = match &*b.expr {
-                Expr::Dereference(d) => &d.expr,
+                Expr::Dereference(d) => match self.type_of_a_value(&d.expr) {
+                    Type::Pointer(inner, ..) if !b.is_mut => return holds(&inner),
+                    _ => &d.expr,
+                },
                 inner => inner,
             };
         }
-        let holds = |ty: &Type| self.type_holds_a_raw_pointer(ty, &mut Default::default());
-        let may = |e: &Expr| self.may_give_a_raw_pointer(e, locals);
         // A loop reads the body of a closure where the closure is written, and a checked call
         // gets the closure as a struct of what it captures.
         if let Expr::Closure(_) = e {
@@ -1910,6 +1914,15 @@ impl<'a> TypeChecker<'a> {
             Expr::BinaryOp(b) => may(&b.lhs) || may(&b.rhs),
             Expr::UnaryOp(u) => may(&u.expr),
             Expr::AsCast(c) => holds(&c.target_ty),
+            // The checker finds the type of an `unsafe` block only when it checks the block. A
+            // block with only a value has the type of that value.
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => may(r),
+            // `*x` holds no more than `x` holds, as `*r` of a variable of a loop body.
+            Expr::Dereference(d) => may(&d.expr),
             // A function that the checker cannot find, such as `i64::from`, gets its pointers
             // from its arguments.
             Expr::FunctionCall(c) => match self.declared_result(c.name.as_ref()) {
