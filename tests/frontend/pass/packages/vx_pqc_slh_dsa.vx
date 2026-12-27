@@ -23,8 +23,10 @@
 // CHECK: every vector passed
 
 import core::convert;
+import core::ct;
 import core::result;
 import core::slice;
+import std::ct_bytes;
 import std::io;
 import std::root;
 import std::vec;
@@ -159,6 +161,28 @@ fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
 
 fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
+}
+
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+// Each byte as a secret, for the inputs of the functions that take secrets.
+fn secrets(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+// The values of secret bytes, to compare them with the vectors.
+fn values(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
 }
 
 // Bytes `from` to `to` of `v`.
@@ -317,8 +341,8 @@ fn main(root : Root) -> i32 {
       let pk_seed = r.bytes();
       let want_sk = r.bytes();
       let want_pk = r.bytes();
-      let (sk, pk) = params(set).keygen_internal(&all(&sk_seed), &all(&sk_prf), &all(&pk_seed));
-      counts.add(set, KEY_PAIR, test, same(&sk, &want_sk) && same(&pk, &want_pk));
+      let (sk, pk) = params(set).keygen_internal(&all_secret(&secrets(&sk_seed)), &all_secret(&secrets(&sk_prf)), &all(&pk_seed));
+      counts.add(set, KEY_PAIR, test, same(&values(&sk), &want_sk) && same(&pk, &want_pk));
     } else if kind == 83u8 {
       // S: a signature, and the hash of the one that NIST gives.
       let set = r.number();
@@ -336,13 +360,14 @@ fn main(root : Root) -> i32 {
         // The deterministic variant uses the public seed.
         addrnd = part(&sk, 2 * n, 3 * n);
       }
+      let key = secrets(&sk);
       let mut sig = Vec<u8>::new();
       if how.kind == INTERNAL {
-        sig = p.sign_internal(&all(&message), &all(&sk), &all(&addrnd));
+        sig = p.sign_internal(&all(&message), &all_secret(&key), &all(&addrnd));
       } else if how.kind == PURE {
-        sig = p.sign(&all(&message), &all(&ctx), &all(&sk), &all(&addrnd));
+        sig = p.sign(&all(&message), &all(&ctx), &all_secret(&key), &all(&addrnd));
       } else {
-        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all(&sk), &all(&addrnd));
+        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all_secret(&key), &all(&addrnd));
       }
       let got = shake256(&all(&sig), 32);
       counts.add(set, SIGNATURE, test, sig.len() == p.signature_bytes() && same(&got, &want));
