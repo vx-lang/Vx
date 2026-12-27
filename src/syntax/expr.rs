@@ -1778,13 +1778,13 @@ pub fn bare_unsafe_value(e: &Expr) -> &Expr {
 /// `None` for anything else, which is the answer a caller wants: `dst = a @ b` fills `dst` in
 /// place, and that is only correct while `dst` is disjoint from both operands. A name, and the
 /// declared type behind it, is as far as the caller can settle that without alias analysis.
-pub fn matmul_operand_root(e: &Expr) -> Option<&Symbol> {
+pub fn matmul_operand_root(e: &Expr) -> Option<&IdentifierExpr> {
     let e = match e {
         Expr::Borrow(b) => b.expr.as_ref(),
         other => other,
     };
     match e {
-        Expr::Identifier(id) => Some(&id.name),
+        Expr::Identifier(id) => Some(id),
         _ => None,
     }
 }
