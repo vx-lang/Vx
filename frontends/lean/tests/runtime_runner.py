@@ -3,9 +3,11 @@
 
     venv/bin/python3 frontends/lean/tests/runtime_runner.py              # every test
     venv/bin/python3 frontends/lean/tests/runtime_runner.py shared_counts.vx
+    venv/bin/python3 frontends/lean/tests/runtime_runner.py --no-lean    # without Lean
 
 Run it with the Python of the repository's `venv`. It needs `vxc` (`cargo build --release`), and
-the Lean toolchain that `frontends/lean/lean-toolchain` names (through elan).
+the Lean toolchain that `frontends/lean/lean-toolchain` names (through elan). With `--no-lean`,
+it needs no Lean: it builds and audits a test that has a Lean file beside it, but does not run it.
 
 Each test is a Vx program in `frontends/lean/runtime/tests/`. The runner builds it with both
 packages, as vxlc does, and with `--no-trusted-code lean_core`. Then it runs the program and
@@ -234,8 +236,9 @@ def differences(expected, actual):
     return found
 
 
-def run_test(test, vxc):
-    """Run one test. Answers None when it passes, and the reason when it fails."""
+def run_test(test, vxc, with_lean):
+    """Run one test. Answers None when it passes, and the reason when it fails. Without Lean, a
+    test with a Lean file beside it passes when it builds and its audit is right."""
     if not test.is_file():
         return f"{test} does not exist"
     work = OUT / test.stem
@@ -246,8 +249,11 @@ def run_test(test, vxc):
             check_errors(test, work, vxc, errors)
             return None
         check_audit(test, vxc)
-        actual = run_program(build_vx(test, work, vxc))
         lean_file = test.with_suffix(".lean")
+        if lean_file.exists() and not with_lean:
+            build_vx(test, work, vxc)
+            return None
+        actual = run_program(build_vx(test, work, vxc))
         if lean_file.exists():
             expected = run_program(build_lean(lean_file, work))
         else:
@@ -274,7 +280,10 @@ def main():
     parser.add_argument("tests", nargs="*", type=Path, help="tests to run")
     parser.add_argument("--vxc", type=Path, default=REPO / "target" / "release" / "vxc",
                         help="the vxc to use (default: target/release/vxc)")
+    parser.add_argument("--no-lean", action="store_true",
+                        help="do not use Lean: only build a test that has a Lean file beside it")
     args = parser.parse_args()
+    with_lean = not args.no_lean
 
     if not args.vxc.exists():
         sys.exit(f"{args.vxc} is missing. Build it with: cargo build --release --bin vxc")
@@ -286,14 +295,21 @@ def main():
         sys.exit("no tests found")
 
     failed = 0
+    built = 0
     for test in tests:
-        reason = run_test(test, args.vxc)
-        if reason is None:
-            print(f"PASS {test.name}")
-        else:
+        reason = run_test(test, args.vxc, with_lean)
+        if reason is not None:
             failed += 1
             print(f"FAIL {test.name}: {reason}")
-    print(f"{len(tests) - failed} passed, {failed} failed")
+        elif not with_lean and test.with_suffix(".lean").exists():
+            built += 1
+            print(f"BUILT {test.name}: not run, because it needs Lean")
+        else:
+            print(f"PASS {test.name}")
+    summary = f"{len(tests) - failed - built} passed, {failed} failed"
+    if built:
+        summary += f", {built} only built"
+    print(summary)
     sys.exit(1 if failed else 0)
 
 
