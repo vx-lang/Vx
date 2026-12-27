@@ -8,8 +8,10 @@
 // Byte strings in constant time: a comparison and a choice whose time depends on the lengths of
 // the strings only, never on their bytes. `core::ct` has the operations on one value. The
 // decapsulation of ML-KEM uses both: it compares a ciphertext with the one that it makes again,
-// and it picks the shared secret with the result.
+// and it picks the shared secret with the result. The two marks for Valgrind let a test check such
+// code for branches and memory addresses that depend on a secret.
 //===----------------------------------------------------------------------===//
+import core::convert;
 import core::ct;
 import core::slice;
 import std::vec;
@@ -42,4 +44,25 @@ pub fn ct_select_bytes(choice : Choice, a : &Slice<Secret<u8>>, b : &Slice<Secre
     out.push(choice.select(a[i], b[i]));
   }
   return out;
+}
+
+extern {
+  /// The Rust core behind `mark_secret_for_valgrind`.
+  pub fn vx_valgrind_mark_secret(p : *const Secret<u8>, len : i64) -> void;
+  /// The Rust core behind `mark_public_for_valgrind`.
+  pub fn vx_valgrind_mark_public(p : *const u8, len : i64) -> void;
+}
+
+/// Tells Valgrind that `bytes` are secret, for a test of constant-time code. Valgrind then reports
+/// each branch and each memory address that depends on them. Without Valgrind, or on a CPU other
+/// than x86-64, it does nothing.
+pub fn mark_secret_for_valgrind(bytes : &Slice<Secret<u8>>) -> void {
+  unsafe { vx_valgrind_mark_secret(bytes.as_ptr(), i64::from(bytes.len())); }
+}
+
+/// Tells Valgrind that `bytes` are public, also when they come from a secret. Call it on a value
+/// that the algorithm makes public, such as the seed of the public matrix in ML-KEM. Without
+/// Valgrind, or on a CPU other than x86-64, it does nothing.
+pub fn mark_public_for_valgrind(bytes : &Slice<u8>) -> void {
+  unsafe { vx_valgrind_mark_public(bytes.as_ptr(), i64::from(bytes.len())); }
 }

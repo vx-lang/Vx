@@ -298,6 +298,13 @@ jobs:
       - name: Build the solver library
         run: scripts/build_solver_library.sh target/release/vxc
 
+      # Valgrind reports each branch and each memory address in ML-KEM that depends on a secret.
+      # It needs the vxc and the runtime library that the steps above built.
+      - name: Check ML-KEM for branches on secrets with Valgrind
+        run: |
+          sudo apt-get install -y -qq valgrind
+          packages/vx_pqc/tests/valgrind/run.sh target/release/vxc
+
       # Documentation drifts silently, because nothing executes it. An audit found the README's
       # own headline example did not parse, a tutorial teaching a topology syntax that was never
       # implemented, and a grammar production admitting two types the parser rejects -- each of
