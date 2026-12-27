@@ -120,9 +120,8 @@ fn ffi_flags() -> Vec<String> {
 ///
 /// A worker that exits instead of listening, after rejecting an argument for
 /// example, is reported as that rather than as a timeout. A port that another
-/// process already listens on is not such a case: the worker sets
-/// `SO_REUSEADDR` (`runtime/vx_worker_main.cpp:666`), so the probe connects to
-/// that other socket and the wait returns.
+/// process already listens on is not caught: the probe connects to that other
+/// socket, so the wait returns whatever the worker does.
 fn wait_until_listening(worker: &mut Worker, port: u16) {
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -982,13 +981,13 @@ fn a_copy_in_the_memory_of_one_worker_keeps_the_values() {
     let manifest = tmp.join("same-memory-manifest");
     std::fs::write(&manifest, format!("GPU[0]  127.0.0.1  {port}\n"))
         .expect("failed to write the manifest");
-    let worker = Worker(
+    let mut worker = Worker(
         Command::new(&worker_bin)
             .args(["--port", &port.to_string(), "--topology", "0"])
             .spawn()
             .expect("failed to start the worker"),
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_until_listening(&mut worker, port);
 
     let run = run_bounded(
         Command::new(env!("CARGO_BIN_EXE_vxc"))
