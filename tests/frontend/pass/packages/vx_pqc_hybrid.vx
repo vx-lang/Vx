@@ -3,12 +3,13 @@
 //
 // `vxc --audit` lists each fact that the compiler trusts, and each call of `declassify`. In
 // hybrid.vx it lists only two calls of `declassify`: one sends an X25519 public key, and one checks
-// for an X25519 secret of 0. It lists nothing in x25519.vx.
+// for an X25519 secret of 0. It lists one in ml_kem.vx, and nothing else in the package.
 //
+// AUDIT-NOT: packages/vx_pqc/
 // AUDIT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
 // AUDIT-NEXT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
-// AUDIT-NEXT: packages/vx_pqc/ml_kem.vx:
-// AUDIT-NOT: packages/vx_pqc/x25519.vx
+// AUDIT-NEXT: packages/vx_pqc/ml_kem.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NOT: packages/vx_pqc/
 // AUDIT: core and std:
 //
 // `vx_pqc::hybrid`, the key agreement X25519MLKEM768 of RFC 10024, against 4 vectors that the

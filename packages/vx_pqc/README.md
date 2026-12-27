@@ -84,6 +84,9 @@ shared secret: 32 bytes
 Alice and Bob have the same secret: true
 ```
 
+`dk` and each shared secret are `SecretBytes`, from `std::ct_bytes`. A `SecretBytes` is not `Copy`,
+and it sets its bytes to 0 when the program frees it.
+
 Add `--no-trusted-code vx_pqc` to stop the compile if the package has trusted code, such as an
 `unsafe` block (E5003).
 
@@ -137,10 +140,10 @@ each product with a schoolbook product.
 | --- | --- | --- |
 | The package has no trusted code: no `unsafe`, no `mlir!` block, no `extern` function and no C code. | all | `--no-trusted-code vx_pqc` (E5003) in `vx_pqc_ml_kem.vx`, `vx_pqc_ml_kem_cctv.vx`, `vx_pqc_ml_kem_with_random_keys.vx`, `vx_pqc_hybrid.vx`, `vx_pqc_x25519.vx`, `vx_pqc_slh_dsa.vx`, `vx_pqc_fn_dsa_check.vx`, `vx_pqc_sha2.vx`, `vx_pqc_shake_x4.vx` and `vx_pqc_ntt_dsa.vx`. Each file of the package is in at least one of them. |
 | No branch, division, shift amount or index depends on a `Secret` value (E8101). A program cannot print a `Secret` value or compare it with `==`. | `x25519.vx`, `hybrid.vx`, and `keygen`, `encaps` and `decaps` of `ml_kem.vx`, outside K-PKE | The secret check of vxc, in each compile of `vx_pqc_x25519.vx`, `vx_pqc_hybrid.vx` and the ML-KEM tests. `tests/frontend/fail/a_program_cannot_branch_on_a_secret.vx` must fail. |
-| `vxc --audit` lists each place where a `Secret` value becomes public: one `declassify` in `ml_kem.vx`, in `declassify_bytes`, two in `hybrid.vx`, and none in `x25519.vx`. | `ml_kem.vx`, `hybrid.vx`, `x25519.vx` | The audit checks of `vx_pqc_hybrid.vx` and `vx_pqc_x25519.vx` |
+| `vxc --audit` lists each place where a `Secret` value becomes public: one `declassify` in `ml_kem.vx` and one in `slh_dsa.vx`, each in `declassify_bytes`, two in `hybrid.vx`, and none in `x25519.vx`. | `ml_kem.vx`, `slh_dsa.vx`, `hybrid.vx`, `x25519.vx` | The audit checks of `vx_pqc_hybrid.vx`, `vx_pqc_x25519.vx` and `vx_pqc_slh_dsa.vx` |
 | Not yet: the secret check in K-PKE, the encryption inside ML-KEM. ML-KEM gives the seed d, the message m and the decapsulation key to K-PKE as `u8` bytes, not as `Secret<u8>`. So the secret check of vxc does not cover K-PKE. Valgrind does (group 4). | `ml_kem.vx` | Not yet |
-| Not yet: the secret check in SLH-DSA, SHA-3 and SHA-2. They take `u8` bytes, not `Secret<u8>`, also for the secret key of SLH-DSA. | `slh_dsa.vx`, `sha3.vx`, `sha2.vx` | Not yet |
-| Not yet: a type of its own for each key. A key is a `Vec<u8>` or a `Vec<Secret<u8>>`. So a program can copy a key, and nothing wipes a key from memory when the program frees it. A key type with a `Drop` would stop the copy (E3031). | all | Not yet ([#5957](https://github.com/vx-lang/Vx/issues/5957)) |
+| Not yet: the secret check in SLH-DSA, SHA-3 and SHA-2. The secret key of SLH-DSA is `Secret<u8>` bytes. But SHA-3 and SHA-2 take `u8` bytes, so key generation and signing turn the key into `u8` bytes before they hash it. | `slh_dsa.vx`, `sha3.vx`, `sha2.vx` | Not yet |
+| Each secret key and shared secret that the package returns is a `SecretBytes`. A `SecretBytes` is not `Copy`, and a type with a `SecretBytes` field cannot be `Copy` (E3031). | `ml_kem.vx`, `hybrid.vx`, `x25519.vx`, `slh_dsa.vx` | The type check of vxc. `tests/frontend/fail/a_key_that_holds_secret_bytes_cannot_be_copy.vx` must fail. |
 
 ### 4. Tested on the machine code
 
@@ -148,6 +151,8 @@ each product with a schoolbook product.
 | --- | --- | --- |
 | No branch and no memory address depends on a secret, in key generation, encapsulation and decapsulation of ML-KEM-512, ML-KEM-768 and ML-KEM-1024. The build is for x86-64-v3 (AVX2), with `-O2`. | `ml_kem.vx` | Valgrind: [`tests/valgrind/run.sh`](tests/valgrind/run.sh), in the `test` job of CI. `branch_on_a_secret.vx` must make Valgrind report a branch on a secret. |
 | `ct_eq` and `Choice::select` of `core::ct` compile to code with no branch, for the CPU of the machine that runs the test and for x86-64. | `core::ct` | `tests/optimizations/pass/a_secret_compare_and_select_has_no_branch.vx` |
+| `wipe` of `SecretBytes` sets each byte of its buffer to 0, also the bytes past its length. Its `Drop` calls `wipe`, and at `-O3` LLVM keeps that write of zeros before the `free`. | `std::ct_bytes` | `tests/backend/pass/secret_bytes_wipe_sets_each_byte_to_zero.vx` and `tests/optimizations/pass/the_drop_of_secret_bytes_keeps_its_zeroing_write.vx` |
+| Not yet: a wipe of the `u8` copies of secrets inside the package. Two of them are the copy of the decapsulation key that K-PKE uses and the random bytes from `root.entropy`. A copy in a register or on the stack also stays, and a panic runs no `Drop`. | `ml_kem.vx`, `hybrid.vx`, `x25519.vx`, `slh_dsa.vx` | Not yet ([#5967](https://github.com/vx-lang/Vx/issues/5967)) |
 | Each scheme gives the results of its test vectors. | all | The 10 tests in [Test vectors](#test-vectors) |
 | Not yet: Valgrind on X25519, X25519MLKEM768 and SLH-DSA, and on a build for AArch64. | | Not yet |
 | Not yet: timing tests with dudect. | | Not yet ([#4713](https://github.com/vx-lang/Vx/issues/4713)) |
@@ -159,7 +164,7 @@ Nothing above checks these parts. A bug in one of them can let wrong code pass a
 - The proof checkers: `src/hir/smt_check.rs`, `src/hir/lrat.rs` and `src/hir/farkas.rs`.
 - The translation of contracts into queries for the solver, in `src/hir/prover.rs`. A wrong
   translation gets a valid proof of the wrong fact.
-- The secret check of vxc, and the code of `core::ct` and `std::ct_bytes`.
+- The secret check of vxc, and the code of `core::ct`, `std::ct_bytes` and `core::reset`.
 - The code generation of vxc: MLIR and LLVM 22. Valgrind checks only the build of ML-KEM for
   x86-64.
 - The trusted code of `core` and `std`, such as `unsafe` blocks and `extern` functions.

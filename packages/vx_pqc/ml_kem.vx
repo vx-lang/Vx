@@ -22,11 +22,11 @@
 //
 // The seeds, the decapsulation key, the message and the shared secret are `Secret<u8>` bytes, so
 // a caller cannot branch on them or print them. The functions return a decapsulation key and a
-// shared secret as `SecretBytes`, which sets its bytes to 0 when the program frees it. The arithmetic of K-PKE uses plain integers,
-// because the prover proves their ranges. It has no branch, no division and no index that
-// depends on a secret. `declassify_bytes` turns secret bytes into plain ones where that
-// arithmetic starts, and `vxc --audit` lists it. Decapsulation compares the ciphertexts with
-// `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
+// shared secret as `SecretBytes`, which sets its bytes to 0 when the program frees it. The
+// arithmetic of K-PKE uses plain integers, because the prover proves their ranges. It has no
+// branch, no division and no index that depends on a secret. `declassify_bytes` turns secret
+// bytes into plain ones where that arithmetic starts, and `vxc --audit` lists it. Decapsulation
+// compares the ciphertexts with `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
