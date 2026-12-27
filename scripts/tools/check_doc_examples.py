@@ -31,6 +31,8 @@ Most blocks are only parsed. A block marked
 is compiled and run instead, and what it prints must equal the ```text block that follows it
 (one short line, such as "It prints:", may come between them).
 
+An example in `packages/NAME/` can import the package NAME: vxc gets `--package NAME=packages/NAME`.
+
 The hand-written pages under `www/` are checked as well, through their `<pre><code>` blocks. The
 landing page carries the most-read Vx code on the site and was the only code on it that nothing
 compiled -- everything in the book is covered because the book is markdown. The same skip comment
@@ -129,9 +131,17 @@ def classify(body, lang, skipped):
     return None
 
 
-def run_and_compare(vxc, source, expected):
+def package_flags(path: Path) -> list[str]:
+    """The flag that lets an example in packages/NAME/ import the package NAME."""
+    parts = path.parts
+    if len(parts) > 2 and parts[0] == "packages":
+        return ["--package", f"{parts[1]}=packages/{parts[1]}"]
+    return []
+
+
+def run_and_compare(vxc, source, expected, flags):
     """Compile and run one program; an error message, or None when it printed `expected`."""
-    ran = subprocess.run([vxc, source], capture_output=True, text=True)
+    ran = subprocess.run([vxc, *flags, source], capture_output=True, text=True)
     # The compiler's own progress lines are printed beside the program's output.
     printed = "".join(
         l for l in ran.stdout.splitlines(keepends=True) if not l.startswith(("[JIT]", "[flat-codegen]"))
@@ -145,9 +155,9 @@ def run_and_compare(vxc, source, expected):
     return None
 
 
-def parse_only(vxc, source):
+def parse_only(vxc, source, flags):
     """Parse one program; the first error line, or None when it parses."""
-    proc = subprocess.run([vxc, "--parse-only", source], capture_output=True, text=True)
+    proc = subprocess.run([vxc, "--parse-only", *flags, source], capture_output=True, text=True)
     combined = proc.stdout + proc.stderr
     if proc.returncode == 0 and not re.search(r"\berror\b", combined, re.I):
         return None
@@ -264,11 +274,12 @@ def check_block(vxc: str, task: BlockTask) -> Failure | None:
     with tempfile.NamedTemporaryFile("w", suffix=".vx", delete=False, encoding="utf-8") as fh:
         fh.write(task.body)
         tmp = fh.name
+    flags = package_flags(task.path)
     try:
         if task.expected is not None:
-            err = run_and_compare(vxc, tmp, task.expected)
+            err = run_and_compare(vxc, tmp, task.expected, flags)
         else:
-            err = parse_only(vxc, tmp)
+            err = parse_only(vxc, tmp, flags)
     finally:
         os.unlink(tmp)
     if err is None:
