@@ -103,8 +103,8 @@ pub(crate) struct BorrowCx {
     /// Every borrower each variable has had in the function, kept after the borrow ends: a
     /// drop point is after the last use of all of them.
     borrowers_ever: HashMap<String, HashSet<String>>,
-    /// The borrows of variables that a newer `let` of the same name hides: the depth of the
-    /// new variable's scope, the name, and the records.
+    /// The variables that a newer `let` of the same name hides, with the depth of the new
+    /// variable's scope. Their borrows stay in the table.
     shadowed: Vec<ShadowedBorrows>,
     /// Where each owned tensor is dropped. See `check/drops.rs`.
     pub(crate) drops: crate::hir::check::drops::DropFrames,
@@ -220,7 +220,6 @@ pub(crate) struct ShadowedBorrows {
     hidden_at: usize,
     outer_blocks: usize,
     holder: Option<StoreHolder>,
-    records: Vec<BorrowRecord>,
 }
 
 /// What the borrow checker needs to know about a block to decide when a borrow made in or
@@ -898,16 +897,18 @@ impl BorrowCx {
             .active_borrows
             .iter()
             .filter(|(_, records)| borrows_base(records))
-            .map(|(base, _)| visible(&base.name))
-            .chain(
-                self.shadowed
-                    .iter()
-                    .filter(|s| borrows_base(&s.records))
-                    .filter_map(|s| s.holder.clone()),
-            )
+            .filter_map(|(base, _)| match self.shadow_of(base) {
+                Some(shadow) => shadow.holder.clone(),
+                None => Some(visible(&base.name)),
+            })
             .collect();
         found.sort_by(|a, b| (&a.name, a.depth).cmp(&(&b.name, b.depth)));
         found
+    }
+
+    /// The shadow of `var`, while a newer `let` of its name hides it.
+    fn shadow_of(&self, var: &BorrowedVar) -> Option<&ShadowedBorrows> {
+        self.shadowed.iter().find(|s| &s.var == var)
     }
 
     fn hidden_borrower(&self, name: &str, depth: usize) -> Option<&ShadowedBorrows> {
@@ -1041,15 +1042,6 @@ impl BorrowCx {
                     .into_iter()
                     .map(|(base, _)| base.name.to_string()),
             );
-            for shadow in &self.shadowed {
-                if shadow
-                    .records
-                    .iter()
-                    .any(|r| r.borrower_name.as_deref() == Some(var.as_str()))
-                {
-                    pending.push(shadow.name.to_string());
-                }
-            }
             reached.push(var);
         }
         let held_by_reached = |r: &BorrowRecord| {
@@ -1206,8 +1198,8 @@ impl BorrowCx {
         }
     }
 
-    /// Set the records of `var` aside while a new variable of its name, declared at `depth`,
-    /// is in scope.
+    /// A new variable of the name, declared at `depth`, hides `var`, which `holder` describes.
+    /// The borrows of `var` stay in the table.
     pub(crate) fn shadow(
         &mut self,
         name: &Symbol,
@@ -1215,27 +1207,21 @@ impl BorrowCx {
         depth: usize,
         holder: Option<StoreHolder>,
     ) {
-        let records = self.active_borrows.remove(&var);
-        if records.is_some() || holder.is_some() {
+        if self.active_borrows.contains_key(&var) || holder.is_some() {
             self.shadowed.push(ShadowedBorrows {
                 name: name.clone(),
                 var,
                 hidden_at: depth,
                 outer_blocks: self.block_count().saturating_sub(1),
                 holder,
-                records: records.unwrap_or_default(),
             });
         }
     }
 
-    /// The scope at `depth` ends: put back the records that its variables hid.
+    /// The scope at `depth` ends, so the variables that its `let`s hid are visible again.
     pub(crate) fn unshadow(&mut self, depth: usize) {
         while self.shadowed.last().is_some_and(|s| s.hidden_at >= depth) {
-            let shadow = self.shadowed.pop().expect("checked above");
-            self.active_borrows.retain(|v, _| v.name != shadow.name);
-            if !shadow.records.is_empty() {
-                self.active_borrows.insert(shadow.var, shadow.records);
-            }
+            self.shadowed.pop();
         }
     }
 
@@ -1254,21 +1240,23 @@ impl BorrowCx {
         &self,
         inner_shadow_depth: impl Fn(&str) -> Option<usize>,
     ) -> Vec<(BorrowedVar, BorrowRecord)> {
-        let mut out = Vec::new();
-        for (base, records) in &self.active_borrows {
-            if inner_shadow_depth(base.name.as_ref()).is_none() {
-                for r in records {
-                    out.push((base.clone(), r.clone()));
-                }
+        // For each name that the body declares: the variable that the body's first `let` of the
+        // name hides.
+        let mut hidden_by_the_body: HashMap<&Symbol, &BorrowedVar> = HashMap::new();
+        for s in &self.shadowed {
+            if inner_shadow_depth(s.name.as_ref()) == Some(s.hidden_at) {
+                hidden_by_the_body.entry(&s.name).or_insert(&s.var);
             }
         }
-        let mut seen_shadowed: HashSet<Symbol> = HashSet::new();
-        for s in &self.shadowed {
-            if inner_shadow_depth(s.name.as_ref()) == Some(s.hidden_at)
-                && seen_shadowed.insert(s.name.clone())
-            {
-                for r in &s.records {
-                    out.push((s.var.clone(), r.clone()));
+        let mut out = Vec::new();
+        for (base, records) in &self.active_borrows {
+            let outer = match self.shadow_of(base) {
+                Some(_) => hidden_by_the_body.get(&base.name) == Some(&base),
+                None => inner_shadow_depth(base.name.as_ref()).is_none(),
+            };
+            if outer {
+                for r in records {
+                    out.push((base.clone(), r.clone()));
                 }
             }
         }
