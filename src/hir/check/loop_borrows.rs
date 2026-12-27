@@ -412,14 +412,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Logs that an assignment ended the borrows that `holder` held.
-    pub(crate) fn record_loop_kill_holder(&mut self, holder: &str) {
-        if self.speculating || self.borrow.loop_logs.is_empty() {
+    pub(crate) fn record_loop_kill_holder(&mut self, holder: &Holder) {
+        if self.speculating || self.borrow.loop_logs.is_empty() || holder.local.is_none() {
             return;
         }
-        if Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder).is_none() {
-            return;
-        }
-        let holder = self.holder_of(holder);
         for log in &mut self.borrow.loop_logs {
             log.events.push(LoopEvent::KillHolder(holder.clone()));
         }

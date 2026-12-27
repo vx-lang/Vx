@@ -3248,7 +3248,11 @@ impl<'a> TypeChecker<'a> {
     /// use what `target` borrowed, because `target` gets a new value there. `held` has the
     /// variables that `target` borrows. The condition, or the value that the `match` tests, runs
     /// while `target` can still keep them, so it must not name one of them.
-    fn only_keeps_the_target_in_a_branch(value: &Expr, target: &str, held: &[String]) -> bool {
+    fn only_keeps_the_target_in_a_branch(
+        value: &Expr,
+        target: &crate::hir::env::Holder,
+        held: &[crate::hir::env::Holder],
+    ) -> bool {
         let (head, branches): (&Expr, Vec<&[Statement]>) = match value {
             Expr::If(i) => {
                 let Some(else_block) = &i.else_block else {
@@ -3262,12 +3266,12 @@ impl<'a> TypeChecker<'a> {
             Expr::Match(m) => (&m.expr, m.arms.iter().map(|a| a.body.as_slice()).collect()),
             _ => return false,
         };
-        let is_target = |e: &Expr| matches!(e, Expr::Identifier(id) if id.name.as_ref() == target);
+        let is_target = |e: &Expr| matches!(e, Expr::Identifier(id) if target.may_be_used_as(&id.name, id.local));
         let mut head_is_apart = true;
         crate::syntax::visit_expr(head, &mut |e| {
             if let Expr::Identifier(id) = e {
-                head_is_apart &=
-                    id.name.as_ref() != target && !held.iter().any(|b| b == id.name.as_ref());
+                head_is_apart &= !target.may_be_used_as(&id.name, id.local)
+                    && !held.iter().any(|b| b.may_be_used_as(&id.name, id.local));
             }
         });
         let keeps_or_does_not_read = |block: &[Statement]| {
@@ -3671,26 +3675,28 @@ impl<'a> TypeChecker<'a> {
         // reference that a call stored through a parameter `r` stays where the caller can read it.
         let prev_overwritten = self.borrow.overwritten_on_branch.take();
         if let (None, Expr::Identifier(id)) = (op, &*lhs) {
+            let target = self.holder_of_use(id);
             let mut reads_target = false;
             crate::syntax::visit_expr(rhs, &mut |e| {
-                reads_target |= matches!(e, Expr::Identifier(i) if i.name == id.name);
+                reads_target |=
+                    matches!(e, Expr::Identifier(i) if target.may_be_used_as(&i.name, i.local));
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
             if !held_until_return && !self.speculating {
                 if !reads_target {
-                    let holder = self.visible_holder(&id.name);
                     self.borrow
-                        .end_reassigned_borrows(&holder, self.declared_once(&id.name));
-                    self.record_loop_kill_holder(id.name.as_ref());
+                        .end_reassigned_borrows(&target, self.declared_once(&id.name));
+                    self.record_loop_kill_holder(&target);
                 } else {
-                    let held: Vec<String> = self
-                        .borrow
-                        .borrowed_by(&self.visible_holder(&id.name))
+                    let held: Vec<crate::hir::env::Holder> = (self.borrow.borrowed_by(&target))
                         .into_iter()
-                        .map(|(base, _)| base.name.to_string())
+                        .map(|(base, _)| crate::hir::env::Holder {
+                            name: base.name.to_string(),
+                            local: base.local,
+                        })
                         .collect();
-                    if Self::only_keeps_the_target_in_a_branch(rhs, &id.name, &held) {
-                        self.borrow.overwritten_on_branch = Some(id.name.clone());
+                    if Self::only_keeps_the_target_in_a_branch(rhs, &target, &held) {
+                        self.borrow.overwritten_on_branch = Some(target);
                     }
                 }
             }

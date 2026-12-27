@@ -133,7 +133,9 @@ pub(crate) struct BorrowCx {
     pub(crate) held_until_return: HashSet<String>,
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(BorrowedVar, BorrowRecord)>,
-    pub(crate) overwritten_on_branch: Option<Symbol>,
+    /// The variable of `r = if .. { .. } else { .. }` whose old borrows end in each branch
+    /// that neither reads it nor leaves the loop.
+    pub(crate) overwritten_on_branch: Option<Holder>,
     /// What each view variable (`let r = q[i]`) borrows, by variable ID.
     pub(crate) views: HashMap<LocalId, crate::hir::check::views::View>,
     /// Tail summaries of `if` and `match` expressions, captured before each branch scope closes.
