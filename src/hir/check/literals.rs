@@ -1152,6 +1152,12 @@ impl<'a> TypeChecker<'a> {
 
                 let var_name = format!("_vec_macro_tmp_{}", self.next_id);
                 self.next_id += 1;
+                // The `let` and each use of the vector get the ID of a new variable.
+                let local = self.new_local(&var_name, crate::syntax::LocalKind::Let);
+                let use_at = |span: Span| IdentifierExpr {
+                    local: Some(local),
+                    ..IdentifierExpr::new(var_name.clone().into(), span)
+                };
 
                 let new_call = Expr::FunctionCall(FunctionCallExpr::new(
                     format!("Vec<{}>::new", element_type).into(),
@@ -1160,23 +1166,17 @@ impl<'a> TypeChecker<'a> {
                     *span,
                 ));
 
-                let decl = Statement::LetDecl(LetDeclStmt::new(
-                    var_name.clone(),
-                    true,
-                    None,
-                    new_call,
-                    *span,
-                ));
+                let decl = Statement::LetDecl(LetDeclStmt {
+                    local: Some(local),
+                    ..LetDeclStmt::new(var_name.clone(), true, None, new_call, *span)
+                });
 
                 let mut stmts = vec![decl];
 
                 for el in elements.clone() {
                     let push_call = Expr::MethodCall(MethodCallExpr::new(
                         Box::new(Expr::Borrow(BorrowExpr {
-                            expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                var_name.clone().into(),
-                                Span::default(),
-                            ))),
+                            expr: Box::new(Expr::Identifier(use_at(Span::default()))),
                             is_mut: true,
                             span: Span::default(),
                         })),
@@ -1190,8 +1190,7 @@ impl<'a> TypeChecker<'a> {
                     )));
                 }
 
-                let ret_expr =
-                    Expr::Identifier(IdentifierExpr::new(var_name.clone().into(), *span));
+                let ret_expr = Expr::Identifier(use_at(*span));
 
                 let block = Expr::UnsafeBlock(UnsafeBlockExpr {
                     generated: true,

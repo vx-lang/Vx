@@ -1885,7 +1885,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn var_of_use_without_assert(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
             name: id.name.clone(),
-            local: id.local.or_else(|| self.local_of(id.name.as_ref())),
+            local: id.local,
         }
     }
 

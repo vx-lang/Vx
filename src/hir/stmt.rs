@@ -7286,8 +7286,12 @@ fn caller(c : bool) -> i32 {
             crate::session::GlobalSession::new(1),
         ));
         let mut checker = TypeChecker::new(&env, &mut worker);
+        // The checker reads the variable ID of each use, as for a whole program. The parameter
+        // `c` gets the first ID.
+        crate::syntax::locals::number_locals(&mut parsed.functions[1]);
+        checker.locals = std::mem::take(&mut parsed.functions[1].locals);
         checker.push_scope();
-        let c = checker.new_local("c", crate::syntax::LocalKind::Param);
+        let c = crate::syntax::LocalId(0);
         checker.insert_local("c".into(), Type::Scalar(ElementType::Bool), c);
         let caller_body = &mut parsed.functions[1].body;
         // Statements 0..=6 are the six `let`s and the `while c` loop; stop before `return`.
