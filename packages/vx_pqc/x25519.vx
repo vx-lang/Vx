@@ -20,6 +20,7 @@
 import core::convert;
 import core::ct;
 import core::slice;
+import std::ct_bytes;
 import std::vec;
 
 /// The bytes of a scalar, of a u-coordinate, and of the result of `x25519`.
@@ -40,9 +41,7 @@ fn small(x : i64) -> Fe {
   for _i in 1..16 {
     limbs.push(secret(0i64));
   }
-  return Fe {
-    limbs : limbs
-  };
+  return Fe { limbs : limbs };
 }
 
 fn copy(a : &Fe) -> Fe {
@@ -50,9 +49,7 @@ fn copy(a : &Fe) -> Fe {
   for i in 0..16 {
     limbs.push(a.limbs[i]);
   }
-  return Fe {
-    limbs : limbs
-  };
+  return Fe { limbs : limbs };
 }
 
 fn add(a : &Fe, b : &Fe) -> Fe {
@@ -60,9 +57,7 @@ fn add(a : &Fe, b : &Fe) -> Fe {
   for i in 0..16 {
     limbs.push(a.limbs[i] + b.limbs[i]);
   }
-  return Fe {
-    limbs : limbs
-  };
+  return Fe { limbs : limbs };
 }
 
 fn sub(a : &Fe, b : &Fe) -> Fe {
@@ -70,9 +65,7 @@ fn sub(a : &Fe, b : &Fe) -> Fe {
   for i in 0..16 {
     limbs.push(a.limbs[i] - b.limbs[i]);
   }
-  return Fe {
-    limbs : limbs
-  };
+  return Fe { limbs : limbs };
 }
 
 // Moves the bits above 16 of each limb into the next limb. 2^256 is 38 modulo p, so limb 15
@@ -108,9 +101,7 @@ fn mul(a : &Fe, b : &Fe) -> Fe {
     t[i] = t[i] + secret(38i64) * t[i + 16];
   }
   t.truncate(16);
-  let mut o = Fe {
-    limbs : t
-  };
+  let mut o = Fe { limbs : t };
   carry(&mut o);
   carry(&mut o);
   return o;
@@ -152,9 +143,7 @@ fn from_bytes(u : &Slice<u8>) -> Fe {
     limbs.push(secret(i64::from(u[2 * i]) + (i64::from(u[2 * i + 1]) << 8i64)));
   }
   limbs[15] = limbs[15] & secret(0x7FFFi64);
-  return Fe {
-    limbs : limbs
-  };
+  return Fe { limbs : limbs };
 }
 
 // The 32 bytes of the number below p that `n` is equal to, lowest byte first.
@@ -201,19 +190,17 @@ pub fn x25519_base_point() -> Vec<u8> {
 
 /// The function X25519 of RFC 7748: the u-coordinate of `scalar` times the point with the
 /// u-coordinate `u`. Each one has 32 bytes, lowest byte first. The function sets and clears bits
-/// of the scalar as RFC 7748 says, and it accepts each u-coordinate, also one from p up.
-pub fn x25519(scalar : &Slice<Secret<u8>>, u : &Slice<u8>) -> Vec<Secret<u8>> {
+/// of the scalar as RFC 7748 says, and it accepts each u-coordinate, also one from p up. The result
+/// is a `SecretBytes`, which sets its bytes to 0 when the program frees it.
+pub fn x25519(scalar : &Slice<Secret<u8>>, u : &Slice<u8>) -> SecretBytes {
   if scalar.len() != X25519_BYTES || u.len() != X25519_BYTES {
     panic("X25519: the scalar and the u-coordinate have 32 bytes each");
   }
   // RFC 7748 makes the scalar a multiple of 8 from 2^254 to 2^255 - 8: it clears bits 0, 1, 2
   // and 255, and sets bit 254. The ladder below starts at bit 254, so bit 255 never counts.
-  let mut k : Vec<Secret<u8>> = Vec::with_capacity(X25519_BYTES);
-  for i in 0..X25519_BYTES {
-    k.push(scalar[i]);
-  }
-  k[0] = k[0] & secret(248u8);
-  k[31] = k[31] | secret(64u8);
+  let mut k = SecretBytes::from_slice(scalar);
+  k.set(0, k[0] & secret(248u8));
+  k.set(31, k[31] | secret(64u8));
 
   let x1 = from_bytes(u);
   let mut x2 = small(1i64);
@@ -252,7 +239,7 @@ pub fn x25519(scalar : &Slice<Secret<u8>>, u : &Slice<u8>) -> Vec<Secret<u8>> {
   let exchange = swapped.ct_eq(secret(1u8));
   swap(exchange, &mut x2, &mut x3);
   swap(exchange, &mut z2, &mut z3);
-  return to_bytes(&mul(&x2, &invert(&z2)));
+  return SecretBytes::from_vec(to_bytes(&mul(&x2, &invert(&z2))));
 }
 
 /// Whether each byte of `out` is 0. X25519 gives 0 for a point of small order, and a protocol
