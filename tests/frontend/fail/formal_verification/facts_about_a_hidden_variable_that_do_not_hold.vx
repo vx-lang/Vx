@@ -177,6 +177,30 @@ fn a_call_in_a_block_that_changes_the_outer_variable(b : bool, v : i32) -> i32 {
   return need_positive(x);
 }
 
+struct Counter {
+  n : i32,
+}
+
+impl Counter {
+  fn down(self : &mut Counter) -> void {
+    self.n = self.n - 100;
+  }
+}
+
+// A loop calls a method of the outer `c`, and then a method of its own `c`.
+fn a_loop_that_calls_a_method_of_the_outer_variable_first() -> i32 {
+  let mut c = Counter { n : 5 };
+  for k in 0..3 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'need_positive' may not meet its precondition
+    print(need_positive(c.n));
+    c.down();
+    let mut c = Counter { n : k };
+    c.down();
+    print(c.n);
+  }
+  return 0;
+}
+
 fn apply<F>(f : F) -> i32 {
   return f();
 }

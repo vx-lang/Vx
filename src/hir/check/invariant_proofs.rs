@@ -571,17 +571,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the invariant of each value that `name` holds can be proved now. The invariant of
+    /// Whether the invariant of each value that `var` holds can be proved now. The invariant of
     /// a type of another file always holds here.
-    pub(crate) fn invariants_of_hold(&mut self, name: &str) -> bool {
-        let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
+    pub(crate) fn invariants_of_hold(&mut self, var: &crate::hir::prover::Var) -> bool {
+        let root = var.as_use();
+        let Some(ty) = self.type_of_local(&root).cloned() else {
             return false;
         };
-        let root = Expr::Identifier(IdentifierExpr {
-            local: None,
-            name: name.into(),
-            span: Span::default(),
-        });
+        let root = Expr::Identifier(root);
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         if places.is_empty() || !places.iter().all(|p| self.invariant_facts_count(p.decl)) {

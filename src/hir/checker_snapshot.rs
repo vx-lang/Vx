@@ -416,7 +416,7 @@ pub(crate) struct CheckerSnapshot {
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
-    invariants_a_loop_keeps: Vec<String>,
+    invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
     tensor_values: ListSnapshot<ElementType>,

@@ -2310,8 +2310,8 @@ impl<'a> TypeChecker<'a> {
         let lp = self.invariant_loops.pop().expect("pushed above");
 
         self.consteval.constraints.truncate(prev_constraints_len);
-        for name in &keeps {
-            self.assume_invariants_of(name);
+        for var in &keeps {
+            self.assume_invariants_of_var(var);
         }
         // The values are settled without the scope of `iter`, as they were read.
         self.pop_scope();
@@ -2605,7 +2605,7 @@ impl<'a> TypeChecker<'a> {
     ) -> (
         Vec<(hir::prover::Var, usize)>,
         crate::hir::check::pointer_facts::PointerFacts,
-        Vec<String>,
+        Vec<hir::prover::Var>,
     ) {
         let (clauses, others): (Vec<Expr>, Vec<Expr>) =
             invariants.iter().cloned().partition(is_pointer_clause);
@@ -2689,8 +2689,8 @@ impl<'a> TypeChecker<'a> {
         self.report_steps_exceeded(&loop_span);
 
         self.consteval.constraints.truncate(prev_constraints_len);
-        for name in &keeps {
-            self.assume_invariants_of(name);
+        for var in &keeps {
+            self.assume_invariants_of_var(var);
         }
         self.pop_scope();
         // A loop with no `break` never ends, so no code after it runs.

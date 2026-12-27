@@ -1133,7 +1133,7 @@ pub struct TypeChecker<'a> {
     /// The types whose invariants the compiler did not prove, because no solver can run.
     pub invariants_not_proved: std::collections::BTreeSet<String>,
     /// The variables whose invariant the last loop that the checker started keeps.
-    pub(crate) invariants_a_loop_keeps: Vec<String>,
+    pub(crate) invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,
     /// `--prove-library-invariants`: prove the invariants of the types of `core` and `std` too.
     pub prove_library_invariants: bool,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as

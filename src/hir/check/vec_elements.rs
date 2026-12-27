@@ -427,12 +427,12 @@ impl TypeChecker<'_> {
         Some(old)
     }
 
-    /// At the start of a loop that changes the `Vec` `v` only by writes `v[i] = x`: each part of
-    /// a fact that reads an element of `v` ends, and the facts about `v.len` stay.
-    pub(crate) fn end_the_element_facts_of(&mut self, v: &str) {
+    /// At the start of a loop that changes the `Vec` `var` only by writes `var[i] = x`: each part
+    /// of a fact that reads an element of `var` ends, and the facts about `var.len` stay.
+    pub(crate) fn end_the_element_facts_of(&mut self, var: &crate::hir::prover::Var) {
+        let v = var.name.as_ref();
         self.facts_about_a_vec_as_elements(v);
-        let var = self.var(&v.into());
-        self.end_the_parts_of_facts_about(&var, &|part| reads_only_the_fields_of(part, v));
+        self.end_the_parts_of_facts_about(var, &|part| reads_only_the_fields_of(part, v));
     }
 
     /// Whether `place`, the place of an assignment, is an element `v[i]` of a `Vec` of the
