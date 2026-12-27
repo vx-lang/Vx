@@ -968,8 +968,8 @@ impl<'a> TypeChecker<'a> {
                     let mut snapshots = HashMap::new();
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
-                            if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
-                                let records = self.borrow.snapshot_base(&self.borrowed_var(&base));
+                            if let Some((base, _)) = self.arg_reborrow_var(f_expr) {
+                                let records = self.borrow.snapshot_base(&base);
                                 snapshots.entry(base).or_insert(records);
                             }
                         }
@@ -1047,13 +1047,13 @@ impl<'a> TypeChecker<'a> {
                             };
                             match part_ty {
                                 Type::Borrow { is_mut, .. } => {
-                                    if let Some((base, path)) = Self::arg_reborrow_base(f_expr) {
+                                    if let Some((base, path)) = self.arg_reborrow_var(f_expr) {
                                         borrows.push((base, path, *is_mut));
                                     }
                                 }
                                 ty if self.result_can_hold_reference(ty) => {
                                     if let Expr::Identifier(id) = f_expr {
-                                        held.push(id.name.to_string());
+                                        held.push(self.holder_of_use(id));
                                     }
                                 }
                                 _ => {}
