@@ -926,13 +926,12 @@ impl<'a> TypeChecker<'a> {
         let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
-            if let Some(name) = overwritten
+            if let Some(holder) = overwritten
                 .as_ref()
-                .filter(|n| !Self::branch_reads_or_exits(&if_expr.then_block, n))
+                .filter(|h| !Self::branch_reads_or_exits(&if_expr.then_block, h))
             {
-                self.borrow
-                    .end_reassigned_borrows(&self.visible_holder(name), false);
-                self.record_loop_kill_holder(name);
+                self.borrow.end_reassigned_borrows(holder, false);
+                self.record_loop_kill_holder(holder);
             }
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
@@ -979,13 +978,12 @@ impl<'a> TypeChecker<'a> {
                 self.pointer_branches.extend(else_name);
                 self.push_releasing_scope();
                 if !self.speculating {
-                    if let Some(name) = overwritten
+                    if let Some(holder) = overwritten
                         .as_ref()
-                        .filter(|n| !Self::branch_reads_or_exits(else_b, n))
+                        .filter(|h| !Self::branch_reads_or_exits(else_b, h))
                     {
-                        self.borrow
-                            .end_reassigned_borrows(&self.visible_holder(name), false);
-                        self.record_loop_kill_holder(name);
+                        self.borrow.end_reassigned_borrows(holder, false);
+                        self.record_loop_kill_holder(holder);
                     }
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
@@ -1636,10 +1634,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    fn branch_reads_or_exits(stmts: &[Statement], var: &str) -> bool {
+    fn branch_reads_or_exits(stmts: &[Statement], var: &crate::hir::env::Holder) -> bool {
         let mut uses = std::collections::HashSet::new();
-        Self::extract_use_names_block(stmts, None, &mut uses);
-        if uses.contains(var) {
+        Self::extract_uses_block(stmts, None, &mut uses);
+        if uses.iter().any(|u| var.may_be_used_as(&u.name, u.local)) {
             return true;
         }
         fn has_loop_exit(stmts: &[Statement]) -> bool {
@@ -2240,13 +2238,12 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     if !self.speculating {
-                        if let Some(name) = overwritten
+                        if let Some(holder) = overwritten
                             .as_ref()
-                            .filter(|n| !Self::branch_reads_or_exits(&arm.body, n))
+                            .filter(|h| !Self::branch_reads_or_exits(&arm.body, h))
                         {
-                            self.borrow
-                                .end_reassigned_borrows(&self.visible_holder(name), false);
-                            self.record_loop_kill_holder(name);
+                            self.borrow.end_reassigned_borrows(holder, false);
+                            self.record_loop_kill_holder(holder);
                         }
                     }
                     if takes_value && !self.speculating {

@@ -773,6 +773,14 @@ pub struct Holder {
     pub local: Option<crate::syntax::LocalId>,
 }
 
+impl Holder {
+    /// Whether a use of `name` with the ID `local` can be a use of this holder: the same name,
+    /// and the same ID when both have one.
+    pub(crate) fn may_be_used_as(&self, name: &str, local: Option<crate::syntax::LocalId>) -> bool {
+        self.name == name && (local.is_none() || self.local.is_none() || local == self.local)
+    }
+}
+
 /// A use of a name in the program, with the variable that it names. `local` is `None` for a
 /// name with no variable, such as a function, and for a call by name, which can call a closure
 /// variable.
