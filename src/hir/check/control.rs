@@ -2932,8 +2932,9 @@ impl<'a> TypeChecker<'a> {
                             span: e.span,
                         });
                         if !self.speculating {
+                            let base = self.borrowed_var_of_use(&capture_at(cap_name));
                             self.borrow.record(
-                                &self.borrowed_var(cap_name),
+                                &base,
                                 crate::hir::env::BorrowRecord {
                                     carried_from: None,
                                     through_reference: false,
@@ -2951,7 +2952,7 @@ impl<'a> TypeChecker<'a> {
                                     .closure_literal_borrows
                                     .entry(struct_name.clone().into())
                                     .or_default()
-                                    .push((cap_name.clone(), is_mut));
+                                    .push((base, is_mut));
                             }
                         }
                     }
