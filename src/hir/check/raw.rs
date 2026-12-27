@@ -2290,7 +2290,9 @@ impl<'a> TypeChecker<'a> {
                 if changed_vec.as_ref() == Some(&var) {
                     continue;
                 }
-                if let Some(change) = vec_change.take_if(|c| this.var(c.vec()) == var) {
+                if let Some(change) =
+                    vec_change.take_if(|c| this.var_of_use_without_assert(c.vec()) == var)
+                {
                     let kept = match &change {
                         VecChange::Set(v, index, value) => {
                             let known = !this.a_call_that_changes_an_argument(value);

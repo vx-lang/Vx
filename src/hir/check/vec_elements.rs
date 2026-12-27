@@ -21,25 +21,25 @@ use crate::hir::check_state::Fact;
 use crate::syntax::{BinaryOp, BinaryOpExpr, LogicalOp, MemberAccessExpr, NumberExpr};
 
 /// A change of a variable `v` of type `Vec` that the prover follows, so that the facts about `v`
-/// that stay true after the change stay.
+/// that stay true after the change stay. Each one holds the use of `v` in the call.
 pub(crate) enum VecChange {
     /// `v.set(i, x)`, the write `v[i] = x`.
-    Set(crate::symbol::Symbol, Box<Expr>, Box<Expr>),
+    Set(IdentifierExpr, Box<Expr>, Box<Expr>),
     /// `v.push(x)`.
-    Push(crate::symbol::Symbol, Box<Expr>),
+    Push(IdentifierExpr, Box<Expr>),
     /// `v.pop()`.
-    Pop(crate::symbol::Symbol),
+    Pop(IdentifierExpr),
     /// `v.truncate(n)`, and `v.clear()` with `n` 0.
-    Truncate(crate::symbol::Symbol, Box<Expr>),
+    Truncate(IdentifierExpr, Box<Expr>),
     /// `v.swap(i, j)`.
-    Swap(crate::symbol::Symbol, Box<Expr>, Box<Expr>),
+    Swap(IdentifierExpr, Box<Expr>, Box<Expr>),
     /// `v.as_mut_ptr()`, or `v.f.as_mut_ptr()` on a field, which changes nothing.
-    Address(crate::symbol::Symbol),
+    Address(IdentifierExpr),
 }
 
 impl VecChange {
-    /// The variable that the call changes.
-    pub(crate) fn vec(&self) -> &crate::symbol::Symbol {
+    /// The use of the variable that the call changes.
+    pub(crate) fn vec(&self) -> &IdentifierExpr {
         match self {
             VecChange::Set(v, ..)
             | VecChange::Push(v, _)
@@ -106,10 +106,7 @@ impl TypeChecker<'_> {
     /// The variable `v`, the index `i` and the value `x` of `call`, when it is `v.set(i, x)` on
     /// the `Vec` of the standard library: the write `v[i] = x`. The check of a method call ends
     /// the facts of the call in its own form, before the call of its instance.
-    pub(crate) fn vec_element_write(
-        &self,
-        call: &Expr,
-    ) -> Option<(crate::symbol::Symbol, Expr, Expr)> {
+    pub(crate) fn vec_element_write(&self, call: &Expr) -> Option<(IdentifierExpr, Expr, Expr)> {
         let (v, [index, value]) = self.vec_method_call(call, "set")? else {
             return None;
         };
@@ -127,7 +124,9 @@ impl TypeChecker<'_> {
             return Some(VecChange::Push(v, Box::new(value.clone())));
         }
         if let Some((receiver, [])) = self.vec_method_receiver(call, "as_mut_ptr") {
-            let (v, _) = field_path_through_derefs(vec_place(receiver))?;
+            let place = vec_place(receiver);
+            field_path_through_derefs(place)?;
+            let v = crate::hir::places::root_use(place)?.clone();
             return Some(VecChange::Address(v));
         }
         if let Some((v, [n])) = self.vec_method_call(call, "truncate") {
@@ -152,12 +151,12 @@ impl TypeChecker<'_> {
         &self,
         call: &'e Expr,
         method: &str,
-    ) -> Option<(crate::symbol::Symbol, &'e [Expr])> {
+    ) -> Option<(IdentifierExpr, &'e [Expr])> {
         let (receiver, args) = self.vec_method_receiver(call, method)?;
         let Expr::Identifier(v) = vec_place(receiver) else {
             return None;
         };
-        Some((v.name.clone(), args))
+        Some((v.clone(), args))
     }
 
     /// The receiver and the other arguments of `call`, when it calls the method `method` of the
@@ -274,16 +273,15 @@ impl TypeChecker<'_> {
     /// each fact about `v`.
     pub(crate) fn keep_facts_over_a_vec_element_write(
         &mut self,
-        v: &crate::symbol::Symbol,
+        v: &IdentifierExpr,
         index: &Expr,
         value: &Expr,
         value_is_known: bool,
     ) -> Option<Option<Expr>> {
-        let place = Expr::Identifier(IdentifierExpr::new(v.clone(), Span::default()));
-        let ty = self.vec_element_type(&place)?;
+        let ty = self.vec_element_type(&variable(v))?;
         let index = self.vec_reads_as_elements(index);
         let value = self.vec_reads_as_elements(value);
-        self.facts_about_a_vec_as_elements(v.as_ref());
+        self.facts_about_a_vec_as_elements(v.name.as_ref());
         self.keep_facts_over_a_write_to(v, &[index], &ty, &value, value_is_known, true)
     }
 
@@ -295,14 +293,19 @@ impl TypeChecker<'_> {
     /// `None` when the call must end each fact about `v`.
     pub(crate) fn keep_facts_over_a_vec_push(
         &mut self,
-        v: &crate::symbol::Symbol,
+        v: &IdentifierExpr,
         value: &Expr,
         value_is_known: bool,
     ) -> Option<Vec<Expr>> {
         let ty = self.vec_element_type(&variable(v))?;
         let value = self.vec_reads_as_elements(value);
         let old = self.name_the_old_length_of(v)?;
-        let value = substitute_field(&value, &self.var(v), &["len".into()], &old);
+        let value = substitute_field(
+            &value,
+            &self.var_of_use_without_assert(v),
+            &len_path(),
+            &old,
+        );
         let element = self.keep_facts_over_a_write_to(
             v,
             std::slice::from_ref(&old),
@@ -319,10 +322,7 @@ impl TypeChecker<'_> {
     /// call `$old_N`, and the other facts about `v` stay. Returns the fact after the call: `v.len`
     /// is `$old_N - 1`, or `0` when `$old_N` is `0`. Returns `None` when the call must end each
     /// fact about `v`.
-    pub(crate) fn keep_facts_over_a_vec_pop(
-        &mut self,
-        v: &crate::symbol::Symbol,
-    ) -> Option<Vec<Expr>> {
+    pub(crate) fn keep_facts_over_a_vec_pop(&mut self, v: &IdentifierExpr) -> Option<Vec<Expr>> {
         self.vec_element_type(&variable(v))?;
         let old = self.name_the_old_length_of(v)?;
         let empty = logical(
@@ -344,7 +344,7 @@ impl TypeChecker<'_> {
     /// when `n < $old_N`. Returns `None` when the call must end each fact about `v`.
     pub(crate) fn keep_facts_over_a_vec_truncate(
         &mut self,
-        v: &crate::symbol::Symbol,
+        v: &IdentifierExpr,
         n: &Expr,
         n_is_known: bool,
     ) -> Option<Vec<Expr>> {
@@ -354,7 +354,7 @@ impl TypeChecker<'_> {
         if !n_is_known || !crate::hir::prover::is_modelled(&n) {
             return Some(Vec::new());
         }
-        let n = substitute_field(&n, &self.var(v), &["len".into()], &old);
+        let n = substitute_field(&n, &self.var_of_use_without_assert(v), &len_path(), &old);
         let stays = logical(
             compare(old.clone(), RelationalOp::Le, n.clone()),
             LogicalOp::And,
@@ -374,7 +374,7 @@ impl TypeChecker<'_> {
     /// `None` when the call must end each fact about `v`.
     pub(crate) fn keep_facts_over_a_vec_swap(
         &mut self,
-        v: &crate::symbol::Symbol,
+        v: &IdentifierExpr,
         i: &Expr,
         j: &Expr,
     ) -> Option<Vec<Expr>> {
@@ -404,7 +404,7 @@ impl TypeChecker<'_> {
     /// Puts each fact about the `Vec` `v` in the form of reads of a tensor, and gives `v.len` a
     /// new name `$old_N` in each of them, as an assignment to `v.len` would. Returns that name, or
     /// `None` when the facts must end.
-    fn name_the_old_length_of(&mut self, v: &crate::symbol::Symbol) -> Option<Expr> {
+    fn name_the_old_length_of(&mut self, v: &IdentifierExpr) -> Option<Expr> {
         // A change inside a call ends the facts after the call, which would end these facts too.
         if !self.fact_change_frames.is_empty() {
             return None;
@@ -413,14 +413,14 @@ impl TypeChecker<'_> {
         let Type::Scalar(int) = self.check_expr_type_probe(&len) else {
             return None;
         };
-        self.facts_about_a_vec_as_elements(v.as_ref());
-        let var = self.var(v);
+        self.facts_about_a_vec_as_elements(v.name.as_ref());
+        let var = self.var_of_use_without_assert(v);
         self.pointer_facts.forget_var(&var);
         let old = self.old_values.new_name(&int, &self.with_local_ids(len));
-        let path = ["len".into()];
+        let path = len_path();
         self.consteval
             .constraints
-            .rewrite_naming(v.as_ref(), |fact| {
+            .rewrite_naming(v.name.as_ref(), |fact| {
                 fact.mentions_var(&var)
                     .then(|| Fact::new(substitute_field(fact, &var, &path, &old)))
             });
@@ -508,12 +508,22 @@ impl TypeChecker<'_> {
     }
 }
 
-fn variable(v: &crate::symbol::Symbol) -> Expr {
-    Expr::Identifier(IdentifierExpr::new(v.clone(), Span::default()))
+/// The variable of the use `v`, with its ID.
+fn variable(v: &IdentifierExpr) -> Expr {
+    Expr::Identifier(IdentifierExpr {
+        local: v.local,
+        name: v.name.clone(),
+        span: Span::default(),
+    })
+}
+
+/// The path of the field `len`.
+fn len_path() -> [crate::symbol::Symbol; 1] {
+    ["len".into()]
 }
 
 /// The field `v.len` of the `Vec` `v`.
-fn length_of(v: &crate::symbol::Symbol) -> Expr {
+fn length_of(v: &IdentifierExpr) -> Expr {
     Expr::MemberAccess(MemberAccessExpr::new(
         Box::new(variable(v)),
         "len".into(),
