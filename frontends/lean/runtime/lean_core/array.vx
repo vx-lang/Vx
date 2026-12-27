@@ -44,9 +44,7 @@ const ARRAY_MAX_LEN : u64 = 2147483647u64;
 impl<T>
 CowArray<T> {
   pub fn from_vec(v : Vec<T>) -> CowArray<T> {
-    return CowArray<T> {
-      buf : SliceBuf<T>::from_vec(v)
-    };
+    return CowArray<T> { buf : SliceBuf<T>::from_vec(v) };
   }
 
   pub fn len(self : &CowArray<T>) -> u64 {
@@ -60,9 +58,7 @@ CowArray<T> {
 
   /// Another array that shares the buffer.
   pub fn clone_ref(self : &CowArray<T>) -> CowArray<T> {
-    return CowArray<T> {
-      buf : self.buf.clone_ref()
-    };
+    return CowArray<T> { buf : self.buf.clone_ref() };
   }
 
   /// The element at `i`. An index out of range stops the program.
@@ -88,9 +84,7 @@ fn array_unique<T : Clone>(a : CowArray<T>) -> Unique<Vec<T>> {
 }
 
 fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
-  return CowArray<T> {
-    buf : SliceBuf<T>::from_unique(u)
-  };
+  return CowArray<T> { buf : SliceBuf<T>::from_unique(u) };
 }
 
 /// The value of a `Nat` index, or `None` when it does not fit in a `u64`. Such an index is out of

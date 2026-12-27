@@ -25,16 +25,12 @@ struct Tracked {
 impl Clone for Tracked {
   fn clone(self : &Tracked) -> Tracked {
     println!("clone {}", self.v);
-    return Tracked {
-      v : self.v
-    };
+    return Tracked { v : self.v };
   }
 }
 
 fn t(v : i64) -> Tracked {
-  return Tracked {
-    v : v
-  };
+  return Tracked { v : v };
 }
 
 fn n(v : u64) -> Nat {
