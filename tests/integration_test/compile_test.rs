@@ -234,12 +234,14 @@ fn run_frontend_test(path: &Path, expect_pass: bool) -> Result<(), String> {
         }
     }
 
-    // A file that states CHECK lines gets them executed. This runner used to stop at the
-    // semantic verdict, so 281 CHECK lines across this directory asserted nothing and a file
-    // could pass with its claims about the emitted IR flatly false (Vx#407). Running them is
-    // what makes the header mean what it says. XFAIL files come along because that marker is
-    // itself an assertion -- that the RUN line still cannot pass.
-    if source.lines().any(|l| l.trim().starts_with("// CHECK")) || source.contains("// XFAIL: *") {
+    // A file with RUN lines gets them run, whatever prefix its checks use, such as `QUERY`.
+    // A file with CHECK lines and no RUN line is an error in `run_lit_test`. `// XFAIL: *`
+    // says that a RUN line still fails, so that file runs too.
+    let has_run_lines = source
+        .lines()
+        .any(|l| l.trim_start().starts_with("// RUN:"));
+    let states_checks = source.lines().any(|l| l.trim().starts_with("// CHECK"));
+    if has_run_lines || states_checks || xfail {
         run_lit_test(path)?;
     }
     Ok(())

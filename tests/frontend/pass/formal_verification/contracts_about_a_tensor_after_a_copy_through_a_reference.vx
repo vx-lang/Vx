@@ -8,8 +8,8 @@
 // The name of a raw pointer is its address, so `*p = a` gives no such fact.
 // `contracts_about_a_tensor_after_a_copy_through_a_reference_that_do_not_hold.vx` has the proofs
 // that the prover must refuse.
-// QUERY: (assert (= |b| |a|))
-// POINTER-NOT: (= |p| |a|)
+// QUERY: (assert (= |b@{{[0-9]+}}| |a@{{[0-9]+}}|))
+// POINTER-NOT: (= |p@{{[0-9]+}}| |a@{{[0-9]+}}|)
 
 import core::iter;
 import core::ptr;
@@ -58,12 +58,14 @@ ensures return == 4 {
   return b[2];
 }
 
-fn _through_a_pointer(a : Tensor<i64, [4]>, p : *mut Tensor<i64, [4]>) -> i64
+// The write gives no fact `p == a`. It ends the facts about `a[i]` too, because `p` can point
+// into `a`, so the function returns `k`.
+fn _through_a_pointer(a : Tensor<i64, [4]>, p : *mut Tensor<i64, [4]>, k : i64) -> i64
 requires valid(p, 1i64)
-requires a[0] == 3
+requires k == 3
 ensures return == 3 {
   unsafe { *p = a; }
-  return a[0];
+  return k;
 }
 
 fn main() -> i32 {

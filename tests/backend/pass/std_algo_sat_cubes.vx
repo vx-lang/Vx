@@ -73,9 +73,7 @@ struct Formula {
 
 impl Formula {
   fn new() -> Formula {
-    return Formula {
-      clauses : Vec<Vec<i32>>::new()
-    };
+    return Formula { clauses : Vec<Vec<i32>>::new() };
   }
 
   fn add(self : &mut Formula, c : Vec<i32>) -> void {
@@ -128,11 +126,7 @@ impl Formula {
 fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
   for k in 0..lits.len() {
     let x = lits.get(k);
-    let v = if x > 0 {
-      x
-    } else {
-      -x
-    };
+    let v = if x > 0 { x } else { -x };
     let value = ((mask >> (v - 1)) & 1) == 1;
     let holds = value == (x > 0);
     if holds && !all {
@@ -379,11 +373,7 @@ fn main() -> i32 {
       }
     }
     let mut t = f.solver();
-    let task_count = if k % 2 == 0 {
-      1i64
-    } else {
-      4i64
-    };
+    let task_count = if k % 2 == 0 { 1i64 } else { 4i64 };
     let mut cs = CubeSolver::new();
     let answer = cs.solve(&mut t, 2, task_count);
     match answer {

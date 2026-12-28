@@ -1,0 +1,26 @@
+// `r` borrows `x`. Inside an `if`, the program changes `x`, and then declares a new `r` with
+// `let`. The new `r` hides the old one only inside the `if`, so the read after the `if` reads
+// the old reference.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn f(c : bool) -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let r = &x;
+  if c {
+    bump(&mut x);
+    let r = &y;
+    println!("{}", *r);
+  }
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", f(true));
+  return 0;
+}

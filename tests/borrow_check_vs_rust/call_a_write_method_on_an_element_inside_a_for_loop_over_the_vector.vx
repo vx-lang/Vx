@@ -18,12 +18,8 @@ impl Text {
 
 fn main() -> i32 {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7i64
-  });
-  v.push(Text {
-    len : 8i64
-  });
+  v.push(Text { len : 7i64 });
+  v.push(Text { len : 8i64 });
   for x in v.iter() {
     v[1].grow(x.len);
   }

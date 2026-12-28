@@ -16,9 +16,7 @@ pub struct Counter {
 }
 
 pub fn new_counter() -> Counter {
-  return Counter {
-    n : 0i32, cap : 4i32
-  };
+  return Counter { n : 0i32, cap : 4i32 };
 }
 
 pub fn set_count(c : &mut Counter, n : i32) -> void

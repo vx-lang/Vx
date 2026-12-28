@@ -1,0 +1,73 @@
+//===- byte_strings_compare_and_select_in_constant_time.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `ct_eq_bytes` compares two byte strings, and `ct_select_bytes` picks one of two secret byte
+// strings, with no branch on a byte. A change in the first byte or in the last byte makes the
+// strings differ, and so does another length.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: same: true
+// CHECK-NEXT: first byte changed: false
+// CHECK-NEXT: last byte changed: false
+// CHECK-NEXT: one byte shorter: false
+// CHECK-NEXT: both empty: true
+// CHECK-NEXT: true picks 10 11 12 13
+// CHECK-NEXT: false picks 20 21 22 23
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+fn bytes(first : i32, n : i32) -> Vec<u8> {
+  let mut v = Vec<u8>::with_capacity(n);
+  for i in 0..n {
+    v.push((first + i) as u8);
+  }
+  return v;
+}
+
+fn secrets(v : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return out;
+}
+
+fn equal(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  return ct_eq_bytes(&a.slice(0, a.len()), &b.slice(0, b.len())).declassify();
+}
+
+fn print_pick(what : bool, picked : &Vec<Secret<u8>>) -> void {
+  print!("{} picks", what);
+  for i in 0..picked.len() {
+    print!(" {}", picked[i].declassify());
+  }
+  println!("");
+}
+
+fn main() -> i32 {
+  let a = bytes(10, 4);
+  let mut first = bytes(10, 4);
+  first.set(0, 99u8);
+  let mut last = bytes(10, 4);
+  last.set(3, 99u8);
+  println!("same: {}", equal(&a, &bytes(10, 4)));
+  println!("first byte changed: {}", equal(&a, &first));
+  println!("last byte changed: {}", equal(&a, &last));
+  println!("one byte shorter: {}", equal(&a, &bytes(10, 3)));
+  println!("both empty: {}", equal(&bytes(0, 0), &bytes(5, 0)));
+  let x = secrets(&a);
+  let y = secrets(&bytes(20, 4));
+  for which in 0..2 {
+    let choice = Choice::from_bool(which == 0);
+    let picked = ct_select_bytes(choice, &x.slice(0, 4), &y.slice(0, 4));
+    print_pick(which == 0, &picked);
+  }
+  return 0;
+}

@@ -23,7 +23,5 @@ impl Output {
 }
 
 pub fn new_output() -> Output {
-  return Output {
-    parts : Vec<Vec<u8>>::new()
-  };
+  return Output { parts : Vec<Vec<u8>>::new() };
 }

@@ -5,10 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `rows(&q, a, b)` makes the view `q[a..b]`, which has `b - a` rows. The first call has rows 1
-// to 3. In the second call, the end 2 is before the start 3, so the view would have -1 rows.
+// `rows(&q, a, b)` makes the view `q[a..b]`, rows `a` to `b - 1` of `q`, and gives its number of
+// rows, `b - a`. In `q[3..2]`, the end 2 is before the start 3, so the view would have -1 rows.
+// As in Rust, such a range is an error, not an empty view. The compiler refuses `q[3..2]` with
+// literal ends, so the test gives the ends at run time.
 //
-// With `-fbounds-checks`, the second view stops the program with an error, at -O0 and at -O2.
+// With `-fbounds-checks`, `q[3..2]` stops the program with an error, at -O0 and at -O2.
 //
 // Default code generator only: the legacy one refuses a range index with an error message.
 //
@@ -16,9 +18,9 @@
 // RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
 // RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
 //
-// CHECK: {{^}}rows 1 to 4: 3{{$}}
+// CHECK: {{^}}rows in q[1..4]: 3{{$}}
 // CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
-// CHECK-NOT: rows 3 to 2
+// CHECK-NOT: rows in q[3..2]
 
 fn rows(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
   let r = q[a..b];
@@ -27,7 +29,7 @@ fn rows(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
 
 fn main() -> i32 {
   let q = Tensor<i32, [6, 2]>::fill(5);
-  println!("rows 1 to 4: {}", rows(&q, 1, 4));
-  println!("rows 3 to 2: {}", rows(&q, 3, 2));
+  println!("rows in q[1..4]: {}", rows(&q, 1, 4));
+  println!("rows in q[3..2]: {}", rows(&q, 3, 2));
   return 0;
 }

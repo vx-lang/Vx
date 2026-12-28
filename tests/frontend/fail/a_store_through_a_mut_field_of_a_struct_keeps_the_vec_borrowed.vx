@@ -39,12 +39,8 @@ fn one() -> Vec<i64> {
 fn through_a_method() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut c = Cursor {
-    h : &mut h
-  };
+  let mut h = Holder { r : &zero };
+  let mut c = Cursor { h : &mut h };
   c.set(v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -54,12 +50,8 @@ fn through_a_method() -> i64 {
 fn through_a_function() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut c = Cursor {
-    h : &mut h
-  };
+  let mut h = Holder { r : &zero };
+  let mut c = Cursor { h : &mut h };
   set_through(&mut c, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -70,12 +62,8 @@ fn through_a_function() -> i64 {
 fn after_the_last_read_of_the_holder() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut c = Cursor {
-    h : &mut h
-  };
+  let mut h = Holder { r : &zero };
+  let mut c = Cursor { h : &mut h };
   set_through(&mut c, v.get_ref(0));
   let n = *h.r;
   v.push(6i64);

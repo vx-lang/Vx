@@ -147,6 +147,30 @@ pub fn a_lane_index(out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   return;
 }
 
+// A `let` hides the index of the subgroup loop. The new `s` is not the number of the subgroup, so
+// `acc[s]` after it is not the row of the subgroup. It is the row of another subgroup, so the copy
+// also gets E6032.
+pub fn a_let_that_hides_the_subgroup_index(out : &mut Tensor<f32, [?, ?], Memory::HBM>, a : &Tensor<f16, [?, ?], Memory::HBM>, b : &Tensor<f16, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [16, 64], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [4, 16, 64], Memory::REG>::uninit() };
+      lanes::copy(&mut sb, b, [0, 0]);
+      for s in 0..4 across subgroups {
+        lanes::fill(&mut acc[s], 0.0);
+        lanes::copy(&mut sa[s], a, [s * 16, 0]);
+        acc[s] = acc[s] + (sa[s] as f32) @ (sb as f32);
+        let s = 3 - s;
+        // CHECK-DAG: Error[E6033] at {{.*}}.vx:[[@LINE+2]]:27: this use of `acc` needs it in memory
+        // CHECK-DAG: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:30: a pass of this subgroup loop may read an element of `acc` that another pass writes
+        lanes::copy(out, &acc[s], [s * 16, 0]);
+      }
+    }
+  }
+  return;
+}
+
 // The function of lane_matmul_sums_in_memory_reg_stay_in_registers.vx, for the GPU of the last run.
 pub fn no_tensor_cores(out : &mut Tensor<f32, [?, ?], Memory::HBM>, a : &Tensor<f16, [?, ?], Memory::HBM>, b : &Tensor<f16, [?, ?], Memory::HBM>) -> void {
   spawn on(Topology::Device) {

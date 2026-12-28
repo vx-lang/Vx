@@ -1185,6 +1185,8 @@ pub struct EmitCtx {
     /// Record the Vx name and type of each parameter of a function that holds a `spawn`, for
     /// `--emit-ptx` to describe the parameters of a GPU kernel.
     pub describe_params: bool,
+    /// `-fbounds-checks`: check the index of a row or a range before its offset is computed.
+    pub bounds_checks: bool,
     pub callees: CalleeMap,
     pub aggs: AggMap,
     /// Layout GID → the alias `!vx_fields<k>` that a field access writes in place of the whole
@@ -1620,6 +1622,7 @@ impl EmitCtx {
                 .collect(),
             shared_cell_types: std::collections::HashSet::new(),
             describe_params: false,
+            bounds_checks: false,
             struct_aliases: HashMap::new(),
             struct_alias_tys: Vec::new(),
             mlir_wrapper_prefix: mlir_wrapper_prefix(
@@ -1797,10 +1800,43 @@ pub fn parse_emitted_module<'c>(
             return Err(why);
         }
     }
+    // A function that the generator declines is named in a `declined` line. Name this one too,
+    // so that a user can find the cause without reading the MLIR.
+    let part = match errors
+        .first()
+        .and_then(|(location, _)| function_at(text, location))
+    {
+        Some(function) => format!("function `{function}`"),
+        None => "the program".to_string(),
+    };
+    eprintln!(
+        "[flat-codegen] the MLIR of {part} does not parse, so the program uses the AST path. \
+         This is a bug in the flat code generator."
+    );
     for (_, message) in errors.iter() {
         eprintln!("{message}");
     }
     Ok(None)
+}
+
+/// The name of the function whose MLIR holds the error at `location`, such as `loc("-":4:5)`
+/// in `text`.
+fn function_at<'t>(text: &'t str, location: &str) -> Option<&'t str> {
+    let mut parts = location.trim_end_matches(')').rsplit(':');
+    let _column = parts.next()?;
+    let error_line: usize = parts.next()?.parse().ok()?;
+    let lines: Vec<&'t str> = text.lines().take(error_line).collect();
+    lines.into_iter().rev().find_map(|l| {
+        let l = l.trim_start();
+        let after = ["func.func ", "gpu.func ", "llvm.func "]
+            .iter()
+            .find_map(|start| l.strip_prefix(start))?;
+        let name = after.split_once('@')?.1;
+        let end = name
+            .find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(name.len());
+        Some(&name[..end])
+    })
 }
 
 /// The error for an MLIR error at `location`, such as `loc("-":4:5)` in `text`, when it is in
@@ -1931,10 +1967,12 @@ pub fn emit_module_mlir(
     local_devices: &[(i32, i32)],
     sched: crate::config::Schedule,
     describe_params: bool,
+    bounds_checks: bool,
 ) -> Result<String, ModuleEmitError> {
     let setup = std::time::Instant::now();
     let mut ctx = EmitCtx::from_registry(registry, sched);
     ctx.describe_params = describe_params;
+    ctx.bounds_checks = bounds_checks;
     for (func, ..) in funcs {
         for (_, ty) in &func.params {
             if let Type::Borrow { inner, .. } = ty {
@@ -3321,6 +3359,25 @@ mod tests {
         assert_eq!(named, vec![3, 12]);
     }
 
+    /// An MLIR error is reported for the function that holds the line of the error, not for a
+    /// function before or after it.
+    #[test]
+    fn function_at_names_the_function_that_holds_the_error() {
+        let text = "module {
+  func.func @add_one(%a: i32) -> i32 {
+    return %a : i32
+  }
+  func.func private @first(%v: !llvm.ptr) -> i8 {
+    %c = memref.cast %t : memref<?xf32> to memref<?xi8>
+  }
+  llvm.func @puts(!llvm.ptr) -> i32
+}";
+        assert_eq!(function_at(text, "loc(\"-\":3:5)"), Some("add_one"));
+        assert_eq!(function_at(text, "loc(\"-\":6:10)"), Some("first"));
+        assert_eq!(function_at(text, "loc(\"-\":1:1)"), None);
+        assert_eq!(function_at(text, "loc(unknown)"), None);
+    }
+
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
     #[test]
     fn mlir_wrapper_prefix_avoids_every_function_name() {
@@ -3698,6 +3755,7 @@ mod tests {
             &[],
             crate::config::Schedule::Parallel,
             false,
+            false,
         )
     }
 
@@ -4021,7 +4079,9 @@ mod tests {
     #[case::store("fn write(fields: &mut Fields) -> void { fields.second = Second {}; }")]
     #[case::address("fn address(fields: &Fields) -> &Second { return &fields.second; }")]
     fn second_empty_field_keeps_its_identity(#[case] function: &str) {
-        let source = format!("struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}");
+        let source = format!(
+            "struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}"
+        );
         let mlir = emit_module_with_layouts_and_verify(&source, |_| {});
         let accesses: Vec<_> = mlir
             .lines()
@@ -4801,7 +4861,7 @@ mod tests {
             "struct Buf { data: *mut i32, len: i32 }\n\
              fn make(p: *mut i32) -> Buf { return Buf { data: p, len: 0 }; }\n\
              fn getlen(b: &Buf) -> i32 { return b.len; }\n\
-             fn getdata(b: &Buf) -> *mut i32 { return b.data; }",
+             fn getdata(b: &Buf) -> *const i32 { return b.data; }",
         );
         assert!(mlir.contains("!llvm.struct<(!llvm.ptr, i32)>"), "{mlir}");
         assert!(mlir.contains("llvm.store %arg0"), "{mlir}"); // the pointer field initializer

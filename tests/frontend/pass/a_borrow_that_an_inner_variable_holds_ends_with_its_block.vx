@@ -24,13 +24,9 @@ fn keep(h : &mut Holder, x : &i64) -> void {
 fn a_call_stores_in_the_inner_holder(c : bool) -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   if c {
-    let mut h = Holder {
-      r : &zero
-    };
+    let mut h = Holder { r : &zero };
     keep(&mut h, &x);
   }
   x = 7i64;
@@ -55,9 +51,7 @@ fn the_inner_reference_gets_a_field_of_a_holder(c : bool) -> i64 {
   let mut x = 1i64;
   let r = &zero;
   if c {
-    let hx = Holder {
-      r : &x
-    };
+    let hx = Holder { r : &x };
     let mut r = &zero;
     r = hx.r;
   }
@@ -69,14 +63,10 @@ fn the_inner_reference_gets_a_field_of_a_holder(c : bool) -> i64 {
 fn the_inner_reference_points_at_a_holder(c : bool) -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
-  let h0 = Holder {
-    r : &zero
-  };
+  let h0 = Holder { r : &zero };
   let r = &h0;
   if c {
-    let hx = Holder {
-      r : &x
-    };
+    let hx = Holder { r : &x };
     let mut r = &h0;
     r = &hx;
   }
@@ -101,14 +91,10 @@ fn an_assignment_through_the_inner_reference(c : bool) -> i64 {
 fn a_field_of_the_inner_holder_gets_a_reference(c : bool) -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   if c {
     let rx = &x;
-    let mut h = Holder {
-      r : &zero
-    };
+    let mut h = Holder { r : &zero };
     h.r = rx;
   }
   x = 7i64;
@@ -118,16 +104,10 @@ fn a_field_of_the_inner_holder_gets_a_reference(c : bool) -> i64 {
 fn a_field_of_the_inner_holder_gets_a_field_of_a_holder(c : bool) -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
-  let h = Holder {
-    r : &zero
-  };
+  let h = Holder { r : &zero };
   if c {
-    let hx = Holder {
-      r : &x
-    };
-    let mut h = Holder {
-      r : &zero
-    };
+    let hx = Holder { r : &x };
+    let mut h = Holder { r : &zero };
     h.r = hx.r;
   }
   x = 7i64;

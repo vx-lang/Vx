@@ -13,7 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 use crate::diagnostic::{Diagnostic, DiagnosticFacts, DiagnosticLevel, DiagnosticsVec};
-use crate::report::{ResidentSet, SpawnRegionTraffic, StagingRoute};
+use crate::report::{FnProgramGraph, GraphNode, ResidentSet, SpawnRegionTraffic, StagingRoute};
 
 /// The schema version embedded in every record. **Bump on any incompatible change** — a consumer
 /// pins this, and the rental campaign (#289) will be reading artifacts produced over a period of
@@ -93,6 +93,28 @@ use crate::report::{ResidentSet, SpawnRegionTraffic, StagingRoute};
 ///       ],
 ///       "traffic_absent_reason": null   // non-null iff traffic is null; says why
 ///     }
+///   ],
+///   "program_graph": [                  // which step produces the bytes another step reads
+///     {
+///       "function": "main",
+///       "nodes": [                      // the id of a node is its index
+///         {"id": 0, "kind": "transfer",   // "param" | "alloc" | "transfer" | "spawn" | "call"
+///                                         // | "return" | "param_out"
+///          "space": "GPU_HBM", "line": 12, "column": 11, "route_index": 0},
+///         {"id": 1, "kind": "spawn", "topology": "Dev", "loop": 0,
+///          "spawn_region_index": 0, "route_indices": []}
+///       ],
+///       "edges": [                      // null iff edges_absent_reason is not null
+///         {"from": 0, "to": 1, "buffer": "x", "space": "GPU_HBM", "buffer_bytes": 16,
+///          "may": false}                // true when the producer is not certain
+///       ],
+///       "loops": [                      // the host loops that hold a node
+///         {"id": 0, "parent": null, "trip_count": 4, "line": 13, "column": 3,
+///          "carried": [{"from": 1, "to": 1, "buffer": "x", "space": "GPU_HBM",
+///                       "buffer_bytes": 16}]}
+///       ],
+///       "edges_absent_reason": null     // why the graph cannot follow the function
+///     }
 ///   ]
 /// }
 /// ```
@@ -125,6 +147,23 @@ use crate::report::{ResidentSet, SpawnRegionTraffic, StagingRoute};
 ///    the caller and is not always static. A consumer totalling a program's device traffic
 ///    must multiply by how often each site runs; summing the entries as they stand
 ///    undercounts exactly by that factor.
+///
+/// `program_graph` is **additive** likewise. `routes` and `spawn_regions` say how many bytes
+/// each step moves. The graph says which step produced the bytes that another step reads. Five
+/// rules a consumer must know.
+///
+/// 1. Every edge goes from a lower node id to a higher one, so the edges form a DAG. The nodes
+///    of a host loop are made once. An edge into a loop from outside it says that a pass of
+///    the loop reads those bytes. A read in a later pass of bytes that an earlier pass
+///    produced is in the loop's `carried` list, never in `edges`.
+/// 2. A `spawn` region that writes a buffer keeps the producers from before it, with `may`
+///    set: the region may write only some of the elements.
+/// 3. `may` says that the producer is not certain. It does not say whether the reader runs: a
+///    read inside an `if` has `"may": false` when its producer is certain.
+/// 4. A function whose code the graph cannot follow has `"edges": null` and a reason. Its
+///    nodes stay, so `route_index` and `spawn_region_index` still name their records.
+/// 5. `buffer_bytes` is the size of the whole buffer, not the bytes that a step reads.
+///    `spawn_regions` has those.
 ///
 /// `resident_sets` was added after the initial release of this schema. It is **additive** — a
 /// consumer reading only the original keys is unaffected — so the version is deliberately not
@@ -393,6 +432,144 @@ fn spawn_region_json(s: &SpawnRegionTraffic) -> String {
     )
 }
 
+/// One node of a program graph. A key that does not apply to the kind of the node is left out.
+fn graph_node_json(id: usize, n: &GraphNode) -> String {
+    let mut fields = vec![
+        format!("\"id\": {id}"),
+        format!("\"kind\": \"{}\"", n.kind.as_str()),
+    ];
+    if let Some(t) = &n.topology {
+        fields.push(format!("\"topology\": \"{}\"", esc(t)));
+    }
+    if let Some(s) = &n.space {
+        fields.push(format!("\"space\": \"{}\"", esc(&s.name())));
+    }
+    if let Some(d) = &n.device {
+        fields.push(format!("\"device\": \"{}\"", esc(d)));
+    }
+    if n.line != 0 {
+        fields.push(format!("\"line\": {}, \"column\": {}", n.line, n.column));
+    }
+    if let Some(l) = n.loop_id {
+        fields.push(format!("\"loop\": {l}"));
+    }
+    if let Some(r) = n.route_index {
+        fields.push(format!("\"route_index\": {r}"));
+    }
+    if let Some(r) = n.spawn_region_index {
+        fields.push(format!("\"spawn_region_index\": {r}"));
+        let routes = n
+            .route_indices
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!("\"route_indices\": [{routes}]"));
+    }
+    if let Some(c) = &n.callee {
+        fields.push(format!("\"callee\": \"{}\"", esc(c)));
+    }
+    if let Some(name) = &n.name {
+        fields.push(format!("\"name\": \"{}\"", esc(name)));
+    }
+    if let Some(i) = n.param_index {
+        fields.push(format!("\"param_index\": {i}"));
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// The buffer fields that an edge and a carried edge share.
+fn graph_buffer_json(
+    buffer: &str,
+    space: &crate::syntax::MemorySpace,
+    device: &Option<String>,
+    bytes: Option<u64>,
+) -> String {
+    let device = match device {
+        Some(d) => format!(", \"device\": \"{}\"", esc(d)),
+        None => String::new(),
+    };
+    format!(
+        "\"buffer\": \"{}\", \"space\": \"{}\"{device}, \"buffer_bytes\": {}",
+        esc(buffer),
+        esc(&space.name()),
+        opt_num(bytes)
+    )
+}
+
+/// The program graph of one function, one node or edge on each line.
+fn program_graph_json(g: &FnProgramGraph) -> String {
+    let lines = |items: Vec<String>| {
+        if items.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[\n        {}\n      ]", items.join(",\n        "))
+        }
+    };
+    let nodes = g
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(id, n)| graph_node_json(id, n))
+        .collect();
+    let edges = match &g.edges {
+        Some(edges) => lines(
+            edges
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"from\": {}, \"to\": {}, {}, \"may\": {}}}",
+                        e.from,
+                        e.to,
+                        graph_buffer_json(&e.buffer, &e.space, &e.device, e.buffer_bytes),
+                        e.may
+                    )
+                })
+                .collect(),
+        ),
+        None => "null".to_string(),
+    };
+    let loops = g
+        .loops
+        .iter()
+        .enumerate()
+        .map(|(id, l)| {
+            let at = if l.line != 0 {
+                format!(", \"line\": {}, \"column\": {}", l.line, l.column)
+            } else {
+                String::new()
+            };
+            let carried = l
+                .carried
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"from\": {}, \"to\": {}, {}}}",
+                        c.from,
+                        c.to,
+                        graph_buffer_json(&c.buffer, &c.space, &c.device, c.buffer_bytes)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{{\"id\": {id}, \"parent\": {}, \"trip_count\": {}{at}, \"carried\": [{carried}]}}",
+                opt_num(l.parent),
+                opt_num(l.trip_count)
+            )
+        })
+        .collect();
+    format!(
+        "{{\n      \"function\": \"{}\",\n      \"nodes\": {},\n      \"edges\": {},\n      \
+         \"loops\": {},\n      \"edges_absent_reason\": {}\n    }}",
+        esc(&g.function),
+        lines(nodes),
+        edges,
+        lines(loops),
+        opt_str(g.edges_absent_reason.as_deref())
+    )
+}
+
 /// Render one compile's admission verdict. `file` is the program compiled and `machine` the
 /// `--machine` model it was admitted against, so a harvested record identifies its own
 /// (config, SKU) cell without the caller having to correlate it back to the invocation.
@@ -401,6 +578,7 @@ pub fn render(
     routes: &[StagingRoute],
     residents: &[ResidentSet],
     spawn_regions: &[SpawnRegionTraffic],
+    program_graphs: &[FnProgramGraph],
     file: &str,
     machine: Option<&str>,
 ) -> String {
@@ -434,11 +612,18 @@ pub fn render(
         .map(spawn_region_json)
         .collect::<Vec<_>>()
         .join(",\n    ");
+    // A function with no placed tensor has an empty graph, which says nothing.
+    let graph_json = program_graphs
+        .iter()
+        .filter(|g| !g.nodes.is_empty() || g.edges_absent_reason.is_some())
+        .map(program_graph_json)
+        .collect::<Vec<_>>()
+        .join(",\n    ");
     format!(
         "{{\n  \"schema\": \"{}\",\n  \"file\": \"{}\",\n  \"machine\": {},\n  \"verdict\": \
          \"{}\",\n  \"error_count\": {},\n  \"warning_count\": {},\n  \"diagnostics\": \
          [{}{}{}],\n  \"routes\": [{}{}{}],\n  \"resident_sets\": [{}{}{}],\n  \
-         \"spawn_regions\": [{}{}{}]\n}}",
+         \"spawn_regions\": [{}{}{}],\n  \"program_graph\": [{}{}{}]\n}}",
         SCHEMA_VERSION,
         esc(file),
         opt_str(machine),
@@ -465,6 +650,9 @@ pub fn render(
         if spawn_json.is_empty() { "" } else { "\n    " },
         spawn_json,
         if spawn_json.is_empty() { "" } else { "\n  " },
+        if graph_json.is_empty() { "" } else { "\n    " },
+        graph_json,
+        if graph_json.is_empty() { "" } else { "\n  " },
     )
 }
 
@@ -494,7 +682,7 @@ mod tests {
             available_bytes: 1048576,
             tiles: None,
         });
-        let out = render(&diags, &[], &[], &[], "prog.vx", Some("fleet/h100.vx"));
+        let out = render(&diags, &[], &[], &[], &[], "prog.vx", Some("fleet/h100.vx"));
         assert!(out.contains("\"schema\": \"vx-diagnostics-v1\""), "{out}");
         assert!(out.contains("\"verdict\": \"rejected\""), "{out}");
         assert!(out.contains("\"code\": \"E6009\""), "{out}");
@@ -519,7 +707,7 @@ mod tests {
             available_bytes: 256,
             tiles: Some(3),
         });
-        let out = render(&diags, &[], &[], &[], "prog.vx", None);
+        let out = render(&diags, &[], &[], &[], &[], "prog.vx", None);
         assert!(out.contains("\"verdict\": \"admitted\""), "{out}");
         assert!(out.contains("\"warning_count\": 1"), "{out}");
         assert!(out.contains("\"code\": \"W1028\""), "{out}");
@@ -570,6 +758,7 @@ mod tests {
             &[route],
             &[],
             &[],
+            &[],
             "prog.vx",
             None,
         );
@@ -612,7 +801,15 @@ mod tests {
     /// The empty case still parses as an object with both arrays present.
     #[test]
     fn clean_compile_renders_empty_arrays() {
-        let out = render(&DiagnosticsVec::default(), &[], &[], &[], "prog.vx", None);
+        let out = render(
+            &DiagnosticsVec::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            "prog.vx",
+            None,
+        );
         assert!(out.contains("\"diagnostics\": []"), "{out}");
         assert!(out.contains("\"routes\": []"), "{out}");
         assert!(out.contains("\"verdict\": \"admitted\""), "{out}");
@@ -636,7 +833,15 @@ mod tests {
             traffic: None,
             traffic_absent_reason: None,
         };
-        let out_plain = render(&DiagnosticsVec::default(), &[plain], &[], &[], "p.vx", None);
+        let out_plain = render(
+            &DiagnosticsVec::default(),
+            &[plain],
+            &[],
+            &[],
+            &[],
+            "p.vx",
+            None,
+        );
         assert!(!out_plain.contains("source_device"), "{out_plain}");
         assert!(!out_plain.contains("target_device"), "{out_plain}");
 
@@ -659,6 +864,7 @@ mod tests {
             &[with_devices],
             &[],
             &[],
+            &[],
             "p.vx",
             None,
         );
@@ -670,5 +876,82 @@ mod tests {
             out_dev.contains("\"target_device\": \"Gpu[1]\""),
             "{out_dev}"
         );
+    }
+
+    /// A program graph prints one node or edge on each line, and leaves out the keys that do
+    /// not apply. A function that the graph cannot follow keeps its nodes, has `null` edges and
+    /// says why. A function with no placed tensor prints nothing.
+    #[test]
+    fn program_graph_without_edges_says_why() {
+        use crate::report::{GraphEdge, GraphNodeKind};
+        use crate::syntax::MemorySpace;
+        let transfer = |route| GraphNode {
+            kind: GraphNodeKind::Transfer,
+            topology: None,
+            space: Some(MemorySpace::CPUDRAM),
+            device: None,
+            line: 0,
+            column: 0,
+            loop_id: None,
+            route_index: Some(route),
+            spawn_region_index: None,
+            route_indices: Vec::new(),
+            callee: None,
+            name: None,
+            param_index: None,
+        };
+        let followed = FnProgramGraph {
+            function: "followed".into(),
+            nodes: vec![transfer(0), transfer(1)],
+            edges: Some(vec![GraphEdge {
+                from: 0,
+                to: 1,
+                buffer: "x".into(),
+                space: MemorySpace::CPUDRAM,
+                device: None,
+                buffer_bytes: None,
+                may: false,
+            }]),
+            loops: Vec::new(),
+            edges_absent_reason: None,
+        };
+        let not_followed = FnProgramGraph {
+            function: "not_followed".into(),
+            nodes: vec![transfer(2)],
+            edges: None,
+            loops: Vec::new(),
+            edges_absent_reason: Some("host code reads a placed tensor in a print".into()),
+        };
+        let scalar_only = FnProgramGraph {
+            function: "scalar_only".into(),
+            nodes: Vec::new(),
+            edges: Some(Vec::new()),
+            loops: Vec::new(),
+            edges_absent_reason: None,
+        };
+        let out = render(
+            &DiagnosticsVec::default(),
+            &[],
+            &[],
+            &[],
+            &[followed, not_followed, scalar_only],
+            "p.vx",
+            None,
+        );
+        assert!(
+            out.contains(
+                "{\"id\": 1, \"kind\": \"transfer\", \"space\": \"CPU_DRAM\", \"route_index\": 1}"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("{\"from\": 0, \"to\": 1, \"buffer\": \"x\", \"space\": \"CPU_DRAM\", \"buffer_bytes\": null, \"may\": false}"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\"edges\": null,\n      \"loops\": [],\n      \"edges_absent_reason\": \"host code reads a placed tensor in a print\""),
+            "{out}"
+        );
+        assert!(!out.contains("scalar_only"), "{out}");
     }
 }

@@ -34,20 +34,11 @@ struct Pair<T> {
 }
 
 fn main() -> i32 {
-  let n = Pair<i64> {
-    a : 1i64,
-    b : Count {
-      n : 10i64
-    }
-  }.b.n;
+  let n = Pair<i64> { a : 1i64, b : Count { n : 10i64 } }.b.n;
   println!("read {}", n);
   let m = Pair {
-    a : Count {
-      n : 20i64
-    },
-    b : Count {
-      n : 30i64
-    }
+    a : Count { n : 20i64 },
+    b : Count { n : 30i64 }
   }.b.n;
   println!("read {}", m);
   return 0;

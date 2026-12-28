@@ -64,9 +64,7 @@ fn add(a : i32, b : i32) -> i32 {
 }
 
 fn noisy(id : i32) -> Noisy {
-  return Noisy {
-    id : id
-  };
+  return Noisy { id : id };
 }
 
 fn before_a_question_mark() -> Result<i32, i32> {
@@ -98,10 +96,7 @@ fn in_an_inner_call_of_two_arguments() -> Result<i32, i32> {
 
 fn in_a_struct_literal() -> Result<i32, i32> {
   let n = noisy(14);
-  let _p = Pair {
-    a : n,
-    b : fails()?
-  };
+  let _p = Pair { a : n, b : fails()? };
   return Result<i32, i32>::Ok(0);
 }
 
@@ -119,22 +114,14 @@ fn as_a_method_receiver() -> Result<i32, i32> {
 
 fn in_an_if(c : bool) -> Result<i32, i32> {
   let n = noisy(17);
-  let _k = take_first(n, if c {
-    fails()?
-  } else {
-    0
-  });
+  let _k = take_first(n, if c { fails()? } else { 0 });
   return Result<i32, i32>::Ok(0);
 }
 
 // With `c` false, the argument does not take `n`, so `n` is dropped at the end of the function.
 fn in_a_branch_of_an_argument(c : bool) -> Result<i32, i32> {
   let n = noisy(18);
-  let k = take_first(if c {
-    n
-  } else {
-    noisy(19)
-  }, works()?);
+  let k = take_first(if c { n } else { noisy(19) }, works()?);
   return Result<i32, i32>::Ok(k);
 }
 

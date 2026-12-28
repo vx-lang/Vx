@@ -49,7 +49,9 @@ fn tree(depth : i64) -> Option<Box<Node>> {
     return Option<Box<Node>>::None();
   }
   return Option<Box<Node>>::Some(Box<Node>::new(Node {
-    value : depth, left : tree(depth - 1), right : tree(depth - 1)
+    value : depth,
+    left : tree(depth - 1),
+    right : tree(depth - 1)
   }));
 }
 
@@ -71,9 +73,7 @@ fn count(t : &Option<Box<Node>>) -> (i64, i64) {
 fn list(n : i32) -> Link {
   let mut head = Link::End;
   for i in 0..n {
-    head = Link::Next(Box<Item>::new(Item {
-      value : i64::from(i), next : head
-    }));
+    head = Link::Next(Box<Item>::new(Item { value : i64::from(i), next : head }));
   }
   return head;
 }

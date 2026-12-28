@@ -59,6 +59,24 @@ fn a_new_variable_of_the_same_name(k : i32) -> i32 {
   return r[0];
 }
 
+// The `requires` is about the parameter `j`. The inner `j` is another variable, which can be
+// a row of the view.
+// CHECK: Error[E4002] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot access 'q' because it is mutably borrowed.
+fn a_fact_about_a_hidden_variable(j : i32) -> i32 requires j >= 4 && j < 8 {
+  let mut q = Tensor<i32, [8]>::fill(0);
+  let mut a = q[0..4];
+  if j > 0 {
+    let j = minus_five(j);
+    q[j] = 1;
+  }
+  a[0] = 2;
+  return a[0];
+}
+
+fn minus_five(n : i32) -> i32 {
+  return n - 5;
+}
+
 // `j` changes after the borrow, so a fact about `j` says nothing about the row of `r`.
 // CHECK: Error[E4002] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: Cannot access 'q' because it is mutably borrowed.
 fn a_variable_that_changes(k : i32) -> i32 {

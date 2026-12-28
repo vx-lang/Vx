@@ -9,11 +9,16 @@
 
 // The transfer graph has no comptime value for a topology selected by a runtime index. The
 // predicate must not disappear merely because its result is bound locally before a foldable tail.
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   // CHECK: Error[E3033]{{.*}}holds a statement the evaluator cannot run
   let value = comptime {
     let _ignored = Reachable<Topology::NPU[n], Topology::CPU>;
     7i32
   };
   return value;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

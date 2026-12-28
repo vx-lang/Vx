@@ -146,6 +146,12 @@ code cannot modify, that code cannot construct a value of the struct in any of t
   private : <span class="t">PhantomData</span>&lt;<span class="t">Files</span>&gt;,
 }</code></pre>
 
+<p>Here <code>private</code> is the name of the field, not a keyword. Vx has no
+<code>private</code> keyword, because a field with no level is already private. Any other name,
+such as <code>token</code>, works the same. Only <code>fs.vx</code> uses the name, in the struct
+literal that constructs a <code>Files</code>. Any other file that uses the field, even to read it,
+gets error E5007.</p>
+
 <p><code>PhantomData&lt;Files&gt;</code> has size 0, so a <code>Files</code> value still takes no
 memory. Another file that tries all three ways gets three errors:</p>
 

@@ -46,20 +46,14 @@ fn a_shared_copy_by_assignment(t0 : &mut i64, other : &i64) -> i64 {
 
 fn a_shared_field(t0 : &mut i64) -> i64 {
   let p : &i64 = &*t0;
-  let s = S {
-    r : t0
-  };
+  let s = S { r : t0 };
   return *p + *s.r;
 }
 
 fn a_shared_field_by_assignment(t0 : &mut i64, other : &i64) -> i64 {
-  let mut s = S {
-    r : other
-  };
+  let mut s = S { r : other };
   let p : &i64 = &*t0;
-  s = S {
-    r : t0
-  };
+  s = S { r : t0 };
   return *p + *s.r;
 }
 
