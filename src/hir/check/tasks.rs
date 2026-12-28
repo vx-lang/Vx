@@ -1350,7 +1350,9 @@ impl TypeChecker<'_> {
             let movable = depth + 1 > tasks_scope_len
                 && !self.is_copy(&ty)
                 && !matches!(ty, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
-                && !(self.local_of(&name)).is_some_and(|l| self.tasks.handle_of(l).is_some())
+                && self
+                    .local_of(&name)
+                    .is_none_or(|l| self.tasks.handle_of(l).is_none())
                 && !binds(&tb.stmts, &name)
                 && !tb.ret.as_deref().is_some_and(|r| binds_in_expr(r, &name));
             if movable {
