@@ -15,7 +15,7 @@ fn read(cell : &Cell) -> i32 {
   return cell.value;
 }
 
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   let outer = Cell { value : 0i32 };
   let value = comptime {
     let _ignored = if n > 0i32 { read(&outer) } else { 1i32 };
@@ -24,16 +24,28 @@ fn main(n : i32) -> i32 {
   return value;
 }
 
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
+}
+
 // CHECK: module attributes {vx.drops} {
 // CHECK:   func.func private @vx_init_signals()
-// CHECK:   func.func @main(%arg0: i32) -> i32 {
+// CHECK:   func.func @main() -> i32 {
 // CHECK:     call @vx_init_signals() : () -> ()
+// CHECK:     %c1_i32 = arith.constant 1 : i32
+// CHECK:     %0 = call @run(%c1_i32) : (i32) -> i32
+// CHECK:     return %0 : i32
+// CHECK:   }
+// CHECK:   func.func @run(%arg0: i32) -> i32 attributes {vx.private} {
 // CHECK:     %0 = llvm.mlir.constant(1 : i32) : i32
 // CHECK:     %1 = llvm.alloca %0 x !llvm.struct<(i32)> : (i32) -> !llvm.ptr
+// CHECK:     llvm.intr.lifetime.start %1 : !llvm.ptr
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     %2 = llvm.getelementptr %1[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i32)>
 // CHECK:     llvm.store %c0_i32, %2 : i32, !llvm.ptr
 // CHECK:     %c7_i32 = arith.constant 7 : i32
+// CHECK:     llvm.intr.lifetime.end %1 : !llvm.ptr
 // CHECK:     return %c7_i32 : i32
 // CHECK:   }
 // CHECK:   func.func @read(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32 attributes {vx.private} {

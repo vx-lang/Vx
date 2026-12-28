@@ -25,6 +25,10 @@ lists what to change. Each item shows the Rust form and the Vx form.
 
 - **The return type is always written.** `fn log(x : i32)` is `fn log(x : i32) -> void`, and
   `main` returns `i32`: `fn main() -> i32 { .. return 0; }`.
+- **`main` gets the rights of the program.** Vx has no `std::env::args()`, and `File::open` takes
+  a `&Files`. A `main` written `fn main(root : Root, args : Vec<String>) -> i32` gets the
+  command line in `args`. It passes `&root.files` to the code that opens files.
+  [Your first program](first-program.md#what-main-can-take) lists the three forms of `main`.
 - **`self` has a type.** `fn get(&self)` is `fn get(self : &Self)`, `&mut self` is
   `self : &mut Self`, and `self` is `self : Self`. The type's own name works too:
   `self : &Point`.
