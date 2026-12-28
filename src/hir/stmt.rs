@@ -259,8 +259,13 @@ pub(crate) fn read_lost_invariant(e: &Expr) -> Option<(&Expr, usize, Span)> {
 }
 
 /// The facts that can hold where the loop `body` ends: the invariants that the prover models,
-/// and `!c` when the body is the `if c { .. } else { break; }` of `while c`.
-fn exit_facts_of_a_loop(invariants: &[Expr], body: &[Statement]) -> Vec<Expr> {
+/// and `!c` when the body is the `if c { .. } else { break; }` of `while c`. `modelled` gives `c`
+/// as the prover reads it, or `None` when the prover cannot model it.
+fn exit_facts_of_a_loop(
+    invariants: &[Expr],
+    body: &[Statement],
+    modelled: impl Fn(&Expr) -> Option<Expr>,
+) -> Vec<Expr> {
     let mut facts: Vec<Expr> = invariants
         .iter()
         .filter(|inv| !is_pointer_clause(inv))
@@ -269,8 +274,8 @@ fn exit_facts_of_a_loop(invariants: &[Expr], body: &[Statement]) -> Vec<Expr> {
     if let [Statement::ExprStmt(s)] = body {
         if let Expr::If(i) = &s.expr {
             let ends = matches!(i.else_block.as_deref(), Some([Statement::Break(b)]) if b.tasks_value.is_none());
-            if ends && crate::hir::prover::is_modelled(&i.cond) {
-                facts.push(crate::hir::prover::negate(&i.cond));
+            if let Some(c) = ends.then(|| modelled(&i.cond)).flatten() {
+                facts.push(crate::hir::prover::negate(&c));
             }
         }
     }
@@ -2277,7 +2282,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts_enter_loop();
         let next = next.filter(|_| !crate::hir::check::raw::body_reassigns(body, &loop_var));
         // A `for` loop also ends at its head, where `!c` is not known.
-        let exit_facts = exit_facts_of_a_loop(invariants, &[]);
+        let exit_facts = exit_facts_of_a_loop(invariants, &[], |_| None);
         let exit_facts: Vec<Expr> = exit_facts
             .into_iter()
             .map(|f| self.with_local_ids(f))
@@ -2674,7 +2679,8 @@ impl<'a> TypeChecker<'a> {
         self.cancel_loops
             .push(crate::hir::check::cancel_loops::loop_exits(body));
         self.pointer_facts_enter_loop();
-        let exit_facts = exit_facts_of_a_loop(invariants, body);
+        let exit_facts =
+            exit_facts_of_a_loop(invariants, body, |c| self.with_local_ids_if_modelled(c));
         let exit_facts: Vec<Expr> = exit_facts
             .into_iter()
             .map(|f| self.with_local_ids(f))

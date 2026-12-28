@@ -901,8 +901,9 @@ impl<'a> TypeChecker<'a> {
         };
         let facts_before = start.facts.len();
         let pointers_before = self.pointer_facts.clone();
-        let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
-            .then(|| (*if_expr.cond).clone());
+        let cond_fact = (!if_expr.is_comptime)
+            .then(|| self.with_local_ids_if_modelled(&if_expr.cond))
+            .flatten();
         if let Some(c) = &cond_fact {
             self.add_fact(c.clone());
         }
@@ -2129,8 +2130,9 @@ impl<'a> TypeChecker<'a> {
                 let integer = matches!(&expr_ty, Type::Scalar(e)
                     if e.int_bits().is_some() && *e != ElementType::Bool);
                 // The value reads its names before an arm declares its own.
-                let matched_number = (integer && crate::hir::prover::is_modelled(match_expr))
-                    .then(|| self.with_local_ids((**match_expr).clone()));
+                let matched_number = integer
+                    .then(|| self.with_local_ids_if_modelled(match_expr))
+                    .flatten();
                 let mut literals_above: Vec<Expr> = Vec::new();
                 // The first arm that can end because a `match` in it has no arm for some values.
                 let mut arm_that_can_end: Option<Span> = None;

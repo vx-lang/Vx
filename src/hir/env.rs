@@ -1927,6 +1927,13 @@ impl<'a> TypeChecker<'a> {
         e
     }
 
+    /// `e` as `with_local_ids` gives it, or `None` when the prover cannot model it. The check
+    /// comes after the read, so a condition such as `*r > 0` counts when `*r` reads as `x`.
+    pub(crate) fn with_local_ids_if_modelled(&self, e: &Expr) -> Option<Expr> {
+        let read = self.with_local_ids(e.clone());
+        crate::hir::prover::is_modelled(&read).then_some(read)
+    }
+
     fn give_local_ids(&self, e: &mut Expr, declared: &[crate::symbol::Symbol]) {
         crate::syntax::visit_expr_mut_pruned(e, &mut |e| match e {
             Expr::Identifier(id) if id.local.is_none() && !declared.contains(&id.name) => {
