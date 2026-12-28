@@ -148,7 +148,9 @@ impl TaskCx {
 #[derive(Clone)]
 struct Handle {
     name: crate::symbol::Symbol,
-    /// The scope of the `let`, so that a later variable of the same name is not the handle.
+    /// The variable of the `let`. A later variable of the same name is not the handle.
+    local: crate::syntax::LocalId,
+    /// The scope of the `let`.
     depth: usize,
     task: String,
     result: Type,
@@ -160,6 +162,8 @@ struct Handle {
 #[derive(Clone)]
 struct Failure {
     handle: crate::symbol::Symbol,
+    /// The variable of the handle.
+    local: crate::syntax::LocalId,
     err: Type,
     spawn: Span,
     /// A join of the task always runs after its `spawn`.
@@ -244,22 +248,21 @@ impl TaskCx {
         self.next_block = next_block;
     }
 
-    fn handle(&self, name: &str, depth: Option<usize>) -> Option<&Handle> {
-        let depth = depth?;
-        self.handles
-            .iter()
-            .rev()
-            .find(|h| h.name.as_ref() == name && h.depth == depth)
+    /// The handle in the variable `local`, when it holds one.
+    fn handle_of(&self, local: crate::syntax::LocalId) -> Option<&Handle> {
+        self.handles.iter().rev().find(|h| h.local == local)
     }
 
     /// The names of the handles of the task that holds the borrow `borrower`: the task, or its
     /// hold on what it copied.
-    pub(crate) fn handles_of(&self, borrower: &str) -> Vec<String> {
+    pub(crate) fn handles_of(&self, borrower: &str) -> Vec<crate::hir::env::Holder> {
         let task = task_of_holder(borrower);
-        self.handles
-            .iter()
+        (self.handles.iter())
             .filter(|h| h.task == task)
-            .map(|h| h.name.to_string())
+            .map(|h| crate::hir::env::Holder {
+                name: h.name.to_string(),
+                local: Some(h.local),
+            })
             .collect()
     }
 
@@ -1096,7 +1099,7 @@ impl TypeChecker<'_> {
             let local = self
                 .local_of(name)
                 .expect("a variable that the lookup found");
-            if self.tasks.handle(name, Some(var_depth)).is_some() {
+            if self.tasks.handle_of(local).is_some() {
                 continue;
             }
             let moved = self.is_moved(name);
@@ -1346,7 +1349,7 @@ impl TypeChecker<'_> {
             let movable = depth + 1 > tasks_scope_len
                 && !self.is_copy(&ty)
                 && !matches!(ty, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
-                && self.tasks.handle(&name, Some(depth)).is_none()
+                && !(self.local_of(&name)).is_some_and(|l| self.tasks.handle_of(l).is_some())
                 && !binds(&tb.stmts, &name)
                 && !tb.ret.as_deref().is_some_and(|r| binds_in_expr(r, &name));
             if movable {
@@ -1519,12 +1522,14 @@ impl TypeChecker<'_> {
             }
         }
         let depth = self.lookup_with_depth(&decl.name).map(|(_, _, d)| d);
+        let local = decl.local.expect("a `let` has the ID of its variable");
         let fails = result_parts(&result);
         if let (Some((_, err)), Some(Frame::Tasks { failures, .. })) =
             (&fails, self.tasks.frames.last_mut())
         {
             failures.push(Failure {
                 handle: decl.name.clone(),
+                local,
                 err: err.clone(),
                 spawn: decl.span,
                 joined: false,
@@ -1533,6 +1538,7 @@ impl TypeChecker<'_> {
         if let Some(depth) = depth {
             self.tasks.handles.push(Handle {
                 name: decl.name.clone(),
+                local,
                 depth,
                 task,
                 result,
@@ -1548,14 +1554,15 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// A use of the variable `name`. A task handle has one use, `h.join()` (T3). In a task body,
-    /// a variable from outside is something the task takes.
-    pub(crate) fn note_task_use(&mut self, name: &str, span: &Span) {
-        let found = self.lookup_with_depth(name).map(|(t, _, d)| (t.clone(), d));
-        let Some((ty, depth)) = found else {
+    /// The use `id` of a variable. A task handle has one use, `h.join()` (T3). In a task body, a
+    /// variable from outside is something the task takes.
+    pub(crate) fn note_task_use(&mut self, id: &IdentifierExpr, span: &Span) {
+        let found = (self.local_with_depth(id)).map(|(local, t, d)| (local, t.clone(), d));
+        let Some((local, ty, depth)) = found else {
             return;
         };
-        if !self.tasks.joining && self.tasks.handle(name, Some(depth)).is_some() {
+        let name = id.name.as_ref();
+        if !self.tasks.joining && self.tasks.handle_of(local).is_some() {
             self.task_error(
                 DiagnosticCode::E3057,
                 format!(
@@ -1606,8 +1613,8 @@ impl TypeChecker<'_> {
         if method_name.as_ref() != "join" || !args.is_empty() {
             return None;
         }
-        let depth = self.lookup_with_depth(&id.name).map(|(_, _, d)| d);
-        let handle = self.tasks.handle(&id.name, depth)?;
+        let local = self.local_with_depth(id).map(|(local, _, _)| local)?;
+        let handle = self.tasks.handle_of(local)?;
         let (task, result, handle_depth, fails) = (
             handle.task.clone(),
             handle.result.clone(),
@@ -1634,8 +1641,18 @@ impl TypeChecker<'_> {
             self.pointer_facts_task_joined(id);
         }
         if let (Some((ok_ty, _)), false) = (fails, in_other_task) {
-            let name = id.name.clone();
-            return Some(self.check_failing_join(expr, &name, handle_depth, &task, &result, ok_ty));
+            let handle = IdentifierExpr {
+                local: Some(local),
+                ..id.clone()
+            };
+            return Some(self.check_failing_join(
+                expr,
+                &handle,
+                handle_depth,
+                &task,
+                &result,
+                ok_ty,
+            ));
         }
         // The join reads `h`. Only code that takes the value moves it out of `h`. Otherwise
         // `h` still owns the value and drops it at the end of its scope.
@@ -1664,13 +1681,16 @@ impl TypeChecker<'_> {
     fn check_failing_join(
         &mut self,
         expr: &mut Expr,
-        handle: &crate::symbol::Symbol,
+        handle: &IdentifierExpr,
         handle_depth: usize,
         task: &str,
         result: &Type,
         ok_ty: Type,
     ) -> Type {
         let span = expr.span();
+        let local = handle
+            .local
+            .expect("the handle of a join has its variable ID");
         let closures = self.mono.closure_depths.len();
         // The `Err` arm leaves the innermost `tasks` block, so that must be the task's own block.
         let in_own_block = self.tasks.frames.iter().rev().find_map(|f| match f {
@@ -1685,13 +1705,14 @@ impl TypeChecker<'_> {
             self.task_error(
                 DiagnosticCode::E3060,
                 format!(
-                    "the task of '{handle}' can fail, so a join of it must be in its own `tasks` \
-                     block, not in a `tasks` block or a closure inside that block"
+                    "the task of '{}' can fail, so a join of it must be in its own `tasks` \
+                     block, not in a `tasks` block or a closure inside that block",
+                    handle.name
                 ),
                 &span,
             );
             // One error for the handle is enough.
-            self.note_failure_joined(handle);
+            self.note_failure_joined(local);
             return ok_ty;
         }
         let n = self.tasks.next_id;
@@ -1712,8 +1733,12 @@ impl TypeChecker<'_> {
         };
         let mut leave = BreakStmt::new(span);
         leave.tasks_value = Some(Box::new(ident(&err)));
+        let subject = IdentifierExpr {
+            span,
+            ..handle.clone()
+        };
         let mut joined = Expr::Match(MatchExpr::new(
-            Box::new(ident(handle)),
+            Box::new(Expr::Identifier(subject)),
             vec![
                 arm(
                     "Ok",
@@ -1735,7 +1760,7 @@ impl TypeChecker<'_> {
             self.borrow.end_task(task);
             self.tasks.loop_tasks.retain(|t| t.task != task);
             self.task_ends_here(task);
-            self.note_failure_joined(handle);
+            self.note_failure_joined(local);
         }
         if !self.speculating {
             *expr = joined;
@@ -1743,15 +1768,16 @@ impl TypeChecker<'_> {
         ty
     }
 
-    /// The task of `handle`, which can fail, has a join that always runs.
-    fn note_failure_joined(&mut self, handle: &crate::symbol::Symbol) {
+    /// The task of the handle in the variable `local`, which can fail, has a join that always
+    /// runs.
+    fn note_failure_joined(&mut self, local: crate::syntax::LocalId) {
         let failures = self.tasks.frames.iter_mut().rev().find_map(|f| match f {
-            Frame::Tasks { failures, .. } if failures.iter().any(|f| f.handle == *handle) => {
+            Frame::Tasks { failures, .. } if failures.iter().any(|f| f.local == local) => {
                 Some(failures)
             }
             _ => None,
         });
-        if let Some(f) = failures.and_then(|fs| fs.iter_mut().find(|f| f.handle == *handle)) {
+        if let Some(f) = failures.and_then(|fs| fs.iter_mut().find(|f| f.local == local)) {
             f.joined = true;
         }
     }
@@ -1852,7 +1878,7 @@ impl TypeChecker<'_> {
             .handles
             .iter()
             .filter(|h| {
-                self.lookup_with_depth(&h.name).map(|(_, _, d)| d) == Some(h.depth)
+                self.local_of(&h.name) == Some(h.local)
                     && join_in(rhs, &h.name).is_some_and(|s| self.tasks.ending_joins.contains(&s))
             })
             .map(|h| h.task.clone())
