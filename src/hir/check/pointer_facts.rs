@@ -1922,10 +1922,14 @@ impl<'a> TypeChecker<'a> {
         if ADDRESS_FUNCTIONS.contains(&plain_name(name)) || name == crate::syntax::stmt::ASSUME {
             return None;
         }
-        // A call of a local variable, such as a closure.
-        let local = match declared.get(name) {
-            Some(t) => Some(t.clone()),
-            None => self.lookup(name).map(|(t, _)| t.clone()),
+        // A call of a local variable, such as a closure. A variable that the body declares is not
+        // in scope yet, so `declared` has its type. A call with no ID calls a function.
+        let local = match fc.local {
+            Some(l) if self.is_a_local_in_scope(l) => {
+                self.lookup_local(&callee_of(fc)).map(|(t, _)| t.clone())
+            }
+            Some(_) => declared.get(name).cloned(),
+            None => None,
         };
         let params = match &local {
             Some(Type::Function(params, ..)) => Some(params.clone()),
@@ -2053,12 +2057,7 @@ impl<'a> TypeChecker<'a> {
                 self.scan_type(&fc.args[0], declared)
             }
             // A function that is not a variable has the return type that it declares.
-            Expr::FunctionCall(fc)
-                if !declared.contains_key(fc.name.as_ref())
-                    && self.lookup(fc.name.as_ref()).is_none() =>
-            {
-                self.check_expr_type_probe(e)
-            }
+            Expr::FunctionCall(fc) if fc.local.is_none() => self.check_expr_type_probe(e),
             Expr::Dereference(d) => match self.scan_type(&d.expr, declared) {
                 Type::Pointer(inner, ..) | Type::Borrow { inner, .. } | Type::Ref(inner, _) => {
                     *inner
@@ -2110,7 +2109,9 @@ impl<'a> TypeChecker<'a> {
             at
         };
         let local = match expr {
-            Expr::FunctionCall(fc) => self.lookup(fc.name.as_ref()).map(|(t, _)| t.clone()),
+            Expr::FunctionCall(fc) if fc.local.is_some() => {
+                self.lookup_local(&callee_of(fc)).map(|(t, _)| t.clone())
+            }
             _ => None,
         };
         let local_can_free = local.map(|t| self.type_can_free(&t, 0));
@@ -2552,10 +2553,10 @@ impl<'a> TypeChecker<'a> {
         };
         match expr {
             Expr::IndirectCall(ic) => from_type(self.check_expr_type_probe(&ic.callee)),
-            Expr::FunctionCall(_) => match self.lookup(name) {
-                Some((t, _)) => from_type(t.clone()),
-                None => self.function_param_types(name),
-            },
+            Expr::FunctionCall(fc) if fc.local.is_some() => {
+                from_type(self.lookup_local(&callee_of(fc))?.0.clone())
+            }
+            Expr::FunctionCall(_) => self.function_param_types(name),
             _ => None,
         }
     }
@@ -2978,4 +2979,13 @@ pub(crate) fn clause_source(e: &Expr) -> String {
         .collect();
     let not = if function == "overlaps" { "!" } else { "" };
     format!("{not}{function}({})", args.join(", "))
+}
+
+/// The variable that the call `fc` calls through, such as a closure, as a use with its ID.
+fn callee_of(fc: &FunctionCallExpr) -> IdentifierExpr {
+    IdentifierExpr {
+        local: fc.local,
+        name: fc.name.clone(),
+        span: fc.span,
+    }
 }
