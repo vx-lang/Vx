@@ -1121,10 +1121,16 @@ impl<'a> TypeChecker<'a> {
             local: *local,
         };
         let is_mut = crate::hir::check::raw::body_reassigns(body, &user_var);
-        let mut user_let = let_stmt(&user, is_mut, item_ty.clone(), ident(&item));
-        // The program's loop variable is now this `let`.
+        let item_local = self.new_local(&item, crate::syntax::LocalKind::For);
+        let mut user_let = let_stmt(
+            &user,
+            is_mut,
+            item_ty.clone(),
+            ident_of(&item, Some(item_local)),
+        );
+        // The program's loop variable is now this `let`, and the loop binds the hidden name.
         if let Statement::LetDecl(l) = &mut user_let {
-            l.local = local.take();
+            l.local = local.replace(item_local);
         }
         body.insert(0, user_let);
     }

@@ -680,3 +680,42 @@ fn a_use_in_the_index_of_a_device_gets_its_id() {
     });
     assert_eq!(found, [u("i", 0), u("k", 1)]);
 }
+
+#[test]
+fn the_device_of_a_transfer_and_the_lane_count_of_a_loop_read_their_variables() {
+    let f = numbered(
+        "fn f(i : i32, n : i32) -> void {
+           let a = 1;
+           let _b = transfer(a, Topology::Gpu[i]);
+           for _t in 0..4 across lanes(n) {
+           }
+         }",
+    );
+    let mut found = Vec::new();
+    let mut add = |e: &Expr| {
+        visit_expr(e, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                found.push((id.name.to_string(), id.local.map(|l| l.0)));
+            }
+        })
+    };
+    let Statement::LetDecl(b) = &f.body[1] else {
+        panic!("the second statement is a `let`");
+    };
+    let Expr::Transfer(t) = &b.expr else {
+        panic!("the value of `_b` is a transfer");
+    };
+    match t.device.as_ref().expect("the transfer names a device") {
+        Topology::GPU(index) | Topology::Custom(_, Some(index)) => add(index),
+        other => panic!("the device has an index: {other:?}"),
+    }
+    let Statement::ForLoop(l) = &f.body[2] else {
+        panic!("the third statement is a `for` loop");
+    };
+    add(l
+        .across
+        .as_ref()
+        .and_then(|a| a.share.as_ref())
+        .expect("the loop names a count"));
+    assert_eq!(found, [u("i", 0), u("n", 1)]);
+}
