@@ -8,6 +8,7 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_read_before_and_after_a_call' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_write_through_a_raw_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_reference_parameter_after_a_function_with_a_reference' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
 //
 // After `let r = &x;`, the prover reads `*r` as `x`. Each `ensures` below is false, and the
 // prover must refuse it:
@@ -17,6 +18,7 @@
 // - A call can change `x` through a `&mut` reference, so `*r` is not one value.
 // - A write through a raw pointer can change the element behind `r`.
 // - The place behind `r` in one function says nothing about `r` in the next function.
+// - At a call, `*r` in the `requires` of the callee is the argument, not a variable of the caller.
 // `contracts_that_read_through_a_reference.vx` has the proofs that the prover makes.
 
 fn _write_seven(p : *mut i64) -> void {
@@ -111,6 +113,21 @@ fn _a_reference_parameter_after_a_function_with_a_reference(x : i64, r : &i64) -
 requires x == 3i64
 ensures return == 3i64 {
   return *r;
+}
+
+fn _needs_three(a : i64, r : &i64) -> i64
+requires *r == 3i64 {
+  return *r + a;
+}
+
+// `*q` is 3 and `*w` is 5, and the call gets `w`. The parameter `r` of `_needs_three` and the
+// variable `q` are each the second name of their function.
+fn _a_call_with_a_reference() -> i64 {
+  let y = 3i64;
+  let q = &y;
+  let z = 5i64;
+  let w = &z;
+  return _needs_three(0i64, w) + *q;
 }
 
 fn main() -> i32 {
