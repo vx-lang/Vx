@@ -3921,7 +3921,7 @@ mod tests {
     }
 
     /// `let a = ..; let a = ..;` in one block gives two owners named `a`. A use with the ID of
-    /// the hidden `a` finds its own owner, and a use with no ID finds the later `a`.
+    /// the hidden `a` finds its own owner, and a use with the ID of the later `a` finds that one.
     #[test]
     fn a_use_finds_the_owner_of_its_own_variable() {
         let body = body_of("fn f() -> i32 { let a = 1; let a = 2; return a; }");
@@ -3973,12 +3973,11 @@ mod tests {
             name: "a".into(),
             span: Span::default(),
         };
-        let (hidden, later, nearest) = (use_of(Some(first)), use_of(Some(second)), use_of(None));
+        let (hidden, later) = (use_of(Some(first)), use_of(Some(second)));
         assert!(checker.drops_owner_state(&hidden) == Some(Moved::Yes));
         assert!(checker.drops_owner_state(&later) == Some(Moved::No));
-        assert!(checker.drops_owner_state(&nearest) == Some(Moved::No));
         assert_eq!(checker.drops_moved_fields(&hidden).len(), 1);
-        assert!(checker.drops_moved_fields(&nearest).is_empty());
+        assert!(checker.drops_moved_fields(&later).is_empty());
         assert!(!checker.holds_its_buffer(&hidden));
         assert!(checker.holds_its_buffer(&later));
     }

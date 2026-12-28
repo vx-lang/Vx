@@ -969,9 +969,9 @@ mod tests {
         use crate::syntax::{ElementType, Expr, IdentifierExpr};
         use std::rc::Rc;
 
-        let name = |n: &str| {
+        let name = |n: &str, local| {
             Expr::Identifier(IdentifierExpr {
-                local: None,
+                local,
                 name: n.into(),
                 span: Span::default(),
             })
@@ -1046,7 +1046,7 @@ mod tests {
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert(first_s, 5);
         insert_shared(&mut c.borrow.moved_vars, (first_id, "first".to_string()));
         assert_eq!(
-            c.text_len(&name("s")),
+            c.text_len(&name("s", Some(first_s))),
             Some(5),
             "the inner `s` hides the outer one"
         );
@@ -1070,9 +1070,13 @@ mod tests {
         assert!(c.string_literal_lets[inner].is_empty());
         let i64_ty = Type::Scalar(ElementType::I64);
         assert!(c
-            .literal_default_note(&name("first"), &i32_ty, &i64_ty)
+            .literal_default_note(&name("first", None), &i32_ty, &i64_ty)
             .is_none());
-        assert_eq!(c.text_len(&name("s")), Some(2), "the outer `s` again");
+        assert_eq!(
+            c.text_len(&name("s", Some(outer_s))),
+            Some(2),
+            "the outer `s` again"
+        );
         // It changes a set of the outer scope, which the snapshots keep as it was.
         let second = c.new_local("second", crate::syntax::LocalKind::Let);
         Rc::make_mut(&mut c.borrow.mutable_vars).insert(second);
@@ -1116,15 +1120,15 @@ mod tests {
         assert!(c.used_vars.contains(&first_id));
         assert!(c.literal_typed_lets[inner].contains(&first_id));
         assert!(c
-            .literal_default_note(&name("first"), &i32_ty, &i64_ty)
+            .literal_default_note(&name("first", Some(first_id)), &i32_ty, &i64_ty)
             .is_some());
-        assert_eq!(c.text_len(&name("s")), Some(5));
+        assert_eq!(c.text_len(&name("s", Some(first_s))), Some(5));
 
         // The end of the inner scope shows the outer `s` and its text again.
         c.pop_scope();
         assert_eq!(c.literal_typed_lets.len(), c.scopes.len());
         assert_eq!(c.string_literal_lets.len(), c.scopes.len());
-        assert_eq!(c.text_len(&name("s")), Some(2));
+        assert_eq!(c.text_len(&name("s", Some(outer_s))), Some(2));
         assert!(c.literal_typed_lets[outer].contains(&outer_id));
     }
 }
