@@ -1909,8 +1909,9 @@ impl<'a> TypeChecker<'a> {
     /// A `match` with string literal arms as a chain of `if`s, since each arm compares the
     /// text with `==`. `match s { "a" => A, _ => B }` is `if s == "a" { A } else { B }`. A subject
     /// that is not a variable is bound to one first, by a match arm that only binds it, so it
-    /// runs once. `None` for any other `match`.
-    fn string_match_as_ifs(expr: &Expr) -> Option<Expr> {
+    /// runs once. That variable gets a new ID, and a name that no program can write. `None` for
+    /// any other `match`.
+    fn string_match_as_ifs(&mut self, expr: &Expr) -> Option<Expr> {
         let Expr::Match(MatchExpr {
             expr: subject,
             arms,
@@ -1941,7 +1942,10 @@ impl<'a> TypeChecker<'a> {
         }
         let (name, local): (crate::symbol::Symbol, _) = match &**subject {
             Expr::Identifier(id) => (id.name.clone(), id.local),
-            _ => ("match_subject".into(), None),
+            _ => {
+                let local = self.new_local("$match_subject", crate::syntax::LocalKind::Pattern);
+                ("$match_subject".into(), Some(local))
+            }
         };
         let value = || {
             Expr::Identifier(IdentifierExpr {
@@ -1995,7 +1999,7 @@ impl<'a> TypeChecker<'a> {
             return Some(first);
         }
         let arm = crate::syntax::MatchArm {
-            pattern: Pattern::Identifier(name, None),
+            pattern: Pattern::Identifier(name, local),
             body: vec![Statement::ExprStmt(crate::syntax::ExprStmtStmt::new(
                 first, false, span,
             ))],
@@ -2009,7 +2013,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_match_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
-        if let Some(chain) = Self::string_match_as_ifs(expr) {
+        if let Some(chain) = self.string_match_as_ifs(expr) {
             *expr = chain;
             return self.check_expr_type_flag(expr, consume);
         }

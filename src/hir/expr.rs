@@ -159,7 +159,7 @@ impl<'a> TypeChecker<'a> {
         let closure_body = std::mem::take(&mut self.closure_body_next);
         let keeps_last_type = std::mem::take(&mut self.last_statement_type_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
-        Self::name_loop_literals(stmts);
+        self.name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
         let block_unused = std::mem::replace(&mut self.value_unused, false);
         let mut ret_ty = Type::Struct("void".into(), None);
