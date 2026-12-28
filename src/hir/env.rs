@@ -1514,10 +1514,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The compile-time value of the variable that `id` names: its local, also when a nearer
-    /// variable of its name hides it, or the variable of its name here when it has no ID.
+    /// variable of its name hides it. A use with no ID names no variable.
     pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
         let Some(local) = id.local else {
-            return self.known_value(&id.name);
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         (self.consteval.env.iter().zip(&self.scopes)).find_map(|(values, names)| {
             let declares = names.get(&id.name)?.locals().any(|(l, _)| l == local);
