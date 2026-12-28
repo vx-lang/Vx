@@ -96,9 +96,9 @@ pub(crate) struct BorrowCx {
     /// where a write through it lands. `Local(depth)` is the block of the variable it points
     /// at, and `External` is memory the caller owns.
     pub(crate) store_targets: HashMap<LocalId, RefProvenance>,
-    /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
-    /// A store through the local is then a store into `v`. Reset per function.
-    pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
+    /// For each local bound to `&mut v`, by its ID: the variable `v`, and the block depth of the
+    /// local. A store through the local is then a store into `v`. Reset per function.
+    pub(crate) store_target_vars: HashMap<LocalId, LocalStoreTarget>,
     /// The declared type of each parameter of the function and the closures being checked, by
     /// variable ID. Lets the return-escape analysis tell a caller-owned reference parameter
     /// apart from a variable of the same reference type.
@@ -213,9 +213,9 @@ pub(crate) struct HeldByCall {
 
 #[derive(Clone)]
 pub(crate) struct LocalStoreTarget {
-    pub(crate) variable: Symbol,
+    pub(crate) variable: Holder,
     pub(crate) depth: usize,
-    pub(crate) field_holders: Option<Vec<Symbol>>,
+    pub(crate) field_holders: Option<Vec<Holder>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
