@@ -1075,7 +1075,8 @@ pub struct TypeChecker<'a> {
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
     /// The names that `?n` gives the run-time extents of the parameters of the function being
     /// checked: for each, the parameter whose extent it is first, and the axis.
-    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    pub(crate) extent_homes:
+        HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.

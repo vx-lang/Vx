@@ -454,9 +454,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The pass that numbered the locals found that `name` at `span` is the local `local`. The
-    /// scopes here must find the same variable.
+    /// scopes here must find the same variable. Only the read of an extent can name its parameter
+    /// while a later `let` hides the name: the parameter must still be in an open scope.
     fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
         let found = self.scopes.iter().rev().find_map(|s| s.get(name));
+        let extent_read = (self.extent_homes.values())
+            .any(|home| home.tensor.local == Some(local) && home.tensor.name.as_ref() == name);
+        let in_scope = || {
+            (self.scopes.iter()).any(|s| s.get(name).is_some_and(|v| v.of_local(local).is_some()))
+        };
+        if extent_read && in_scope() {
+            return;
+        }
         match found.map(|v| v.local) {
             Some(have) => assert_eq!(
                 have, local,
