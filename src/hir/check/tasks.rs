@@ -883,8 +883,9 @@ impl TypeChecker<'_> {
         ty
     }
 
-    /// The variables that the `match` of a `?` binds: `$okN` for the value and `$errN` for the
-    /// error. Each gets a new ID. No program can write these names.
+    /// The variables that the `match` of a `?`, or of a join of a task that can fail, binds:
+    /// `$okN` for the value and `$errN` for the error. Each gets a new ID. No program can write
+    /// these names.
     fn result_variables(&mut self, span: Span) -> (IdentifierExpr, IdentifierExpr) {
         let n = self.tasks.next_id;
         self.tasks.next_id += 1;
@@ -1715,18 +1716,13 @@ impl TypeChecker<'_> {
             self.note_failure_joined(local);
             return ok_ty;
         }
-        let n = self.tasks.next_id;
-        self.tasks.next_id += 1;
-        let (ok, err): (crate::symbol::Symbol, crate::symbol::Symbol) =
-            (format!("$ok{n}").into(), format!("$err{n}").into());
-        let ident = |name: &crate::symbol::Symbol| {
-            Expr::Identifier(IdentifierExpr::new(name.clone(), span))
-        };
-        let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
+        let (ok, err) = self.result_variables(span);
+        let ident = |id: &IdentifierExpr| Expr::Identifier(id.clone());
+        let arm = |variant: &str, bind: &IdentifierExpr, body: Statement| MatchArm {
             pattern: Pattern::variant_of(
                 result,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone(), None)]),
+                Some(vec![Pattern::Identifier(bind.name.clone(), bind.local)]),
             ),
             body: vec![body],
             span: Span::default(),
