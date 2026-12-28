@@ -236,6 +236,33 @@ fn the_clauses_of_an_mlir_block_read_its_variables() {
     assert_eq!(clauses, [u("out", 0), u("b", 1), u("b", 1)]);
 }
 
+#[test]
+fn the_topologies_of_a_reachable_predicate_read_their_variables() {
+    let f = numbered(
+        "fn f() -> i32 {
+           let mut p = 0i32;
+           let q = 1i32;
+           let _r = Reachable<Topology::NPU[q], Topology::NPU[touch(&mut p)]>;
+           return 0i32;
+         }",
+    );
+    let mut found = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::TransferPredicate(t) = e {
+            for top in [&t.from, &t.to] {
+                if let Topology::NPU(index) = top {
+                    visit_expr(index, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+                        }
+                    });
+                }
+            }
+        }
+    });
+    assert_eq!(found, [u("q", 1), u("p", 0)]);
+}
+
 /// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
 fn with_a_new_let(src: &str) -> Function {
     let mut f = numbered(src);
