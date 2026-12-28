@@ -579,8 +579,11 @@ impl<'a> GlobalAstEnv<'a> {
         // "the per-compilation, lock-free carrier the parallel pipeline shares by `&`".
         env.transfer_cost_graph = {
             let mut g = crate::arch::TransferCostGraph::default();
-            let decls: Vec<crate::arch::TopologyDecl> =
+            let mut decls: Vec<crate::arch::TopologyDecl> =
                 env.topologies.values().map(|&d| d.clone()).collect();
+            // A `HashMap` gives a different order in each run, and the order of the edges decides
+            // which of two equally cheap routes a transfer takes.
+            decls.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
             // Edges only. `resolve_derived_route_costs` below rewrites edge costs and then runs
             // the shortest-path sweep itself, so a sweep here would be computed and immediately
             // overwritten -- O(spaces^2) searches thrown away, on the serial spine.
@@ -4121,6 +4124,30 @@ mod build_cost_tests {
             "the one real sweep must cover every declared space, saw {} for {MACHINES} machines",
             over_declared[0]
         );
+    }
+
+    /// Two topologies each declare a route from SRC to DST, and the routes cost the same. Every
+    /// compile must pick the same one: the route of the topology whose name comes first.
+    #[test]
+    fn equal_routes_of_two_topologies_give_the_same_choice_in_every_compile() {
+        let route = |topology: &str, relay: &str| {
+            format!(
+                "Topology {topology} {{ memory: Memory::{relay}, \
+                 transfer Memory::SRC -> Memory::{relay} : 10 GB/s, \
+                 transfer Memory::{relay} -> Memory::DST : 10 GB/s }}\n"
+            )
+        };
+        let space = crate::syntax::MemorySpace::from_name;
+        // The first name is written second, so the order in the file cannot give the answer.
+        let programs = vec![parse(&(route("Beta", "MB") + &route("Alpha", "MA")))];
+        for _ in 0..32 {
+            let env = GlobalAstEnv::build(&programs);
+            let (_, path) = env
+                .transfer_cost_graph
+                .transfer_path(&space("SRC"), &space("DST"))
+                .unwrap();
+            assert_eq!(path, [space("SRC"), space("MA"), space("DST")]);
+        }
     }
 
     /// The interning strategy is a per-compilation fact carried on the frozen session, not a
