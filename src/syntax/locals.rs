@@ -496,6 +496,26 @@ impl Numbering {
         }
     }
 
+    /// The uses in the index of a device, such as `x` in `Topology::NPU[x]`.
+    fn topology(&mut self, t: &mut Topology) {
+        match t {
+            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => self.expr(e),
+            Topology::Slice(inner, start, end) => {
+                self.topology(inner);
+                self.expr(start);
+                self.expr(end);
+            }
+            Topology::Custom(_, Some(e)) => self.expr(e),
+            Topology::Custom(_, None)
+            | Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Current => {}
+        }
+    }
+
     fn expr(&mut self, e: &mut Expr) {
         match e {
             Expr::Identifier(id) => self.use_of(id),
@@ -503,8 +523,8 @@ impl Numbering {
             | Expr::StringLiteral(_)
             | Expr::TransferPredicate(_)
             | Expr::MemorySpace(_)
-            | Expr::Topology(_)
             | Expr::MacroCall(_) => {}
+            Expr::Topology(t) => self.topology(&mut t.top),
             Expr::SizeOf(s) => self.ty(&mut s.target_ty),
             Expr::EnumVariant(v) => {
                 self.types(v.type_args.iter_mut().flatten());
@@ -554,7 +574,10 @@ impl Numbering {
             Expr::Dereference(d) => self.expr(&mut d.expr),
             Expr::UnsafeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::ComptimeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
-            Expr::SpawnOn(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
+            Expr::SpawnOn(b) => {
+                self.topology(&mut b.top);
+                self.block_and_value(&mut b.stmts, b.ret.as_mut());
+            }
             Expr::TaskBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::StructInit(s) => {
                 self.types(s.type_args.iter_mut());
