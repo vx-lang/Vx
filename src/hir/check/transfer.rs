@@ -3099,9 +3099,10 @@ impl<'a> TypeChecker<'a> {
                     });
                     if made_here {
                         kept_inside = true;
+                        let local = self.new_local("$value", crate::syntax::LocalKind::Let);
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3112,7 +3113,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 span,
                             },
