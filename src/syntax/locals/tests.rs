@@ -199,6 +199,43 @@ fn a_name_that_is_not_a_local_gets_no_id() {
     assert_eq!(uses(&f), [("LIMIT".to_string(), None), u("y", 0)]);
 }
 
+#[test]
+fn the_clauses_of_an_mlir_block_read_its_variables() {
+    // An `mlir!` block is a macro call until the macros expand.
+    let src = "fn f(out : &mut Tensor<i32, [?]>) -> void {
+                 let b = 1i32;
+                 let _w = unsafe { mlir!( inputs : (%o = out : memref<?xi32>), returns : i32,
+                     dialects : [\"arith\"], ensures : [writes_only(out[b..b + 1])]) {
+                   %c = arith.constant 0 : i32
+                   macro.yield %c : i32
+                 } };
+               }";
+    let tokens = crate::lexer::Lexer::new(src).tokenize();
+    let mut program = crate::parser::Parser::new(&tokens, src)
+        .parse()
+        .expect("parses");
+    let macros = crate::parser::MacroTable::new(std::iter::once(&program));
+    let defaults = crate::resolver::collect_trait_defaults(std::iter::once(&program));
+    (crate::parser::MacroExpander::new(&macros, &defaults))
+        .expand_module(&mut program)
+        .expect("macros expand");
+    let mut f = program.functions.remove(0);
+    number_locals(&mut f);
+    let mut clauses = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::InlineMlir(m) = e {
+            m.ensures.iter().for_each(|c| {
+                visit_expr(c, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        clauses.push((id.name.to_string(), id.local.map(|l| l.0)));
+                    }
+                })
+            });
+        }
+    });
+    assert_eq!(clauses, [u("out", 0), u("b", 1), u("b", 1)]);
+}
+
 /// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
 fn with_a_new_let(src: &str) -> Function {
     let mut f = numbered(src);

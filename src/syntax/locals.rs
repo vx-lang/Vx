@@ -639,6 +639,7 @@ impl Numbering {
             Expr::InlineMlir(m) => {
                 m.inputs.iter_mut().for_each(|(_, e, _)| self.expr(e));
                 m.clobbers.iter_mut().for_each(|e| self.expr(e));
+                m.ensures.iter_mut().for_each(|e| self.expr(e));
             }
         }
     }
