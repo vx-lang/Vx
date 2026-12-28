@@ -521,10 +521,13 @@ impl Numbering {
             Expr::Identifier(id) => self.use_of(id),
             Expr::Number(_)
             | Expr::StringLiteral(_)
-            | Expr::TransferPredicate(_)
             | Expr::MemorySpace(_)
             | Expr::MacroCall(_) => {}
             Expr::Topology(t) => self.topology(&mut t.top),
+            Expr::TransferPredicate(p) => {
+                self.topology(&mut p.from);
+                self.topology(&mut p.to);
+            }
             Expr::SizeOf(s) => self.ty(&mut s.target_ty),
             Expr::EnumVariant(v) => {
                 self.types(v.type_args.iter_mut().flatten());
