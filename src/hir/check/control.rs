@@ -1158,6 +1158,37 @@ impl<'a> TypeChecker<'a> {
         !self.in_unsafe_block && !self.speculating
     }
 
+    /// `unsafe { let v = ..; v }`, as `vec![..]` writes: the block's drops are placed when its
+    /// statements are checked, so the value is moved out of `v` by one of them, into a `$value`
+    /// that owns nothing. The `let` of `$value` and the new last value get one new variable ID.
+    fn move_the_last_value_into_a_variable(
+        &mut self,
+        stmts: &mut Vec<Statement>,
+        ret_expr: &mut Option<Box<Expr>>,
+    ) {
+        let Some(Expr::Identifier(id)) = ret_expr.as_deref() else {
+            return;
+        };
+        if id.name.starts_with("$value") || stmts.is_empty() {
+            return;
+        }
+        let local = self.new_local("$value", crate::syntax::LocalKind::Let);
+        let span = id.span;
+        stmts.push(Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
+            local: Some(local),
+            name: "$value".into(),
+            is_mut: false,
+            ty_ann: None,
+            expr: Expr::Identifier(id.clone()),
+            span,
+        }));
+        *ret_expr = Some(Box::new(Expr::Identifier(IdentifierExpr {
+            local: Some(local),
+            name: "$value".into(),
+            span,
+        })));
+    }
+
     pub(crate) fn check_unsafeblock_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
         match expr {
@@ -1202,27 +1233,7 @@ impl<'a> TypeChecker<'a> {
                         }));
                     }
                 }
-                // `unsafe { let v = ..; v }`, as `vec![..]` writes: the block's drops are placed
-                // when its statements are checked, so the value is moved out of `v` by one of
-                // them, into a `$value` that owns nothing.
-                if let Some(Expr::Identifier(id)) = ret_expr.as_deref() {
-                    if !id.name.starts_with("$value") && !stmts.is_empty() {
-                        let value = Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
-                            local: None,
-                            name: "$value".into(),
-                            is_mut: false,
-                            ty_ann: None,
-                            expr: Expr::Identifier(id.clone()),
-                            span: id.span,
-                        });
-                        stmts.push(value);
-                        *ret_expr = Some(Box::new(Expr::Identifier(IdentifierExpr {
-                            local: None,
-                            name: "$value".into(),
-                            span: id.span,
-                        })));
-                    }
-                }
+                self.move_the_last_value_into_a_variable(stmts, ret_expr);
                 self.push_scope();
                 self.value_unused = unused;
                 // A `return` of the closure, or its written return type, gives the last value of
@@ -3590,6 +3601,51 @@ fn is_struct_like(ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unsafe { let v = ..; v }` moves `v` into a `$value` that the checker adds. The `let` of
+    /// `$value` and the last value of the block have the same new variable ID. The check of the
+    /// block would give a use with no ID the ID of its name, so the test looks before the check.
+    #[test]
+    fn the_value_of_an_unsafe_block_moves_into_a_variable_with_an_id() {
+        let src = "fn f() -> i64 {
+  let x = unsafe { let v = 5i64; v };
+  return x;
+}";
+        let mut f = crate::parser::Parser::parse_fn_from_str(src);
+        crate::syntax::locals::number_locals(&mut f);
+        let env = crate::hir::env::GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.locals = std::mem::take(&mut f.locals);
+        let Statement::LetDecl(x) = &mut f.body[0] else {
+            panic!("the first statement is a `let`");
+        };
+        let Expr::UnsafeBlock(block) = &mut x.expr else {
+            panic!("the value of `x` is an `unsafe` block");
+        };
+        let (v, x) = (Some(LocalId(0)), LocalId(1));
+        checker.move_the_last_value_into_a_variable(&mut block.stmts, &mut block.ret);
+        let Some(Statement::LetDecl(value)) = block.stmts.last() else {
+            panic!("the block ends with a `let`");
+        };
+        let Some(Expr::Identifier(last)) = block.ret.as_deref() else {
+            panic!("the block gives a variable");
+        };
+        assert!(matches!(&value.expr, Expr::Identifier(id) if id.local == v));
+        assert_eq!(
+            (value.name.as_ref(), last.name.as_ref()),
+            ("$value", "$value")
+        );
+        let new = value.local.expect("the `let` of `$value` has an ID");
+        assert!(new != x && v != Some(new), "`$value` is a new variable");
+        assert_eq!(
+            last.local,
+            Some(new),
+            "the last value is the `$value` of the `let`"
+        );
+    }
 
     fn fact_list<const N: usize>(facts: [Expr; N]) -> FactList {
         facts.into_iter().map(Fact::new).collect()
