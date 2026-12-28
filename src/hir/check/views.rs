@@ -616,6 +616,14 @@ impl<'a> TypeChecker<'a> {
         self.view_for(name).is_some_and(|v| v.repeats) || self.refers_to_a_broadcast(name)
     }
 
+    /// [`Self::is_broadcast_root`] for the variable of the use `id`.
+    pub(crate) fn is_broadcast_root_use(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id).is_some_and(|local| {
+            self.view_of_local(local).is_some_and(|v| v.repeats)
+                || self.borrow.refs_to_broadcasts.contains(&local)
+        })
+    }
+
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
     /// repeats elements with a stride of 0, so its elements are not in one block of memory.
     pub(crate) fn repeats(&self, expr: &Expr) -> bool {
