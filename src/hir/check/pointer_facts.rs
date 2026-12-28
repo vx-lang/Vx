@@ -363,61 +363,81 @@ fn names_a_mut_pointer(params: &Params, p: &Expr) -> bool {
         if params.iter().any(|(n, t)| *n == id.name && writes_through(t)))
 }
 
-/// A `let` of a loop body: its name, its written type and its value.
-type BodyLet = (String, Option<Type>, Expr);
+/// A `let` of a loop body: its name, its variable, its written type and its value.
+type BodyLet = (String, Option<LocalId>, Option<Type>, Expr);
 
-/// The variables that `body` declares at any depth, with the number of declarations of each:
-/// each `let`, the variable of each `for`, each name that a pattern binds and each parameter of a
-/// closure. Also each `let`.
-fn declarations_of_a_body(body: &[Statement]) -> (HashMap<String, usize>, Vec<BodyLet>) {
-    fn own(stmts: &[Statement], out: &mut HashMap<String, usize>, lets: &mut Vec<BodyLet>) {
+/// What `body` declares at any depth: each `let`, the variable of each `for`, each variable that
+/// a pattern binds and each parameter of a closure.
+#[derive(Default)]
+struct BodyDeclarations {
+    /// The number of declarations of each name.
+    counts: HashMap<String, usize>,
+    /// The variable of each declaration that has one.
+    locals: std::collections::HashSet<LocalId>,
+    /// Each `let`.
+    lets: Vec<BodyLet>,
+}
+
+impl BodyDeclarations {
+    fn declare(&mut self, name: &str, local: Option<LocalId>) {
+        *self.counts.entry(name.to_string()).or_default() += 1;
+        self.locals.extend(local);
+    }
+}
+
+fn declarations_of_a_body(body: &[Statement]) -> BodyDeclarations {
+    fn own(stmts: &[Statement], out: &mut BodyDeclarations) {
         for s in stmts {
             match s {
                 Statement::LetDecl(l) => {
-                    *out.entry(l.name.to_string()).or_default() += 1;
-                    lets.push((l.name.to_string(), l.ty_ann.clone(), l.expr.clone()));
+                    out.declare(&l.name, l.local);
+                    (out.lets).push((
+                        l.name.to_string(),
+                        l.local,
+                        l.ty_ann.clone(),
+                        l.expr.clone(),
+                    ));
                 }
                 Statement::ForLoop(l) => {
-                    *out.entry(l.iter.clone()).or_default() += 1;
-                    own(&l.body, out, lets);
+                    out.declare(&l.iter, l.local);
+                    own(&l.body, out);
                 }
-                Statement::Loop(l) => own(&l.body, out, lets),
+                Statement::Loop(l) => own(&l.body, out),
                 _ => {}
             }
         }
     }
-    let mut out = HashMap::new();
-    let mut lets = Vec::new();
-    own(body, &mut out, &mut lets);
+    let mut out = BodyDeclarations::default();
+    own(body, &mut out);
     crate::syntax::visit_exprs(body, &mut |e| match e {
         Expr::If(i) => {
-            own(&i.then_block, &mut out, &mut lets);
+            own(&i.then_block, &mut out);
             if let Some(b) = &i.else_block {
-                own(b, &mut out, &mut lets);
+                own(b, &mut out);
             }
         }
         Expr::Match(m) => {
             for arm in &m.arms {
                 let mut bound = Vec::new();
-                crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
-                for n in bound {
-                    *out.entry(n.to_string()).or_default() += 1;
+                crate::hir::check::control::pattern_binders(&arm.pattern, &mut bound);
+                for b in bound {
+                    out.declare(&b.name, b.local);
                 }
-                own(&arm.body, &mut out, &mut lets);
+                own(&arm.body, &mut out);
             }
         }
-        Expr::UnsafeBlock(u) => own(&u.stmts, &mut out, &mut lets),
-        Expr::ComptimeBlock(c) => own(&c.stmts, &mut out, &mut lets),
-        Expr::TaskBlock(t) => own(&t.stmts, &mut out, &mut lets),
-        Expr::SpawnOn(s) => own(&s.stmts, &mut out, &mut lets),
+        Expr::UnsafeBlock(u) => own(&u.stmts, &mut out),
+        Expr::ComptimeBlock(c) => own(&c.stmts, &mut out),
+        Expr::TaskBlock(t) => own(&t.stmts, &mut out),
+        Expr::SpawnOn(s) => own(&s.stmts, &mut out),
         Expr::Closure(c) => {
-            for (n, _) in &c.params {
-                *out.entry(n.to_string()).or_default() += 1;
+            for (i, (n, _)) in c.params.iter().enumerate() {
+                out.declare(n, c.param_locals.get(i).copied());
             }
         }
         _ => {}
     });
-    (out, lets)
+    out
 }
 
 /// The local variables of `body` that can be owners. The body declares each one once, with a
@@ -454,15 +474,19 @@ fn owner_candidates(
             }
         }
     }
-    let (declared, lets) = declarations_of_a_body(body);
+    let BodyDeclarations {
+        counts: declared,
+        lets,
+        ..
+    } = declarations_of_a_body(body);
     let mut candidates: std::collections::HashSet<String> = lets
         .into_iter()
-        .filter(|(name, _, init)| {
+        .filter(|(name, _, _, init)| {
             declared.get(name) == Some(&1)
                 && matches!(init, Expr::FunctionCall(_) | Expr::MethodCall(_))
                 && !params.iter().any(|(p, _)| p.as_ref() == name)
         })
-        .map(|(name, _, _)| name)
+        .map(|(name, ..)| name)
         .collect();
     // Each mention of a name, and each mention in one of the places above.
     let mut all: HashMap<String, usize> = HashMap::new();
@@ -1716,28 +1740,27 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, at, why)| (at, why))
     }
 
-    /// The type of each variable that the loop `body` declares, before the body is checked. A
-    /// variable that the body declares once, with a `let`, has the type of its value, when a
-    /// variable of the same name before the loop has that type too. Each other one is `Unknown`.
-    fn types_of_body_variables(&self, body: &[Statement]) -> HashMap<String, Type> {
-        let (counts, lets) = declarations_of_a_body(body);
-        let mut types: HashMap<String, Type> =
-            counts.keys().map(|n| (n.clone(), Type::Unknown)).collect();
+    /// The type of each variable that the loop `body` declares, by its ID, before the body is
+    /// checked. The variable of a `let` has the type that the `let` writes, or the type of its
+    /// value. Each other one is `Unknown`.
+    fn types_of_body_variables(&self, body: &[Statement]) -> HashMap<LocalId, Type> {
+        let BodyDeclarations { locals, lets, .. } = declarations_of_a_body(body);
+        let mut types: HashMap<LocalId, Type> =
+            locals.iter().map(|l| (*l, Type::Unknown)).collect();
         // A value can name the variable of another `let`. So the scan repeats until it finds no
         // new type.
         for _ in 0..lets.len() {
             let mut found = false;
-            for (name, written, value) in &lets {
-                if counts[name] != 1 || types[name] != Type::Unknown {
+            for (_, local, written, value) in &lets {
+                let Some(local) = local.filter(|l| types[l] == Type::Unknown) else {
                     continue;
-                }
+                };
                 let ty = match written {
                     Some(t) => t.clone(),
                     None => self.scan_type(value, &types),
                 };
-                let outer = self.lookup(name).map(|(t, _)| t.clone());
-                if ty != Type::Unknown && outer.is_none_or(|o| o == ty) {
-                    types.insert(name.clone(), ty);
+                if ty != Type::Unknown {
+                    types.insert(local, ty);
                     found = true;
                 }
             }
@@ -1754,7 +1777,7 @@ impl<'a> TypeChecker<'a> {
     fn statement_events(
         &mut self,
         stmts: &[Statement],
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
         events: &mut Vec<(bool, Span, String)>,
     ) {
         for s in stmts {
@@ -1813,7 +1836,7 @@ impl<'a> TypeChecker<'a> {
     fn expression_events(
         &mut self,
         e: &Expr,
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
         events: &mut Vec<(bool, Span, String)>,
     ) {
         let spawn = "the `spawn`, whose task can free memory";
@@ -1916,7 +1939,7 @@ impl<'a> TypeChecker<'a> {
     fn scan_call_event(
         &mut self,
         fc: &FunctionCallExpr,
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
     ) -> Option<String> {
         let name = fc.name.as_ref();
         if ADDRESS_FUNCTIONS.contains(&plain_name(name)) || name == crate::syntax::stmt::ASSUME {
@@ -1928,7 +1951,7 @@ impl<'a> TypeChecker<'a> {
             Some(l) if self.is_a_local_in_scope(l) => {
                 self.lookup_local(&callee_of(fc)).map(|(t, _)| t.clone())
             }
-            Some(_) => declared.get(name).cloned(),
+            Some(l) => declared.get(&l).cloned(),
             None => None,
         };
         let params = match &local {
@@ -1962,7 +1985,7 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         params: Option<&[Type]>,
         not_freed: u32,
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
     ) -> Option<String> {
         args.iter()
             .enumerate()
@@ -1977,7 +2000,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         arg: &Expr,
         param: Option<&Type>,
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
     ) -> bool {
         let ty = match param {
             Some(p) => p.clone(),
@@ -1994,7 +2017,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         stmts: &[Statement],
         ret: Option<&Expr>,
-        declared: &HashMap<String, Type>,
+        declared: &HashMap<LocalId, Type>,
     ) -> Option<crate::symbol::Symbol> {
         let mut uses: Vec<IdentifierExpr> = Vec::new();
         let mut note = |e: &Expr| {
@@ -2012,11 +2035,8 @@ impl<'a> TypeChecker<'a> {
             crate::syntax::visit_expr(r, &mut note);
         }
         let found = uses.into_iter().find(|id| {
-            let outside = declared.contains_key(id.name.as_ref())
-                || match id.local {
-                    Some(l) => self.is_a_local_in_scope(l),
-                    None => self.lookup(id.name.as_ref()).is_some(),
-                };
+            let outside = (id.local)
+                .is_some_and(|l| declared.contains_key(&l) || self.is_a_local_in_scope(l));
             outside && self.scan_can_free(&Expr::Identifier(id.clone()), None, declared)
         });
         found.map(|id| id.name)
@@ -2029,14 +2049,14 @@ impl<'a> TypeChecker<'a> {
 
     /// The type of `e` in a loop body that is not checked yet, or `Unknown`. `declared` has the
     /// type of each variable of the body.
-    fn scan_type(&self, e: &Expr, declared: &HashMap<String, Type>) -> Type {
+    fn scan_type(&self, e: &Expr, declared: &HashMap<LocalId, Type>) -> Type {
         let scalar = |t: &Type| matches!(t, Type::Scalar(_));
         let both_scalar = |a: &Expr, b: &Expr| {
             scalar(&self.scan_type(a, declared)) && scalar(&self.scan_type(b, declared))
         };
         match crate::syntax::bare_unsafe_value(e) {
             Expr::Number(n) => Type::Scalar(n.ty.clone().unwrap_or(ElementType::I64)),
-            Expr::Identifier(id) => match declared.get(id.name.as_ref()) {
+            Expr::Identifier(id) => match id.local.and_then(|l| declared.get(&l)) {
                 Some(t) => t.clone(),
                 None => self.check_expr_type_probe(e),
             },
@@ -2082,7 +2102,7 @@ impl<'a> TypeChecker<'a> {
                 let mut names_the_body = false;
                 crate::syntax::visit_expr(e, &mut |x| {
                     if let Expr::Identifier(id) = x {
-                        names_the_body |= declared.contains_key(id.name.as_ref());
+                        names_the_body |= id.local.is_some_and(|l| declared.contains_key(&l));
                     }
                 });
                 if names_the_body {
