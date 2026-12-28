@@ -432,6 +432,27 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         );
     }
 
+    /// A use with no ID names no variable. A use with no ID of a name that an earlier `let` of
+    /// its block declares is a bug in the pass that made the use, so it stops the compiler.
+    #[test]
+    #[should_panic(expected = "the use of `a` has no variable ID")]
+    fn a_use_with_no_id_of_a_let_of_its_block_stops_the_compiler() {
+        let input = "fn f() -> i32 { let a = 1; return a; }";
+        let tokens = Lexer::new(input).tokenize();
+        let mut program = Parser::new(&tokens, input).parse().expect("parses");
+        let f = &mut program.functions[0];
+        crate::syntax::locals::number_locals(f);
+        let Statement::Return(ret) = &mut f.body[1] else {
+            panic!("the second statement is a `return`");
+        };
+        let Some(Expr::Identifier(a)) = &mut ret.expr else {
+            panic!("the `return` gives `a`");
+        };
+        assert!(a.local.is_some(), "the numbering pass gives `a` its ID");
+        a.local = None;
+        TypeChecker::block_uses(&f.body, None);
+    }
+
     #[test]
     fn liveness_includes_a_use_in_a_comptime_block_result() {
         let input = r#"
