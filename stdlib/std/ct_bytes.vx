@@ -17,6 +17,7 @@ import core::ct;
 import core::ops;
 import core::reset;
 import core::slice;
+import std::entropy;
 import std::vec;
 
 /// A `Choice` that is true when `a` and `b` hold the same bytes. Strings of different lengths
@@ -72,6 +73,18 @@ impl SecretBytes {
     for i in 0..s.len() {
       v.push(s[i]);
     }
+    return SecretBytes { bytes : v };
+  }
+
+  /// `n` random bytes from the operating system, for a key or a seed. The function wipes its plain
+  /// copy of the bytes before it returns.
+  pub fn random(entropy : &Entropy, n : i32) -> SecretBytes {
+    let mut plain = entropy.bytes(n);
+    let mut v = Vec<Secret<u8>>::with_capacity(n);
+    for i in 0..n {
+      v.push(secret(plain[i]));
+    }
+    plain.wipe();
     return SecretBytes { bytes : v };
   }
 
