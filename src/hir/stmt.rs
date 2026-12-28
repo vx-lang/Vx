@@ -1739,6 +1739,7 @@ impl<'a> TypeChecker<'a> {
             ),
         );
         names.insert("return".into(), place.clone());
+        let param_names: Vec<_> = params.iter().map(|(p, _)| p.clone()).collect();
         let facts: Vec<_> = ensures
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
@@ -1749,7 +1750,14 @@ impl<'a> TypeChecker<'a> {
                     return_type,
                     crate::hir::check::range_quantifiers::ClauseUse::Fact,
                 );
-                hir::prover::substitute_names(&typed, &names)
+                let typed = crate::hir::check::reference_places::read_through_borrowed_arguments(
+                    &typed,
+                    &param_names,
+                    &call.args,
+                );
+                let at_call = hir::prover::substitute_names(&typed, &names);
+                // An argument `r` after `let r = &x;` gives `*r`, which is `x`.
+                self.read_through_references_in(&at_call).unwrap_or(at_call)
             })
             .filter(hir::prover::is_modelled)
             .filter(|e| {
@@ -4774,6 +4782,12 @@ impl<'a> TypeChecker<'a> {
                             return_type,
                             crate::hir::check::range_quantifiers::ClauseUse::Fact,
                         );
+                        let typed =
+                            crate::hir::check::reference_places::read_through_borrowed_arguments(
+                                &typed,
+                                &params.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+                                &c.args,
+                            );
                         let fact = hir::prover::substitute_names(&typed, &names);
                         // An extent of the caller, such as `k` in `[?k]`, comes in by its name.
                         let fact = self.with_local_ids(fact);
@@ -5121,6 +5135,10 @@ impl<'a> TypeChecker<'a> {
         // An old value has the type of its variable, and no `let` can hide its name.
         if let Some(int) = self.old_values.type_of(n) {
             return Some((int.clone(), true));
+        }
+        // The same for the number `*r` behind a parameter `r : &i64`.
+        if let Some(int) = self.type_of_the_number_behind_a_parameter(n) {
+            return Some((int, true));
         }
         // The same for the value of the variable of a `for` loop where the loop ends.
         if let Some(exit) = n.strip_prefix("$exit_") {

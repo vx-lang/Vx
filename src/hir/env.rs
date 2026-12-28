@@ -3561,6 +3561,12 @@ impl<'a> TypeChecker<'a> {
             self.note_token_let(name, Some(local), func.span);
             self.record_param(local, ty.clone());
             self.set_mutable(local, func.mut_params.contains(name));
+            self.note_the_number_behind_a_parameter(
+                name,
+                local,
+                func.mut_params.contains(name),
+                ty,
+            );
         }
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.

@@ -1381,7 +1381,10 @@ impl<'a> TypeChecker<'a> {
             .zip(&callee_requires)
             .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            let at_call = crate::hir::prover::substitute_names(req, &names);
+            let req = crate::hir::check::reference_places::read_through_borrowed_arguments(
+                req, &params, args,
+            );
+            let at_call = crate::hir::prover::substitute_names(&req, &names);
             if !self.prove_expr(&at_call) {
                 // As the program wrote it, with the name of each `const`.
                 let condition = crate::hir::prover::to_source(written)
