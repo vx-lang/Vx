@@ -13,6 +13,7 @@ import core::marker;
 import core::mem;
 import core::ops;
 import core::ptr;
+import core::reset;
 import core::slice;
 import std::alloc;
 
@@ -425,6 +426,14 @@ Vec<T> {
       }
     }
     self.len = 0;
+  }
+
+  /// Drops each element, leaves the vector empty, and sets each byte of the buffer to 0, also past
+  /// the length. The write uses `core::reset`, so the optimizer keeps it. Wipe a vector that held
+  /// a secret before the program frees it. A vector that grew freed its old buffers with no wipe.
+  pub fn wipe(self : &mut Vec<T>) -> void {
+    self.clear();
+    unsafe { reset(self.data, self.capacity as usize); }
   }
 
   /// An iterator over references to the elements, borrowing the vector rather than
