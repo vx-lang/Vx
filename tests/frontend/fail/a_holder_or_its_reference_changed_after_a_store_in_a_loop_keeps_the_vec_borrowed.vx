@@ -63,7 +63,7 @@ fn a_mutable_reference_reassigned_after_a_store(v : &mut Vec<i64>) -> i64 {
       p = &mut h2;
     }
   }
-  return *h1.r + *p.r;
+  return *h1.r;
 }
 
 // Each pass ends with a new value for `links`, so `links.left` points at `h2` after the first pass.
