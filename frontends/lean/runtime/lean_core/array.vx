@@ -41,6 +41,10 @@ const ARRAY_MAX_CAPACITY_HINT : u64 = 1048576u64;
 /// The most elements of a `Vec`, whose length is an `i32`.
 const ARRAY_MAX_LEN : u64 = 2147483647u64;
 
+/// The largest capacity `c` for which `8 * c + 24`, the bytes that Lean allocates, fits in a `u64`.
+/// It is `2^61 - 4`.
+const ARRAY_MAX_LEAN_CAPACITY : u64 = 2305843009213693948u64;
+
 impl<T>
 CowArray<T> {
   pub fn from_vec(v : Vec<T>) -> CowArray<T> {
@@ -129,19 +133,20 @@ pub fn lean_mk_empty_array<T>() -> CowArray<T> {
   return CowArray<T>::from_vec(Vec<T>::new());
 }
 
-/// `Array.emptyWithCapacity`. A capacity above `2^31 - 1` stops the program, as Lean stops with
-/// an out-of-memory panic. Lean reserves the whole capacity, so it can also run out of memory for a
-/// smaller capacity. This function reserves at most `ARRAY_MAX_CAPACITY_HINT` elements.
+/// `Array.emptyWithCapacity`. A capacity above `2^61 - 4` stops the program. Lean always stops
+/// there, because the size in bytes overflows. This function reserves at most
+/// `ARRAY_MAX_CAPACITY_HINT` elements. Lean reserves the whole capacity, so it can also run out of
+/// memory below `2^61 - 4`, on a machine that cannot give the memory.
 pub fn lean_mk_empty_array_with_capacity<T>(capacity : &Nat) -> CowArray<T> {
-  let mut c : u64 = ARRAY_MAX_LEN + 1u64;
+  let mut c : u64 = ARRAY_MAX_LEAN_CAPACITY + 1u64;
   match array_index(capacity) {
     Option<u64>::Some(v) => {
       c = v;
     },
     Option<u64>::None() => {}
   }
-  if c > ARRAY_MAX_LEN {
-    panic("CowArray: Array.emptyWithCapacity of more than 2^31 - 1 elements");
+  if c > ARRAY_MAX_LEAN_CAPACITY {
+    panic("CowArray: Array.emptyWithCapacity of more than 2^61 - 4 elements");
   }
   if c > ARRAY_MAX_CAPACITY_HINT {
     c = ARRAY_MAX_CAPACITY_HINT;
