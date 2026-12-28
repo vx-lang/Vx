@@ -1191,14 +1191,14 @@ impl BorrowCx {
     pub(crate) fn retain_scope(
         &mut self,
         depth: usize,
-        holder_depth: impl Fn(&str) -> Option<usize>,
+        holder_depth: impl Fn(&Holder) -> Option<usize>,
     ) {
         for borrows in self.active_borrows.values_mut() {
             borrows.retain_mut(|b| {
                 if b.scope_depth < depth {
                     return true;
                 }
-                match b.holder_name().and_then(&holder_depth) {
+                match b.borrower.as_ref().and_then(&holder_depth) {
                     Some(held_at) => {
                         b.scope_depth = held_at;
                         true
