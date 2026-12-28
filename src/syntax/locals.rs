@@ -407,6 +407,10 @@ impl Numbering {
             Statement::ExprStmt(e) => self.expr(&mut e.expr),
             Statement::ForLoop(l) => {
                 self.expr(&mut l.iterable);
+                // The count of `across lanes(n)` is read before the loop starts.
+                if let Some(n) = l.across.as_mut().and_then(|a| a.share.as_mut()) {
+                    self.expr(n);
+                }
                 self.open();
                 self.bind(&l.iter.as_str().into(), LocalKind::For, &mut l.local);
                 l.invariants.iter_mut().for_each(|e| self.expr(e));
@@ -532,7 +536,12 @@ impl Numbering {
                     self.expr(e);
                 }
             }
-            Expr::Transfer(t) => self.expr(&mut t.expr),
+            Expr::Transfer(t) => {
+                self.expr(&mut t.expr);
+                if let Some(device) = &mut t.device {
+                    self.topology(device);
+                }
+            }
             Expr::FunctionCall(c) => {
                 // A call that the compiler wrote with no ID calls a function.
                 if !(self.mode == Mode::GiveNew && c.local.is_none()) {
