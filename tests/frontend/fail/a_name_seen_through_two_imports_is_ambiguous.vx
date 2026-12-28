@@ -12,9 +12,7 @@ import tests::modules::imports_clash_middle;
 import tests::modules::imports_clash_right;
 
 fn main() -> i32 {
-  let p = Point {
-    w : 1i64
-  };
+  let p = Point { w : 1i64 };
   return 0;
 }
 

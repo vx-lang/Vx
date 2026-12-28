@@ -418,9 +418,8 @@ fn lower_match_arm_body<'c>(
                 ..
             }) = stmt
             {
-                let (val, ty, nb) = gen.generate_expr(expr, b)?;
+                let (val, ty, nb) = gen.generate_block_value(expr, b)?;
                 b = nb;
-                b = gen.run_queued_drops(b)?;
                 tail = Some((val, ty));
                 continue;
             }
@@ -448,11 +447,20 @@ fn lower_match_arm_body<'c>(
                     .to_string(),
             ));
         };
-        if got != want {
-            return Err(LowerError::ParseType(format!(
-                "`match` arms disagree on value type: expected {want}, this arm yields {got}"
-            )));
-        }
+        let val = if got != want {
+            // A static and a dynamic memref of one element type and rank are the same
+            // buffer; the arm's value only needs a cast. `Tensor::fill` gives the dynamic
+            // form, while the merge block takes its type from the annotation.
+            if gen.is_memref(&got) && gen.is_memref(&want) {
+                gen.coerce_type(&b, val, got, want)?
+            } else {
+                return Err(LowerError::ParseType(format!(
+                    "`match` arms disagree on value type: expected {want}, this arm yields {got}"
+                )));
+            }
+        } else {
+            val
+        };
         operands.push(val);
     }
     b.append_operation(
@@ -1147,6 +1155,14 @@ pub fn generate_match_chain<'c>(
         // scrutinee's enum), so this edge is unreachable -- but it still has to satisfy the
         // merge block's argument, and an undef says "unreachable" where a zero would be
         // indistinguishable from a real result.
+        //
+        // `llvm.mlir.undef` only accepts LLVM dialect types, and a tensor is a `memref`,
+        // which is not one. This edge carries no value, so an `llvm.unreachable`
+        // says the same thing for every type.
+        if value_ty.is_some_and(crate::codegen::generator::is_any_memref) {
+            block.append_operation(OperationBuilder::new("llvm.unreachable", gen.loc()).build()?);
+            return Ok(block);
+        }
         let mut operands = Vec::new();
         if let Some(ty) = value_ty {
             let undef = block.append_operation(
@@ -1175,10 +1191,9 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
-    if let Pattern::Identifier(name, _) = &arm.pattern {
-        gen.note_shadow(name.as_ref());
-        gen.env
-            .insert(name.to_string().into(), (match_val, _match_ty));
+    if let Pattern::Identifier(name, local) = &arm.pattern {
+        let local = gen.declare(name, *local);
+        gen.env.insert(local, (match_val, _match_ty));
         lower_match_arm_body(gen, &arm.body, block, merge_block, value_ty)?;
         gen.close_blocks_to(depth);
         return Ok(block);
@@ -1277,9 +1292,10 @@ pub fn generate_match_chain<'c>(
     {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
-            let Pattern::Identifier(name, _) = pattern else {
+            let Pattern::Identifier(name, local) = pattern else {
                 continue;
             };
+            let local = gen.declare(name, *local);
             // Through a reference, the name is the address of the payload's slot.
             if let Some((
                 address,
@@ -1321,7 +1337,7 @@ pub fn generate_match_chain<'c>(
                     .build()?;
                 let slot = then_block.append_operation(gep).result(0)?.into();
                 gen.ast_env.insert(
-                    name.to_string().into(),
+                    local,
                     syntax::Type::Borrow {
                         inner: Box::new(payload),
                         mem_space: None,
@@ -1329,8 +1345,7 @@ pub fn generate_match_chain<'c>(
                         region_id: 0,
                     },
                 );
-                gen.note_shadow(name.as_ref());
-                gen.env.insert(name.to_string().into(), (slot, gen.ptr_ty));
+                gen.env.insert(local, (slot, gen.ptr_ty));
                 continue;
             }
             // The Vx type of the name, so a later `transfer` of it knows where its data is, and a
@@ -1348,8 +1363,8 @@ pub fn generate_match_chain<'c>(
                 position,
                 matched_ty,
             ) {
-                Some(ty) => gen.ast_env.insert(name.to_string().into(), ty),
-                None => gen.ast_env.remove(name.as_ref()),
+                Some(ty) => gen.ast_env.insert(local, ty),
+                None => gen.ast_env.remove(&local),
             };
             let Some(&payload_ty) = slots.get(position) else {
                 continue;
@@ -1419,10 +1434,9 @@ pub fn generate_match_chain<'c>(
                 )?;
                 let (val, ty) = as_tensor(gen, val, ty)?;
                 if tensor.is_some() {
-                    payload_tensors.push(name.clone());
+                    payload_tensors.push(local);
                 }
-                gen.note_shadow(name.as_ref());
-                gen.env.insert(name.to_string().into(), (val, ty));
+                gen.env.insert(local, (val, ty));
                 continue;
             }
 
@@ -1477,11 +1491,9 @@ pub fn generate_match_chain<'c>(
             };
             let (payload_val, payload_ty) = as_tensor(gen, payload_val, payload_ty)?;
             if tensor.is_some() {
-                payload_tensors.push(name.clone());
+                payload_tensors.push(local);
             }
-            gen.note_shadow(name.as_ref());
-            gen.env
-                .insert(name.to_string().into(), (payload_val, payload_ty));
+            gen.env.insert(local, (payload_val, payload_ty));
         }
     }
 
@@ -1515,7 +1527,7 @@ fn map_callee<'c>(
     f: &Expr,
 ) -> Result<(String, Option<Value<'c, 'c>>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     if let Expr::Identifier(id) = f {
-        if !gen.env.contains_key(&id.name) && gen.functions.contains_key(&id.name) {
+        if gen.value_of(id).is_none() && gen.functions.contains_key(&id.name) {
             return Ok((id.name.to_string(), None, block));
         }
     }

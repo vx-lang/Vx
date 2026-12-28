@@ -98,18 +98,14 @@ fn the_receiver_is_a_reference() -> i64 {
 
 fn a_later_argument_reads_through_a_struct() -> i64 {
   let mut v = one(1i64);
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:25: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
   return add(replace_it(&mut v), h.read(0i64));
 }
 
 fn the_receiver_is_a_struct_that_holds_a_reference() -> i64 {
   let mut v = one(1i64);
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:28: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
   return h.read(replace_it(&mut v));
 }

@@ -22,9 +22,7 @@ struct Pair {
 
 fn main() -> i32 {
   let length = unsafe { String::from_c_str("abc") }.len();
-  let pair = Pair {
-    a : 7, b : 8
-  };
+  let pair = Pair { a : 7, b : 8 };
   let field = unsafe { read((&pair) as *const Pair) }.a;
   let mut x : i64 = 0;
   let mut y : i64 = 2;

@@ -853,6 +853,7 @@ impl<'a> Parser<'a> {
             Ok(Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args,
                 name: call_name.into(),
+                local: None,
                 type_args: parsed_type_args,
                 args,
                 span,
@@ -961,6 +962,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: format!("{head}::{ctor}").into(),
+            local: None,
             type_args: Some(vec![ty]),
             args,
             span,
@@ -1268,6 +1270,7 @@ impl<'a> Parser<'a> {
                     shared: false,
                     read_only_source: false,
                     source_borrowed_for_call: false,
+                    route_index: None,
                     span: Span {
                         line: peeked_token.line,
                         column: peeked_token.column,
@@ -1312,6 +1315,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: "Verified".to_string().into(),
+                    local: None,
                     type_args: None,
                     args: vec![inner],
                     span: Span::default(),
@@ -1350,6 +1354,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: format!("{claim}::check").into(),
+                    local: None,
                     type_args: None,
                     args,
                     span: Span {
@@ -1374,6 +1379,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: name.to_string().into(),
+                    local: None,
                     type_args: None,
                     args: vec![inner],
                     span: Span {

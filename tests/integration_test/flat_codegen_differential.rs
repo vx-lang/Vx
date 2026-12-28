@@ -246,6 +246,7 @@ fn flat_llvm(src: &str) -> Option<String> {
         &[],
         vxc::config::Schedule::Parallel,
         false,
+        false,
     )
     .ok()?;
 
@@ -346,6 +347,7 @@ fn flat_module_mlir(src: &str) -> Option<String> {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .map_err(|e| eprintln!("flat path failed to emit: {e:?}"))
@@ -2842,6 +2844,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .expect("flat codegen emits the linked module");

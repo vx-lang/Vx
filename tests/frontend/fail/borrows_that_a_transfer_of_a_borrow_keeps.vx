@@ -55,7 +55,7 @@ fn an_async_copy_from_gpu_memory() -> i32 {
   let token = transfer_async(&t, Memory::CPU_DRAM);
   spawn on(Topology::Gpu) {
     for i in 0..4 {
-      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `t[?]` is assigned while it is borrowed
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `t[i]` is assigned while it is borrowed
       t[i] = 7;
     }
   }

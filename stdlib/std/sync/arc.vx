@@ -19,6 +19,7 @@
 // happens before the drop of the value. formal/memory_model/tests/arc_last_drop_*.litmus check
 // this order, and formal/memory_model/lean/VxMemoryModel/Arc.lean proves it.
 //===----------------------------------------------------------------------===//
+import core::clone;
 import core::marker;
 import core::mem;
 import core::option;
@@ -70,13 +71,14 @@ Arc<T> {
     let value : *mut T = core_arc_value(count);
     unsafe { *count = AtomicI64::new(1); *value = v; }
     return Arc<T> {
-      count : count, value : PhantomData<T> {}
+      count : count,
+      value : PhantomData<T> {}
     };
   }
 
   /// The shared value.
   pub fn get(self : &Arc<T>) -> &T {
-    let value : *mut T = core_arc_value(self.count);
+    let value : *const T = core_arc_value<T>(self.count);
     return unsafe { &*value };
   }
 
@@ -141,7 +143,8 @@ impl<T> Clone for Arc<T> {
       panic("Arc: too many clones");
     }
     return Arc<T> {
-      count : count, value : PhantomData<T> {}
+      count : count,
+      value : PhantomData<T> {}
     };
   }
 }

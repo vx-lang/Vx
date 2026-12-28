@@ -24,6 +24,18 @@
 use super::super::*;
 use crate::hir::borrow_cx::StoreHolder;
 use crate::hir::env::RefProvenance;
+use crate::hir::provenance::{ArgFlow, ReturnProvenance};
+
+/// How an outer value keeps a part visited by [`TypeChecker::visit_value_parts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValuePart {
+    /// The outer value may point where this part points.
+    Into,
+    /// The outer value may point only where a reference held by this part points.
+    HeldOnly,
+    /// A call may store this part inside another value that it returns.
+    Stored,
+}
 
 /// What a statement does with its value, for `check_values_of_ended_blocks`.
 enum UseOfTheValue {
@@ -251,6 +263,11 @@ impl<'a> TypeChecker<'a> {
         span: &crate::syntax::Span,
     ) -> Option<crate::symbol::Symbol> {
         let stored_ty = self.stored_type(lhs, rhs);
+        // `n = *(&x)` stores a number, which points nowhere. A raw pointer is not checked for
+        // escape, but where it points is kept.
+        if !self.type_can_hold_reference(&stored_ty) && !Self::is_ref_type(&stored_ty) {
+            return None;
+        }
         let provenance = self.ref_provenance_of(rhs);
         let local_depth = match provenance {
             Some(RefProvenance::Local(depth)) if self.type_can_hold_reference(&stored_ty) => {
@@ -262,14 +279,7 @@ impl<'a> TypeChecker<'a> {
             // `r = p` makes `r` point wherever `p` does now; a stale "local" would
             // refuse a later `return r` that is fine.
             if let Expr::Identifier(id) = lhs {
-                match provenance {
-                    Some(p) => {
-                        self.borrow.ref_provenance.insert(id.name.clone(), p);
-                    }
-                    None => {
-                        self.borrow.ref_provenance.remove(&id.name);
-                    }
-                }
+                self.set_binding_ref_provenance(&id.name, provenance);
             }
             return None;
         };
@@ -332,7 +342,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(holder) = part else {
             return;
         };
-        if !through_mut || !self.drops_owner_reads_borrows(holder.name.as_ref()) {
+        if !through_mut || !self.drops_owner_reads_borrows(holder) {
             return;
         }
         self.errors.error_with_code(
@@ -376,11 +386,11 @@ impl<'a> TypeChecker<'a> {
         }
         let mut held = RefProvenance::Local(depth);
         if adds {
-            if let Some(old) = self.borrow.ref_provenance.get(&root) {
-                held = RefProvenance::join(*old, held);
+            if let Some(old) = self.binding_ref_provenance(&root) {
+                held = RefProvenance::join(old, held);
             }
         }
-        self.borrow.ref_provenance.insert(root, held);
+        self.set_binding_ref_provenance(&root, Some(held));
     }
 
     /// `root` is given a value pointing into the block at `depth`, which ends before `root` does.
@@ -589,28 +599,21 @@ impl<'a> TypeChecker<'a> {
                         && self.is_reference_variable(&root));
                 if !through_reference {
                     Some(RefProvenance::Local(self.scope_depth_of(&root)))
-                } else if self
-                    .borrow
-                    .current_params
-                    .contains_key(root.as_ref() as &str)
-                {
+                } else if self.current_param(&root).is_some() {
                     Some(RefProvenance::External)
                 } else {
                     // `&mut *r` writes wherever `r` does. Untracked, it may be anywhere.
                     Some(
-                        self.borrow
-                            .store_targets
-                            .get(&root)
-                            .copied()
+                        self.binding_store_target(&root)
                             .unwrap_or(RefProvenance::External),
                     )
                 }
             }
-            Expr::Identifier(id) => match self.borrow.current_params.get(id.name.as_ref()) {
+            Expr::Identifier(id) => match self.current_param(&id.name) {
                 Some(pty) => self
                     .type_can_write_reference(pty)
                     .then_some(RefProvenance::External),
-                None => self.borrow.store_targets.get(id.name.as_ref()).copied(),
+                None => self.binding_store_target(&id.name),
             },
             Expr::StructInit(s) => Self::outermost(
                 s.fields
@@ -657,12 +660,12 @@ impl<'a> TypeChecker<'a> {
         adds: bool,
     ) {
         let old = if adds {
-            self.borrow.store_targets.get(root).copied()
+            self.binding_store_target(root)
         } else {
             None
         };
         if let Some(t) = Self::outermost(vec![old, Some(target)]) {
-            self.borrow.store_targets.insert(root.clone(), t);
+            self.set_binding_store_target(root, Some(t));
         }
     }
 
@@ -765,9 +768,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(var) = self.store_target_var_of(lhs) {
             match self.store_target_of(rhs) {
                 Some(target) => self.add_store_target(&var, target, false),
-                None => {
-                    self.borrow.store_targets.remove(&var);
-                }
+                None => self.set_binding_store_target(&var, None),
             }
             return Some(var);
         }
@@ -789,7 +790,7 @@ impl<'a> TypeChecker<'a> {
             }
             None => {
                 if !is_path {
-                    self.borrow.store_targets.remove(&root);
+                    self.set_binding_store_target(&root, None);
                 }
                 None
             }
@@ -804,8 +805,8 @@ impl<'a> TypeChecker<'a> {
         span: &crate::syntax::Span,
     ) {
         let Some(root) = root else { return };
-        let held = self.borrow.ref_provenance.get(root).copied();
-        let target = self.borrow.store_targets.get(root).copied();
+        let held = self.binding_ref_provenance(root);
+        let target = self.binding_store_target(root);
         self.report_write_conflict(Some(root), held, target, span);
     }
 
@@ -1043,6 +1044,7 @@ impl<'a> TypeChecker<'a> {
             is_direct,
             StoreHolder {
                 name: holder,
+                local,
                 depth,
                 for_caller,
                 ..
@@ -1052,9 +1054,13 @@ impl<'a> TypeChecker<'a> {
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
                 scope_depth: depth,
-                borrower_name: Some(holder.to_string()),
+                borrower: Some(crate::hir::env::Holder {
+                    name: holder.to_string(),
+                    local,
+                }),
                 path,
                 carried_from: None,
+                through_reference: false,
             };
             for (j, other) in all.iter().enumerate() {
                 if (j == i && is_direct) || !kept(j) {
@@ -1069,26 +1075,27 @@ impl<'a> TypeChecker<'a> {
                 // A `&mut` variable that the argument reads, as in `v.get_ref(0)`: the call can
                 // store a reference to what `v` points at.
                 let mut read: Vec<String> = Vec::new();
-                crate::syntax::visit_expr_pruned(other, &mut |e| {
-                    if self.gives_a_value_with_no_reference(e) {
-                        return false;
-                    }
-                    match e {
-                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
-                        Expr::Identifier(id) => {
-                            let is_mut_ref = matches!(
-                                self.lookup(id.name.as_ref()).map(|(t, _)| t),
-                                Some(Type::Borrow { is_mut: true, .. })
-                            );
-                            let name = id.name.to_string();
-                            if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
-                                read.push(name);
+                self.visit_value_parts(
+                    other,
+                    &mut |e, _| {
+                        match e {
+                            Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                            Expr::Identifier(id) => {
+                                let is_mut_ref = matches!(
+                                    self.lookup(id.name.as_ref()).map(|(t, _)| t),
+                                    Some(Type::Borrow { is_mut: true, .. })
+                                );
+                                let name = id.name.to_string();
+                                if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
+                                    read.push(name);
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    true
-                });
+                        true
+                    },
+                    &mut |_| {},
+                );
                 let mut passed_on: Vec<String> = Vec::new();
                 self.collect_passed_on_vars(other, &mut passed_on);
                 let read_is_mut = matches!(other_ty, Type::Borrow { is_mut: true, .. })
@@ -1114,18 +1121,28 @@ impl<'a> TypeChecker<'a> {
                     records.push((base, held(is_mut, path)));
                 }
                 // `keep(h, r)` after `let r = v.get_ref(0)` gives `h` the borrows that `r` holds.
-                let passes_a_borrow = passed_on
-                    .iter()
-                    .any(|var| var != holder.as_ref() && !self.borrow.borrowed_by(var).is_empty());
+                let passes_a_borrow = passed_on.iter().any(|var| {
+                    var != holder.as_ref()
+                        && !self
+                            .borrow
+                            .borrowed_by(&self.visible_holder(var))
+                            .is_empty()
+                });
                 if for_caller && (!records.is_empty() || passes_a_borrow) {
                     self.borrow.held_until_return.insert(holder.to_string());
                 }
                 for (base, record) in records {
-                    self.borrow.record(&base, record);
+                    self.borrow.record(&self.borrowed_var(&base), record);
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {
-                        self.copy_borrows_through_tracked(&var, holder.as_ref(), depth);
+                        let source = self.visible_holder(&var);
+                        // By its ID: in the value of `let h = ..`, the name `h` finds that `let`.
+                        let to = crate::hir::env::Holder {
+                            name: holder.to_string(),
+                            local,
+                        };
+                        self.copy_borrows_through_tracked(&source, &to, depth);
                     }
                 }
             }
@@ -1184,8 +1201,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(c) => {
-                for a in &c.args {
-                    if self.type_can_hold_reference(&self.check_expr_type_probe(a)) {
+                let summary = self.call_summary(c);
+                let not_kept = self.not_kept_by(c.name.as_ref());
+                for (i, a) in c.args.iter().enumerate() {
+                    if Self::call_arg_flow(summary, not_kept, i) != ArgFlow::NotInResult
+                        && self.type_can_hold_reference(&self.check_expr_type_probe(a))
+                    {
                         self.collect_passed_on_vars(a, out);
                     }
                 }
@@ -1231,15 +1252,14 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn store_holder(&self, name: &crate::symbol::Symbol) -> StoreHolder {
         StoreHolder {
             name: name.clone(),
+            local: self.local_of(name),
             depth: self.scope_depth_of(name) + 1,
             holds_references: self
                 .lookup(name)
                 .is_some_and(|(ty, _)| self.type_can_hold_reference(ty)),
             for_caller: self.declared_once(name)
                 && self
-                    .borrow
-                    .current_params
-                    .get(name)
+                    .current_param(name)
                     .is_some_and(|t| self.type_can_write_reference(t)),
         }
     }
@@ -1268,6 +1288,87 @@ impl<'a> TypeChecker<'a> {
             Expr::BinaryOp(_) | Expr::UnaryOp(_) | Expr::RelationalOp(_) | Expr::LogicalOp(_)
         ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
             && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+    }
+
+    /// Walks the parts of `expr` whose references its value can hold, and calls `visit` on each
+    /// with how the value keeps that part. `visit` returns false to skip the inside of a part.
+    /// `skipped` gets each part that the value cannot hold: a value with no reference, the
+    /// condition of an `if`, and an argument that the call neither returns nor stores.
+    pub(crate) fn visit_value_parts<'e>(
+        &self,
+        expr: &'e Expr,
+        visit: &mut dyn FnMut(&'e Expr, ValuePart) -> bool,
+        skipped: &mut dyn FnMut(&'e Expr),
+    ) {
+        self.visit_value_parts_with(expr, ValuePart::Into, visit, skipped);
+    }
+
+    fn visit_value_parts_with<'e>(
+        &self,
+        expr: &'e Expr,
+        flow: ValuePart,
+        visit: &mut dyn FnMut(&'e Expr, ValuePart) -> bool,
+        skipped: &mut dyn FnMut(&'e Expr),
+    ) {
+        crate::syntax::visit_expr_pruned(expr, &mut |e| {
+            if self.gives_a_value_with_no_reference(e) {
+                skipped(e);
+                return false;
+            }
+            // The references that `&place` holds are the value of `place`.
+            if let (Expr::Borrow(b), ValuePart::HeldOnly) = (e, flow) {
+                self.visit_value_parts_with(&b.expr, ValuePart::Into, visit, skipped);
+                return false;
+            }
+            if !visit(e, flow) {
+                return false;
+            }
+            match e {
+                Expr::If(i) => {
+                    skipped(&i.cond);
+                    for block in std::iter::once(&i.then_block).chain(&i.else_block) {
+                        crate::syntax::visit_exprs_pruned(block, &mut |part| {
+                            self.visit_value_parts_with(part, flow, visit, skipped);
+                            false
+                        });
+                    }
+                    false
+                }
+                Expr::FunctionCall(fc) => {
+                    let summary = self.call_summary(fc);
+                    if !matches!(summary, ReturnProvenance::FromParams { .. }) {
+                        return true;
+                    }
+                    let not_kept = self.not_kept_by(fc.name.as_ref());
+                    for (i, arg) in fc.args.iter().enumerate() {
+                        match summary.flow_of(i) {
+                            ArgFlow::Into => self.visit_value_parts_with(arg, flow, visit, skipped),
+                            // Only a reference argument has an outer `&` that the result does
+                            // not keep. Every borrow inside an owned argument is a held one.
+                            ArgFlow::HeldOnly => {
+                                let held_flow = match self.check_expr_type_probe(arg) {
+                                    Type::Borrow { .. } if flow != ValuePart::Stored => {
+                                        ValuePart::HeldOnly
+                                    }
+                                    _ => flow,
+                                };
+                                self.visit_value_parts_with(arg, held_flow, visit, skipped)
+                            }
+                            ArgFlow::NotInResult if Self::param_not_kept(not_kept, i) => {
+                                skipped(arg);
+                            }
+                            // The call may store this argument into another argument that it
+                            // returns, so the returned value holds the argument directly.
+                            ArgFlow::NotInResult => {
+                                self.visit_value_parts_with(arg, ValuePart::Stored, visit, skipped)
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            }
+        });
     }
 
     pub(crate) fn wrapped_mutable_references<'e>(
@@ -1364,9 +1465,12 @@ impl<'a> TypeChecker<'a> {
     /// anything: no moves, no borrows, no diagnostics.
     pub(crate) fn check_expr_type_probe(&self, expr: &Expr) -> Type {
         match expr {
-            Expr::Identifier(id) => self
-                .lookup(id.name.as_ref())
-                .map(|(t, _)| t.clone())
+            // A name with an ID has the type of its local, also when a nearer variable of its name
+            // hides it, as in a fact of the prover. A local that no scope here has is found by
+            // its name.
+            Expr::Identifier(id) => (self.type_of_local(id))
+                .or_else(|| self.lookup(id.name.as_ref()).map(|(t, _)| t))
+                .cloned()
                 .unwrap_or(Type::Unknown),
             Expr::Borrow(b) => Type::Borrow {
                 inner: Box::new(self.check_expr_type_probe(&b.expr)),
@@ -1403,7 +1507,7 @@ impl<'a> TypeChecker<'a> {
             // An element of a tensor is a number, and `out[g]` of a tensor with more dimensions
             // is a tensor of the rest. Neither holds a reference, so a store into one, such as
             // `y[r] = lanes::sum(&part, 256)` or `lanes::copy(&mut out[g], &acc[w], ..)`, keeps
-            // nothing.
+            // nothing. A lane `v[k]` of a vector is a number too.
             Expr::IndexAccess(ix) => {
                 let base = match self.check_expr_type_probe(&ix.base) {
                     Type::Borrow { inner, .. } | Type::Ref(inner, _) => *inner,
@@ -1411,6 +1515,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 match base {
                     Type::Tensor(el, dims, _) if dims.len() <= 1 => Type::Scalar(el),
+                    Type::Simd(el, _) => Type::Scalar(el),
                     Type::Tensor(el, dims, top) if !matches!(&*ix.index, Expr::Range(_)) => {
                         Type::Tensor(el, dims[1..].to_vec(), top)
                     }
@@ -1507,8 +1612,8 @@ impl<'a> TypeChecker<'a> {
     /// The variables whose value `expr` can be: `a` for `a`, and `a` and `b` for
     /// `if c { a } else { b }` and for a `match` whose arms end in `a` and `b`, and the handle
     /// `h` for `h.join()`.
-    pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::symbol::Symbol> {
-        fn add(expr: &Expr, found: &mut Vec<crate::symbol::Symbol>) {
+    pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::syntax::IdentifierExpr> {
+        fn add(expr: &Expr, found: &mut Vec<crate::syntax::IdentifierExpr>) {
             let mut add_block = |stmts: &[Statement]| {
                 if let Some(Statement::ExprStmt(e)) = stmts.last() {
                     if !e.has_semi {
@@ -1517,7 +1622,7 @@ impl<'a> TypeChecker<'a> {
                 }
             };
             match expr {
-                Expr::Identifier(id) => found.push(id.name.clone()),
+                Expr::Identifier(id) => found.push(id.clone()),
                 // `h.join()` gives the value of the task, which the handle `h` holds.
                 Expr::FunctionCall(_) => {
                     if let Some(handle) = crate::syntax::task_join_handle(expr) {

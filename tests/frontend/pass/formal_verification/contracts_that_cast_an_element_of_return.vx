@@ -1,0 +1,47 @@
+//===- contracts_that_cast_an_element_of_return.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 26000 -198
+//
+// An `ensures` can cast a lane or an element of the returned value, as in `return[k] as i32`. The
+// cast needs the type of `return[k]`, which is the type of the lanes or of the elements:
+// - `add_lanes`: a lane of a returned vector.
+// - `doubled`: an element of a returned tensor.
+
+import core::iter;
+import core::simd;
+
+fn add_lanes(a : <16 x i16>, t : <16 x i16>, b : i32) -> <16 x i16>
+requires 0i32 < b && b <= 23303i32
+requires range(0, 16).all(| k : i64 | -b < (a[k as usize] as i32) && (a[k as usize] as i32) < b)
+requires range(0, 16).all(| k : i64 | -3329i16 < t[k as usize] && t[k as usize] < 3329i16)
+ensures range(0, 16).all(| k : i64 | -(b + 3329i32) < (return[k as usize] as i32) && (return[k as usize] as i32) < b + 3329i32) {
+  return a + t;
+}
+
+fn doubled(a : &Tensor<i16, [2]>) -> Tensor<i16, [2]>
+requires range(0, 2).all(| i : i64 | -100i16 < a[i as usize] && a[i as usize] < 100i16)
+ensures range(0, 2).all(| i : i64 | (return[i as usize] as i32) == 2i32 * (a[i as usize] as i32)) {
+  let mut r : Tensor<i16, [2]> = Tensor<i16, [2]>::new();
+  r[0] = a[0] + a[0];
+  r[1] = a[1] + a[1];
+  return r;
+}
+
+fn main() -> i32 {
+  let a : <16 x i16> = splat(23000i16);
+  let t : <16 x i16> = splat(3000i16);
+  let s = add_lanes(a, t, 23303i32);
+  let mut x : Tensor<i16, [2]> = Tensor<i16, [2]>::new();
+  x[0] = 5i16;
+  x[1] = -99i16;
+  let d = doubled(&x);
+  println!("{} {}", s[7], d[1]);
+  return 0;
+}

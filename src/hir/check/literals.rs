@@ -170,16 +170,16 @@ impl<'a> TypeChecker<'a> {
 
                                         self.check_broadcast_goes_to(expr, &expr_ty, &part);
                                         if self.current_assignment_target.collects_borrows() {
-                                            let holder = self.current_assignment_target.borrower();
+                                            let holder = self.current_assignment_target.holder();
                                             let stored_ty =
                                                 Self::stored_part_type(&expected_ty, &expr_ty);
                                             self.hold_borrows_of_stored_value_to(
-                                                holder.as_deref(),
+                                                holder.as_ref(),
                                                 expr,
                                                 stored_ty,
                                             );
                                             self.refuse_a_mut_copy_into_a_pending_let(
-                                                holder.as_deref(),
+                                                holder.as_ref(),
                                                 expr,
                                                 stored_ty,
                                             );
@@ -335,8 +335,9 @@ impl<'a> TypeChecker<'a> {
         };
         let is_int = |t: &ElementType| *t != ElementType::Bool && t.int_bits().is_some();
         let same_kind = (g.is_float() && w.is_float()) || (is_int(g) && is_int(w));
-        let depth = self.literal_typed_lets.get(id.name.as_ref())?;
-        (same_kind && *depth == self.scope_depth_of(&id.name)).then(|| {
+        let local = self.local_of_use(id)?;
+        let from_a_literal = self.literal_typed_lets.iter().any(|s| s.contains(&local));
+        (same_kind && from_a_literal).then(|| {
             format!(
                 "`{0}` is {g} because its `let` has no type and starts from a literal; write \
                  `let {0} : {w} = ...`",
@@ -484,9 +485,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A note when a `const` dimension in a parameter met a `?` in the argument: the name
-    /// stands for a compile-time extent, and the argument has none in that position.
-    pub(crate) fn const_extent_note(param: &Type, arg: &Type) -> String {
+    /// A note when a `const` dimension in a parameter met a `?` in the argument, or a variable
+    /// with no fixed value: the name stands for a compile-time extent, and the argument has
+    /// none in that position.
+    pub(crate) fn const_extent_note(&self, param: &Type, arg: &Type) -> String {
         let (Some((_, pd, _)), Some((_, ad, _))) =
             (Self::as_tensor_operand(param), Self::as_tensor_operand(arg))
         else {
@@ -503,6 +505,20 @@ impl<'a> TypeChecker<'a> {
                      run-time extent",
                     id.name
                 );
+            }
+            if let (
+                crate::syntax::Dim::Static(crate::syntax::Expr::Identifier(id)),
+                crate::syntax::Dim::Static(e @ crate::syntax::Expr::Identifier(var)),
+            ) = (p, a)
+            {
+                if self.extent_of_a_named_dimension(e, var).is_none() {
+                    return format!(
+                        "; '{}' needs a compile-time extent, but dimension {i} of the argument \
+                         is the variable '{}'. Only a variable that is not `mut`, that has a \
+                         known value and that no later `let` hides gives one",
+                        id.name, var.name
+                    );
+                }
             }
         }
         String::new()
@@ -952,7 +968,7 @@ impl<'a> TypeChecker<'a> {
                     let mut snapshots = HashMap::new();
                     if check_overlap {
                         for (_, f_expr) in fields.iter() {
-                            if let Some((base, _)) = Self::arg_reborrow_base(f_expr) {
+                            if let Some((base, _)) = self.arg_reborrow_var(f_expr) {
                                 let records = self.borrow.snapshot_base(&base);
                                 snapshots.entry(base).or_insert(records);
                             }
@@ -1031,28 +1047,28 @@ impl<'a> TypeChecker<'a> {
                             };
                             match part_ty {
                                 Type::Borrow { is_mut, .. } => {
-                                    if let Some((base, path)) = Self::arg_reborrow_base(f_expr) {
+                                    if let Some((base, path)) = self.arg_reborrow_var(f_expr) {
                                         borrows.push((base, path, *is_mut));
                                     }
                                 }
                                 ty if self.result_can_hold_reference(ty) => {
                                     if let Expr::Identifier(id) = f_expr {
-                                        held.push(id.name.to_string());
+                                        held.push(self.holder_of_use(id));
                                     }
                                 }
                                 _ => {}
                             }
                         }
                         if self.current_assignment_target.collects_borrows() {
-                            let holder = self.current_assignment_target.borrower();
+                            let holder = self.current_assignment_target.holder();
                             let stored_ty = Self::stored_part_type(expected_type, &f_type);
                             self.hold_borrows_of_stored_value_to(
-                                holder.as_deref(),
+                                holder.as_ref(),
                                 f_expr,
                                 stored_ty,
                             );
                             self.refuse_a_mut_copy_into_a_pending_let(
-                                holder.as_deref(),
+                                holder.as_ref(),
                                 f_expr,
                                 stored_ty,
                             );
@@ -1136,6 +1152,12 @@ impl<'a> TypeChecker<'a> {
 
                 let var_name = format!("_vec_macro_tmp_{}", self.next_id);
                 self.next_id += 1;
+                // The `let` and each use of the vector get the ID of a new variable.
+                let local = self.new_local(&var_name, crate::syntax::LocalKind::Let);
+                let use_at = |span: Span| IdentifierExpr {
+                    local: Some(local),
+                    ..IdentifierExpr::new(var_name.clone().into(), span)
+                };
 
                 let new_call = Expr::FunctionCall(FunctionCallExpr::new(
                     format!("Vec<{}>::new", element_type).into(),
@@ -1144,23 +1166,17 @@ impl<'a> TypeChecker<'a> {
                     *span,
                 ));
 
-                let decl = Statement::LetDecl(LetDeclStmt::new(
-                    var_name.clone(),
-                    true,
-                    None,
-                    new_call,
-                    *span,
-                ));
+                let decl = Statement::LetDecl(LetDeclStmt {
+                    local: Some(local),
+                    ..LetDeclStmt::new(var_name.clone(), true, None, new_call, *span)
+                });
 
                 let mut stmts = vec![decl];
 
                 for el in elements.clone() {
                     let push_call = Expr::MethodCall(MethodCallExpr::new(
                         Box::new(Expr::Borrow(BorrowExpr {
-                            expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                var_name.clone().into(),
-                                Span::default(),
-                            ))),
+                            expr: Box::new(Expr::Identifier(use_at(Span::default()))),
                             is_mut: true,
                             span: Span::default(),
                         })),
@@ -1174,8 +1190,7 @@ impl<'a> TypeChecker<'a> {
                     )));
                 }
 
-                let ret_expr =
-                    Expr::Identifier(IdentifierExpr::new(var_name.clone().into(), *span));
+                let ret_expr = Expr::Identifier(use_at(*span));
 
                 let block = Expr::UnsafeBlock(UnsafeBlockExpr {
                     generated: true,

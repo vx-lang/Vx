@@ -101,18 +101,12 @@ fn borrow_again_through_a_reused_name() -> i64 {
 
 // `r` borrows a field.
 fn len_of_a_field_through_a_reused_name() -> i64 {
-  let mut bag = Bag {
-    items : Vec<i64>::new(),
-    n : 0i64
-  };
+  let mut bag = Bag { items : Vec<i64>::new(), n : 0i64 };
   bag.items.push(1i64);
   bag.items.push(2i64);
   let r = &bag.items;
   let x = i64::from((*r).len());
-  let mut other = Bag {
-    items : Vec<i64>::new(),
-    n : 0i64
-  };
+  let mut other = Bag { items : Vec<i64>::new(), n : 0i64 };
   other.items.push(7i64);
   let r = &other.items;
   return x * 10i64 + i64::from((*r).len());
@@ -120,26 +114,17 @@ fn len_of_a_field_through_a_reused_name() -> i64 {
 
 // The first `r` reads a field, and the second `r` writes one.
 fn field_through_a_reused_name() -> i64 {
-  let p = Pair {
-    a : 1i64,
-    b : 2i64
-  };
+  let p = Pair { a : 1i64, b : 2i64 };
   let r = &p;
   let x = (*r).a;
-  let mut q = Pair {
-    a : 3i64,
-    b : 4i64
-  };
+  let mut q = Pair { a : 3i64, b : 4i64 };
   let r = &mut q;
   (*r).a = 9i64;
   return x * 100i64 + q.a * 10i64 + q.b;
 }
 
 fn field_through_a_reference_to_a_reference() -> i64 {
-  let pair = Pair {
-    a : 31i64,
-    b : 40i64
-  };
+  let pair = Pair { a : 31i64, b : 40i64 };
   let p : &Pair = &pair;
   let r = &p;
   return (*r).a;
@@ -207,10 +192,7 @@ fn field_write_and_local_r(n : i32) -> i64 {
     let r = &a;
     s += *r;
   }
-  let mut p = Pair {
-    a : 1i64,
-    b : 2i64
-  };
+  let mut p = Pair { a : 1i64, b : 2i64 };
   let r = &mut p.a;
   *r = 50i64;
   return i64::from(s) + p.a;
@@ -239,16 +221,10 @@ fn for_variable_hides_x() -> i64 {
 
 // `*r = ..` must change the outer `o`, not the inner one.
 fn field_write_while_o_is_hidden() -> i64 {
-  let mut o = Pair {
-    a : 1i64,
-    b : 2i64
-  };
+  let mut o = Pair { a : 1i64, b : 2i64 };
   let r = &mut o.a;
   if true {
-    let o = Pair {
-      a : 9i64,
-      b : 9i64
-    };
+    let o = Pair { a : 9i64, b : 9i64 };
     *r = o.a - 4i64;
   }
   return o.a;
@@ -354,10 +330,7 @@ fn main() -> i32 {
   println!("borrow_again_through_a_reused_name {}", borrow_again_through_a_reused_name());
   println!("len_of_a_field_through_a_reused_name {}", len_of_a_field_through_a_reused_name());
   println!("field_through_a_reused_name {}", field_through_a_reused_name());
-  let pair = Pair {
-    a : 31i64,
-    b : 40i64
-  };
+  let pair = Pair { a : 31i64, b : 40i64 };
   println!("field_through_a_reference_to_a_reference {}", field_through_a_reference_to_a_reference());
   println!("field_through_a_reference_to_a_parameter {}", field_through_a_reference_to_a_parameter(&pair));
   println!("vector_map_through_a_reference {}", vector_map_through_a_reference());

@@ -83,7 +83,43 @@ ensures return == 0 {
   return f(x) - f(x + 1);
 }
 
+fn length(t : &Tensor<f32, [?n]>) -> usize
+ensures return == n {
+  return n;
+}
+
+fn need_equal(a : usize, b : usize) -> usize
+requires a == b {
+  return a;
+}
+
+// The two slices can have other lengths, so the two calls to `length` can give other values.
+fn hidden_length(a : &Tensor<f32, [8]>, j : usize, k : usize) -> usize
+requires j <= 8 && k <= 8 {
+  let t = length(&a[0..j]);
+  let u = t;
+  if u < 8 {
+    let t = length(&a[0..k]);
+    // CHECK: Error[E8006]
+    // CHECK-SAME: this call to 'need_equal' may not meet its precondition
+    return need_equal(u, t);
+  }
+  return 0;
+}
+
+fn changed_length(a : &Tensor<f32, [8]>, j : usize, k : usize) -> usize
+requires j <= 8 && k <= 8 {
+  let mut t = length(&a[0..j]);
+  let u = t;
+  t = length(&a[0..k]);
+  // CHECK: Error[E8006]
+  // CHECK-SAME: this call to 'need_equal' may not meet its precondition
+  return need_equal(u, t);
+}
+
 fn main() -> i32 {
+  let a = Tensor<f32, [8]>::fill(1.0);
+  let n = hidden_length(&a, 2, 3) + changed_length(&a, 2, 3);
   return two_rolls() + two_extern_calls() + two_reads(1) + other_arguments(1) + hidden_name()
-  + changed_name();
+  + changed_name() + n as i32;
 }

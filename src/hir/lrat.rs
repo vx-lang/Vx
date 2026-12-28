@@ -228,6 +228,7 @@ impl<'a> Plan<'a> {
         let id = step.id;
         for &lit in step.clause {
             assert!(lit != 0, "a literal of an LRAT step is 0");
+            assert!(lit != i32::MIN, "a literal of an LRAT step has no negation");
             if values.of_literal(lit) == 1 {
                 // The clause has a literal and its negation, so it always holds.
                 return Ok(());
@@ -324,6 +325,7 @@ pub fn parse_dimacs(text: &str) -> Result<Vec<Vec<i32>>, FormatError> {
         }
         for word in line.split_whitespace() {
             let lit = parse_number::<i32>(word, n + 1)?;
+            check_literal(lit, n + 1)?;
             if lit == 0 {
                 clauses.push(std::mem::take(&mut clause));
             } else {
@@ -355,6 +357,9 @@ pub fn parse_lrat(text: &str) -> Result<Vec<Step>, FormatError> {
             continue;
         }
         let (clause, used) = numbers_to_zero::<i32>(rest, n + 1)?;
+        for &lit in &clause {
+            check_literal(lit, n + 1)?;
+        }
         let (hints, _) = numbers_to_zero::<i64>(&rest[used..], n + 1)?;
         steps.push(Step::Add { id, clause, hints });
     }
@@ -439,6 +444,18 @@ fn numbers_to_zero<T: std::str::FromStr + PartialEq + Default>(
         line,
         reason: "a list of numbers has no 0 at its end".to_string(),
     })
+}
+
+/// Refuses `i32::MIN` as a literal. The check negates literals, and `-i32::MIN` does not fit in
+/// an `i32`.
+fn check_literal(lit: i32, line: usize) -> Result<(), FormatError> {
+    if lit == i32::MIN {
+        return Err(FormatError {
+            line,
+            reason: format!("`{lit}` is not a literal: its negation does not fit in 32 bits"),
+        });
+    }
+    Ok(())
 }
 
 fn parse_number<T: std::str::FromStr>(word: &str, line: usize) -> Result<T, FormatError> {
@@ -736,5 +753,25 @@ mod tests {
             })
         );
         assert!(parse_lrat("4 1 0 3\n").is_err());
+    }
+
+    #[test]
+    fn a_literal_whose_negation_does_not_fit_is_a_format_error() {
+        let no_negation = |line| FormatError {
+            line,
+            reason: "`-2147483648` is not a literal: its negation does not fit in 32 bits"
+                .to_string(),
+        };
+        assert_eq!(parse_lrat("2 -2147483648 0 1 0\n"), Err(no_negation(1)));
+        assert_eq!(
+            parse_dimacs("p cnf 1 1\n1 -2147483648 0\n"),
+            Err(no_negation(2))
+        );
+        // The literal next to it has a negation.
+        assert_eq!(
+            parse_lrat("2 -2147483647 0 1 0\n"),
+            Ok(vec![add(2, &[-2147483647], &[1])])
+        );
+        assert_eq!(parse_dimacs("-2147483647 0\n"), Ok(vec![vec![-2147483647]]));
     }
 }

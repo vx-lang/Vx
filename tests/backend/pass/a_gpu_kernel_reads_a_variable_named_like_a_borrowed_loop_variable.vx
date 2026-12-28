@@ -32,11 +32,7 @@ fn rows(lo : i32, hi : i32, c : bool) -> Tensor<i32, [8, 1], Memory::CPU_DRAM> {
   for t in 0..2 {
     total += read(&t);
   }
-  let t = if c {
-    5
-  } else {
-    7
-  };
+  let t = if c { 5 } else { 7 };
   let mut o = Tensor<i32, [8, 1], Memory::GPU_HBM>::new();
   spawn on(Topology::GPU) {
     for r in lo..hi {
@@ -48,11 +44,7 @@ fn rows(lo : i32, hi : i32, c : bool) -> Tensor<i32, [8, 1], Memory::CPU_DRAM> {
 
 fn rows_with_param_r(r : &i32, lo : i32, hi : i32, c : bool) -> Tensor<i32, [8, 1], Memory::CPU_DRAM> {
   let mut total = *r;
-  let t = if c {
-    5
-  } else {
-    7
-  };
+  let t = if c { 5 } else { 7 };
   if hi > 0 {
     let r = &t;
     total += *r;

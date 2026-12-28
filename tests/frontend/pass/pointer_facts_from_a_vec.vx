@@ -5,10 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `Vec::as_mut_ptr` ensures that its result points at `len` elements with values, and `Vec::len`
-// ensures that it returns `len`. So safe code can give the pointer to a function that requires
-// `valid` and `initialized`. The methods that only read the vector have `!frees(self)`, so a call
-// of one keeps the facts, also in a loop. An empty vector gives an aligned pointer that is not
+// `Vec::as_ptr` and `Vec::as_mut_ptr` ensure that the result points at `len` elements with
+// values, and `Vec::len` ensures that it returns `len`. So safe code can give the pointer to a
+// function that requires `valid` and `initialized`. The methods that only read the vector have
+// `!frees(self)`, so a call of one keeps the facts, also in a loop. An empty vector gives an aligned pointer that is not
 // null. It allocates no memory and frees none, and neither does a vector of a type with no fields.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -31,11 +31,11 @@ requires initialized(p, n)
 }
 
 fn total(v : &Vec<i64>) -> i64 {
-  let p = v.as_mut_ptr();
-  return sum(p as *const i64, v.len() as i64);
+  let p = v.as_ptr();
+  return sum(p, v.len() as i64);
 }
 
-// `as_mut_ptr` takes `&Vec`, so it cannot change the vector behind a `&mut Vec`.
+// `as_mut_ptr` takes `&mut self`, and it ensures `!frees(self)`, so the facts about `v` stay.
 fn total_through_a_mut_reference(v : &mut Vec<i64>) -> i64 {
   let p = v.as_mut_ptr();
   return sum(p as *const i64, v.len() as i64);
@@ -49,9 +49,9 @@ fn total_of_a_local() -> i64 {
   return sum(p as *const i64, v.len() as i64);
 }
 
-// Each call between `as_mut_ptr` and `sum` has `!frees(self)`.
+// Each call between `as_ptr` and `sum` has `!frees(self)`.
 fn total_after_reads(v : &Vec<i64>) -> i64 {
-  let p = v.as_mut_ptr();
+  let p = v.as_ptr();
   let first = v.get(0);
   let second = v.get_ref(1);
   let empty = v.is_empty();
@@ -59,16 +59,16 @@ fn total_after_reads(v : &Vec<i64>) -> i64 {
   if empty || first != *second - 1i64 || *start != first {
     return -1i64;
   }
-  return sum(p as *const i64, v.len() as i64);
+  return sum(p, v.len() as i64);
 }
 
 // The calls of `len` and `get` in the loop have `!frees(self)`, so each pass keeps the facts.
 fn total_in_a_loop(v : &Vec<i64>) -> i64 {
-  let p = v.as_mut_ptr();
+  let p = v.as_ptr();
   let n = v.len() as i64;
   let mut t = 0i64;
   for i in 0..v.len() {
-    t = t + v.get(i) + sum(p as *const i64, n);
+    t = t + v.get(i) + sum(p, n);
   }
   return t;
 }

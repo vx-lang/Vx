@@ -23,6 +23,11 @@ A test can start with these lines:
                              a difference.
     -- vxlc-opt: 0,2         Build the Vx program at each of these levels (-O0 and -O2), and
                              compare each one with Lean's program. The default is 2.
+    -- vxlc-allocations: N   The Vx program must allocate exactly N cells of `Shared`, and
+                             free each one before the end of `main`. vxlc builds it with
+                             `--count-allocations`, so that `main` prints both counts to
+                             standard error at its end. The runner removes that line before it
+                             compares the standard error with Lean's.
 
 The runner writes the programs to `frontends/lean/tests/out/`. It exits with 1 when a test fails.
 
@@ -49,7 +54,10 @@ RUN_SECONDS = 120
 # A line that starts with `-- vxlc-` is a directive. The runner stops on one that it cannot read,
 # so that a typing mistake does not change what the test checks.
 DIRECTIVE_START = re.compile(r"^--\s*vxlc-")
-DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect|opt):\s*(\S.*?)\s*$")
+DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect|opt|allocations):\s*(\S.*?)\s*$")
+
+# The last line that `--count-allocations` adds to the standard error of the Vx program.
+ALLOCATIONS = re.compile(rb"vxlc allocations: (\d+), live: (\d+)\n\Z")
 
 
 class Failure(Exception):
@@ -67,12 +75,14 @@ def directives(test):
         match = DIRECTIVE.match(line)
         if not match:
             raise Failure(
-                f"the runner cannot read '{line}'. Write vxlc-fixture, vxlc-expect or "
-                "vxlc-opt, then ':' and a value"
+                f"the runner cannot read '{line}'. Write vxlc-fixture, vxlc-expect, "
+                "vxlc-opt or vxlc-allocations, then ':' and a value"
             )
         found[match.group(1)] = match.group(2)
     if found.get("expect", "same") not in ("same", "differ"):
         raise Failure(f"'-- vxlc-expect: {found['expect']}' must be 'same' or 'differ'")
+    if not found.get("allocations", "0").isdigit():
+        raise Failure(f"'-- vxlc-allocations: {found['allocations']}' must be a number")
     if not all(level in ("0", "1", "2", "3") for level in opt_levels(found)):
         raise Failure(f"'-- vxlc-opt: {found['opt']}' must list levels from 0 to 3, such as 0,2")
     return found
@@ -118,6 +128,8 @@ def build_vx(test, work, found, vxc, level):
         args = [str(BIN / "vxlc-fixture"), found["fixture"]]
     else:
         args = [str(BIN / "vxlc"), str(test)]
+    if "allocations" in found:
+        args.append("--count-allocations")
     args += [f"-O{level}", "-o", str(program)]
     if vxc:
         args += ["--vxc", str(vxc)]
@@ -144,6 +156,22 @@ def run_test(test, vxc):
         lean = run_program(build_lean(test, work))
         for level in opt_levels(found):
             vx = run_program(build_vx(test, work, found, vxc, level))
+            if "allocations" in found:
+                stdout, stderr, code = vx
+                count = ALLOCATIONS.search(stderr)
+                if not count:
+                    return f"at -O{level}, the Vx program printed no allocation count"
+                if int(count.group(1)) != int(found["allocations"]):
+                    return (
+                        f"at -O{level}, the Vx program allocated {count.group(1).decode()} "
+                        f"cells, but the test expects {found['allocations']}"
+                    )
+                if int(count.group(2)) != 0:
+                    return (
+                        f"at -O{level}, {count.group(2).decode()} cells were not freed at the "
+                        "end of main"
+                    )
+                vx = (stdout, stderr[: count.start()], code)
             diff = differences(lean, vx)
             if found.get("expect", "same") == "differ":
                 if not diff:

@@ -11,9 +11,7 @@ fn take(s : S) -> i64 {
 }
 
 fn main() -> i32 {
-  let a = S {
-    v : 1i64
-  };
+  let a = S { v : 1i64 };
   let n = take(a);
   println!("{} {}", n, a.v);
   return 0;

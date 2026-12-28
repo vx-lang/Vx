@@ -1,0 +1,33 @@
+//===- a_token_hidden_by_a_waited_token_still_needs_its_wait.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A transfer token must be waited before its scope ends (E6036). Here a later `let` gives the name
+// `t` to a second token, and only the second token is waited. The first token still needs its
+// `.wait()`.
+
+// CHECK: Error[E6036] at {{.*}}.vx:[[@LINE+2]]:3: the transfer token 't' is dropped with no `.wait()` when its scope ends
+fn two_tokens_of_one_name() -> i32 {
+  let t = transfer_async(Tensor<f32, [4]>::fill(1.0), Memory::GPU_HBM);
+  let t = transfer_async(Tensor<f32, [4]>::fill(2.0), Memory::GPU_HBM);
+  let _x = t.wait();
+  return 0;
+}
+
+// CHECK: Error[E6036] at {{.*}}.vx:[[@LINE+1]]:4: the transfer token 't' is dropped with no `.wait()` when its scope ends
+fn a_parameter_and_a_token_of_its_name(t : Token<Tensor<f32, [4], Memory::GPU_HBM>>) -> i32 {
+  let t = transfer_async(Tensor<f32, [4]>::fill(3.0), Memory::GPU_HBM);
+  let _x = t.wait();
+  return 0;
+}
+
+// CHECK: 2 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

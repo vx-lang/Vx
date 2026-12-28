@@ -55,9 +55,7 @@ fn write_after_the_join() -> i64 {
 
 fn two_tasks_and_the_block_read() -> i64 {
   let t = Tensor<i64, [4]>::fill(2);
-  let rd = Reader {
-    tensor : &t
-  };
+  let rd = Reader { tensor : &t };
   return tasks {
     let a = spawn {
       read0(rd.tensor)
@@ -75,9 +73,7 @@ fn struct_in_an_inner_block() -> i64 {
   let mut out : i64 = 0;
   tasks {
     if true {
-      let rd = Reader {
-        tensor : &t
-      };
+      let rd = Reader { tensor : &t };
       spawn {
         out = read0(rd.tensor);
       };

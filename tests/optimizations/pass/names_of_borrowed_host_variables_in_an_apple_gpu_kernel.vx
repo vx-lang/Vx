@@ -46,11 +46,7 @@ pub fn variable_set_by_an_if(out : &mut Tensor<i32, [?], Memory::HBM>, n : i32, 
   let total = read(&v);
   spawn on(Topology::Device) {
     for i in 0..n {
-      let v = if c {
-        i
-      } else {
-        1
-      };
+      let v = if c { i } else { 1 };
       out[i] = v;
     }
   }
@@ -126,10 +122,7 @@ pub fn field_write_and_kernel_r(out : &mut Tensor<i32, [?], Memory::HBM>, n : i3
       out[i] = *r * 2;
     }
   }
-  let mut p = Pair {
-    a : 1,
-    b : 2
-  };
+  let mut p = Pair { a : 1, b : 2 };
   let r = &mut p.a;
   *r = 50;
   return p.a;

@@ -267,6 +267,7 @@ impl FnEmit<'_> {
                 &vecty,
                 &self.names,
                 &self.mem_of,
+                &self.off_grid,
                 &self.vec_of,
                 &self.etypes,
             )?;
@@ -277,6 +278,7 @@ impl FnEmit<'_> {
                 &vecty,
                 &self.names,
                 &self.mem_of,
+                &self.off_grid,
                 &self.vec_of,
                 &self.etypes,
             )?;
@@ -1079,6 +1081,22 @@ impl FnEmit<'_> {
                 what: "a cast of a vector of fp8 or fp4 lanes",
             });
         }
+        // From integer lanes, one conversion of the whole vector, so LLVM makes one instruction.
+        // A float saturates on its way to an integer, which takes more than one operation.
+        if !src_vec.elem().is_float() && *elem != ElementType::USize {
+            let op =
+                crate::codegen::flat::cast_op(src_vec.elem(), elem).ok_or(crate::emitter_gap!())?;
+            let n = if op.is_empty() {
+                a.to_string()
+            } else {
+                let n = format!("%v{idx}");
+                self.body += &format!("  {n} = {op} {a} : {src_vec} to {dst_vec}\n");
+                n
+            };
+            self.names[idx] = n;
+            self.vec_of[idx] = Some(dst_vec.clone());
+            return Ok(());
+        }
         let from = mlir_scalar(src_vec.elem()).ok_or(crate::emitter_gap!())?;
         let to = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
         let mut result: Option<String> = None;
@@ -1146,6 +1164,7 @@ impl FnEmit<'_> {
             .in_space(src_ty.space());
         self.names[idx] = self.cast_memref_value(&format!("v{idx}"), &a, &src_ty, &dst_ty)?;
         self.mem_of[idx] = Some(dst_ty);
+        self.off_grid[idx] = self.off_grid[ins.operand1.0 as usize];
         Ok(())
     }
 }

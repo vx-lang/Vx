@@ -27,9 +27,7 @@ enum Action {
 }
 
 fn make(g : |i32| -> i32) -> Holder {
-  return Holder {
-    f: g, n: 7
-  };
+  return Holder { f: g, n: 7 };
 }
 
 fn replace(h : &mut Holder, g : |i32| -> i32) -> void {

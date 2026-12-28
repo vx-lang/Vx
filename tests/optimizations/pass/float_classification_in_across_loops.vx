@@ -21,21 +21,9 @@
 import core::num;
 
 fn cpu_flags32(value: f32) -> i32 {
-  let finite = if value.is_finite() {
-    1
-  } else {
-    0
-  };
-  let nan = if value.is_nan() {
-    2
-  } else {
-    0
-  };
-  let infinite = if value.is_infinite() {
-    4
-  } else {
-    0
-  };
+  let finite = if value.is_finite() { 1 } else { 0 };
+  let nan = if value.is_nan() { 2 } else { 0 };
+  let infinite = if value.is_infinite() { 4 } else { 0 };
   return finite + nan + infinite;
 }
 
@@ -44,21 +32,9 @@ pub fn classify32(out: &mut Tensor<i32, [?], Memory::HBM>, input: &Tensor<f32, [
     for b in 0..1 across blocks {
       for l in 0..6 across lanes {
         let value = input[l];
-        let finite = if value.is_finite() {
-          1
-        } else {
-          0
-        };
-        let nan = if value.is_nan() {
-          2
-        } else {
-          0
-        };
-        let infinite = if value.is_infinite() {
-          4
-        } else {
-          0
-        };
+        let finite = if value.is_finite() { 1 } else { 0 };
+        let nan = if value.is_nan() { 2 } else { 0 };
+        let infinite = if value.is_infinite() { 4 } else { 0 };
         out[l] = finite + nan + infinite;
       }
     }
@@ -67,21 +43,9 @@ pub fn classify32(out: &mut Tensor<i32, [?], Memory::HBM>, input: &Tensor<f32, [
 }
 
 fn cpu_flags64(value: f64) -> i32 {
-  let finite = if value.is_finite() {
-    1
-  } else {
-    0
-  };
-  let nan = if value.is_nan() {
-    2
-  } else {
-    0
-  };
-  let infinite = if value.is_infinite() {
-    4
-  } else {
-    0
-  };
+  let finite = if value.is_finite() { 1 } else { 0 };
+  let nan = if value.is_nan() { 2 } else { 0 };
+  let infinite = if value.is_infinite() { 4 } else { 0 };
   return finite + nan + infinite;
 }
 
@@ -90,21 +54,9 @@ pub fn classify64(out: &mut Tensor<i32, [?], Memory::HBM>, input: &Tensor<f64, [
     for b in 0..1 across blocks {
       for l in 0..6 across lanes {
         let value = input[l];
-        let finite = if value.is_finite() {
-          1
-        } else {
-          0
-        };
-        let nan = if value.is_nan() {
-          2
-        } else {
-          0
-        };
-        let infinite = if value.is_infinite() {
-          4
-        } else {
-          0
-        };
+        let finite = if value.is_finite() { 1 } else { 0 };
+        let nan = if value.is_nan() { 2 } else { 0 };
+        let infinite = if value.is_infinite() { 4 } else { 0 };
         out[l] = finite + nan + infinite;
       }
     }

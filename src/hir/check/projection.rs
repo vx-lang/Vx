@@ -264,7 +264,7 @@ impl<'a> TypeChecker<'a> {
     /// that impl's have to be the same.
     pub(crate) fn bound_holds(&mut self, bound: &decl::TraitBound, ty: &Type) -> bool {
         // `Send` and `Sync` come from the fields, not only from impls.
-        if let Some(which) = super::thread_safety::ThreadTrait::from_name(&bound.trait_name) {
+        if let Some(which) = self.env.thread_trait(&bound.trait_name) {
             return self.has_thread_trait(ty, which);
         }
         self.impl_for_bound(bound, ty).is_some()

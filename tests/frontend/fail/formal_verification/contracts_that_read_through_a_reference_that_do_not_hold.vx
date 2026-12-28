@@ -1,0 +1,135 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_wrong_value' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_variable_with_the_name_of_an_earlier_one' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_change_after_the_last_use' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_index_that_changes_after_the_borrow' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_mut_reference_variable' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_read_before_and_after_a_call' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_through_a_raw_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_parameter_after_a_function_with_a_reference' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
+//
+// After `let r = &x;`, the prover reads `*r` as `x`. Each `ensures` below is false, and the
+// prover must refuse it:
+// - The first three functions read `*r` as the wrong `x`, or `x` at the wrong time.
+// - An index that can change, or a `mut` reference variable, can point at another place later.
+//   So the prover does not read `*r` as the first place.
+// - A call can change `x` through a `&mut` reference, so `*r` is not one value.
+// - A write through a raw pointer can change the element behind `r`.
+// - The place behind `r` in one function says nothing about `r` in the next function.
+// - At a call, `*r` in the `requires` of the callee is the argument, not a variable of the caller.
+// `contracts_that_read_through_a_reference.vx` has the proofs that the prover makes.
+
+fn _write_seven(p : *mut i64) -> void {
+  unsafe { *p = 7i64; }
+}
+
+fn _set_five(r : &mut i64) -> void {
+  *r = 5i64;
+}
+
+fn _a_wrong_value() -> i64
+ensures return == 4i64 {
+  let x = 3i64;
+  let r = &x;
+  let v = *r;
+  return v;
+}
+
+// The second `x` hides the first, and `r` still points at the first.
+fn _a_variable_with_the_name_of_an_earlier_one() -> i64
+ensures return == 5i64 {
+  let x = 3i64;
+  let r = &x;
+  if x > 0i64 {
+    let x = 5i64;
+    let _y = x;
+    return *r;
+  }
+  return 5i64;
+}
+
+fn _a_change_after_the_last_use() -> i64
+ensures return == 7i64 {
+  let mut x = 3i64;
+  let r = &x;
+  let v = *r;
+  x = 7i64;
+  let _y = x;
+  return v;
+}
+
+// `r` points at `u[0]`, and `i` changes to 1 after the borrow.
+fn _an_index_that_changes_after_the_borrow(t : Tensor<i64, [4]>) -> i64
+ensures return == 5i64 {
+  let mut u = t;
+  u[0] = 3i64;
+  u[1] = 5i64;
+  let mut i = 0i32;
+  let r = &u[i];
+  i = 1i32;
+  let _j = i;
+  return *r;
+}
+
+fn _a_mut_reference_variable() -> i64
+ensures return == 3i64 {
+  let x = 3i64;
+  let y = 4i64;
+  let mut r = &x;
+  r = &y;
+  return *r;
+}
+
+// `v` is 3 and `w` is 5.
+fn _a_read_before_and_after_a_call() -> i64
+ensures return == 0i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  let v = *r;
+  _set_five(r);
+  let w = *r;
+  return w - v;
+}
+
+fn _a_write_through_a_raw_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let r = &u[0];
+  _write_seven(p);
+  return *r;
+}
+
+fn _a_function_with_a_reference() -> i64 {
+  let x = 3i64;
+  let r = &x;
+  return *r;
+}
+
+fn _a_reference_parameter_after_a_function_with_a_reference(x : i64, r : &i64) -> i64
+requires x == 3i64
+ensures return == 3i64 {
+  return *r;
+}
+
+fn _needs_three(a : i64, r : &i64) -> i64
+requires *r == 3i64 {
+  return *r + a;
+}
+
+// `*q` is 3 and `*w` is 5, and the call gets `w`. The parameter `r` of `_needs_three` and the
+// variable `q` are each the second name of their function.
+fn _a_call_with_a_reference() -> i64 {
+  let y = 3i64;
+  let q = &y;
+  let z = 5i64;
+  let w = &z;
+  return _needs_three(0i64, w) + *q;
+}
+
+fn main() -> i32 {
+  return 0;
+}

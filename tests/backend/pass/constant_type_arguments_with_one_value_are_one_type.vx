@@ -36,24 +36,16 @@ fn take(g : Grid<8 / 2>) -> i32 {
 }
 
 fn grow<const N : i32>(g : Grid<N + 1>) -> Grid<N + 1> {
-  let h : Grid<N + 1> = Grid<N + 1> {
-    n : g.n + N
-  };
+  let h : Grid<N + 1> = Grid<N + 1> { n : g.n + N };
   return h;
 }
 
 fn main() -> i32 {
-  let g : Grid<8 / 2> = Grid<8 / 2> {
-    n : 2
-  };
+  let g : Grid<8 / 2> = Grid<8 / 2> { n : 2 };
   println!("same expression {}", g.n);
-  let h : Grid<4> = Grid<(8 >> 1)> {
-    n : 3
-  };
+  let h : Grid<4> = Grid<(8 >> 1)> { n : 3 };
   println!("shift into a number {}", take(h));
-  let k : Grid<(8 >> 1)> = Grid<2 * 2> {
-    n : 5
-  };
+  let k : Grid<(8 >> 1)> = Grid<2 * 2> { n : 5 };
   println!("product into a shift {}", take(k));
   println!("number into a quotient {}", take(Grid<4> {
     n : 7
@@ -61,9 +53,7 @@ fn main() -> i32 {
   println!("generic {}", grow<3>(Grid<4> {
     n : 3
   }).n);
-  let f : Flag<true> = Flag<true> {
-    n : 8
-  };
+  let f : Flag<true> = Flag<true> { n : 8 };
   println!("bool {}", take_flag(f));
   return 0;
 }

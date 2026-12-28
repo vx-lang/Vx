@@ -1,0 +1,40 @@
+// `*b = a` gives `b[i]` the value of `a[i]` until a write to `a` or `b`. The prover must refuse
+// each proof below.
+// `contracts_about_a_tensor_after_a_copy_through_a_reference.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_the_old_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_to_the_tensor_after_the_copy' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_one_branch' cannot prove postcondition
+
+// The write ends the fact about the old `b[2]`.
+fn _the_old_element(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i64
+requires b[2] == 1
+ensures return == 1 {
+  *b = a;
+  return b[2];
+}
+
+// `b` keeps the elements that `c` had at the copy.
+fn _a_write_to_the_tensor_after_the_copy(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>) -> i64
+requires a[2] == 4
+ensures return == 7 {
+  let mut c = a;
+  *b = c;
+  c[2] = 7;
+  return b[2];
+}
+
+// When `k` is false, `b` keeps its old elements.
+fn _one_branch(a : Tensor<i64, [4]>, b : &mut Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1
+ensures return == 1 {
+  if k {
+    *b = a;
+  }
+  return b[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}
