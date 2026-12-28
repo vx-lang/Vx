@@ -502,7 +502,7 @@ impl<'a> TypeChecker<'a> {
                     // NLL: a borrow whose borrower is dead past this access no longer conflicts, so a
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
-                    let base = self.borrowed_var(name.as_ref());
+                    let base = self.borrowed_var_of_use(id);
                     for b in &self.borrow.live_borrows(&base).to_vec() {
                         // Atomic operations of two tasks do not conflict.
                         if self.tasks.atomic_operand && crate::hir::check::tasks::is_atomic_hold(b)
@@ -534,12 +534,9 @@ impl<'a> TypeChecker<'a> {
                         self.check_atomic_change_through(name.as_ref(), &span);
                     }
                 }
-                let lookup_depth_res = self
-                    .lookup_with_depth(name.as_ref())
-                    .map(|(ty, top, d)| (ty.clone(), top.clone(), d));
-                let lookup_res = lookup_depth_res
-                    .as_ref()
-                    .map(|(ty, top, _)| (ty.clone(), top.clone()));
+                let lookup_res = (self.local_with_depth(id))
+                    .and_then(|_| self.lookup_local(id))
+                    .cloned();
 
                 let found = (self.local_with_depth(id)).map(|(l, ty, d)| (l, ty.clone(), d));
                 if let Some((local, ty, depth)) = found {
@@ -765,7 +762,7 @@ impl<'a> TypeChecker<'a> {
                         // a launch parameter, so where it lives does not matter. A reference to
                         // it would still point into the memory where it lives.
                         let by_value = matches!(ty, Type::Scalar(_))
-                            && !self.is_mutable(name.as_ref())
+                            && !self.is_mutable_use(id)
                             && self.borrowed_name != Some(span);
                         // A move of a placed tensor copies its pointer and its shape, and a
                         // host drop frees it through the runtime. Neither reads an element.
@@ -920,7 +917,7 @@ impl<'a> TypeChecker<'a> {
                             && !self.refuse_move_behind_ref(id, name.as_ref(), &span)
                         {
                             // `refuse_a_move_of_the_receiver` reports a move of a receiver.
-                            let base = self.borrowed_var(name.as_ref());
+                            let base = self.borrowed_var_of_use(id);
                             let borrowed = self
                                 .borrow
                                 .live_borrows(&base)
@@ -937,7 +934,7 @@ impl<'a> TypeChecker<'a> {
                                     Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
                                 );
                             }
-                            self.consume(name.as_ref());
+                            self.consume_use(id);
                         }
                         ty.clone()
                     }
