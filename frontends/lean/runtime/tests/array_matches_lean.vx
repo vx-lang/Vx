@@ -60,6 +60,20 @@ fn show(a : &CowArray<Nat>) -> String {
   return s;
 }
 
+fn show_u64(a : &CowArray<u64>) -> String {
+  let mut s = String::from_literal("#[");
+  let mut i : u64 = 0u64;
+  while i < a.len() {
+    if i > 0u64 {
+      s.push_str(&String::from_literal(", "));
+    }
+    s.push_str(&nat_repr(&n(*a.get_ref(i))));
+    i = i + 1u64;
+  }
+  s.push_str(&String::from_literal("]"));
+  return s;
+}
+
 fn get(a : &CowArray<Nat>, i : &Nat) -> String {
   return nat_repr(lean_array_get_borrowed(&n(0u64), a, i));
 }
@@ -82,5 +96,10 @@ fn main() -> i32 {
   v.push(n(1u64));
   let b = of(v);
   println!("big {} {} {}", get(&b, &n(0u64)), show(&lean_array_set(b.clone_ref(), &n(1u64), big())), show(&b));
+  println!("get owned {} {} {} {}", nat_repr(&lean_array_get(n(0u64), &a, &n(1u64))), nat_repr(&lean_array_get(n(0u64), &a, &n(5u64))), nat_repr(&lean_array_fget(&a, &n(2u64))), nat_repr(&lean_array_uget(&a, 1u64)));
+  let mut w = Vec<u64>::new();
+  w.push(1u64);
+  w.push(2u64);
+  println!("mark {} {} {}", show(&lean_array_mark_linear(a.clone_ref())), show_u64(&lean_array_propagate_mark(&a, CowArray<u64>::from_vec(w))), show(&a));
   return 0;
 }

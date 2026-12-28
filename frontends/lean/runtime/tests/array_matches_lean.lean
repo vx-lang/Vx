@@ -33,6 +33,9 @@
 @[noinline] def sizeIt (a : Array Nat) : Nat := a.size
 @[noinline] def usizeIt (a : Array Nat) : USize := a.usize
 @[noinline] def emptyCap (n : Nat) : Array Nat := Array.emptyWithCapacity n
+-- lean_array_mark_linear and lean_array_propagate_mark. Both give their array unchanged.
+@[noinline] def markIt (a : Array Nat) : Array Nat := a.markLinear
+@[noinline] def propagateIt (a : Array Nat) (b : Array UInt64) : Array UInt64 := a.propagateMark b
 
 def main : IO Unit := do
   let a : Array Nat := #[10, 20, 30]
@@ -54,3 +57,6 @@ def main : IO Unit := do
   IO.println s!"size {sizeIt a} {usizeIt a} {sizeIt #[]} {emptyCap 100} {pushIt (emptyCap 5) 1}"
   let b : Array Nat := #[big, 1]
   IO.println s!"big {getBang b 0} {setBang b 1 big} {b}"
+  -- array_matches_lean.vx calls lean_array_get, lean_array_fget and lean_array_uget here.
+  IO.println s!"get owned {getBang a 1} {getBang a 5} {fin} {u}"
+  IO.println s!"mark {markIt a} {propagateIt a #[1, 2]} {a}"

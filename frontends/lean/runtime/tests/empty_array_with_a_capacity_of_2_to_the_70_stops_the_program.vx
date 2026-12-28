@@ -1,0 +1,25 @@
+//===- empty_array_with_a_capacity_of_2_to_the_70_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Array.emptyWithCapacity (2^70)` stops a Lean program with an out-of-memory panic.
+// `lean_mk_empty_array_with_capacity` also stops the program, with its own message.
+import lean_core::array;
+import lean_core::nat;
+import std::string;
+
+fn main() -> i32 {
+  let small = lean_mk_empty_array_with_capacity<i64>(&lean_uint64_to_nat(5u64));
+  println!("small {}", small.len());
+  let big = nat_of_decimal(&String::from_literal("1180591620717411303424"));
+  let a = lean_mk_empty_array_with_capacity<i64>(&big);
+  println!("big {}", a.len());
+  return 0;
+}
+
+// EXPECT: small 0
+// EXIT: -6
+// STDERR: panic: CowArray: Array.emptyWithCapacity of more than 2^31 - 1 elements

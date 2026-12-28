@@ -34,8 +34,8 @@ pub struct CowArray<T> {
   buf : SliceBuf<T>,
 }
 
-/// The most elements that a capacity hint reserves. A larger hint reserves nothing, and the array
-/// grows when it needs to. The hint changes no result.
+/// The most elements that `lean_mk_empty_array_with_capacity` reserves. The array grows past it
+/// when it needs to.
 const ARRAY_MAX_CAPACITY_HINT : u64 = 1048576u64;
 
 /// The most elements of a `Vec`, whose length is an `i32`.
@@ -129,17 +129,24 @@ pub fn lean_mk_empty_array<T>() -> CowArray<T> {
   return CowArray<T>::from_vec(Vec<T>::new());
 }
 
-/// `Array.emptyWithCapacity`. The capacity is a hint, and changes no result.
+/// `Array.emptyWithCapacity`. A capacity above `2^31 - 1` stops the program, as Lean stops with
+/// an out-of-memory panic. Lean reserves the whole capacity, so it can also run out of memory for a
+/// smaller capacity. This function reserves at most `ARRAY_MAX_CAPACITY_HINT` elements.
 pub fn lean_mk_empty_array_with_capacity<T>(capacity : &Nat) -> CowArray<T> {
+  let mut c : u64 = ARRAY_MAX_LEN + 1u64;
   match array_index(capacity) {
-    Option<u64>::Some(c) => {
-      if c <= ARRAY_MAX_CAPACITY_HINT {
-        return CowArray<T>::from_vec(Vec<T>::with_capacity(c as i32));
-      }
+    Option<u64>::Some(v) => {
+      c = v;
     },
     Option<u64>::None() => {}
   }
-  return lean_mk_empty_array<T>();
+  if c > ARRAY_MAX_LEN {
+    panic("CowArray: Array.emptyWithCapacity of more than 2^31 - 1 elements");
+  }
+  if c > ARRAY_MAX_CAPACITY_HINT {
+    c = ARRAY_MAX_CAPACITY_HINT;
+  }
+  return CowArray<T>::from_vec(Vec<T>::with_capacity(c as i32));
 }
 
 /// `Array.replicate n v`: `n` copies of `v`. An `n` above `2^31 - 1` stops the program, as Lean
@@ -301,13 +308,14 @@ pub fn lean_array_swap<T : Clone>(a : CowArray<T>, i : &Nat, j : &Nat) -> CowArr
   return a;
 }
 
-/// Lean marks an array that its code uses with one reference, to find copies in a profile. The
-/// mark changes no result, so this only makes `a` the only owner of its buffer, as Lean does.
+/// `Array.markLinear`. Lean marks an array to find copies of it with `LEAN_ABORT_ON_NONLINEAR`.
+/// This runtime keeps no mark. It only makes `a` the only owner of its buffer, as Lean does.
 pub fn lean_array_mark_linear<T : Clone>(a : CowArray<T>) -> CowArray<T> {
   return array_of_unique(array_unique(a));
 }
 
-/// Lean gives the mark of `src` to `dst`. The mark changes no result.
-pub fn lean_array_propagate_mark<T : Clone>(_src : &CowArray<T>, dst : CowArray<T>) -> CowArray<T> {
+/// `Array.propagateMark`: `dst`. When `src` has Lean's mark, Lean also makes `dst` the only owner of
+/// its buffer. This runtime keeps no mark, so it gives `dst` unchanged.
+pub fn lean_array_propagate_mark<T, U>(_src : &CowArray<T>, dst : CowArray<U>) -> CowArray<U> {
   return dst;
 }
