@@ -530,22 +530,21 @@ struct CallMoves {
 }
 
 impl DropFrames {
-    /// Whether `name` is a live value whose drop at the end of its block can read a reference
-    /// it holds: that drop is a use of what it borrows.
+    /// Whether `holder` is a live value whose drop at the end of its block can read a reference
+    /// it holds: that drop is a use of what it borrows. A `let` that hides it does not end it.
     /// Searches all open frames without scope depth for conservative borrow liveness.
     /// [`TypeChecker::drops_owner_reads_borrows`] checks the current scope instead.
-    pub(crate) fn drop_reads_borrows(&self, name: &str) -> bool {
+    pub(crate) fn drop_reads_borrows(&self, holder: &crate::hir::env::Holder) -> bool {
+        let is_holder = |o: &Owner| match holder.local {
+            Some(local) => o.local == local,
+            None => !o.hidden && o.name == holder.name,
+        };
         for f in self.frames.iter().rev() {
             match f {
                 FrameKind::Function { .. } | FrameKind::Spawn => return false,
                 FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
                 FrameKind::Block(block) => {
-                    if let Some(o) = block
-                        .owners
-                        .iter()
-                        .rev()
-                        .find(|o| !o.hidden && o.name == name)
-                    {
+                    if let Some(o) = block.owners.iter().rev().find(|o| is_holder(o)) {
                         return o.drop_reads_borrows && o.moved != Moved::Yes;
                     }
                 }

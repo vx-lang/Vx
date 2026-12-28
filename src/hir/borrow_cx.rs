@@ -562,7 +562,7 @@ impl BorrowCx {
         self.is_running_task(name)
             || self.held_until_return.contains(name)
             || self.is_field_value(holder)
-            || self.drops.drop_reads_borrows(name)
+            || self.drops.drop_reads_borrows(holder)
             || self.used_after_in(holder, blocks)
     }
 
@@ -637,7 +637,7 @@ impl BorrowCx {
         let name = holder.name.as_str();
         if self.is_running_task(name)
             || self.held_until_return.contains(name)
-            || self.drops.drop_reads_borrows(name)
+            || self.drops.drop_reads_borrows(holder)
         {
             return true;
         }
