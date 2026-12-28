@@ -2810,10 +2810,7 @@ impl<'a> TypeChecker<'a> {
                     }),
                 None => self.borrow.borrowers_of_any_named(&seen[i].name),
             };
-            next.extend(
-                (self.tasks.handles_of(&seen[i].name).into_iter())
-                    .map(|name| Holder { name, local: None }),
-            );
+            next.extend(self.tasks.handles_of(&seen[i].name));
             for b in next {
                 if !seen.contains(&b) {
                     seen.push(b);

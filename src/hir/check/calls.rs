@@ -1864,7 +1864,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // A call through a variable reads the variable, so a task takes it.
-                self.note_task_use(&resolved_name, span);
+                self.note_task_use(&callee_var, span);
                 if let Some((Type::Function(param_types, ret_ty, callee_unsafe), _)) =
                     self.lookup_local(&callee_var).cloned()
                 {

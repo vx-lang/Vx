@@ -493,7 +493,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(local) = id.local {
                     self.used_vars.insert(local);
                 }
-                self.note_task_use(name.as_ref(), &span);
+                self.note_task_use(id, &span);
 
                 if !self.borrow.skip_borrow_check && !self.speculating {
                     // `m = &mut y` does not change what `&mut *m` borrowed.
