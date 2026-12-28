@@ -5,8 +5,17 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-12-24T18:00:00Z</updated>
+  <updated>2026-12-28T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>Vx and Anomaly's Blood: eight shared choices, four different paths</title>
+    <link href="https://vxlang.org/blog/vx-and-blood.html"/>
+    <id>https://vxlang.org/blog/vx-and-blood.html</id>
+    <updated>2026-12-28T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Anomaly published Blood (anomalyco/blood) on 22 December 2026 as an MIT-licensed pre-alpha. Blood and Vx make eight of the same choices. Both check Rust's ownership rules with no lifetime parameters, start each right of a program at main, run compile-time code that cannot reach the system, and have structured tasks with no async. Both also have a Secret&lt;T&gt; type tested under Valgrind, requires and ensures, an LLVM backend with WebAssembly, and tools for coding agents. They differ in four places. Blood passes rights as services that a test can replace, and Vx passes them as values. Blood checks contracts while the program runs, and Vx proves them at compile time. Vx runs code on GPUs, and Blood covers more platforms and libraries. Blood keeps unchecked code behind a std.Unsafe service, and Vx behind unsafe blocks that a caller can refuse in a package. The post ends with four ideas Vx can take from Blood: rights that a test replaces, unchecked code refused by default in downloaded packages, a virtual clock for a fixed order of tasks, and property tests.</summary>
+  </entry>
 
   <entry>
     <title>How fast is ML-KEM in Vx?</title>

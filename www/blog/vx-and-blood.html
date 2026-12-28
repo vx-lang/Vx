@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vx and Anomaly's Blood: eight shared choices, four different paths</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="Anomaly published Blood on 22 December 2026. Blood and Vx share eight choices, from ownership without lifetimes to rights that start at main. They differ on how a right reaches a function, when a contract is checked, GPUs, and unchecked code.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="Vx and Anomaly's Blood: eight shared choices, four different paths">
+<meta property="og:description" content="How Vx compares with Anomaly's Blood on ownership, rights, tasks, contracts, secrets, GPUs and unchecked code.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-28T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/vx-and-blood.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-vx-and-blood.png">
+<meta property="og:image:alt" content="Vx and Anomaly's Blood: eight shared choices, and four different paths on rights, contracts, GPUs and unchecked code.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-vx-and-blood.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>Vx and Anomaly's Blood: eight shared choices, four different paths</h1>
+<p class="post-meta">Aditya Kumar · 28 December 2026</p>
+
+<blockquote class="tldr"><strong>In short</strong> — On 22 December 2026, Anomaly, the company that
+makes the OpenCode coding agent, published <a href="https://github.com/anomalyco/blood">Blood</a>
+as an MIT-licensed pre-alpha. Blood and Vx make eight of the same choices. Both check Rust's
+ownership rules with no lifetime parameters, and both start every right of a program at
+<code>main</code>. Their compile-time code cannot reach the system, and both have structured tasks,
+with no <code>async</code>. Both also have a <code>Secret&lt;T&gt;</code> type tested under Valgrind,
+<code>requires</code> and <code>ensures</code>, an LLVM backend with WebAssembly, and tools for coding
+agents. They differ in four places. Blood passes rights as services that a test can replace, and
+checks contracts while the program runs. Vx passes rights as values, proves contracts at compile
+time, and runs code on GPUs.</blockquote>
+
+<p class="lede">Blood is a general-purpose language that compiles to native code and WebAssembly. Anomaly
+wrote its compiler and standard library in Blood. Its public history starts on 22 December 2026,
+with one commit of 6,889 files. Its documents name earlier versions, 0.0.11 to 0.0.18, that are not
+in that history. So dates cannot show which project had an idea first, and this post compares only
+the two designs.</p>
+
+<h2 id="eight-shared-choices"><a href="#eight-shared-choices">1. Eight choices both languages make</a></h2>
+
+<ul>
+<li><strong>Rust's ownership, with no lifetimes written.</strong> In both languages, each value has
+one owner, and a value has one writer or many readers. Neither language writes <code>'a</code>. Each
+compiler finds, from the body of a function, what its result can borrow. Then it checks each caller
+against that summary. So in both, an edit to a body can make a caller fail
+(<a href="https://github.com/anomalyco/blood/blob/v0.0.26/docs/features/ownership-spec.md">Blood's
+ownership rules</a>, <a href="/docs/borrow-checking.html">borrow checking in Vx</a>). Vx also has
+borrow clauses, such as <code>ensures !reaches(return, *key)</code>, which fix the rule in the
+signature.</li>
+<li><strong>Each right starts at <code>main</code>.</strong> A Vx function can open a file only when
+its caller gives it a <code>&amp;Files</code>. Only <code>main</code> gets the <code>Root</code>
+that holds the rights (<a href="/blog/how-main-got-its-parameters.html">How main got its
+parameters</a>). A Blood function lists the services that it uses, such as
+<code>needs { std.sys.Fs }</code>, and its caller must have or provide them. Blood's release notes call these
+capabilities. In both languages, only <code>main</code> gets the real services from the system. In
+Blood, a test can get them too.</li>
+<li><strong>Compile-time code cannot reach the system.</strong> In Vx, <code>comptime</code> blocks
+and <code>macro_rules</code> run inside <code>vxc</code> with no files, no network, no environment
+variables and no C calls (<a href="/blog/supply-chain-safety-in-the-compiler.html">Supply-chain
+safety in the compiler</a>). In Blood, <code>@derive</code> is the only way to generate code. A
+deriver is a pure function with a step budget, and the compiler runs it in its own virtual machine.
+Blood's manifests and lock files are plain data, and its package guide describes no build
+scripts.</li>
+<li><strong>Structured tasks, with no <code>async</code>.</strong> A Vx <code>tasks</code> block ends
+only after each of its tasks ends, and a task that fails cancels the other tasks. Blood's
+<code>scope</code>, <code>all</code> and <code>race</code> do the same. Both have time limits:
+<code>within</code> in Vx and <code>with_timeout</code> in Blood. Neither language has
+<code>async</code> or <code>await</code>. Both can also run the tasks in one fixed order, to make a bug
+happen again: <code>VX_TASK_SEED</code> in Vx, <code>Tasks.Deterministic</code> in Blood.</li>
+<li><strong>A <code>Secret&lt;T&gt;</code> type, tested under Valgrind.</strong> Both standard
+libraries wrap key material in a <code>Secret&lt;T&gt;</code>. Both run constant-time code under
+Valgrind with the secret bytes marked. Blood's CI runs <code>ctgrind</code> and BINSEC/Rel. Vx's CI
+runs ML-KEM (<a href="https://github.com/vx-lang/Vx/issues/5905">#5905</a>). The two types check
+different things, as section D shows.</li>
+<li><strong><code>requires</code> and <code>ensures</code> on declarations.</strong> Both languages
+write contracts on the function itself. They check them at different times, as section B shows.</li>
+<li><strong>An LLVM backend, and WebAssembly.</strong> Vx lowers through MLIR to LLVM 22. Blood
+generates LLVM IR and builds it with Clang 16 or newer, and it also has its own backends for
+<code>--dev</code> builds. Both compile to <code>wasm32</code>.</li>
+<li><strong>Coding agents as users.</strong> Both repositories have an <code>AGENTS.md</code> and an
+agent skill. Blood puts its skill in each release archive. Its command-line tool prints shorter
+output when it finds the variable of a coding agent, such as <code>CLAUDECODE</code> or
+<code>OPENCODE</code>. Vx keeps its <code>write-vx</code> skill in the repository, and the skill points
+to book pages whose programs the test suite compiles.</li>
+</ul>
+
+<h2 id="side-by-side"><a href="#side-by-side">2. Side-by-side comparison</a></h2>
+
+<div class="table-scroll">
+<table>
+<thead><tr><th></th><th>Vx (<code>v0.0.7</code>)</th><th>Anomaly's Blood (<code>v0.0.26</code>)</th></tr></thead>
+<tbody>
+<tr><td>What it is for</td><td>Systems programs on CPUs and GPUs</td><td>General-purpose programs, native and WebAssembly</td></tr>
+<tr><td>Compiler written in</td><td>Rust, and C++ for the MLIR passes</td><td>Blood, built by an earlier Blood compiler</td></tr>
+<tr><td>Backend</td><td>MLIR, then LLVM 22</td><td>LLVM IR through Clang 16+, and direct backends for <code>--dev</code></td></tr>
+<tr><td>Targets</td><td><code>x86_64</code>, <code>aarch64</code>, <code>riscv64</code>, <code>wasm32</code>, NVIDIA PTX, Apple Metal, Intel SPIR-V</td><td>macOS, Linux, Windows (experimental), <code>wasm32</code>, iOS, tvOS, visionOS, watchOS, Android</td></tr>
+<tr><td>GPU code</td><td>Kernels in Vx, and the type of a tensor names its memory</td><td>No kernels. The <code>ui</code> library draws through the GPU</td></tr>
+<tr><td>Lifetimes</td><td>Found from bodies, with optional borrow clauses</td><td>Found from bodies</td></tr>
+<tr><td>Rights</td><td>Values: <code>Root</code>, <code>Files</code>, <code>Folder</code></td><td>Services: <code>needs</code>, <code>provide</code>, <code>layer</code></td></tr>
+<tr><td>Unchecked code</td><td><code>unsafe</code> blocks. <code>--no-trusted-code NAME</code> refuses them in a package</td><td>No keyword. The <code>std.Unsafe</code> service, which <code>main</code> never gets</td></tr>
+<tr><td>Contracts</td><td>Proved at compile time</td><td>Checked while the program runs</td></tr>
+<tr><td>Prover</td><td>SAT and SMT solvers in the compiler, with LRAT and Farkas certificates checked (<code>z3</code> fallback)</td><td>Abstract interpretation for bounds and overflow, with no SMT</td></tr>
+<tr><td>Secrets</td><td>A branch, a division or an index on a secret is a compile error (E8101)</td><td>A linear type: no copies and no silent drops</td></tr>
+<tr><td>Post-quantum keys</td><td>ML-KEM (FIPS 203) in the <code>vx_pqc</code> package</td><td>None. TLS lists post-quantum key exchange as a non-goal</td></tr>
+<tr><td>Tests</td><td>Programs with <code>std::googletest</code></td><td><code>test</code> blocks, services that a test replaces, and property tests</td></tr>
+<tr><td>License</td><td>Apache 2.0 with the LLVM exception</td><td>MIT</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="four-different-paths"><a href="#four-different-paths">3. Four places where Vx and Blood differ</a></h2>
+
+<h3 id="rights-as-values-or-services"><a href="#rights-as-values-or-services">A. A right as a value, or a right as a service</a></h3>
+
+<p>In Blood, a function names the services that it uses in its signature. The caller does not pass
+them in the call. The nearest <code>provide</code>, or the root of the program, gives them, and the
+compiler finds each service call at compile time. So a test can replace the file system in one
+line. This example is from Blood's README:</p>
+
+<!-- vx-doctest: skip (Blood, not Vx) -->
+<pre><code><span class="k">fn</span> <span class="f">page_size</span>() -&gt; <span class="t">u64</span> <span class="k">needs</span> { std.sys.<span class="t">Fs</span> } {
+    <span class="k">let</span> text = std.sys.<span class="t">Fs</span>.<span class="f">read_text</span>(<span class="n">"page_size.txt"</span>) ?? <span class="n">""</span>
+    std.num.<span class="f">parse_u64</span>(text.<span class="f">trim</span>()) ?? <span class="n">25</span>
+}
+
+<span class="k">test</span> <span class="n">"read the page size from a file"</span> {
+    <span class="k">provide</span> { std.sys.<span class="t">MemFs</span> } {
+        std.sys.<span class="f">write_text</span>(<span class="n">"page_size.txt"</span>, <span class="n">"50\n"</span>)?
+        <span class="k">assert</span> <span class="f">page_size</span>() == <span class="n">50</span>
+    }
+}</code></pre>
+
+<p>In Vx, a right is a value, and a function gets it as an argument. Only <code>std::fs</code> can
+make a <code>Files</code>, because the type has a private field
+(<a href="/blog/a-private-field-is-all-a-capability-needs.html">A private field is all a capability
+needs</a>). So a function that gets no <code>&amp;Files</code> cannot open a file:</p>
+
+<pre><code><span class="k">import</span> std::fs;
+<span class="k">import</span> std::string;
+<span class="k">import</span> std::vec;
+
+<span class="c">// `count_lines` can open a file only because its caller gives it `files`.</span>
+<span class="k">fn</span> <span class="f">count_lines</span>(files : &amp;<span class="t">Files</span>, path : &amp;<span class="t">String</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">i32</span>, <span class="t">FileError</span>&gt; {
+  <span class="k">let</span> <span class="k">mut</span> input = <span class="t">File</span>::<span class="f">open</span>(files, path, <span class="t">OpenMode</span>::<span class="f">Read</span>())?;
+  <span class="k">let</span> <span class="k">mut</span> byte = <span class="t">Vec</span>&lt;<span class="t">u8</span>&gt;::<span class="f">new</span>();
+  byte.<span class="f">push</span>(<span class="n">0u8</span>);
+  <span class="k">let</span> <span class="k">mut</span> lines = <span class="n">0</span>;
+  <span class="k">loop</span> {
+    <span class="k">if</span> input.<span class="f">read</span>(&amp;<span class="k">mut</span> byte)? == <span class="n">0</span> {
+      <span class="k">break</span>;
+    }
+    <span class="k">if</span> byte.<span class="f">get</span>(<span class="n">0</span>) == <span class="n">10</span> {
+      lines = lines + <span class="n">1</span>;
+    }
+  }
+  <span class="k">return</span> <span class="t">Result</span>&lt;<span class="t">i32</span>, <span class="t">FileError</span>&gt;::<span class="f">Ok</span>(lines);
+}
+
+<span class="k">fn</span> <span class="f">main</span>(root : <span class="t">Root</span>, args : <span class="t">Vec</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">i32</span> {
+  <span class="k">if</span> args.<span class="f">len</span>() != <span class="n">2</span> {
+    <span class="f">println!</span>(<span class="n">"give the name of one file"</span>);
+    <span class="k">return</span> <span class="n">2</span>;
+  }
+  <span class="k">match</span> <span class="f">count_lines</span>(&amp;root.files, args.<span class="f">get_ref</span>(<span class="n">1</span>)) {
+    <span class="t">Result</span>&lt;<span class="t">i32</span>, <span class="t">FileError</span>&gt;::<span class="f">Ok</span>(n) =&gt; { <span class="f">println!</span>(<span class="n">"{} lines"</span>, n); },
+    <span class="t">Result</span>&lt;<span class="t">i32</span>, <span class="t">FileError</span>&gt;::<span class="f">Err</span>(_e) =&gt; {
+      <span class="f">println!</span>(<span class="n">"cannot read the file"</span>);
+      <span class="k">return</span> <span class="n">1</span>;
+    }
+  }
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>Each call that passes a right shows it, and a caller can make a right smaller before it passes it.
+A <code>Folder</code> lets the code open files only inside one folder. The cost is in tests: a test
+cannot give <code>count_lines</code> a file system in memory, because no code outside
+<code>std::fs</code> can make a <code>Files</code>. Section 4 comes back to this.</p>
+
+<h3 id="proved-or-checked-contracts"><a href="#proved-or-checked-contracts">B. A contract proved at compile time, or checked at run time</a></h3>
+
+<p>Blood's README finds a rounding bug with a property test. <code>page_count</code> rounds down when
+the last page is only partly full. With seed 0, the test shrinks its input from 535 rows to 1
+row:</p>
+
+<!-- vx-doctest: skip (Blood, not Vx) -->
+<pre><code><span class="k">fn</span> <span class="f">page_count</span>(rows: <span class="t">u64</span>) -&gt; <span class="t">u64</span> { rows / <span class="n">25</span> }
+
+<span class="k">test</span> <span class="n">"all rows fit on the pages"</span> (seed: <span class="t">u64</span>, <span class="k">mut</span> random: std.<span class="t">Tape</span>) {
+    <span class="k">let</span> rows = random.<span class="f">pick</span>(<span class="n">1000</span>)
+    <span class="k">assert</span> <span class="f">page_count</span>(rows) * <span class="n">25</span> &gt;= rows
+}</code></pre>
+
+<p>Blood also has <code>requires</code> and <code>ensures</code>. Its security page says that they
+"are checked while the program runs. They are not proofs." Blood's prover is "a certificate-checking
+verifier, not a proof assistant". It proves bounds, overflow and division guards with abstract
+interpretation, and it uses no SMT solver.</p>
+
+<p>Vx proves the same rule at compile time. Here it is as an <code>ensures</code>:</p>
+
+<pre><code><span class="c">// Each page holds 25 rows.</span>
+<span class="k">fn</span> <span class="f">page_count</span>(rows : <span class="t">i64</span>) -&gt; <span class="t">i64</span>
+  <span class="k">requires</span> <span class="n">0</span> &lt;= rows &amp;&amp; rows &lt;= <span class="n">1000000</span>
+  <span class="k">ensures</span> <span class="k">return</span> * <span class="n">25</span> &gt;= rows
+{
+  <span class="k">return</span> rows / <span class="n">25</span>;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="f">println!</span>(<span class="n">"{} pages"</span>, <span class="f">page_count</span>(<span class="n">535</span>));
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>The program does not compile, and the error gives values that break the rule:</p>
+
+<pre class="diag"><code>Error[E8001] at pages.vx:6:3: Function 'page_count' cannot prove postcondition (ensures) at compile time
+  note: the facts that the prover has allow these values, and the postcondition is false for them: rows = 24, return = 0</code></pre>
+
+<p>With <code>return (rows + 24) / 25;</code> the program compiles and prints <code>22 pages</code>. No
+test input is necessary, and the rule holds for each value that the <code>requires</code> allows. The
+Vx prover works with integers and bit vectors. When it cannot prove a contract, the program does not
+compile, also when the contract is true.</p>
+
+<h3 id="gpus-or-platforms"><a href="#gpus-or-platforms">C. GPUs, or many platforms and libraries</a></h3>
+
+<p>Vx compiles loops to NVIDIA PTX, Apple Metal and Intel SPIR-V. The type of a tensor names the
+memory that holds it, so the compiler refuses a read of GPU memory from the host
+(<a href="/blog/programming-a-gpu-fleet.html">Programming a GPU fleet as one program</a>). Blood has no
+GPU kernel target. Its <code>ui</code> library draws native windows through the GPU, and its
+<code>shader</code> package reads WGSL shaders as data.</p>
+
+<p>Blood covers far more platforms and libraries. Its target list has 20 entries, with Windows
+(experimental), iOS, tvOS, visionOS, watchOS and Android. Its repository also has a native UI
+library, SQL with a SQLite written in Blood, a PostgreSQL client, HTTP, JSON and TLS 1.3. Vx gives
+prebuilt toolchains for Linux on <code>x86_64</code> and for macOS on Apple Silicon. For Windows, a
+user must build Vx from source.</p>
+
+<h3 id="unchecked-code-and-secrets"><a href="#unchecked-code-and-secrets">D. Unchecked code, and what a secret type checks</a></h3>
+
+<p>Vx has <code>unsafe</code> blocks, as Rust does. A package can use them, unless its caller passes
+<code>--no-trusted-code NAME</code>. <code>vxc --audit</code> lists each <code>unsafe</code> block of a
+program. Blood has no <code>unsafe</code> keyword. Pointer arithmetic, <code>transmute</code> and
+memory with no value need the <code>std.Unsafe</code> service, and <code>main</code> never gets it.
+A package that Blood downloads cannot use it, even with <code>allow_ffi</code>. But native code is
+different. Blood's security page says that <code>allow_ffi: true</code> "lets a package run native
+code with all of your program's privileges. It is not a sandbox."</p>
+
+<p>The two <code>Secret&lt;T&gt;</code> types check different things. In Vx, the compiler refuses a
+branch, a division, a shift or an index that depends on a secret (E8101). Only
+<code>declassify</code> gives the plain value, and <code>vxc --audit</code> lists each call. Blood's
+<code>Secret&lt;T&gt;</code> is a linear type. The compiler refuses a copy and a silent drop, so each
+path must wipe the secret, and the type prints as <code>&lt;REDACTED&gt;</code>. Blood checks constant
+time in CI, with BINSEC/Rel and <code>ctgrind</code>. Vx also has ML-KEM, the post-quantum key
+exchange of FIPS 203, written in Vx (<a href="/blog/how-fast-is-ml-kem-in-vx.html">How fast is ML-KEM
+in Vx?</a>). Blood's TLS puts post-quantum key exchange in its list of non-goals.</p>
+
+<h2 id="four-ideas-from-blood"><a href="#four-ideas-from-blood">4. Four ideas Vx can take from Blood</a></h2>
+
+<ol>
+<li><strong>Let a test replace a right.</strong> Blood's <code>provide { std.sys.MemFs }</code> gives a
+test a file system in memory, in one line. A Vx test of <code>count_lines</code> must write a real
+file. A <code>Files</code> that only a test can make, which opens files in memory, would remove the
+disk from such tests. Only <code>std::fs</code> must make a <code>Files</code> that opens real
+files.</li>
+<li><strong>Refuse unchecked code in a downloaded package by default.</strong> In Vx,
+<code>--no-trusted-code</code> is a choice that the caller makes for each package. In Blood, the
+default is the other way: a downloaded package cannot use <code>std.Unsafe</code>, and native code
+needs <code>allow_ffi</code> in the manifest. Vx has no package manager yet. When it gets one, a
+package from outside the workspace can start with <code>--no-trusted-code</code> on.</li>
+<li><strong>A virtual clock for a fixed order of tasks.</strong> <code>VX_TASK_SEED</code> fixes the
+order of the tasks, but a <code>sleep</code> still waits on the real clock. With
+<code>blood test --engine vm</code>, Blood runs <code>Tasks.Deterministic</code> on fibers, and a
+<code>sleep</code> waits in virtual time. So a test that sleeps for 40 ms takes no real time, and it
+gives the same answer each time.</li>
+<li><strong>Property tests in the test library.</strong> <code>std::googletest</code> compares
+values. A Blood test can take a <code>std.Tape</code> of random input. When the test fails, Blood
+shrinks the input to a small case and prints a command that replays it.</li>
+</ol>
+
+<p>Vx is Apache 2.0 with the LLVM exception —
+<a href="/docs/getting-started.html">install it</a>, explore the
+<a href="https://github.com/vx-lang/Vx">source</a>, or join the discussion on
+<a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>
