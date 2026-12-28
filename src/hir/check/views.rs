@@ -349,7 +349,7 @@ impl<'a> TypeChecker<'a> {
                     self.changed_vars.insert(local);
                     if !self.is_mutable_local(local) {
                         let what = "a view of it cannot be declared `mut`";
-                        self.report_read_only(&owner.name, what, span);
+                        self.report_read_only(&owner.as_use(), what, span);
                     }
                 }
             }

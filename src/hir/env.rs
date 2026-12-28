@@ -1838,8 +1838,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Record that the code changes the variable `name`. A name that is not a local is not
     /// recorded.
-    pub(crate) fn note_changed(&mut self, name: &str) {
-        if let Some(local) = self.local_of(name) {
+    pub(crate) fn note_changed(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
             self.changed_vars.insert(local);
         }
     }
