@@ -2128,7 +2128,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(f) => {
-                uses.insert(Use::by_name(&f.name));
+                uses.insert(Use {
+                    name: f.name.clone(),
+                    local: f.local,
+                });
                 for a in &f.args {
                     Self::extract_uses_expr(a, uses);
                 }

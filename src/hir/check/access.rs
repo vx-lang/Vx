@@ -3732,9 +3732,13 @@ impl<'a> TypeChecker<'a> {
             .map(|e| {
                 let mut uses = HashSet::new();
                 Self::extract_uses_expr(e, &mut uses);
+                // A use with no ID is a function, which holds no borrow.
                 uses.retain(|u| {
+                    let Some(local) = u.local else {
+                        return false;
+                    };
                     let id = IdentifierExpr {
-                        local: u.local,
+                        local: Some(local),
                         name: u.name.clone(),
                         span: crate::syntax::Span::default(),
                     };
