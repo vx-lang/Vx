@@ -161,11 +161,7 @@ fn show(name : *const i8, a : Answer) -> void {
 fn show_tree(s : &Simplex) -> void {
   for n in 0..s.cert_nodes() {
     if !s.cert_is_leaf(n) {
-      let kind : *const i8 = if s.cert_is_integer_split(n) {
-        "splits"
-      } else {
-        "cuts"
-      };
+      let kind : *const i8 = if s.cert_is_integer_split(n) { "splits" } else { "cuts" };
       print!("  node {} {}", n, unsafe { String::from_c_str(kind) });
       for i in 0..s.cert_terms(n) {
         print!(" {}*x{}", s.cert_term_coeff(n, i).to_string(), s.cert_term_var(n, i));
@@ -175,11 +171,7 @@ fn show_tree(s : &Simplex) -> void {
     }
     print!("  node {}:", n);
     for i in 0..s.cert_len(n) {
-      let side : *const i8 = if s.cert_is_upper(n, i) {
-        "upper"
-      } else {
-        "lower"
-      };
+      let side : *const i8 = if s.cert_is_upper(n, i) { "upper" } else { "lower" };
       let side_name : String = unsafe { String::from_c_str(side) };
       let weight = s.cert_weight(n, i).to_string();
       if s.cert_is_branch(n, i) {

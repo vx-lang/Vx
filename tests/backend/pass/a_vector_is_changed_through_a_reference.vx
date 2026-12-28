@@ -39,9 +39,7 @@ fn main() -> i32 {
   let mut v : <4 x f64> = splat(1.5f64);
   let first = double_it(&mut v);
   println!("parameter {} {}", first, v[3]);
-  let mut b = Body {
-    pos : splat(0.0f64), vel : splat(1.0f64)
-  };
+  let mut b = Body { pos : splat(0.0f64), vel : splat(1.0f64) };
   step(&mut b.pos, &b.vel, 3.0);
   println!("field {} {}", b.pos[1], b.vel[2]);
   let mut w : <4 x f64> = splat(1.0f64);

@@ -48,7 +48,14 @@ fn fill(w : &mut Words, v : i64) -> void {
 /// Plain writes to a frame at the depth of the frame of `select2`.
 fn scribble(v : i64) -> i64 {
   let mut w = Words {
-    a : 0, b : 0, c : 0, d : 0, e : 0, f : 0, g : 0, h : 0
+    a : 0,
+    b : 0,
+    c : 0,
+    d : 0,
+    e : 0,
+    f : 0,
+    g : 0,
+    h : 0
   };
   fill(&mut w, v);
   return w.a + w.h;

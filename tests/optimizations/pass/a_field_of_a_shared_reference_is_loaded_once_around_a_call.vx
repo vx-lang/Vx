@@ -44,9 +44,7 @@ fn pass_on(c : &Counter) -> i64 {
 }
 
 fn main() -> i32 {
-  let c = Counter {
-    step : 7
-  };
+  let c = Counter { step : 7 };
   println!(" {} {}", step_twice(&c), pass_on(&c));
   return 0;
 }

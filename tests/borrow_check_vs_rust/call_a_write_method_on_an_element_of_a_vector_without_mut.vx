@@ -18,12 +18,8 @@ impl Text {
 
 fn make() -> Vec<Text> {
   let mut v = Vec<Text>::new();
-  v.push(Text {
-    len : 7i64
-  });
-  v.push(Text {
-    len : 8i64
-  });
+  v.push(Text { len : 7i64 });
+  v.push(Text { len : 8i64 });
   return v;
 }
 

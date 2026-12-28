@@ -53,6 +53,18 @@ fn no_handle() -> i32 {
   return 0;
 }
 
+// The last value is a variable of the task that holds a `Result`.
+// CHECK-DAG: Error[E3060] at {{.*}}.vx:[[@LINE+3]]:{{[0-9]+}}: this task can fail with 'i32', so it needs a handle
+fn no_handle_for_a_variable_of_the_task() -> i32 {
+  tasks {
+    spawn {
+      let r = fetch(1);
+      r
+    };
+  }
+  return 0;
+}
+
 // CHECK-DAG: Error[E3060] at {{.*}}.vx:[[@LINE+3]]:{{[0-9]+}}: the task of 'h' can fail with 'i32', so its `tasks` block must give a `Result<_, i32>`. The block gives 'i32'
 fn not_a_result() -> i32 {
   let mut total = 0;
@@ -84,6 +96,6 @@ fn main() -> i32 {
   return 0;
 }
 
-// The 5 errors above are the only ones. `--implicit-check-not` does not look past the first
+// The 6 errors above are the only ones. `--implicit-check-not` does not look past the first
 // `CHECK-DAG` match, so this line counts them.
-// CHECK: {{^}}Semantic check failed on {{.*}}: 5 error(s) emitted
+// CHECK: {{^}}Semantic check failed on {{.*}}: 6 error(s) emitted

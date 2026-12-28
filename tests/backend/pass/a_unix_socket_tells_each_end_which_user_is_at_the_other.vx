@@ -1,0 +1,70 @@
+//===- a_unix_socket_tells_each_end_which_user_is_at_the_other.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program binds a `UnixListener`, connects to it, and accepts. This program is at both ends,
+// so `peer_credentials()` on each end gives the user ID and group ID of this program. On Linux
+// and macOS, it also gives the process ID of this program. The RUN lines pass the output of
+// `id -u` and `id -g`, so the test also checks `current_uid()` and `effective_uid()`.
+//
+// A socket path holds at most 107 bytes, so the program runs in %t and binds the short path
+// `s.sock` there.
+//
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: cd %t && vxc %s -- s.sock $(id -u) $(id -g) 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: rm -f %t/s.sock
+// RUN: cd %t && vxc %s --legacy-codegen -- s.sock $(id -u) $(id -g) 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}current_uid is id -u: true{{$}}
+// CHECK-NEXT: {{^}}effective_uid is id -u: true{{$}}
+// CHECK-NEXT: {{^}}server: uid true, gid true, pid of this program{{$}}
+// CHECK-NEXT: {{^}}client: uid true, gid true, pid of this program{{$}}
+
+import core::convert;
+import core::option;
+import core::result;
+import std::net;
+import std::process;
+import std::root;
+import std::string;
+import std::vec;
+
+fn number(s : &String) -> u64 {
+  let bytes = s.to_bytes();
+  return u64::parse(&bytes, 0, bytes.len()).unwrap();
+}
+
+fn show(who : *const i8, c : &PeerCredentials, uid : u64, gid : u64) -> void {
+  let mut pid : *const i8 = "not given";
+  match c.pid {
+    Option<i32>::Some(p) => {
+      if p == process_id() {
+        pid = "of this program";
+      } else {
+        pid = "of another program";
+      }
+    }
+    _ => {}
+  }
+  println!("{}: uid {}, gid {}, pid {}", who, u64::from(c.uid) == uid, u64::from(c.gid) == gid, pid);
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  // The test runner also runs the program with no words.
+  if args.len() < 4 {
+    return 0;
+  }
+  let path = args.get_ref(1);
+  let uid = number(args.get_ref(2));
+  let gid = number(args.get_ref(3));
+  println!("current_uid is id -u: {}", u64::from(current_uid()) == uid);
+  println!("effective_uid is id -u: {}", u64::from(effective_uid()) == uid);
+  let mut listener = UnixListener::bind(&root.network, path).unwrap();
+  let client = UnixStream::connect(&root.network, path).unwrap();
+  let server = listener.accept().unwrap();
+  show("server", &server.peer_credentials().unwrap(), uid, gid);
+  show("client", &client.peer_credentials().unwrap(), uid, gid);
+  return 0;
+}

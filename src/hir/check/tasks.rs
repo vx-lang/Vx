@@ -83,7 +83,10 @@ enum Frame {
         passed_up: Vec<(Type, Span)>,
         /// The borrows that a variable from before the block holds at each `?`, or at each join
         /// of a task that failed. They reach the code after the block.
-        borrows_at_exit: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        borrows_at_exit: Vec<(
+            crate::hir::borrow_cx::BorrowedVar,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
     Spawn {
         run: TaskRun,
@@ -105,7 +108,10 @@ enum Frame {
         value_target: crate::hir::env::AssignmentTarget,
         /// The borrows that a `return` gives to `value_target`. `h` is not declared until the
         /// body ends, so they are added back then.
-        returned_borrows: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        returned_borrows: Vec<(
+            crate::hir::borrow_cx::BorrowedVar,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
 }
 
@@ -142,7 +148,9 @@ impl TaskCx {
 #[derive(Clone)]
 struct Handle {
     name: crate::symbol::Symbol,
-    /// The scope of the `let`, so that a later variable of the same name is not the handle.
+    /// The variable of the `let`. A later variable of the same name is not the handle.
+    local: crate::syntax::LocalId,
+    /// The scope of the `let`.
     depth: usize,
     task: String,
     result: Type,
@@ -154,6 +162,8 @@ struct Handle {
 #[derive(Clone)]
 struct Failure {
     handle: crate::symbol::Symbol,
+    /// The variable of the handle.
+    local: crate::syntax::LocalId,
     err: Type,
     spawn: Span,
     /// A join of the task always runs after its `spawn`.
@@ -215,9 +225,9 @@ struct LoopTask {
     task: String,
     /// The loops around the `spawn`, counted as `loop_exits.len()`.
     loops: usize,
-    /// Each variable the task borrows: its name, the scope that declares it, and whether the
-    /// task writes it.
-    uses: Vec<(String, usize, bool)>,
+    /// Each variable the task borrows: its name, its local, the scope that declares it, and
+    /// whether the task writes it.
+    uses: Vec<(String, crate::syntax::LocalId, usize, bool)>,
 }
 
 impl TaskCx {
@@ -238,22 +248,21 @@ impl TaskCx {
         self.next_block = next_block;
     }
 
-    fn handle(&self, name: &str, depth: Option<usize>) -> Option<&Handle> {
-        let depth = depth?;
-        self.handles
-            .iter()
-            .rev()
-            .find(|h| h.name.as_ref() == name && h.depth == depth)
+    /// The handle in the variable `local`, when it holds one.
+    fn handle_of(&self, local: crate::syntax::LocalId) -> Option<&Handle> {
+        self.handles.iter().rev().find(|h| h.local == local)
     }
 
     /// The names of the handles of the task that holds the borrow `borrower`: the task, or its
     /// hold on what it copied.
-    pub(crate) fn handles_of(&self, borrower: &str) -> Vec<String> {
+    pub(crate) fn handles_of(&self, borrower: &str) -> Vec<crate::hir::env::Holder> {
         let task = task_of_holder(borrower);
-        self.handles
-            .iter()
+        (self.handles.iter())
             .filter(|h| h.task == task)
-            .map(|h| h.name.to_string())
+            .map(|h| crate::hir::env::Holder {
+                name: h.name.to_string(),
+                local: Some(h.local),
+            })
             .collect()
     }
 
@@ -285,7 +294,10 @@ impl TaskCx {
     pub(crate) fn keep_returned_borrows(
         &mut self,
         closures: usize,
-        held: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        held: Vec<(
+            crate::hir::borrow_cx::BorrowedVar,
+            crate::hir::env::BorrowRecord,
+        )>,
     ) {
         let spawn = self
             .frames
@@ -335,27 +347,20 @@ fn task_of_holder(name: &str) -> &str {
 /// Whether `b` is the hold of a task on a tensor that the task changes only with atomic
 /// operations.
 pub(crate) fn is_atomic_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
+    b.holder_name()
         .is_some_and(|n| n.starts_with(TASK_PREFIX) && n.ends_with(ATOMIC_SUFFIX))
 }
 
 /// Whether `b` is the hold of a task.
 pub(crate) fn is_task_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
-        .is_some_and(|n| n.starts_with(TASK_PREFIX))
+    b.holder_name().is_some_and(|n| n.starts_with(TASK_PREFIX))
 }
 
 impl TypeChecker<'_> {
     /// Sentences to add to a borrow error on `var` when the borrow `b` belongs to a task. They
     /// name the `spawn` of the task, the line where it uses `var`, and the join that ends it.
     fn held_by_task_note(&self, b: &crate::hir::env::BorrowRecord, var: &str) -> String {
-        let Some(task) = b
-            .borrower_name
-            .as_deref()
-            .filter(|n| n.starts_with(TASK_PREFIX))
-        else {
+        let Some(task) = b.holder_name().filter(|n| n.starts_with(TASK_PREFIX)) else {
             return String::new();
         };
         let copied = task.ends_with(COPY_SUFFIX);
@@ -400,8 +405,12 @@ impl TypeChecker<'_> {
     }
 
     /// [`held_by_task_note`], or a note that names the closure that holds the borrow on `var`.
-    pub(crate) fn held_by_note(&self, b: &crate::hir::env::BorrowRecord, var: &str) -> String {
-        let task = self.held_by_task_note(b, var);
+    pub(crate) fn held_by_note(
+        &self,
+        b: &crate::hir::env::BorrowRecord,
+        var: &crate::hir::borrow_cx::BorrowedVar,
+    ) -> String {
+        let task = self.held_by_task_note(b, &var.name);
         if !task.is_empty() {
             return task;
         }
@@ -411,7 +420,7 @@ impl TypeChecker<'_> {
                  after them."
             );
         }
-        let Some(holder) = b.borrower_name.as_deref() else {
+        let Some(holder) = b.holder_name() else {
             return String::new();
         };
         match self.lookup(holder) {
@@ -566,6 +575,12 @@ impl TypeChecker<'_> {
                 self.pointer_facts_task_started(block_span);
             }
             None => self.pointer_facts_tasks_ended(&running),
+        }
+        if !self.speculating {
+            let holds_ref = !unused && self.type_can_hold_reference(&ty);
+            let part = self.open_block_value_provenance(stmts, ret.as_deref(), holds_ref);
+            let key = Self::body_value_key(block_span, stmts);
+            self.keep_block_value_provenance(key, vec![part]);
         }
         ty
     }
@@ -810,13 +825,8 @@ impl TypeChecker<'_> {
             self.check_expr_type(inner);
             return ok_ty;
         }
-        let n = self.tasks.next_id;
-        self.tasks.next_id += 1;
-        let (ok, err): (crate::symbol::Symbol, crate::symbol::Symbol) =
-            (format!("$ok{n}").into(), format!("$err{n}").into());
-        let ident = |name: &crate::symbol::Symbol| {
-            Expr::Identifier(IdentifierExpr::new(name.clone(), span))
-        };
+        let (ok, err) = self.result_variables(span);
+        let ident = |id: &IdentifierExpr| Expr::Identifier(id.clone());
         let pass_up = if leaves_region {
             if !self.speculating {
                 if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
@@ -838,11 +848,11 @@ impl TypeChecker<'_> {
                 span,
             })
         };
-        let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
+        let arm = |variant: &str, bind: &IdentifierExpr, body: Statement| MatchArm {
             pattern: Pattern::variant_of(
                 &inner_ty,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone(), None)]),
+                Some(vec![Pattern::Identifier(bind.name.clone(), bind.local)]),
             ),
             body: vec![body],
             span: Span::default(),
@@ -871,6 +881,22 @@ impl TypeChecker<'_> {
             *expr = lowered;
         }
         ty
+    }
+
+    /// The variables that the `match` of a `?`, or of a join of a task that can fail, binds:
+    /// `$okN` for the value and `$errN` for the error. Each gets a new ID. No program can write
+    /// these names.
+    fn result_variables(&mut self, span: Span) -> (IdentifierExpr, IdentifierExpr) {
+        let n = self.tasks.next_id;
+        self.tasks.next_id += 1;
+        let mut variable = |name: String| {
+            let local = self.new_local(&name, crate::syntax::LocalKind::Pattern);
+            IdentifierExpr {
+                local: Some(local),
+                ..IdentifierExpr::new(name.into(), span)
+            }
+        };
+        (variable(format!("$ok{n}")), variable(format!("$err{n}")))
     }
 
     fn check_spawn(&mut self, expr: &mut Expr, consume: bool) -> Type {
@@ -925,27 +951,8 @@ impl TypeChecker<'_> {
 
         // Nothing reads the result of a task that is a statement, so its last value is a
         // statement too. A statement drops its value. The last value of a block does not.
+        let mut tail_is_a_statement = false;
         if place != Some(SpawnPlace::Let) {
-            // A task that can fail needs a handle, so that its join gives the failure to the
-            // block. The type of a tail that names a variable of the task is not known here, and
-            // the probe can report that variable as undefined. The check of the body below
-            // reports each real error of the tail, so the errors of the probe are dropped.
-            let tail_ty = match &*expr {
-                Expr::TaskBlock(TaskBlockExpr {
-                    ret: Some(tail), ..
-                }) => Some(self.operand_type_without_diagnostics(tail)),
-                _ => None,
-            };
-            if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
-                self.task_error(
-                    DiagnosticCode::E3060,
-                    format!(
-                        "this task can fail with '{err}', so it needs a handle that the `tasks` \
-                         block joins: `let h = spawn {{ .. }};` and then `h.join()`"
-                    ),
-                    &span,
-                );
-            }
             if let Expr::TaskBlock(tb) = &mut *expr {
                 if let Some(tail) = tb.ret.take() {
                     let span = tail.span();
@@ -954,6 +961,7 @@ impl TypeChecker<'_> {
                         has_semi: true,
                         span,
                     }));
+                    tail_is_a_statement = true;
                 }
             }
         }
@@ -1013,7 +1021,23 @@ impl TypeChecker<'_> {
         let outer_ret = self.current_return_type.replace(Type::Unknown);
         let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.drops_enter_task();
-        let mut ty = self.check_task_body(expr, consume, |_| {});
+        let mut ty = self.check_task_body(expr, consume, |this| {
+            this.last_statement_type_next = tail_is_a_statement;
+        });
+        // A task that can fail needs a handle, so that its join gives the failure to the block.
+        // The check of the body gave the type of the last value, which reads the variables of
+        // the task.
+        let tail_ty = self.last_statement_type.take();
+        if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
+            self.task_error(
+                DiagnosticCode::E3060,
+                format!(
+                    "this task can fail with '{err}', so it needs a handle that the `tasks` \
+                     block joins: `let h = spawn {{ .. }};` and then `h.join()`"
+                ),
+                &span,
+            );
+        }
         let holds = self.drops_exit_task();
         if let Expr::TaskBlock(tb) = &mut *expr {
             tb.stmts.splice(0..0, holds);
@@ -1045,12 +1069,15 @@ impl TypeChecker<'_> {
         self.check_task_exits(&ty, returned, &passed_up, place, &span);
         let changed_in_task = std::mem::replace(&mut self.changed_vars, changed_outside);
         self.changed_vars.extend(changed_in_task.iter().cloned());
-        // An assignment writes a variable without reading it.
-        for name in &changed_in_task {
+        // An assignment writes a variable without reading it. A local of the task is not
+        // visible here.
+        for &local in &changed_in_task {
+            let Some(name) = self.name_if_visible(local) else {
+                continue;
+            };
             if let Some((t, _, d)) = self.lookup_with_depth(name) {
                 if d < depth {
-                    used.entry(name.as_str().into())
-                        .or_insert_with(|| t.clone());
+                    used.entry(name.clone()).or_insert_with(|| t.clone());
                 }
             }
         }
@@ -1070,7 +1097,10 @@ impl TypeChecker<'_> {
             let Some(var_depth) = self.lookup_with_depth(name).map(|(_, _, d)| d) else {
                 continue;
             };
-            if self.tasks.handle(name, Some(var_depth)).is_some() {
+            let local = self
+                .local_of(name)
+                .expect("a variable that the lookup found");
+            if self.tasks.handle_of(local).is_some() {
                 continue;
             }
             let moved = self.is_moved(name);
@@ -1078,7 +1108,7 @@ impl TypeChecker<'_> {
             // that uses a variable both in an atomic operation and in another way writes it too.
             let changes_atomically = atomic.contains(name);
             let only_atomic = changes_atomically && !plain.contains(name);
-            let writes = changed_in_task.contains(name.as_ref())
+            let writes = changed_in_task.contains(&local)
                 || self.can_hold_mut_reference(var_ty, &mut HashSet::new())
                 || (changes_atomically && !only_atomic);
             // The `spawn` evaluates what the task takes (T4): a `Copy` value that the task only
@@ -1122,16 +1152,20 @@ impl TypeChecker<'_> {
                     (format!("{id}{COPY_SUFFIX}"), false)
                 };
                 self.borrow.record(
-                    name,
+                    &self.borrowed_var(name),
                     crate::hir::env::BorrowRecord {
                         carried_from: None,
+                        through_reference: false,
                         is_mut,
                         scope_depth: tasks_scope_len.max(var_depth + 1),
-                        borrower_name: Some(holder),
+                        borrower: Some(crate::hir::env::Holder {
+                            name: holder,
+                            local: None,
+                        }),
                         path: Vec::new(),
                     },
                 );
-                uses.push((name.to_string(), var_depth, false));
+                uses.push((name.to_string(), local, var_depth, false));
                 continue;
             }
             // The variable's scope ends before the `tasks` block, and nothing joins the task
@@ -1156,16 +1190,20 @@ impl TypeChecker<'_> {
                 id.clone()
             };
             self.borrow.record(
-                name,
+                &self.borrowed_var(name),
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
+                    through_reference: false,
                     is_mut: writes || only_atomic,
                     scope_depth: tasks_scope_len,
-                    borrower_name: Some(holder),
+                    borrower: Some(crate::hir::env::Holder {
+                        name: holder,
+                        local: None,
+                    }),
                     path: Vec::new(),
                 },
             );
-            uses.push((name.to_string(), var_depth, writes));
+            uses.push((name.to_string(), local, var_depth, writes));
         }
         self.borrow.start_task(&id);
         if let Some(Frame::Tasks { tasks, .. }) = self.tasks.frames.last_mut() {
@@ -1312,7 +1350,9 @@ impl TypeChecker<'_> {
             let movable = depth + 1 > tasks_scope_len
                 && !self.is_copy(&ty)
                 && !matches!(ty, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
-                && self.tasks.handle(&name, Some(depth)).is_none()
+                && self
+                    .local_of(&name)
+                    .is_none_or(|l| self.tasks.handle_of(l).is_none())
                 && !binds(&tb.stmts, &name)
                 && !tb.ret.as_deref().is_some_and(|r| binds_in_expr(r, &name));
             if movable {
@@ -1322,6 +1362,7 @@ impl TypeChecker<'_> {
                 if let Some(outer) = outer {
                     let ret = tb.ret.as_deref_mut();
                     crate::syntax::locals::move_uses(&mut tb.stmts, ret, outer, local);
+                    self.task_copies.insert(local, outer);
                 }
                 moves.push(Statement::LetDecl(LetDeclStmt {
                     local: Some(local),
@@ -1354,21 +1395,30 @@ impl TypeChecker<'_> {
         ended_by_join: bool,
         at: &Span,
     ) {
-        for (base, _) in self.borrow.borrowed_by(name) {
-            let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
+        for (base, _) in self.borrow.borrowed_by(&self.visible_holder(name)) {
+            let base_depth = self.lookup_with_depth(&base.name).map(|(_, _, d)| d);
             if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
-                self.report_ends_before_task(name, Some(&base), at);
+                self.report_ends_before_task(name, Some(&base.name), at);
             }
             if let Some(site) = self.tasks.sites.get_mut(task) {
-                site.through.entry(base).or_insert_with(|| name.into());
+                site.through
+                    .entry(base.name.to_string())
+                    .or_insert_with(|| name.into());
             }
         }
+        // A task is no variable, so it has no ID.
+        let holder = crate::hir::env::Holder {
+            name: if atomic {
+                format!("{task}{ATOMIC_SUFFIX}")
+            } else {
+                task.to_string()
+            },
+            local: None,
+        };
+        let source = self.visible_holder(name);
+        self.borrow.copy_borrows(&source, &holder, tasks_scope_len);
         if atomic {
-            let holder = format!("{task}{ATOMIC_SUFFIX}");
-            self.borrow.copy_borrows(name, &holder, tasks_scope_len);
             self.borrow.make_borrows_mut(&holder);
-        } else {
-            self.borrow.copy_borrows(name, task, tasks_scope_len);
         }
     }
 
@@ -1453,7 +1503,7 @@ impl TypeChecker<'_> {
         let Some((task, result)) = self.tasks.last_spawn.take() else {
             return;
         };
-        self.pointer_facts_name_the_task(decl.name.as_ref());
+        self.pointer_facts_name_the_task(&decl.name, decl.local);
         if let Some(ann) = annotation {
             let matches = match &ann {
                 Type::GenericInstance(base, args) => {
@@ -1475,12 +1525,14 @@ impl TypeChecker<'_> {
             }
         }
         let depth = self.lookup_with_depth(&decl.name).map(|(_, _, d)| d);
+        let local = decl.local.expect("a `let` has the ID of its variable");
         let fails = result_parts(&result);
         if let (Some((_, err)), Some(Frame::Tasks { failures, .. })) =
             (&fails, self.tasks.frames.last_mut())
         {
             failures.push(Failure {
                 handle: decl.name.clone(),
+                local,
                 err: err.clone(),
                 spawn: decl.span,
                 joined: false,
@@ -1489,6 +1541,7 @@ impl TypeChecker<'_> {
         if let Some(depth) = depth {
             self.tasks.handles.push(Handle {
                 name: decl.name.clone(),
+                local,
                 depth,
                 task,
                 result,
@@ -1504,14 +1557,15 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// A use of the variable `name`. A task handle has one use, `h.join()` (T3). In a task body,
-    /// a variable from outside is something the task takes.
-    pub(crate) fn note_task_use(&mut self, name: &str, span: &Span) {
-        let found = self.lookup_with_depth(name).map(|(t, _, d)| (t.clone(), d));
-        let Some((ty, depth)) = found else {
+    /// The use `id` of a variable. A task handle has one use, `h.join()` (T3). In a task body, a
+    /// variable from outside is something the task takes.
+    pub(crate) fn note_task_use(&mut self, id: &IdentifierExpr, span: &Span) {
+        let found = (self.local_with_depth(id)).map(|(local, t, d)| (local, t.clone(), d));
+        let Some((local, ty, depth)) = found else {
             return;
         };
-        if !self.tasks.joining && self.tasks.handle(name, Some(depth)).is_some() {
+        let name = id.name.as_ref();
+        if !self.tasks.joining && self.tasks.handle_of(local).is_some() {
             self.task_error(
                 DiagnosticCode::E3057,
                 format!(
@@ -1562,8 +1616,8 @@ impl TypeChecker<'_> {
         if method_name.as_ref() != "join" || !args.is_empty() {
             return None;
         }
-        let depth = self.lookup_with_depth(&id.name).map(|(_, _, d)| d);
-        let handle = self.tasks.handle(&id.name, depth)?;
+        let local = self.local_with_depth(id).map(|(local, _, _)| local)?;
+        let handle = self.tasks.handle_of(local)?;
         let (task, result, handle_depth, fails) = (
             handle.task.clone(),
             handle.result.clone(),
@@ -1587,11 +1641,21 @@ impl TypeChecker<'_> {
             );
         }
         if !self.speculating {
-            self.pointer_facts_task_joined(id.name.as_ref());
+            self.pointer_facts_task_joined(id);
         }
         if let (Some((ok_ty, _)), false) = (fails, in_other_task) {
-            let name = id.name.clone();
-            return Some(self.check_failing_join(expr, &name, handle_depth, &task, &result, ok_ty));
+            let handle = IdentifierExpr {
+                local: Some(local),
+                ..id.clone()
+            };
+            return Some(self.check_failing_join(
+                expr,
+                &handle,
+                handle_depth,
+                &task,
+                &result,
+                ok_ty,
+            ));
         }
         // The join reads `h`. Only code that takes the value moves it out of `h`. Otherwise
         // `h` still owns the value and drops it at the end of its scope.
@@ -1620,13 +1684,16 @@ impl TypeChecker<'_> {
     fn check_failing_join(
         &mut self,
         expr: &mut Expr,
-        handle: &crate::symbol::Symbol,
+        handle: &IdentifierExpr,
         handle_depth: usize,
         task: &str,
         result: &Type,
         ok_ty: Type,
     ) -> Type {
         let span = expr.span();
+        let local = handle
+            .local
+            .expect("the handle of a join has its variable ID");
         let closures = self.mono.closure_depths.len();
         // The `Err` arm leaves the innermost `tasks` block, so that must be the task's own block.
         let in_own_block = self.tasks.frames.iter().rev().find_map(|f| match f {
@@ -1641,35 +1708,35 @@ impl TypeChecker<'_> {
             self.task_error(
                 DiagnosticCode::E3060,
                 format!(
-                    "the task of '{handle}' can fail, so a join of it must be in its own `tasks` \
-                     block, not in a `tasks` block or a closure inside that block"
+                    "the task of '{}' can fail, so a join of it must be in its own `tasks` \
+                     block, not in a `tasks` block or a closure inside that block",
+                    handle.name
                 ),
                 &span,
             );
             // One error for the handle is enough.
-            self.note_failure_joined(handle);
+            self.note_failure_joined(local);
             return ok_ty;
         }
-        let n = self.tasks.next_id;
-        self.tasks.next_id += 1;
-        let (ok, err): (crate::symbol::Symbol, crate::symbol::Symbol) =
-            (format!("$ok{n}").into(), format!("$err{n}").into());
-        let ident = |name: &crate::symbol::Symbol| {
-            Expr::Identifier(IdentifierExpr::new(name.clone(), span))
-        };
-        let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
+        let (ok, err) = self.result_variables(span);
+        let ident = |id: &IdentifierExpr| Expr::Identifier(id.clone());
+        let arm = |variant: &str, bind: &IdentifierExpr, body: Statement| MatchArm {
             pattern: Pattern::variant_of(
                 result,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone(), None)]),
+                Some(vec![Pattern::Identifier(bind.name.clone(), bind.local)]),
             ),
             body: vec![body],
             span: Span::default(),
         };
         let mut leave = BreakStmt::new(span);
         leave.tasks_value = Some(Box::new(ident(&err)));
+        let subject = IdentifierExpr {
+            span,
+            ..handle.clone()
+        };
         let mut joined = Expr::Match(MatchExpr::new(
-            Box::new(ident(handle)),
+            Box::new(Expr::Identifier(subject)),
             vec![
                 arm(
                     "Ok",
@@ -1691,7 +1758,7 @@ impl TypeChecker<'_> {
             self.borrow.end_task(task);
             self.tasks.loop_tasks.retain(|t| t.task != task);
             self.task_ends_here(task);
-            self.note_failure_joined(handle);
+            self.note_failure_joined(local);
         }
         if !self.speculating {
             *expr = joined;
@@ -1699,15 +1766,16 @@ impl TypeChecker<'_> {
         ty
     }
 
-    /// The task of `handle`, which can fail, has a join that always runs.
-    fn note_failure_joined(&mut self, handle: &crate::symbol::Symbol) {
+    /// The task of the handle in the variable `local`, which can fail, has a join that always
+    /// runs.
+    fn note_failure_joined(&mut self, local: crate::syntax::LocalId) {
         let failures = self.tasks.frames.iter_mut().rev().find_map(|f| match f {
-            Frame::Tasks { failures, .. } if failures.iter().any(|f| f.handle == *handle) => {
+            Frame::Tasks { failures, .. } if failures.iter().any(|f| f.local == local) => {
                 Some(failures)
             }
             _ => None,
         });
-        if let Some(f) = failures.and_then(|fs| fs.iter_mut().find(|f| f.handle == *handle)) {
+        if let Some(f) = failures.and_then(|fs| fs.iter_mut().find(|f| f.local == local)) {
             f.joined = true;
         }
     }
@@ -1763,7 +1831,7 @@ impl TypeChecker<'_> {
     pub(crate) fn check_tasks_in_loop(
         &mut self,
         outer_depth: usize,
-        changed: &HashSet<String>,
+        changed: &HashSet<crate::syntax::LocalId>,
         span: &Span,
     ) {
         let level = self.borrow.loop_exits.len() + 1;
@@ -1774,7 +1842,7 @@ impl TypeChecker<'_> {
             .iter_mut()
             .filter(|t| t.loops == level)
         {
-            for (name, depth, writes) in &t.uses {
+            for (name, local, depth, writes) in &t.uses {
                 if *depth >= outer_depth {
                     continue;
                 }
@@ -1784,7 +1852,7 @@ impl TypeChecker<'_> {
                          it does not join it. So the task of the next pass can use '{name}' at \
                          the same time"
                     ));
-                } else if changed.contains(name) {
+                } else if changed.contains(local) {
                     found.push(format!(
                         "a task that this loop starts reads '{name}', and the pass that starts it \
                          does not join it. So the next pass can change '{name}' while the task \
@@ -1808,7 +1876,7 @@ impl TypeChecker<'_> {
             .handles
             .iter()
             .filter(|h| {
-                self.lookup_with_depth(&h.name).map(|(_, _, d)| d) == Some(h.depth)
+                self.local_of(&h.name) == Some(h.local)
                     && join_in(rhs, &h.name).is_some_and(|s| self.tasks.ending_joins.contains(&s))
             })
             .map(|h| h.task.clone())

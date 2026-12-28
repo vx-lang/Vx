@@ -100,9 +100,7 @@ requires z == (x | 1u64) {
 }
 
 fn _or_after_a_write() -> u64 {
-  let mut c = Counter {
-    n: 8u64
-  };
+  let mut c = Counter { n: 8u64 };
   return _check_or(_change(&mut c), c.n | 1u64);
 }
 

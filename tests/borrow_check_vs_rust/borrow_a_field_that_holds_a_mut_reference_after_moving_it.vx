@@ -19,11 +19,7 @@ fn take(b : B) -> &mut i64 {
 
 fn main() -> i32 {
   let mut y = 1i64;
-  let x = A {
-    a : 1i64, b : B {
-      r : &mut y
-    }
-  };
+  let x = A { a : 1i64, b : B { r : &mut y } };
   let m = take(x.b);
   let p = &x.b;
   *m = 5i64;

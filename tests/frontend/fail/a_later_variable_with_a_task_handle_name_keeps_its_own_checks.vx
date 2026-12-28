@@ -1,0 +1,56 @@
+//===- a_later_variable_with_a_task_handle_name_keeps_its_own_checks.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A later `let h` in a `tasks` block is another variable than the task handle `h`. In the first
+// function, the task `g` writes the number `h` while the code around `g` reads it (E4002). In the
+// second, only the second task is joined, so E3060 is about the first.
+
+import core::result;
+
+fn plus(n : i32) -> Result<i32, i32> {
+  return Result<i32, i32>::Ok(n + 1);
+}
+
+// CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+11]]:13: Cannot access 'h' because it is mutably borrowed.
+fn a_task_writes_a_later_number() -> i32 {
+  let n = tasks {
+    let h = spawn {
+      1
+    };
+    let x = h.join();
+    let mut h = 5;
+    let g = spawn {
+      h = h + 1;
+    };
+    let y = h;
+    g.join();
+    x + y
+  };
+  return n;
+}
+
+// CHECK: Error[E3060] at {{.*}}.vx:[[@LINE+3]]:5: the task of 'h' can fail, so the `tasks` block must join it.
+fn the_first_task_is_not_joined(n : i32) -> Result<i32, i32> {
+  return tasks {
+    let h = spawn {
+      plus(n)
+    };
+    let h = spawn {
+      plus(n)
+    };
+    let y = h.join();
+    Result<i32, i32>::Ok(y)
+  };
+}
+
+// CHECK: 2 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

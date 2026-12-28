@@ -199,6 +199,43 @@ fn a_name_that_is_not_a_local_gets_no_id() {
     assert_eq!(uses(&f), [("LIMIT".to_string(), None), u("y", 0)]);
 }
 
+#[test]
+fn the_clauses_of_an_mlir_block_read_its_variables() {
+    // An `mlir!` block is a macro call until the macros expand.
+    let src = "fn f(out : &mut Tensor<i32, [?]>) -> void {
+                 let b = 1i32;
+                 let _w = unsafe { mlir!( inputs : (%o = out : memref<?xi32>), returns : i32,
+                     dialects : [\"arith\"], ensures : [writes_only(out[b..b + 1])]) {
+                   %c = arith.constant 0 : i32
+                   macro.yield %c : i32
+                 } };
+               }";
+    let tokens = crate::lexer::Lexer::new(src).tokenize();
+    let mut program = crate::parser::Parser::new(&tokens, src)
+        .parse()
+        .expect("parses");
+    let macros = crate::parser::MacroTable::new(std::iter::once(&program));
+    let defaults = crate::resolver::collect_trait_defaults(std::iter::once(&program));
+    (crate::parser::MacroExpander::new(&macros, &defaults))
+        .expand_module(&mut program)
+        .expect("macros expand");
+    let mut f = program.functions.remove(0);
+    number_locals(&mut f);
+    let mut clauses = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::InlineMlir(m) = e {
+            m.ensures.iter().for_each(|c| {
+                visit_expr(c, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        clauses.push((id.name.to_string(), id.local.map(|l| l.0)));
+                    }
+                })
+            });
+        }
+    });
+    assert_eq!(clauses, [u("out", 0), u("b", 1), u("b", 1)]);
+}
+
 /// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
 fn with_a_new_let(src: &str) -> Function {
     let mut f = numbered(src);
@@ -215,13 +252,118 @@ fn a_variable_that_the_checker_added_gets_the_next_id() {
            return t + x;
          }",
     );
-    let first_new = f.locals.len();
-    give_new_ids(&mut f, first_new);
+    give_new_ids(&mut f);
     use LocalKind::*;
     assert_eq!(names(&f), [("x", Param), ("t", Let)]);
     // The use of `t` written before the `let` existed finds it now. The checker's use of the
-    // parameter keeps no ID: only the uses of a new variable get one.
-    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1), u("x", 0)]);
+    // parameter finds the parameter.
+    assert_eq!(uses(&f), [u("x", 0), u("t", 1), u("x", 0)]);
+    check_locals(&mut f);
+}
+
+/// The checker adds `let moved = true;` and a drop of `x` that reads the flag `moved`. The flag
+/// of the drop gets the local of that `let`, as a use of it does.
+#[test]
+fn the_flag_of_a_drop_gets_the_local_of_its_let() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           return x;
+         }",
+    );
+    let first_new = f.locals.len();
+    let flag = LetDeclStmt::new(
+        "moved".to_string(),
+        true,
+        None,
+        Expr::Identifier(IdentifierExpr::new("true".into(), Span::default())),
+        Span::default(),
+    );
+    let drop = DropStmt {
+        name: "x".into(),
+        local: None,
+        path: Vec::new(),
+        call: None,
+        expr: None,
+        flag: Some("moved".into()),
+        flag_local: None,
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: None,
+        placement: None,
+    };
+    f.body.insert(0, Statement::LetDecl(flag));
+    f.body.insert(1, Statement::Drop(drop));
+    give_new_ids(&mut f);
+    let Statement::Drop(d) = &f.body[1] else {
+        panic!("the drop stays second");
+    };
+    assert_eq!(d.flag_local, Some(LocalId(first_new as u32)));
+    check_locals(&mut f);
+}
+
+/// The `if !moved { .. }` that a drop with a flag runs reads the flag by its local.
+#[test]
+fn the_statements_of_a_drop_read_its_flag_by_its_local() {
+    let x = || {
+        Some(Box::new(Expr::Identifier(IdentifierExpr::new(
+            "x".into(),
+            Span::default(),
+        ))))
+    };
+    let drop = DropStmt {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        path: Vec::new(),
+        call: Some("Thing::drop".into()),
+        expr: x(),
+        flag: Some("moved".into()),
+        flag_local: Some(LocalId(5)),
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: x(),
+        placement: None,
+    };
+    let stmts = drop
+        .call_statements()
+        .expect("a drop that calls `drop` has statements");
+    let mut flags = Vec::new();
+    crate::syntax::expr::visit_exprs(&stmts, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            if id.name.as_ref() == "moved" {
+                flags.push(id.local);
+            }
+        }
+    });
+    assert_eq!(flags, [Some(LocalId(5))]);
+}
+
+/// A drop whose flag has no local after the numbering stops the compiler.
+#[test]
+#[should_panic(expected = "has the flag `moved` with no local")]
+fn a_drop_flag_with_no_local_stops_the_compiler() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let moved = true;
+           return x;
+         }",
+    );
+    let drop = DropStmt {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        path: Vec::new(),
+        call: None,
+        expr: None,
+        flag: Some("moved".into()),
+        flag_local: None,
+        after_value: true,
+        ends_lifetime: false,
+        span: Span::default(),
+        limit: None,
+        placement: None,
+    };
+    f.body.insert(1, Statement::Drop(drop));
     check_locals(&mut f);
 }
 
@@ -233,13 +375,12 @@ fn a_use_of_a_variable_that_the_checker_numbered_gets_its_id() {
          }",
     );
     // The checker gave the `let` an ID when it declared the variable.
-    let first_new = f.locals.len();
     let Statement::LetDecl(t) = &mut f.body[0] else {
         panic!("the first statement is the new `let`");
     };
     t.local = Some(add_local(&mut f.locals, "t", LocalKind::Let));
-    give_new_ids(&mut f, first_new);
-    assert_eq!(uses(&f), [("x".to_string(), None), u("t", 1)]);
+    give_new_ids(&mut f);
+    assert_eq!(uses(&f), [u("x", 0), u("t", 1)]);
     check_locals(&mut f);
 }
 
@@ -251,6 +392,61 @@ fn the_check_refuses_a_binder_with_no_id() {
            return x;
          }",
     );
+    // The use of the parameter holds its ID, so only the binder `t` has none.
+    let Statement::LetDecl(t) = &mut f.body[0] else {
+        panic!("the first statement is the new `let`");
+    };
+    let Expr::Identifier(x) = &mut t.expr else {
+        panic!("its value is `x`");
+    };
+    x.local = Some(LocalId(0));
+    check_locals(&mut f);
+}
+
+/// The checker writes a call `f()` with no ID for a function `f`, also where a `let f` is in
+/// scope. The call stays a call of the function.
+#[test]
+fn a_call_that_the_checker_wrote_stays_a_call_of_a_function() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           let g = x;
+           return g;
+         }",
+    );
+    let call = Expr::FunctionCall(FunctionCallExpr::new(
+        "g".into(),
+        None,
+        Vec::new(),
+        Span::default(),
+    ));
+    f.body.insert(
+        1,
+        Statement::ExprStmt(ExprStmtStmt::new(call, true, Span::default())),
+    );
+    give_new_ids(&mut f);
+    let Statement::ExprStmt(s) = &f.body[1] else {
+        panic!("the call stays second");
+    };
+    let Expr::FunctionCall(c) = &s.expr else {
+        panic!("a call");
+    };
+    assert_eq!(c.local, None);
+}
+
+/// After the checker, each use of a variable holds an ID. A use of the parameter `x` with no ID
+/// stops the compiler.
+#[test]
+#[should_panic(expected = "names a local but holds no ID")]
+fn the_check_refuses_a_use_of_a_variable_with_no_id() {
+    let mut f = numbered(
+        "fn f(x : i64) -> i64 {
+           return x;
+         }",
+    );
+    let value = Expr::Identifier(IdentifierExpr::new("x".into(), Span::default()));
+    let mut t = LetDeclStmt::new("t".to_string(), false, None, value, Span::default());
+    t.local = Some(add_local(&mut f.locals, "t", LocalKind::Let));
+    f.body.insert(0, Statement::LetDecl(t));
     check_locals(&mut f);
 }
 
@@ -313,10 +509,12 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
     };
     let drop = DropStmt {
         name: "x".into(),
+        local: Some(LocalId(0)),
         path: Vec::new(),
         call: None,
         expr: Some(x()),
         flag: None,
+        flag_local: None,
         after_value: false,
         ends_lifetime: false,
         span: Span::default(),
@@ -334,6 +532,7 @@ fn moving_the_uses_reaches_a_drop_and_the_value_of_a_break() {
         Some(Expr::Identifier(id)) => id.local,
         _ => panic!("a use of `x`"),
     };
+    assert_eq!(d.local, Some(LocalId(7)), "the local that the drop frees");
     assert_eq!(moved(&d.expr), Some(LocalId(7)), "the call of the drop");
     assert_eq!(
         moved(&d.limit),
@@ -356,7 +555,6 @@ fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
            return n + m;
          }",
     );
-    let first_new = f.locals.len();
     let n = f.caller_dimension_local(&"n".into());
     f.caller_dimension_local(&"m".into());
     assert_eq!(
@@ -364,7 +562,94 @@ fn a_variable_of_the_caller_that_the_signature_names_is_a_local_of_the_body() {
         n,
         "one local for each name"
     );
-    give_new_ids(&mut f, first_new);
+    give_new_ids(&mut f);
     assert_eq!(uses(&f), [u("n", 2), u("m", 1)]);
     check_locals(&mut f);
+}
+
+/// The variables that the tensor types of `f`'s calls name as dimensions, in the order written.
+fn call_type_dims(f: &Function) -> Vec<(String, Option<u32>)> {
+    let mut out = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::FunctionCall(c) = e {
+            for t in c.type_args.iter().flatten() {
+                if let Type::Tensor(_, dims, _) = t {
+                    for d in dims {
+                        if let Dim::Static(Expr::Identifier(id)) = d {
+                            out.push((id.name.to_string(), id.local.map(|l| l.0)));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
+#[test]
+fn a_tensor_type_names_the_variable_in_scope_as_a_dimension() {
+    let f = numbered(
+        "fn f(c : bool) -> f32 {
+           let n = 3;
+           let a : Tensor<f32, [n, 2]> = Tensor<f32, [n, 2]>::new();
+           if c {
+             let n = 4;
+             let b = Tensor<f32, [n]>::new();
+           }
+           return a[0][0];
+         }",
+    );
+    use LocalKind::*;
+    assert_eq!(
+        names(&f),
+        [("c", Param), ("n", Let), ("a", Let), ("n", Let), ("b", Let)]
+    );
+    assert_eq!(
+        call_type_dims(&f),
+        [u("n", 1), u("n", 3)],
+        "the call in the `if` block names the `n` of that block"
+    );
+    let Statement::LetDecl(a) = &f.body[1] else {
+        panic!("the second statement is `let a`");
+    };
+    let Some(Type::Tensor(_, dims, _)) = &a.ty_ann else {
+        panic!("`let a` has a tensor type");
+    };
+    let Dim::Static(Expr::Identifier(n)) = &dims[0] else {
+        panic!("the first dimension of the type of `a` is `n`");
+    };
+    assert_eq!(
+        n.local,
+        Some(LocalId(1)),
+        "the type of `let a` names the first `n`"
+    );
+}
+
+#[test]
+fn a_use_in_the_index_of_a_device_gets_its_id() {
+    let f = numbered(
+        "fn f(i : i64) -> i64 {
+           let k = 2;
+           let _s = spawn on(Topology::NPU[i + k]) {
+             let _x = 1;
+           };
+           return 0;
+         }",
+    );
+    let Statement::LetDecl(s) = &f.body[1] else {
+        panic!("the second statement is `let _s`");
+    };
+    let Expr::SpawnOn(spawn) = &s.expr else {
+        panic!("the value of `let _s` is a `spawn on`");
+    };
+    let Topology::NPU(index) = &spawn.top else {
+        panic!("the region runs on `Topology::NPU[i + k]`");
+    };
+    let mut found = Vec::new();
+    visit_expr(index, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+        }
+    });
+    assert_eq!(found, [u("i", 0), u("k", 1)]);
 }

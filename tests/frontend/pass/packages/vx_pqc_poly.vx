@@ -58,11 +58,7 @@ fn main() -> i32 {
   let mut wrong = 0;
   for i in 0..256 {
     let r = i32::from(a[i]) % 3329;
-    let m = if r < 0 {
-      r + 3329
-    } else {
-      r
-    };
+    let m = if r < 0 { r + 3329 } else { r };
     if i32::from(back[i]) != m {
       wrong = wrong + 1;
     }

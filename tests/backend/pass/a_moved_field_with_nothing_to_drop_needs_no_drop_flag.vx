@@ -36,12 +36,7 @@ fn count(v : Vec<i32>, k : i32) -> i32 {
 fn make(r : &mut i32) -> H {
   let mut v = Vec<i32>::new();
   v.push(3);
-  return H {
-    v : v,
-    b : B {
-      r : r
-    }
-  };
+  return H { v : v, b : B { r : r } };
 }
 
 // The drop of `h` drops `h.v`, with no flag.
@@ -73,9 +68,7 @@ fn given_a_new_value_in_an_argument(c : bool) -> i32 {
   let m = take(h.b);
   *m = 5;
   let n = count(h.v, if c {
-    h.b = B {
-      r : &mut z
-    };
+    h.b = B { r : &mut z };
     1
   } else {
     0

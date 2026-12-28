@@ -35,6 +35,10 @@ pub(crate) enum ClauseUse {
     Fact,
     /// A goal that the prover proves, as a `requires` at a call.
     Goal,
+    /// A loop invariant. Each range at its top stays one fact, so that an error shows it in its
+    /// short form. Each range in the body of one is written out, as in a goal, so that
+    /// `range(0, 16).all(| l : i64 | f[16 * g + l] < b)` reads each of the 16 elements.
+    Invariant,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -174,7 +178,13 @@ impl<'a> TypeChecker<'a> {
         let bound = format!("$bound_{}_{}", f.span.line, f.span.column);
         let bound = Expr::Identifier(IdentifierExpr::new(bound.into(), f.span));
         let body = substitute_bound_name(&f.body, var, &bound, None)?;
-        let body = self.expand_ranges_in(&body, hides, left, used);
+        let body = match used {
+            ClauseUse::Invariant => {
+                let mut budget = MAX_RANGE_FACTS;
+                self.expand_ranges_in(&body, hides, &mut budget, ClauseUse::Goal)
+            }
+            _ => self.expand_ranges_in(&body, hides, left, used),
+        };
         let name = if m.method_name.as_ref() == "all" {
             "$all"
         } else {
@@ -192,7 +202,7 @@ impl<'a> TypeChecker<'a> {
     /// its ends are constants. So an error shows an invariant in its short form.
     pub(crate) fn invariants_with_ranges(&self, invariants: &[Expr]) -> Vec<Expr> {
         let hides = |name: &Symbol| self.lookup(name.as_ref()).is_some();
-        let write_out = |e: &Expr| self.expand_ranges_in(e, &hides, &mut 0, ClauseUse::Goal);
+        let write_out = |e: &Expr| self.expand_ranges_in(e, &hides, &mut 0, ClauseUse::Invariant);
         invariants.iter().map(write_out).collect()
     }
 
@@ -553,10 +563,17 @@ fn without_index_casts(e: &Expr) -> Expr {
 /// The index `e` as a sum of numbers times atoms, plus a number: `16 * (g as usize) + 5` is
 /// `16` times the atom `g as usize`, plus 5. An atom is a part that is not a number, `+`, `-`, or
 /// `*` by a number. `None` for an index with no such form.
-fn linear(e: &Expr) -> Option<(Vec<(Expr, i128)>, i128)> {
+pub(crate) fn linear(e: &Expr) -> Option<(Vec<(Expr, i128)>, i128)> {
+    linear_with(e, false)
+}
+
+/// `linear`, which looks through each cast when `through_casts` holds: `(g + 1) as i64` is `g`
+/// plus 1. A cast can wrap, so that form is only a guess at the value.
+fn linear_with(e: &Expr, through_casts: bool) -> Option<(Vec<(Expr, i128)>, i128)> {
+    let linear = |e: &Expr| linear_with(e, through_casts);
     match e {
         Expr::Number(n) => Some((Vec::new(), n.value.parse::<i128>().ok()?)),
-        Expr::AsCast(c) if is_a_number(&c.expr) => linear(&c.expr),
+        Expr::AsCast(c) if through_casts || is_a_number(&c.expr) => linear(&c.expr),
         Expr::BinaryOp(b) => {
             let (lhs, c1) = linear(&b.lhs)?;
             let (rhs, c2) = linear(&b.rhs)?;
@@ -591,6 +608,66 @@ fn linear(e: &Expr) -> Option<(Vec<(Expr, i128)>, i128)> {
         }
         _ => Some((vec![(e.clone(), 1)], 0)),
     }
+}
+
+/// The index `e` as `linear` gives it, with each atom by its text and the numbers of one atom
+/// added up.
+pub(crate) type LinearForm = (std::collections::BTreeMap<String, i128>, i128);
+
+/// `e` as a `LinearForm`.
+pub(crate) fn linear_form(e: &Expr) -> Option<LinearForm> {
+    form_of(linear(e)?)
+}
+
+/// `b - a` for two indexes whose atoms are the same after the casts are taken away. A cast can
+/// wrap, so the number is only a guess, which a proof must check.
+pub(crate) fn distance_through_casts(a: &Expr, b: &Expr) -> Option<i128> {
+    let (atoms_a, ca) = form_of(linear_with(a, true)?)?;
+    let (atoms_b, cb) = form_of(linear_with(b, true)?)?;
+    (atoms_a == atoms_b).then(|| cb - ca)
+}
+
+/// The atoms of a linear form by their text, with the numbers of one atom added up.
+fn form_of((atoms, c): (Vec<(Expr, i128)>, i128)) -> Option<LinearForm> {
+    let mut by_text = std::collections::BTreeMap::new();
+    for (atom, n) in atoms {
+        let text = crate::hir::prover::to_source(&atom)?;
+        let sum = by_text
+            .get(&text)
+            .copied()
+            .unwrap_or(0i128)
+            .checked_add(n)?;
+        by_text.insert(text, sum);
+    }
+    by_text.retain(|_, n| *n != 0);
+    Some((by_text, c))
+}
+
+/// Whether two indexes cannot be equal: their atoms are the same and their numbers differ, or
+/// each number of an atom is a multiple of `g` and their numbers differ by a number that is not.
+/// `16 * c + 3` and `16 * w + 5` are never equal, unless a value wraps. The prover uses it only to
+/// leave out a fact, which cannot prove anything false.
+pub(crate) fn never_equal(a: &LinearForm, b: &LinearForm) -> bool {
+    if a.0 == b.0 {
+        return a.1 != b.1;
+    }
+    fn gcd(x: i128, y: i128) -> i128 {
+        if y == 0 {
+            x.abs()
+        } else {
+            gcd(y, x % y)
+        }
+    }
+    let g = a.0.values().chain(b.0.values()).fold(0, |g, n| gcd(g, *n));
+    g > 1 && (a.1 - b.1) % g != 0
+}
+
+/// `b - a` for two indexes whose atoms are the same: 1 for `16 * (c as usize) + 3` and
+/// `16 * (c as usize) + 4`.
+pub(crate) fn distance(a: &Expr, b: &Expr) -> Option<i128> {
+    let (atoms_a, ca) = linear_form(a)?;
+    let (atoms_b, cb) = linear_form(b)?;
+    (atoms_a == atoms_b).then(|| cb - ca)
 }
 
 /// The index `e` as `a` times `v` or `v as T`, plus `c`, with `a` not 0: `16 * (g as usize) + 5`.

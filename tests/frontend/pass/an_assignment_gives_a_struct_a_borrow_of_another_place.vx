@@ -46,52 +46,31 @@ fn id_mut(a : &mut i64) -> &mut i64 {
 fn another_variable() -> void {
   let x = 2i64;
   let y = 7i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
-  q = R {
-    p : &y,
-    n : q.n + 1
-  };
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : &y, n : q.n + 1 };
   println!("another variable: {} {}", *q.p, q.n);
 }
 
 // CHECK: {{^}}the old value: 2 1{{$}}
 fn the_old_value() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
-  q = R {
-    p : q.p,
-    n : q.n + 1
-  };
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : q.p, n : q.n + 1 };
   println!("the old value: {} {}", *q.p, q.n);
 }
 
 // CHECK: {{^}}the old value through a call: 2 1{{$}}
 fn the_old_value_through_a_call() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
-  q = R {
-    p : advance(q.p),
-    n : q.n + 1
-  };
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : advance(q.p), n : q.n + 1 };
   println!("the old value through a call: {} {}", *q.p, q.n);
 }
 
 // CHECK: {{^}}a field through a call: 2{{$}}
 fn a_field_through_a_call() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
+  let mut q = R { p : &x, n : 0 };
   q.p = advance(q.p);
   println!("a field through a call: {}", *q.p);
 }
@@ -100,10 +79,7 @@ fn a_field_through_a_call() -> void {
 fn a_field_as_an_argument() -> void {
   let x = 2i64;
   let y = 3i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
+  let mut q = R { p : &x, n : 0 };
   q.p = pick(&y, q.p);
   println!("a field as an argument: {}", *q.p);
 }
@@ -111,9 +87,7 @@ fn a_field_as_an_argument() -> void {
 // CHECK: {{^}}a mut field through a call: 4{{$}}
 fn a_mut_field_through_a_call() -> void {
   let mut y = 0i64;
-  let mut t = M {
-    m : id_mut(&mut y)
-  };
+  let mut t = M { m : id_mut(&mut y) };
   t.m = id_mut(t.m);
   *t.m = 4;
   println!("a mut field through a call: {}", y);
@@ -122,17 +96,9 @@ fn a_mut_field_through_a_call() -> void {
 // CHECK: {{^}}a field behind a reference: 6{{$}}
 fn a_field_behind_a_reference() -> void {
   let x = 2i64;
-  let inner = Inner {
-    n : 6
-  };
-  let mut o = Outer {
-    p : &x,
-    r : &inner
-  };
-  o = Outer {
-    p : &o.r.n,
-    r : o.r
-  };
+  let inner = Inner { n : 6 };
+  let mut o = Outer { p : &x, r : &inner };
+  o = Outer { p : &o.r.n, r : o.r };
   println!("a field behind a reference: {}", *o.p);
 }
 
@@ -148,10 +114,7 @@ fn a_reference_variable() -> void {
 // CHECK: {{^}}another field: 5{{$}}
 fn another_field() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 5
-  };
+  let mut q = R { p : &x, n : 5 };
   q.p = &q.n;
   println!("another field: {}", *q.p);
 }

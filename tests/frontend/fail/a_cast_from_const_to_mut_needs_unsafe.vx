@@ -1,0 +1,55 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `*const T` can point to memory that a `&` borrow keeps unchanged, and a write to that memory
+// is undefined behavior. So a cast from a `*const` pointer to a `*mut` pointer needs an `unsafe`
+// block. Each function below makes such a cast outside one.
+
+struct Holder {
+  p : *mut i64,
+}
+
+fn from_a_borrow(x : &i64) -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:27: a cast from `*const i64` to `*mut i64` requires an unsafe block
+  let p = x as *const i64 as *mut i64;
+  unsafe { *p = 7; }
+  return 0;
+}
+
+// Through a `&` borrow, the field `p` reads as `*const i64`.
+fn from_a_field(w : &Holder) -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:15: a cast from `*const i64` to `*mut i64` requires an unsafe block
+  let p = w.p as *mut i64;
+  unsafe { *p = 7; }
+  return 0;
+}
+
+// An integer of the same width, with the other sign.
+fn to_other_bytes(p : *const i8) -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:13: a cast from `*const i8` to `*mut u8` requires an unsafe block
+  let q = p as *mut u8;
+  unsafe { q[0] = 7u8; }
+  return 0;
+}
+
+fn to_void(p : *const i64) -> *mut void {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:12: a cast from `*const i64` to `*mut void` requires an unsafe block
+  return p as *mut void;
+}
+
+fn from_a_string_literal() -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:17: a cast from `*const i8` to `*mut i8` requires an unsafe block
+  let p = "abc" as *mut i8;
+  unsafe { p[0] = 65i8; }
+  return 0;
+}
+
+// CHECK: 5 error(s) emitted
+
+fn main() -> i32 {
+  let mut y = 3i64;
+  let h = Holder { p : &mut y };
+  let x = from_a_field(&h) + from_a_borrow(&y) + to_other_bytes("a") + from_a_string_literal();
+  let _v = to_void(&y);
+  return x as i32;
+}

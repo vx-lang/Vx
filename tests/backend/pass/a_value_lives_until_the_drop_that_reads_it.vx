@@ -119,9 +119,7 @@ fn total(p : &mut PeekVec, b : &Vec<i64>) -> i64 ensures !keeps(b) {
 fn last() -> i32 {
   print!("last ");
   let t : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let p = Peek {
-    r : &t
-  };
+  let p = Peek { r : &t };
   let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
   print!("{} ", u[0]);
   return 0;
@@ -130,9 +128,7 @@ fn last() -> i32 {
 fn later() -> i32 {
   print!("| later ");
   let a : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let mut p = Peek {
-    r : &a
-  };
+  let mut p = Peek { r : &a };
   let t : Tensor<i64, [4]> = [70i64, 80i64, 90i64, 100i64];
   p.r = &t;
   let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
@@ -152,9 +148,7 @@ fn param(mut p : Peek) -> i32 {
 fn returned() -> i32 {
   print!("| returned ");
   let a : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let mut p = Peek {
-    r : &a
-  };
+  let mut p = Peek { r : &a };
   let t : Tensor<i64, [4]> = [70i64, 80i64, 90i64, 100i64];
   return point_at(&mut p, &t);
 }
@@ -162,9 +156,7 @@ fn returned() -> i32 {
 fn early(c : bool) -> i32 {
   print!("| early ");
   let t : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let p = Peek {
-    r : &t
-  };
+  let p = Peek { r : &t };
   if c {
     let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
     print!("{} ", u[0]);
@@ -178,11 +170,7 @@ fn early(c : bool) -> i32 {
 fn in_a_field() -> i32 {
   print!("| field ");
   let t : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let o = Outer {
-    inner : Peek {
-      r : &t
-    }
-  };
+  let o = Outer { inner : Peek { r : &t } };
   let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
   print!("{} ", u[0]);
   return 0;
@@ -192,9 +180,7 @@ fn from_a_variable() -> i32 {
   print!("| variable ");
   let t : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
   let r = &t;
-  let p = Peek {
-    r : r
-  };
+  let p = Peek { r : r };
   let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
   print!("{} ", u[0]);
   return 0;
@@ -203,12 +189,8 @@ fn from_a_variable() -> i32 {
 fn through() -> i32 {
   print!("| through ");
   let t : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
-  let inner = Inner {
-    r : &t
-  };
-  let d = PeekThrough {
-    r : &inner
-  };
+  let inner = Inner { r : &t };
+  let d = PeekThrough { r : &inner };
   let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
   print!("{} ", u[0]);
   return 0;
@@ -218,9 +200,7 @@ fn value_of_a_block(c : bool) -> i64 {
   print!("| value ");
   let a : Tensor<i64, [4]> = [7i64, 8i64, 9i64, 10i64];
   let x = if c {
-    let mut p = Peek {
-      r : &a
-    };
+    let mut p = Peek { r : &a };
     let t : Tensor<i64, [4]> = [70i64, 80i64, 90i64, 100i64];
     p.r = &t;
     let u : Tensor<i64, [4]> = [1i64, 2i64, 3i64, 4i64];
@@ -234,34 +214,20 @@ fn value_of_a_block(c : bool) -> i64 {
 
 fn a_struct() -> i32 {
   print!("| struct ");
-  let point = Point {
-    x : 7i64, y : 8i64
-  };
-  let p = PeekPoint {
-    r : &point
-  };
-  let other = Point {
-    x : 9i64, y : 10i64
-  };
+  let point = Point { x : 7i64, y : 8i64 };
+  let p = PeekPoint { r : &point };
+  let other = Point { x : 9i64, y : 10i64 };
   print!("{} ", other.x + other.y);
   return 0;
 }
 
 fn a_late_struct() -> i32 {
   print!("| late struct ");
-  let first = Point {
-    x : 7i64, y : 8i64
-  };
-  let mut p = PeekPoint {
-    r : &first
-  };
-  let point = Point {
-    x : 70i64, y : 80i64
-  };
+  let first = Point { x : 7i64, y : 8i64 };
+  let mut p = PeekPoint { r : &first };
+  let point = Point { x : 70i64, y : 80i64 };
   p.r = &point;
-  let other = Point {
-    x : 9i64, y : 10i64
-  };
+  let other = Point { x : 9i64, y : 10i64 };
   print!("{} ", other.x + other.y);
   return 0;
 }
@@ -269,9 +235,7 @@ fn a_late_struct() -> i32 {
 fn dropped_by_hand() -> i32 {
   print!("| by hand ");
   let a = one(1i64);
-  let mut p = PeekVec {
-    r : &a
-  };
+  let mut p = PeekVec { r : &a };
   let b = one(77i64);
   p.r = &b;
   drop(p);
@@ -282,9 +246,7 @@ fn dropped_by_hand() -> i32 {
 fn given_away() -> i32 {
   print!("| given ");
   let a = one(1i64);
-  let mut p = PeekVec {
-    r : &a
-  };
+  let mut p = PeekVec { r : &a };
   let b = one(77i64);
   p.r = &b;
   give(p);
@@ -295,9 +257,7 @@ fn given_away() -> i32 {
 fn no_drop() -> i32 {
   print!("| plain ");
   let a = one(1i64);
-  let mut p = Plain {
-    r : &a
-  };
+  let mut p = Plain { r : &a };
   let b = one(77i64);
   p.r = &b;
   print!("{} ", *p.r.get_ref(0));
@@ -316,9 +276,7 @@ fn a_vec_of_references() -> i32 {
 fn only_read() -> i32 {
   print!("| read ");
   let a = one(1i64);
-  let mut p = PeekVec {
-    r : &a
-  };
+  let mut p = PeekVec { r : &a };
   let b = one(77i64);
   print!("{} ", total(&mut p, &b));
   return 0;

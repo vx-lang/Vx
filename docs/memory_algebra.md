@@ -98,11 +98,14 @@ Edges are physical links. Nodes carry capacity; edges carry bandwidth. This is `
 exists today.
 
 **The program graph.** Nodes are compute steps. Edges are data, weighted in bytes: this tensor,
-produced here, consumed there. The compiler now emits the **weights** — `--diagnostics-json`
+produced here, consumed there. The compiler emits the **weights** — `--diagnostics-json`
 carries derived traffic per transfer route and per `spawn` region, split read from written per
-space and broken down per buffer (§6). It does **not yet emit the graph as an object**: the
-records say how many bytes each site moves, not which site's bytes another site consumes. That
-missing structure is the main thing standing between us and an optimiser.
+space and broken down per buffer (§6). It now also emits the **graph as an object**:
+`program_graph` names, for each function, which transfer, region or call produced the bytes that
+another one reads ([Vx#5534](https://github.com/vx-lang/Vx/issues/5534)). A function whose code
+the graph cannot follow gets no edges and a reason, never a partial graph. Host computation on
+placed tensors, placed tensors in struct fields, and edges between a caller and its callee are
+not followed yet.
 
 A **placement** maps program-graph data onto machine-graph nodes. The algebra prices the movement a
 placement induces; an optimiser would choose the placement. Different jobs — and the second
@@ -361,11 +364,10 @@ Two items this document listed as open have landed, both of them load-bearing:
 
 Roughly in dependency order, what is left:
 
-1. **Emit the program graph** — the byte-weighted DAG of what moves, as an object. This is the
-   remaining load-bearing item, and it is now *half* done: A4 publishes the weights — per route
-   and per `spawn` region, per space, per buffer — but as flat records, not as a graph. The
-   missing half is the edges: which region produced the bytes another consumes. Without them a
-   plan still cannot be named, priced or compared, and "optimisation" stays hand-waving.
+1. **Widen the program graph.** A4 publishes the weights, and `program_graph` publishes the edges
+   between them (Vx#5534). Each function is its own graph, and a function with host computation
+   on a placed tensor gets no edges. Joining a call to the graph of its callee, and following host
+   computation, are what a planner needs next.
 1. **Add α**, and rework route selection for size-dependent choice.
 1. **Settle the composition law** once a copy engine is actually exercised. Nothing in the tree
    drives one yet: `raw::async_copy` is declared and gated but lowers to a synchronous element

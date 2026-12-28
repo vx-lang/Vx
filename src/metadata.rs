@@ -20,7 +20,7 @@ use crate::registry::{
     TypeLevel,
 };
 use crate::symbol::Symbol;
-use crate::syntax::{Dim, ElementType, Expr, MemorySpace, Placement, Topology, Type};
+use crate::syntax::{Dim, ElementType, Expr, MemorySpace, Placement, Topology, Type, Written};
 use rustc_hash::FxHashMap;
 use std::fs;
 use std::io;
@@ -115,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v26";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v27";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -509,7 +509,10 @@ fn write_opt_placement(w: &mut Writer, o: &Option<Placement>) -> Result<(), Stri
     match o {
         None => w.u8(0),
         Some(p) => {
-            w.u8(1);
+            w.u8(match p.written() {
+                Written::Space => 1,
+                Written::Device => 2,
+            });
             write_topology(w, &p.topology)?;
             write_memory_space(w, &p.space);
             w.u64(p.alignment.unwrap_or(0));
@@ -521,12 +524,17 @@ fn write_opt_placement(w: &mut Writer, o: &Option<Placement>) -> Result<(), Stri
 fn read_opt_placement(r: &mut Reader) -> Result<Option<Placement>, String> {
     Ok(match r.u8()? {
         0 => None,
-        1 => {
+        tag @ (1 | 2) => {
             // Written topology-first; the space follows, so a declared space survives the
             // round trip rather than being re-derived from the device.
             let topology = read_topology(r)?;
             let space = read_memory_space(r)?;
-            let mut p = Placement::in_space(space, topology);
+            let written = if tag == 1 {
+                Written::Space
+            } else {
+                Written::Device
+            };
+            let mut p = Placement::from_parts(topology, space, written);
             p.alignment = Some(r.u64()?).filter(|n| *n != 0);
             Some(p)
         }
@@ -1607,6 +1615,19 @@ mod tests {
                 "decoded enum payload fields must preserve the immediate"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::second_gpu(Placement::on(Topology::gpu(1)))]
+    #[case::gpu_memory(Placement::at(MemorySpace::GpuHbm))]
+    fn a_placement_keeps_the_half_that_the_source_wrote(#[case] placement: Placement) {
+        let mut writer = Writer::new();
+        write_opt_placement(&mut writer, &Some(placement.clone())).unwrap();
+        let restored = read_opt_placement(&mut Reader::new(&writer.buf))
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored, placement);
+        assert_eq!(restored.written(), placement.written());
     }
 
     #[test]

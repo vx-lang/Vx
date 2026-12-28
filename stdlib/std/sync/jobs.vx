@@ -118,9 +118,7 @@ pub fn run_jobs<J : Sync, R : Send + Owned, F : Sync>(jobs : &Vec<J>, n : i64, w
           }
           let job = i as i32;
           let value : R = work(jobs.get_ref(job));
-          if mine.send(JobResult<R> {
-            job : job, value : value
-          }).is_err() {
+          if mine.send(JobResult<R> { job : job, value : value }).is_err() {
             return;
           }
         }
@@ -165,9 +163,7 @@ pub fn run_until_a_failure<J : Sync, R : Send + Owned, E : Send + Owned, F : Syn
           }
           let job = i as i32;
           let value : Result<R, E> = work(jobs.get_ref(job));
-          if mine.send(JobResult<Result<R, E>> {
-            job : job, value : value
-          }).is_err() {
+          if mine.send(JobResult<Result<R, E>> { job : job, value : value }).is_err() {
             return;
           }
         }

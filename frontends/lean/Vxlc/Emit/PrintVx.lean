@@ -102,6 +102,7 @@ partial def printExpr : Expr → String
   | .ref m e => s!"({if m then "&mut " else "&"}{printExpr e})"
   | .deref e => s!"(*{printExpr e})"
   | .ifElse c t e => s!"(if {printExpr c} \{ {printExpr t} } else \{ {printExpr e} })"
+  | .assocCall t f args => s!"{printTy t}::{f.name}({sepBy ", " (args.map printExpr)})"
 
 partial def printPlace : Place → String
   | .var n => n.name
@@ -198,6 +199,9 @@ def printItem : Item → String
   | .enum e => printEnum e
   | .const c => printConst c
   | .implCopy n => s!"impl Copy for {n.name} \{}"
+  | .implClone n helper =>
+    let fn := s!"fn clone(self : &{n.name}) -> {n.name} \{\n  return {helper.name}(self);\n}"
+    s!"impl Clone for {n.name} \{\n{indentLines fn}\n}"
 
 /-! The imports that a tree needs. `core::num` holds `from_bits`, which a float literal uses, and
 the methods of the number types, such as `to_bits`. `core::marker` holds `Copy`. -/
@@ -210,7 +214,7 @@ partial def exprNeedsCoreNum : Expr → Bool
   | .unary _ e | .cast e _ | .field e _ | .tupleField e _ | .ref _ e | .deref e =>
     exprNeedsCoreNum e
   | .binary _ a b => exprNeedsCoreNum a || exprNeedsCoreNum b
-  | .call _ args | .variant _ _ _ args => args.any exprNeedsCoreNum
+  | .call _ args | .variant _ _ _ args | .assocCall _ _ args => args.any exprNeedsCoreNum
   | .methodCall _ _ _ => true
   | .tuple t => t.elems.any exprNeedsCoreNum
   | .structLit _ fields => fields.any (exprNeedsCoreNum ·.2)
@@ -243,9 +247,14 @@ private def isImplCopy : Item → Bool
   | .implCopy _ => true
   | _ => false
 
+private def isImplClone : Item → Bool
+  | .implClone .. => true
+  | _ => false
+
 /-- The module as Vx source, before `vx-format`. -/
 def printModule (m : Module) : String :=
-  let wanted := [("num", m.items.any itemNeedsCoreNum), ("marker", m.items.any isImplCopy)]
+  let wanted := [("num", m.items.any itemNeedsCoreNum), ("marker", m.items.any isImplCopy),
+                ("clone", m.items.any isImplClone)]
   let needed := wanted.filterMap fun (name, used) => do
     let path ← corePath name
     if used && !m.imports.contains path then some path else none

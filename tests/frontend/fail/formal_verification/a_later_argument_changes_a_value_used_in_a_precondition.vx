@@ -36,38 +36,37 @@ impl Counter {
 }
 
 fn or_before_a_write() -> u32 {
-  let mut c = Counter {
-    n: 8u32
-  };
+  let mut c = Counter { n: 8u32 };
   // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_or'
   return check_or(c.n | 1u32, change(&mut c));
 }
 
 fn xor_before_a_write() -> u32 {
-  let mut c = Counter {
-    n: 8u32
-  };
+  let mut c = Counter { n: 8u32 };
   // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_xor'
   return check_xor(c.n ^ 1u32, change(&mut c));
 }
 
 fn a_field_before_a_write() -> u32 {
-  let mut c = Counter {
-    n: 8u32
-  };
+  let mut c = Counter { n: 8u32 };
   // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_equal'
   return check_equal(c.n, change(&mut c));
 }
 
 fn a_receiver_before_a_write() -> u32 {
-  let mut c = Counter {
-    n: 8u32
-  };
+  let mut c = Counter { n: 8u32 };
   // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_field'
   return c.check_field(change(&mut c));
 }
 
+fn a_field_through_a_reference_before_a_write() -> u32 {
+  let mut c = Counter { n: 8u32 };
+  let r = &c.n;
+  // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to 'check_equal'
+  return check_equal(*r, change(&mut c));
+}
+
 fn main() -> i32 {
   return (or_before_a_write() + xor_before_a_write() + a_field_before_a_write()
-    + a_receiver_before_a_write()) as i32;
+    + a_receiver_before_a_write() + a_field_through_a_reference_before_a_write()) as i32;
 }

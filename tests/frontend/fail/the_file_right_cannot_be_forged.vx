@@ -39,9 +39,7 @@ fn main() -> i32 {
 }
 
 fn forged_path(text : *const i8) -> i32 {
-  let _c = CPath {
-    ptr : text
-  };
+  let _c = CPath { ptr : text };
   return 0;
 }
 

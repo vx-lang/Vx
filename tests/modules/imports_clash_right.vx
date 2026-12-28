@@ -9,9 +9,6 @@
 import tests::modules::clash_right;
 
 pub fn right_y() -> i32 {
-  let p = Point {
-    y : 4,
-    z : 0i64
-  };
+  let p = Point { y : 4, z : 0i64 };
   return p.y;
 }

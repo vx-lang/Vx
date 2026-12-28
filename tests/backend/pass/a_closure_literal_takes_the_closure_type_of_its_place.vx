@@ -40,9 +40,7 @@ fn main() -> i32 {
   println!("the closure in the let gives {}", f());
 
   let k : i32 = 1;
-  let h = Holder {
-    f: |x : i32| x + k
-  };
+  let h = Holder { f: |x : i32| x + k };
   let g = h.f;
   println!("the closure in the field gives {}", g(2));
 
