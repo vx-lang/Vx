@@ -241,3 +241,23 @@ pub fn read_a_tile_that_another_copy_fills(out : &mut Tensor<f32, [?], Memory::H
   }
   return;
 }
+
+// The wait ends the borrow of the tile, also when the code uses the token after its wait. That
+// use is the only error.
+// CHECK: Error[E4001] at {{.*}}lane_copies_in_wrong_places.vx:[[@LINE+12]]:{{.*}}Use of moved or consumed linear variable: copy
+pub fn use_a_token_after_its_wait(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let mut tiles = unsafe {
+        Tensor<f32, [1, 4, 32], Memory::SMEM>::uninit()
+      };
+      let copy = lanes::copy_async(&mut tiles[0], x, [0, 0]);
+      copy.wait();
+      for t in 0..32 across lanes(32) {
+        out[t] = tiles[0][0][t];
+      }
+      let _again = copy;
+    }
+  }
+  return;
+}

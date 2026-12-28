@@ -3,12 +3,13 @@
 //
 // `vxc --audit` lists each fact that the compiler trusts, and each call of `declassify`. In
 // hybrid.vx it lists only two calls of `declassify`: one sends an X25519 public key, and one checks
-// for an X25519 secret of 0. It lists nothing in x25519.vx.
+// for an X25519 secret of 0. It lists one in ml_kem.vx, and nothing else in the package.
 //
+// AUDIT-NOT: packages/vx_pqc/
 // AUDIT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
 // AUDIT-NEXT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
-// AUDIT-NEXT: packages/vx_pqc/ml_kem.vx:
-// AUDIT-NOT: packages/vx_pqc/x25519.vx
+// AUDIT-NEXT: packages/vx_pqc/ml_kem.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NOT: packages/vx_pqc/
 // AUDIT: core and std:
 //
 // `vx_pqc::hybrid`, the key agreement X25519MLKEM768 of RFC 10024, against 4 vectors that the
@@ -49,6 +50,7 @@ import core::ct;
 import core::option;
 import core::result;
 import core::slice;
+import std::ct_bytes;
 import std::entropy;
 import std::io;
 import std::root;
@@ -123,11 +125,11 @@ impl Records {
 
 // One vector: the inputs of both sides, and what they must give.
 struct Vector {
-  d : Vec<Secret<u8>>,
-  z : Vec<Secret<u8>>,
-  a : Vec<Secret<u8>>,
-  m : Vec<Secret<u8>>,
-  b : Vec<Secret<u8>>,
+  d : SecretBytes,
+  z : SecretBytes,
+  a : SecretBytes,
+  m : SecretBytes,
+  b : SecretBytes,
   client_share : Vec<u8>,
   server_share : Vec<u8>,
   secret : Vec<u8>,
@@ -137,20 +139,20 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
-fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
   return v.slice(0, v.len());
 }
 
-fn secret_bytes(v : &Vec<u8>) -> Vec<Secret<u8>> {
-  let mut out = Vec<Secret<u8>>::new();
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(secret(v[i]));
   }
-  return out;
+  return SecretBytes::from_vec(out);
 }
 
 // The values of secret bytes, to compare two secrets.
-fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn values(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::new();
   for i in 0..v.len() {
     out.push(v[i].declassify());
@@ -219,9 +221,9 @@ fn alert(e : X25519MlKem768Error) -> String {
 fn server_outcome(v : &Vector, client_share : &Vec<u8>) -> String {
   let mut out = String::from_literal("ok");
   match x25519_mlkem768_server_internal(&all(client_share), &all_secret(&v.m), &all_secret(&v.b)) {
-    Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Ok(_answer) => {
+    Result<(Vec<u8>, SecretBytes), X25519MlKem768Error>::Ok(_answer) => {
     }
-    Result<(Vec<u8>, Vec<Secret<u8>>), X25519MlKem768Error>::Err(e) => {
+    Result<(Vec<u8>, SecretBytes), X25519MlKem768Error>::Err(e) => {
       out = alert(e);
     }
   }
@@ -232,9 +234,9 @@ fn server_outcome(v : &Vector, client_share : &Vec<u8>) -> String {
 fn client_outcome(client : &X25519MlKem768Client, server_share : &Vec<u8>) -> String {
   let mut out = String::from_literal("ok");
   match client.finish(&all(server_share)) {
-    Result<Vec<Secret<u8>>, X25519MlKem768Error>::Ok(_secret) => {
+    Result<SecretBytes, X25519MlKem768Error>::Ok(_secret) => {
     }
-    Result<Vec<Secret<u8>>, X25519MlKem768Error>::Err(e) => {
+    Result<SecretBytes, X25519MlKem768Error>::Err(e) => {
       out = alert(e);
     }
   }

@@ -19,29 +19,29 @@ use super::super::*;
 #[derive(Clone)]
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
-    closure: String,
+    closure: crate::hir::env::Holder,
     /// The copied variable.
     local: crate::syntax::LocalId,
     line: usize,
 }
 
 impl TypeChecker<'_> {
-    /// The closure in `let closure = |..| ..` at `at` copied `copied`, the captures that it does
-    /// not move.
+    /// The closure in `let closure = |..| ..` at `at` copied the variables `copied`, the captures
+    /// that it does not move.
     pub(crate) fn note_closure_copies(
         &mut self,
         closure: String,
-        copied: &[String],
+        copied: &[crate::syntax::LocalId],
         at: &crate::syntax::Span,
     ) {
-        for name in copied {
-            if let Some(local) = self.local_of(name) {
-                self.closure_copies.push(ClosureCopy {
-                    closure: closure.clone(),
-                    local,
-                    line: at.line,
-                });
-            }
+        // The variable of the `let`, also when a later variable of the name hides it.
+        let closure = self.holder_of(&closure);
+        for &local in copied {
+            self.closure_copies.push(ClosureCopy {
+                closure: closure.clone(),
+                local,
+                line: at.line,
+            });
         }
     }
 
@@ -62,7 +62,7 @@ impl TypeChecker<'_> {
             "the closure in '{}' copied '{name}' on line {}, so the closure does not see this \
              write. A later release makes this an error. Write '{name}' before the closure, or \
              copy the value into a new variable for the closure",
-            c.closure, c.line
+            c.closure.name, c.line
         );
         self.errors.warn(
             crate::diagnostic::DiagnosticCode::W1034,

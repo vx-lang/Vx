@@ -3358,16 +3358,27 @@ impl TypeChecker<'_> {
         Some(self.check_expr_type_flag(expr, true))
     }
 
-    /// A `let` of `name` that holds a token: it must be waited before its scope ends.
-    pub(crate) fn note_token_let(&mut self, name: &crate::symbol::Symbol, span: Span) {
+    /// A `let` of `name`, the variable `local`, that holds a token: it must be waited before its
+    /// scope ends.
+    pub(crate) fn note_token_let(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+        span: Span,
+    ) {
         if self.speculating {
             return;
         }
+        let token = IdentifierExpr {
+            local,
+            name: name.clone(),
+            span,
+        };
         let is_token = self
-            .lookup(name.as_ref())
-            .is_some_and(|(ty, _)| token_inner(ty).is_some());
+            .type_of_local(&token)
+            .is_some_and(|ty| token_inner(ty).is_some());
         if is_token {
-            self.tokens.push((name.clone(), span, self.scopes.len()));
+            self.tokens.push((token, self.scopes.len()));
         }
     }
 
@@ -3377,13 +3388,13 @@ impl TypeChecker<'_> {
         let ending: Vec<_> = self
             .tokens
             .iter()
-            .filter(|(_, _, d)| *d == depth)
+            .filter(|(_, d)| *d == depth)
             .cloned()
             .collect();
-        self.tokens.retain(|(_, _, d)| *d != depth);
-        for (name, span, _) in ending {
-            if !self.is_moved(name.as_ref()) {
-                self.report_dropped_token(&name, &span, "its scope ends");
+        self.tokens.retain(|(_, d)| *d != depth);
+        for (token, _) in ending {
+            if !self.is_moved_use(&token) {
+                self.report_dropped_token(&token, &token.span, "its scope ends");
             }
         }
     }
@@ -3394,20 +3405,22 @@ impl TypeChecker<'_> {
             return;
         };
         let is_token = self
-            .lookup(id.name.as_ref())
-            .is_some_and(|(ty, _)| token_inner(ty).is_some());
-        if is_token && !self.is_moved(id.name.as_ref()) {
-            self.report_dropped_token(&id.name, span, "this assignment gives it a new value");
+            .type_of_local(id)
+            .is_some_and(|ty| token_inner(ty).is_some());
+        if is_token && !self.is_moved_use(id) {
+            self.report_dropped_token(id, span, "this assignment gives it a new value");
         }
     }
 
-    fn report_dropped_token(&mut self, name: &crate::symbol::Symbol, span: &Span, when: &str) {
+    /// E6036 for the token in the variable of `token`.
+    fn report_dropped_token(&mut self, token: &IdentifierExpr, span: &Span, when: &str) {
         if self.speculating {
             return;
         }
+        let name = &token.name;
         let copy = self
-            .lookup(name.as_ref())
-            .is_some_and(|(ty, _)| crate::syntax::types::is_copy_token(ty));
+            .type_of_local(token)
+            .is_some_and(crate::syntax::types::is_copy_token);
         let message = if copy {
             format!(
                 "the copy token '{name}' is dropped with no `.wait()` when {when}, so the copy \

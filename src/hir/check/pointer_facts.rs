@@ -123,7 +123,7 @@ pub(crate) struct PointerFunction {
     scope: usize,
     /// The parameters that the body assigns or takes a `&mut` to. A closure or a task body
     /// shares it with the function around it.
-    params_changed: Rc<std::collections::HashSet<String>>,
+    params_changed: Rc<std::collections::HashSet<Var>>,
     /// The local variables that can be owners (see `PointerFacts::owners`).
     owner_candidates: std::collections::HashSet<String>,
     /// The type of each parameter, and of `return`, as a pointer clause names them.
@@ -624,14 +624,6 @@ impl<'a> TypeChecker<'a> {
         self.pointer_fact_ids
     }
 
-    /// The variable that `name` names here.
-    pub(crate) fn pointer_var(&self, name: &str) -> Var {
-        Var {
-            name: name.into(),
-            local: self.local_of(name),
-        }
-    }
-
     /// The variable that `id` names.
     pub(crate) fn pointer_var_of(&self, id: &IdentifierExpr) -> Var {
         Var {
@@ -731,7 +723,9 @@ impl<'a> TypeChecker<'a> {
             name: self.clause_owner_name(func),
             ensures: func.ensures.iter().filter(well_formed).cloned().collect(),
             scope: self.scopes.len() - 1,
-            params_changed: Rc::new(crate::hir::check::raw::names_a_body_writes(&func.body)),
+            params_changed: Rc::new(
+                (crate::hir::check::raw::vars_a_body_writes(&func.body).into_iter()).collect(),
+            ),
             owner_candidates: owner_candidates(&func.body, &func.params),
             types: func
                 .params
@@ -1366,9 +1360,17 @@ impl<'a> TypeChecker<'a> {
             .push((self.pointer_fact_ids, None, at));
     }
 
-    /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`.
-    pub(crate) fn pointer_facts_name_the_task(&mut self, name: &str) {
-        let var = self.pointer_var(name);
+    /// `let name = spawn { .. }`: the task that the `spawn` started has the handle `name`, the
+    /// variable `local` of the `let`.
+    pub(crate) fn pointer_facts_name_the_task(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+    ) {
+        let var = Var {
+            name: name.clone(),
+            local,
+        };
         if let Some(t) = self
             .pointer_facts
             .tasks
@@ -2476,12 +2478,12 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The local memory of each variable that the argument `arg` can point into, or `None` when
-    /// the checker does not know it. A reference parameter that the body does not assign or hide
-    /// points into the memory of the caller.
+    /// the checker does not know it. A reference parameter that the body does not assign points
+    /// into the memory of the caller.
     fn locals_an_argument_reaches(&mut self, arg: &Expr) -> Option<Vec<Memory>> {
-        fn root(e: &Expr) -> Option<&str> {
+        fn root(e: &Expr) -> Option<&IdentifierExpr> {
             match e {
-                Expr::Identifier(id) => Some(id.name.as_ref()),
+                Expr::Identifier(id) => Some(id),
                 Expr::MemberAccess(m) => root(&m.base),
                 _ => None,
             }
@@ -2496,11 +2498,13 @@ impl<'a> TypeChecker<'a> {
         {
             return Some(Vec::new());
         }
-        let a_caller_reference = |c: &Self, name: &str| {
-            c.current_param(name).is_some()
-                && !c.declared_vars.iter().any(|(v, ..)| v.as_ref() == name)
-                && !c.pointer_function.params_changed.contains(name)
-                && matches!(c.lookup(name), Some((Type::Borrow { .. }, _)))
+        // The use `id` names the parameter itself, also when a `let` of its name is somewhere in
+        // the body.
+        let a_caller_reference = |c: &Self, id: &IdentifierExpr| {
+            id.local
+                .is_some_and(|l| c.borrow.current_params.contains_key(&l))
+                && !c.pointer_function.params_changed.contains(&Var::of(id))
+                && matches!(c.type_of_local(id), Some(Type::Borrow { .. }))
         };
         match arg {
             Expr::Borrow(b) => {
@@ -2508,7 +2512,7 @@ impl<'a> TypeChecker<'a> {
                 if a_caller_reference(self, var) {
                     return Some(Vec::new());
                 }
-                let var_ty = self.lookup(var).map(|(t, _)| t.clone())?;
+                let var_ty = self.type_of_local(var).cloned()?;
                 if matches!(
                     var_ty,
                     Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..)
@@ -2518,11 +2522,11 @@ impl<'a> TypeChecker<'a> {
                 let drops =
                     matches!(var_ty, Type::Generic(..)) || !self.drops_glue(&var_ty).is_empty();
                 Some(vec![Memory::Local {
-                    var: self.pointer_var(var),
+                    var: self.var_of_use_without_assert(var),
                     drops,
                 }])
             }
-            Expr::Identifier(id) if a_caller_reference(self, id.name.as_ref()) => Some(Vec::new()),
+            Expr::Identifier(id) if a_caller_reference(self, id) => Some(Vec::new()),
             _ if matches!(ty, Type::Pointer(..)) => {
                 let v = self.pointer_value(arg, None);
                 let memory = self

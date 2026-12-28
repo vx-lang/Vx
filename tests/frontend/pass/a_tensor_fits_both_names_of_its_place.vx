@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `Topology::Gpu` declares `Memory::HBM` as its memory, so the two names mean
+// `Topology::Gpu` names `Memory::HBM` as its default memory, so the two names mean
 // one place. A tensor or a pointer with one name fits where a type has the other.
 //
 // RUN: vxc %s --action emit-mlir 2>/dev/null | FileCheck %s
@@ -23,6 +23,9 @@ Memory CPU_DRAM {}
 Memory HBM {
   capacity: 1 GiB, managed: explicit, scope: device
 }
+Memory Shared {
+  within: Memory::HBM, capacity: 64 KiB, managed: explicit, scope: sm
+}
 Memory Near {
   capacity: 1 GiB, managed: explicit, scope: device
 }
@@ -32,7 +35,7 @@ Memory Far {
 
 Topology Gpu {
   arch: nvptx64, memory: Memory::HBM,
-  visible: [Memory::HBM],
+  visible: [Memory::HBM, Memory::Shared],
   transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
   transfer Memory::HBM -> Memory::HBM : 64 GB/s
 }

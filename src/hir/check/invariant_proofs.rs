@@ -485,15 +485,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The facts of the invariant for each value that the variable `name` holds. The checker
+    /// The facts of the invariant for each value that the variable `var` holds. The checker
     /// adds them after a call that can change the variable, and for the result of a call, because
-    /// each function of the file gives the invariant back.
-    pub(crate) fn assume_invariants_of(&mut self, name: &str) {
-        let var = self.var(&name.into());
-        self.assume_invariants_of_var(&var);
-    }
-
-    /// As `assume_invariants_of`, for `var`. A variable whose scope ended gets no facts.
+    /// each function of the file gives the invariant back. A variable whose scope ended gets no
+    /// facts.
     pub(crate) fn assume_invariants_of_var(&mut self, var: &crate::hir::prover::Var) {
         let root = IdentifierExpr {
             local: var.local,
@@ -571,17 +566,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the invariant of each value that `name` holds can be proved now. The invariant of
+    /// Whether the invariant of each value that `var` holds can be proved now. The invariant of
     /// a type of another file always holds here.
-    pub(crate) fn invariants_of_hold(&mut self, name: &str) -> bool {
-        let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
+    pub(crate) fn invariants_of_hold(&mut self, var: &crate::hir::prover::Var) -> bool {
+        let root = var.as_use();
+        let Some(ty) = self.type_of_local(&root).cloned() else {
             return false;
         };
-        let root = Expr::Identifier(IdentifierExpr {
-            local: None,
-            name: name.into(),
-            span: Span::default(),
-        });
+        let root = Expr::Identifier(root);
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         if places.is_empty() || !places.iter().all(|p| self.invariant_facts_count(p.decl)) {

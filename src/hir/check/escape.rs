@@ -342,7 +342,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(holder) = part else {
             return;
         };
-        if !through_mut || !self.drops_owner_reads_borrows(holder.name.as_ref()) {
+        if !through_mut || !self.drops_owner_reads_borrows(holder) {
             return;
         }
         self.errors.error_with_code(
@@ -1044,6 +1044,7 @@ impl<'a> TypeChecker<'a> {
             is_direct,
             StoreHolder {
                 name: holder,
+                local,
                 depth,
                 for_caller,
                 ..
@@ -1053,7 +1054,10 @@ impl<'a> TypeChecker<'a> {
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
                 scope_depth: depth,
-                borrower_name: Some(holder.to_string()),
+                borrower: Some(crate::hir::env::Holder {
+                    name: holder.to_string(),
+                    local,
+                }),
                 path,
                 carried_from: None,
                 through_reference: false,
@@ -1117,9 +1121,13 @@ impl<'a> TypeChecker<'a> {
                     records.push((base, held(is_mut, path)));
                 }
                 // `keep(h, r)` after `let r = v.get_ref(0)` gives `h` the borrows that `r` holds.
-                let passes_a_borrow = passed_on
-                    .iter()
-                    .any(|var| var != holder.as_ref() && !self.borrow.borrowed_by(var).is_empty());
+                let passes_a_borrow = passed_on.iter().any(|var| {
+                    var != holder.as_ref()
+                        && !self
+                            .borrow
+                            .borrowed_by(&self.visible_holder(var))
+                            .is_empty()
+                });
                 if for_caller && (!records.is_empty() || passes_a_borrow) {
                     self.borrow.held_until_return.insert(holder.to_string());
                 }
@@ -1128,7 +1136,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {
-                        self.copy_borrows_through_tracked(&var, holder.as_ref(), depth);
+                        let source = self.visible_holder(&var);
+                        self.copy_borrows_through_tracked(&source, holder.as_ref(), depth);
                     }
                 }
             }
@@ -1238,6 +1247,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn store_holder(&self, name: &crate::symbol::Symbol) -> StoreHolder {
         StoreHolder {
             name: name.clone(),
+            local: self.local_of(name),
             depth: self.scope_depth_of(name) + 1,
             holds_references: self
                 .lookup(name)
@@ -1597,8 +1607,8 @@ impl<'a> TypeChecker<'a> {
     /// The variables whose value `expr` can be: `a` for `a`, and `a` and `b` for
     /// `if c { a } else { b }` and for a `match` whose arms end in `a` and `b`, and the handle
     /// `h` for `h.join()`.
-    pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::symbol::Symbol> {
-        fn add(expr: &Expr, found: &mut Vec<crate::symbol::Symbol>) {
+    pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::syntax::IdentifierExpr> {
+        fn add(expr: &Expr, found: &mut Vec<crate::syntax::IdentifierExpr>) {
             let mut add_block = |stmts: &[Statement]| {
                 if let Some(Statement::ExprStmt(e)) = stmts.last() {
                     if !e.has_semi {
@@ -1607,7 +1617,7 @@ impl<'a> TypeChecker<'a> {
                 }
             };
             match expr {
-                Expr::Identifier(id) => found.push(id.name.clone()),
+                Expr::Identifier(id) => found.push(id.clone()),
                 // `h.join()` gives the value of the task, which the handle `h` holds.
                 Expr::FunctionCall(_) => {
                     if let Some(handle) = crate::syntax::task_join_handle(expr) {

@@ -94,7 +94,7 @@ struct MonoSnapshot {
     closure_depths: Vec<usize>,
     closure_captures_stack: Vec<HashMap<crate::syntax::LocalId, (Symbol, Type)>>,
     closure_capture_uses: Vec<Vec<(Symbol, Span)>>,
-    closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
+    closure_literal_borrows: HashMap<Symbol, Vec<(crate::hir::borrow_cx::BorrowedVar, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
     instance_type_args: Vec<Vec<String>>,
@@ -361,8 +361,10 @@ pub(crate) struct CheckerSnapshot {
     borrow_clause_errors: std::collections::HashSet<(Span, String)>,
     errors: crate::diagnostic::DiagnosticsVec,
     in_unsafe_block: bool,
-    tokens: Vec<(crate::symbol::Symbol, Span, usize)>,
+    tokens: Vec<(crate::syntax::IdentifierExpr, usize)>,
     closure_body_next: bool,
+    last_statement_type_next: bool,
+    last_statement_type: Option<Type>,
     last_block_has_a_never_statement: bool,
     in_unsafe_fn: bool,
     in_written_unsafe_block: bool,
@@ -414,9 +416,10 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<crate::syntax::LocalId>,
     fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
+    places_behind_references: crate::hir::check::reference_places::ReferencePlaces,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
     invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
-    invariants_a_loop_keeps: Vec<String>,
+    invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
     tensor_values: ListSnapshot<ElementType>,
@@ -477,6 +480,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block,
             tokens,
             closure_body_next,
+            last_statement_type_next,
+            last_statement_type,
             last_block_has_a_never_statement,
             in_unsafe_fn,
             in_written_unsafe_block,
@@ -522,6 +527,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             references_from_raw_pointers,
+            places_behind_references,
             old_values,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
@@ -569,6 +575,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: *in_unsafe_block,
             tokens: tokens.clone(),
             closure_body_next: *closure_body_next,
+            last_statement_type_next: *last_statement_type_next,
+            last_statement_type: last_statement_type.clone(),
             last_block_has_a_never_statement: *last_block_has_a_never_statement,
             in_unsafe_fn: *in_unsafe_fn,
             in_written_unsafe_block: *in_written_unsafe_block,
@@ -615,6 +623,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             references_from_raw_pointers: references_from_raw_pointers.clone(),
+            places_behind_references: places_behind_references.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
             invariant_goals: invariant_goals.clone(),
             invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
@@ -654,6 +663,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block,
             tokens,
             closure_body_next,
+            last_statement_type_next,
+            last_statement_type,
             last_block_has_a_never_statement,
             in_unsafe_fn,
             in_written_unsafe_block,
@@ -697,6 +708,7 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             references_from_raw_pointers,
+            places_behind_references,
             old_values,
             invariant_goals,
             invariants_a_loop_keeps,
@@ -732,6 +744,8 @@ impl<'a> TypeChecker<'a> {
         self.in_unsafe_block = in_unsafe_block;
         self.tokens = tokens;
         self.closure_body_next = closure_body_next;
+        self.last_statement_type_next = last_statement_type_next;
+        self.last_statement_type = last_statement_type;
         self.last_block_has_a_never_statement = last_block_has_a_never_statement;
         self.in_unsafe_fn = in_unsafe_fn;
         self.in_written_unsafe_block = in_written_unsafe_block;
@@ -775,6 +789,7 @@ impl<'a> TypeChecker<'a> {
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.references_from_raw_pointers = references_from_raw_pointers;
+        self.places_behind_references = places_behind_references;
         self.old_values.restore(old_values);
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;

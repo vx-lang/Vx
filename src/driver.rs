@@ -2504,7 +2504,7 @@ impl CompilerDriver {
             }
             let mut uses = std::collections::HashSet::new();
             for s in &f.body {
-                TypeChecker::extract_uses_stmt(s, &mut uses);
+                TypeChecker::extract_use_names_stmt(s, &mut uses);
             }
             // Sorted before pushing: the worklist decides the order functions are lowered and
             // emitted in, so taking them straight out of the HashSet made the emitted MLIR depend

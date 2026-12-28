@@ -344,27 +344,20 @@ fn task_of_holder(name: &str) -> &str {
 /// Whether `b` is the hold of a task on a tensor that the task changes only with atomic
 /// operations.
 pub(crate) fn is_atomic_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
+    b.holder_name()
         .is_some_and(|n| n.starts_with(TASK_PREFIX) && n.ends_with(ATOMIC_SUFFIX))
 }
 
 /// Whether `b` is the hold of a task.
 pub(crate) fn is_task_hold(b: &crate::hir::env::BorrowRecord) -> bool {
-    b.borrower_name
-        .as_deref()
-        .is_some_and(|n| n.starts_with(TASK_PREFIX))
+    b.holder_name().is_some_and(|n| n.starts_with(TASK_PREFIX))
 }
 
 impl TypeChecker<'_> {
     /// Sentences to add to a borrow error on `var` when the borrow `b` belongs to a task. They
     /// name the `spawn` of the task, the line where it uses `var`, and the join that ends it.
     fn held_by_task_note(&self, b: &crate::hir::env::BorrowRecord, var: &str) -> String {
-        let Some(task) = b
-            .borrower_name
-            .as_deref()
-            .filter(|n| n.starts_with(TASK_PREFIX))
-        else {
+        let Some(task) = b.holder_name().filter(|n| n.starts_with(TASK_PREFIX)) else {
             return String::new();
         };
         let copied = task.ends_with(COPY_SUFFIX);
@@ -424,7 +417,7 @@ impl TypeChecker<'_> {
                  after them."
             );
         }
-        let Some(holder) = b.borrower_name.as_deref() else {
+        let Some(holder) = b.holder_name() else {
             return String::new();
         };
         match self.lookup(holder) {
@@ -944,27 +937,8 @@ impl TypeChecker<'_> {
 
         // Nothing reads the result of a task that is a statement, so its last value is a
         // statement too. A statement drops its value. The last value of a block does not.
+        let mut tail_is_a_statement = false;
         if place != Some(SpawnPlace::Let) {
-            // A task that can fail needs a handle, so that its join gives the failure to the
-            // block. The type of a tail that names a variable of the task is not known here, and
-            // the probe can report that variable as undefined. The check of the body below
-            // reports each real error of the tail, so the errors of the probe are dropped.
-            let tail_ty = match &*expr {
-                Expr::TaskBlock(TaskBlockExpr {
-                    ret: Some(tail), ..
-                }) => Some(self.operand_type_without_diagnostics(tail)),
-                _ => None,
-            };
-            if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
-                self.task_error(
-                    DiagnosticCode::E3060,
-                    format!(
-                        "this task can fail with '{err}', so it needs a handle that the `tasks` \
-                         block joins: `let h = spawn {{ .. }};` and then `h.join()`"
-                    ),
-                    &span,
-                );
-            }
             if let Expr::TaskBlock(tb) = &mut *expr {
                 if let Some(tail) = tb.ret.take() {
                     let span = tail.span();
@@ -973,6 +947,7 @@ impl TypeChecker<'_> {
                         has_semi: true,
                         span,
                     }));
+                    tail_is_a_statement = true;
                 }
             }
         }
@@ -1032,7 +1007,23 @@ impl TypeChecker<'_> {
         let outer_ret = self.current_return_type.replace(Type::Unknown);
         let outer_ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.drops_enter_task();
-        let mut ty = self.check_task_body(expr, consume, |_| {});
+        let mut ty = self.check_task_body(expr, consume, |this| {
+            this.last_statement_type_next = tail_is_a_statement;
+        });
+        // A task that can fail needs a handle, so that its join gives the failure to the block.
+        // The check of the body gave the type of the last value, which reads the variables of
+        // the task.
+        let tail_ty = self.last_statement_type.take();
+        if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
+            self.task_error(
+                DiagnosticCode::E3060,
+                format!(
+                    "this task can fail with '{err}', so it needs a handle that the `tasks` \
+                     block joins: `let h = spawn {{ .. }};` and then `h.join()`"
+                ),
+                &span,
+            );
+        }
         let holds = self.drops_exit_task();
         if let Expr::TaskBlock(tb) = &mut *expr {
             tb.stmts.splice(0..0, holds);
@@ -1153,7 +1144,10 @@ impl TypeChecker<'_> {
                         through_reference: false,
                         is_mut,
                         scope_depth: tasks_scope_len.max(var_depth + 1),
-                        borrower_name: Some(holder),
+                        borrower: Some(crate::hir::env::Holder {
+                            name: holder,
+                            local: None,
+                        }),
                         path: Vec::new(),
                     },
                 );
@@ -1188,7 +1182,10 @@ impl TypeChecker<'_> {
                     through_reference: false,
                     is_mut: writes || only_atomic,
                     scope_depth: tasks_scope_len,
-                    borrower_name: Some(holder),
+                    borrower: Some(crate::hir::env::Holder {
+                        name: holder,
+                        local: None,
+                    }),
                     path: Vec::new(),
                 },
             );
@@ -1382,7 +1379,7 @@ impl TypeChecker<'_> {
         ended_by_join: bool,
         at: &Span,
     ) {
-        for (base, _) in self.borrow.borrowed_by(name) {
+        for (base, _) in self.borrow.borrowed_by(&self.visible_holder(name)) {
             let base_depth = self.lookup_with_depth(&base.name).map(|(_, _, d)| d);
             if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
                 self.report_ends_before_task(name, Some(&base.name), at);
@@ -1393,12 +1390,19 @@ impl TypeChecker<'_> {
                     .or_insert_with(|| name.into());
             }
         }
+        // A task is no variable, so it has no ID.
+        let holder = crate::hir::env::Holder {
+            name: if atomic {
+                format!("{task}{ATOMIC_SUFFIX}")
+            } else {
+                task.to_string()
+            },
+            local: None,
+        };
+        let source = self.visible_holder(name);
+        self.borrow.copy_borrows(&source, &holder, tasks_scope_len);
         if atomic {
-            let holder = format!("{task}{ATOMIC_SUFFIX}");
-            self.borrow.copy_borrows(name, &holder, tasks_scope_len);
             self.borrow.make_borrows_mut(&holder);
-        } else {
-            self.borrow.copy_borrows(name, task, tasks_scope_len);
         }
     }
 
@@ -1483,7 +1487,7 @@ impl TypeChecker<'_> {
         let Some((task, result)) = self.tasks.last_spawn.take() else {
             return;
         };
-        self.pointer_facts_name_the_task(decl.name.as_ref());
+        self.pointer_facts_name_the_task(&decl.name, decl.local);
         if let Some(ann) = annotation {
             let matches = match &ann {
                 Type::GenericInstance(base, args) => {

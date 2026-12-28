@@ -35,8 +35,8 @@ fn run_benchmark<const N : i32>(unfused_name : *const i8, fused_name : *const i8
   let mut out_unfused = transfer(out_unfused_host, Memory::NPU_HBM);
   let mut out_fused = transfer(out_fused_host, Memory::NPU_HBM);
 
-  let mut temp_matmul = unsafe { Tensor<f32, [N, N]>::uninit() };
-  let mut temp_bias = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let temp_matmul = unsafe { Tensor<f32, [N, N]>::uninit() };
+  let temp_bias = unsafe { Tensor<f32, [N, N]>::uninit() };
   let mut temp_matmul_npu = transfer(temp_matmul, Memory::NPU_HBM);
   let mut temp_bias_npu = transfer(temp_bias, Memory::NPU_HBM);
 

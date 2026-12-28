@@ -148,6 +148,26 @@ ensures valid(return, n)
   return p;
 }
 
+fn as_pointer(r : &i64) -> *const i64
+ensures valid(return, 1i64)
+ensures initialized(return, 1i64)
+{
+  let p : *const i64 = r;
+  unsafe { assume valid(p, 1i64); assume initialized(p, 1i64); }
+  return p;
+}
+
+// A reference parameter points into the memory of the caller. The `let r` of the block is another
+// variable, so the pointer that `as_pointer` makes from the parameter keeps its facts.
+fn a_reference_parameter_and_a_let_of_its_name(r : &i64, b : bool) -> i64 {
+  if b {
+    let r = 5i64;
+    print(r);
+  }
+  let p = as_pointer(r);
+  return sum(p, 1i64);
+}
+
 fn main() -> i32 {
   let x = 5i64;
   let p : *const i64 = &x;
@@ -156,5 +176,6 @@ fn main() -> i32 {
   let c = a_call_that_changes_the_new_length(p, 1i64) + a_loop_that_writes_its_own_length(p, 1i64);
   let d = a_closure_argument_that_changes_its_own_length(p, 1i64);
   let q = hide_a_parameter_of_an_ensures(p, 1i64);
-  return (a + b + c + d + first(q)) as i32;
+  let e = a_reference_parameter_and_a_let_of_its_name(&x, true);
+  return (a + b + c + d + e + first(q)) as i32;
 }

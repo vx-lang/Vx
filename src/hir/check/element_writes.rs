@@ -471,7 +471,7 @@ impl crate::hir::TypeChecker<'_> {
         if self.lookup_local(base).and_then(|(t, _)| rank(t)) != Some(indexes.len()) {
             return None;
         }
-        self.keep_facts_over_a_write_to(&base.name, &indexes, ty, value, value_is_known, false)
+        self.keep_facts_over_a_write_to(base, &indexes, ty, value, value_is_known, false)
     }
 
     /// As `keep_facts_over_an_element_write`, for the write `a[index[0]][index[1]].. = value` of
@@ -479,14 +479,14 @@ impl crate::hir::TypeChecker<'_> {
     /// the write changes only the element.
     pub(crate) fn keep_facts_over_a_write_to(
         &mut self,
-        base: &crate::symbol::Symbol,
+        base: &IdentifierExpr,
         index: &[Expr],
         ty: &Type,
         value: &Expr,
         value_is_known: bool,
         fields_stay: bool,
     ) -> Option<Option<Expr>> {
-        let a = base.as_ref();
+        let a = base.name.as_ref();
         // A change inside a call ends the facts after the call, which would end these facts too.
         if !self.fact_change_frames.is_empty()
             || !index
@@ -495,7 +495,7 @@ impl crate::hir::TypeChecker<'_> {
         {
             return None;
         }
-        let var = self.var(&a.into());
+        let var = self.var_of_use_without_assert(base);
         self.pointer_facts.forget_var(&var);
         let exact = index.iter().all(|i| {
             matches!(i, Expr::Number(_))
@@ -513,7 +513,6 @@ impl crate::hir::TypeChecker<'_> {
             && only_element_reads(value, a, index.len(), &mut reads, fields_stay);
         // A value that reads `a`, as in `a[i] = a[i] + 1`, reads it before the write. So that
         // tensor gets a new name, `$tensor_N`, and each fact about `a` gets a copy about it.
-        let var = self.var(base);
         let before = match int {
             Some(int) if known && !reads.is_empty() => {
                 let name = format!("$tensor_{}", self.tensor_values.len());
@@ -564,7 +563,11 @@ impl crate::hir::TypeChecker<'_> {
             None => value.clone(),
         };
         let place = index.iter().fold(
-            Expr::Identifier(IdentifierExpr::new(base.clone(), Span::default())),
+            Expr::Identifier(IdentifierExpr {
+                local: base.local,
+                name: base.name.clone(),
+                span: Span::default(),
+            }),
             |place, i| {
                 Expr::IndexAccess(crate::syntax::IndexAccessExpr::new(
                     Box::new(place),

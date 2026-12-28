@@ -587,3 +587,32 @@ fn a_tensor_type_names_the_variable_in_scope_as_a_dimension() {
         "the type of `let a` names the first `n`"
     );
 }
+
+#[test]
+fn a_use_in_the_index_of_a_device_gets_its_id() {
+    let f = numbered(
+        "fn f(i : i64) -> i64 {
+           let k = 2;
+           let _s = spawn on(Topology::NPU[i + k]) {
+             let _x = 1;
+           };
+           return 0;
+         }",
+    );
+    let Statement::LetDecl(s) = &f.body[1] else {
+        panic!("the second statement is `let _s`");
+    };
+    let Expr::SpawnOn(spawn) = &s.expr else {
+        panic!("the value of `let _s` is a `spawn on`");
+    };
+    let Topology::NPU(index) = &spawn.top else {
+        panic!("the region runs on `Topology::NPU[i + k]`");
+    };
+    let mut found = Vec::new();
+    visit_expr(index, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+        }
+    });
+    assert_eq!(found, [u("i", 0), u("k", 1)]);
+}

@@ -22,7 +22,8 @@ SCRIPT = Path(__file__).resolve().parent / "check_doc_examples.py"
 #   // hold: S                  sleep for S seconds while marked active
 #   // alone                    fail if another fake vxc runs at the same time
 #   // fail                     report an error that names the file it was given
-# For a `run` example, it prints "hi".
+# For a `run` example, it prints "hi". It writes the value of its `--package` option, or "-", to the
+# file package-N.
 FAKE_VXC = textwrap.dedent(
     """\
     import os, sys, time
@@ -37,6 +38,8 @@ FAKE_VXC = textwrap.dedent(
             key, _, value = line[3:].partition(":")
             marks[key.strip()] = value.strip()
     name = marks["name"]
+    package = sys.argv[sys.argv.index("--package") + 1] if "--package" in sys.argv else "-"
+    (state / f"package-{name}").write_text(package)
 
     def update_active(delta):
         lock = state / "active.lock"
@@ -286,6 +289,20 @@ class TemporaryFiles(DocExamplesTest):
         result = self.check("--jobs", "2", "a.md")
         self.assertEqual(result.returncode, 1)
         self.assert_no_files_left_in_tmpdir()
+
+
+class Packages(DocExamplesTest):
+    def test_an_example_in_a_package_can_import_the_package(self):
+        readme = self.pages / "packages" / "vx_demo" / "README.md"
+        readme.parent.mkdir(parents=True)
+        readme.write_text(run_example("name: in-package"))
+        (self.pages / "packages" / "README.md").write_text(parsed_example("name: package-list"))
+        self.write_pages({"guide.md": parsed_example("name: guide")})
+        result = self.check("packages/vx_demo/README.md", "packages/README.md", "guide.md")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected = {"in-package": "vx_demo=packages/vx_demo", "package-list": "-", "guide": "-"}
+        package = {name: (self.state / f"package-{name}").read_text() for name in expected}
+        self.assertEqual(package, expected)
 
 
 class CommandLine(DocExamplesTest):

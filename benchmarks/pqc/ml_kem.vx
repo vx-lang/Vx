@@ -18,6 +18,7 @@ import core::ct;
 import core::option;
 import core::slice;
 import core::time;
+import std::ct_bytes;
 import std::string;
 import std::time;
 import std::vec;
@@ -57,19 +58,19 @@ fn inputs() -> Vec<u8> {
 }
 
 // The bytes `from` to `to` of `v`, as secrets.
-fn secrets(v : &Vec<u8>, from : i32, to : i32) -> Vec<Secret<u8>> {
+fn secrets(v : &Vec<u8>, from : i32, to : i32) -> SecretBytes {
   let mut out = Vec<Secret<u8>>::with_capacity(to - from);
   for i in from..to {
     out.push(secret(v[i]));
   }
-  return out;
+  return SecretBytes::from_vec(out);
 }
 
 fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
-fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
   return v.slice(0, v.len());
 }
 
@@ -116,21 +117,21 @@ fn report(set : i32, operation : i32, runs : i64, ns : u64) -> void {
 }
 
 // ML-KEM.Encaps with the message m in place of random bytes.
-fn encaps(p : &MlKem, ek : &Slice<u8>, m : &Slice<Secret<u8>>) -> (Vec<Secret<u8>>, Vec<u8>) {
+fn encaps(p : &MlKem, ek : &Slice<u8>, m : &Slice<Secret<u8>>) -> (SecretBytes, Vec<u8>) {
   if !p.check_encapsulation_key(ek) {
     panic("the encapsulation key failed its check");
   }
   return p.encaps_internal(ek, m);
 }
 
-fn decaps(p : &MlKem, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> Vec<Secret<u8>> {
+fn decaps(p : &MlKem, dk : &Slice<Secret<u8>>, c : &Slice<u8>) -> SecretBytes {
   match p.decaps(dk, c) {
-    Option<Vec<Secret<u8>>>::Some(key) => {
+    Option<SecretBytes>::Some(key) => {
       return key;
     }
-    Option<Vec<Secret<u8>>>::None => {
+    Option<SecretBytes>::None => {
       panic("the decapsulation key or the ciphertext failed its check");
-      return Vec<Secret<u8>>::new();
+      return SecretBytes::from_vec(Vec<Secret<u8>>::new());
     }
   }
 }
