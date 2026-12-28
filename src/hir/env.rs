@@ -1556,14 +1556,14 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth to which a borrow that `holder` holds lasts: one past the innermost scope that
     /// declares its variable, also when a later variable of its name hides it, or the depth of
-    /// a `let` of its name once the value of that `let` is checked.
+    /// its `let` once the value of that `let` is checked.
     pub(crate) fn holder_depth(
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
-        pending_lets: &[(String, usize)],
+        pending_lets: &[(Holder, usize)],
         holder: &Holder,
     ) -> Option<usize> {
         let pending = (pending_lets.iter().rev())
-            .find(|(n, _)| *n == holder.name)
+            .find(|(p, _)| p.may_be_used_as(&holder.name, holder.local))
             .map(|(_, d)| *d);
         Self::declared_depth(scopes, holder).max(pending)
     }

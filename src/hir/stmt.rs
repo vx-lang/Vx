@@ -1082,7 +1082,11 @@ impl<'a> TypeChecker<'a> {
         // do (A2 in borrow_check_sequence_points_for_calls.md): a later part may read the
         // place, but not move it or write it. The check of a call or a literal compares the
         // borrows of its parts.
-        self.borrow.start_let(name.as_ref(), target_depth);
+        let pending = crate::hir::env::Holder {
+            name: name.to_string(),
+            local: Some(declared),
+        };
+        self.borrow.start_let(pending, target_depth);
         let bare = match &*expr {
             Expr::UnaryOp(u) if u.op == UnaryOp::Neg => &*u.expr,
             e => e,
