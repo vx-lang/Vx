@@ -49,7 +49,7 @@ fn from_a_string_literal() -> i64 {
 fn main() -> i32 {
   let mut y = 3i64;
   let h = Holder { p : &mut y };
-  let x = from_a_borrow(&y) + from_a_field(&h) + to_other_bytes("a") + from_a_string_literal();
+  let x = from_a_field(&h) + from_a_borrow(&y) + to_other_bytes("a") + from_a_string_literal();
   let _v = to_void(&y);
   return x as i32;
 }
