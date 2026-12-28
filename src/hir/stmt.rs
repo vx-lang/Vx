@@ -1050,7 +1050,6 @@ impl<'a> TypeChecker<'a> {
         // Track declared variables for W1001 (unused variable) and W1004 (`mut` never needed)
         let declared = self.local_of_binder(local, name, crate::syntax::LocalKind::Let);
         self.declared_vars.push((name.clone(), *span, declared));
-        self.declared_names.insert(name.clone());
         if *_is_mut && !self.task_copies.contains_key(&declared) {
             self.declared_mut_vars.push((name.clone(), *span, declared));
         }
@@ -6993,7 +6992,6 @@ mod proof_cache_tests {
                 .warnings
                 .push("marker".into());
             // A `let` that hides the parameter does not change its range.
-            checker.declared_names.insert("x".into());
             checker.push_scope();
             let inner = checker.new_local("x", crate::syntax::LocalKind::Let);
             checker.insert_local("x".into(), Type::Scalar(ElementType::I64), inner);
@@ -7274,7 +7272,7 @@ fn ends_with_break() -> i32 {{
     }
 
     /// Checking a generic function (which has its own loop) from inside a multi-pass loop body
-    /// restores `declared_vars`, `declared_mut_vars`, `declared_names`, and `used_vars` cleanly
+    /// restores `declared_vars`, `declared_mut_vars` and `used_vars` cleanly
     /// across both passes.
     #[test]
     fn a_generic_call_with_a_loop_inside_a_multi_pass_loop_keeps_snapshots_in_step() {
@@ -7357,14 +7355,6 @@ fn caller(c : bool) -> i32 {
             );
         }
         assert!(!declared_mut.contains("k"));
-
-        for expected in ["unused_outer", "only_read", "a", "b", "r", "acc", "local"] {
-            assert!(
-                checker.declared_names.contains(expected),
-                "missing `{expected}` in declared_names"
-            );
-        }
-        assert!(!checker.declared_names.contains("k") && !checker.declared_names.contains("v"));
 
         // Each name is one local of `caller`, so its ID is the one with its name.
         let used = |n: &str| {
