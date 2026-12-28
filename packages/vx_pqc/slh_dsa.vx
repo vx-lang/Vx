@@ -19,7 +19,8 @@
 // The secret key is `Secret<u8>` bytes, so a caller cannot branch on it or print it.
 // `keygen_internal` returns it as `SecretBytes`, which sets its bytes to 0 when the program frees
 // it. SHAKE256 takes plain bytes, so `declassify_bytes` turns the secret key into plain bytes
-// where the hashing starts, and `vxc --audit` lists it.
+// where the hashing starts, and `vxc --audit` lists it. Key generation and signing wipe that plain
+// copy with `Vec::wipe` before they return.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
@@ -175,8 +176,9 @@ impl SlhDsa {
     let hashes = self.hashes(pk_seed);
     let mut adrs = SlhAddress::zero();
     adrs.layer = (self.d - 1) as u32;
-    let seed = declassify_bytes(sk_seed);
+    let mut seed = declassify_bytes(sk_seed);
     let root = hashes.xmss_node(SlhValue::read(&seed.slice(0, self.n), 0, hashes.w), 0u32, self.hp, &mut adrs);
+    seed.wipe();
     let mut pk = Vec<u8>::with_capacity(2 * self.n);
     append(&mut pk, pk_seed);
     root.push(&mut pk, hashes.w);
@@ -234,7 +236,7 @@ impl SlhDsa {
     if sk_secret.len() != 4 * n || addrnd.len() != n {
       panic("SLH-DSA: a secret key has 4n bytes, and addrnd has n bytes");
     }
-    let plain = declassify_bytes(sk_secret);
+    let mut plain = declassify_bytes(sk_secret);
     let sk = plain.slice(0, 4 * n);
     let hashes = self.hashes(&sk.slice(2 * n, 3 * n));
     let sk_seed = SlhValue::read(&sk, 0, hashes.w);
@@ -255,6 +257,7 @@ impl SlhDsa {
     hashes.fors_sign(&md, sk_seed, &mut adrs, &mut sig);
     let pk_fors = hashes.fors_pk_from_sig(&sig.slice(0, sig.len()), n, &md, &mut adrs);
     hashes.ht_sign(pk_fors, sk_seed, tree, leaf, &mut sig);
+    plain.wipe();
     return sig;
   }
 

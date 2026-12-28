@@ -15,7 +15,8 @@
 //
 // The scalar is secret, and so is each value that depends on it. They are `Secret` values, so the
 // code cannot branch on them, divide by them or index with them. The loops and the indexes use
-// public numbers only, and `swap` picks with `Choice::select`, which has no branch.
+// public numbers only, and `swap` picks with `Choice::select`, which has no branch. The `Drop` of
+// a number sets its limbs to 0 with `Vec::wipe`.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
@@ -32,6 +33,12 @@ const A24_LOW : i64 = 0xDB41i64;
 // A number modulo p in 16 limbs. Limb i counts 2^(16 i).
 struct Fe {
   limbs : Vec<Secret<i64>>,
+}
+
+impl Drop for Fe {
+  fn drop(self : &mut Fe) -> void {
+    self.limbs.wipe();
+  }
 }
 
 // The number `x`, for `x` below 2^16.
