@@ -1908,23 +1908,21 @@ impl<'a> TypeChecker<'a> {
         {
             if let Expr::Identifier(id) = &**iterable {
                 let index = format!("$for_index_{}_{}", loop_span.line, loop_span.column);
-                let name = |n: &str| {
-                    Expr::Identifier(syntax::expr::IdentifierExpr {
-                        local: None,
-                        name: n.into(),
-                        span: loop_span,
-                    })
-                };
+                let index_local = self.new_local(&index, crate::syntax::LocalKind::For);
                 let item = Expr::IndexAccess(syntax::expr::IndexAccessExpr::new(
                     Box::new(Expr::Identifier(id.clone())),
-                    Box::new(name(&index)),
+                    Box::new(Expr::Identifier(syntax::expr::IdentifierExpr {
+                        local: Some(index_local),
+                        name: index.as_str().into(),
+                        span: loop_span,
+                    })),
                     loop_span,
                 ));
                 let len = Self::method_call_on(Expr::Identifier(id.clone()), "len", loop_span);
                 let mut item_let =
                     syntax::stmt::LetDeclStmt::new(iter.clone(), false, None, item, loop_span);
-                // The program's loop variable is now this `let`.
-                item_let.local = local.take();
+                // The program's loop variable is now this `let`, and the loop binds the index.
+                item_let.local = local.replace(index_local);
                 body.insert(0, Statement::LetDecl(item_let));
                 **iterable = Expr::Range(syntax::expr::RangeExpr::new(
                     Box::new(Expr::Number(syntax::expr::NumberExpr::new(
