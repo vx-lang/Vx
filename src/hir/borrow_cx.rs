@@ -178,7 +178,7 @@ pub(crate) struct BorrowCx {
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     /// The value holds what it borrows while the rest of it is checked.
-    pub(crate) pending_lets: Vec<(String, usize)>,
+    pub(crate) pending_lets: Vec<(Holder, usize)>,
     /// For each method call whose arguments the checker is checking now, innermost last: the
     /// borrow of its receiver that lasts until the call runs, the name of the method, and
     /// whether the method takes `&mut self`.
@@ -827,9 +827,9 @@ impl BorrowCx {
     }
 
     /// A `let` starts: its value holds the borrows that it makes while the checker checks it.
-    /// Its variable will be held at `depth`.
-    pub(crate) fn start_let(&mut self, name: &str, depth: usize) {
-        self.pending_lets.push((name.to_string(), depth));
+    /// Its variable `holder` will be held at `depth`.
+    pub(crate) fn start_let(&mut self, holder: Holder, depth: usize) {
+        self.pending_lets.push((holder, depth));
     }
 
     /// The checker checked the value of the innermost `let` that [`Self::start_let`] started.
@@ -840,9 +840,13 @@ impl BorrowCx {
     /// Whether the value of a `let` that the checker checks now holds `record`. The variable of
     /// the `let` is not declared yet, but its value is in use until the `let` ends.
     pub(crate) fn held_by_pending_let(&self, record: &BorrowRecord) -> bool {
-        record
-            .holder_name()
-            .is_some_and(|holder| self.pending_lets.iter().any(|(p, _)| p == holder))
+        (record.borrower.as_ref()).is_some_and(|holder| self.is_pending_let(holder))
+    }
+
+    /// Whether `holder` is the variable of a `let` whose value the checker checks now. An older
+    /// variable of the name is not.
+    pub(crate) fn is_pending_let(&self, holder: &Holder) -> bool {
+        (self.pending_lets.iter()).any(|(p, _)| p.may_be_used_as(&holder.name, holder.local))
     }
 
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.

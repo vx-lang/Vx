@@ -382,7 +382,7 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .pending_lets
             .iter()
-            .any(|(n, d)| n == name && *d == to_depth);
+            .any(|(p, d)| p.may_be_used_as(name, to.local) && *d == to_depth);
         let ty = |v: &crate::hir::env::ScopeVar| match to.local {
             Some(local) => v.of_local(local).map(|(ty, _)| ty.clone()),
             None => Some(v.ty.0.clone()),

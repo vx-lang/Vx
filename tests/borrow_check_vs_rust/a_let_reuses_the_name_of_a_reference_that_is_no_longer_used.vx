@@ -1,0 +1,17 @@
+// The first `r` borrows `x`, and the program does not use it after the `println!`. So its borrow
+// is over, and the value of a new `let r` can borrow `x` as `&mut`.
+//
+// RUST: accepts
+// VX: accepts
+fn bump(x : &mut i64) -> i64 {
+  *x = *x + 1i64;
+  return *x;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let r = &x;
+  println!("{}", *r);
+  let r = bump(&mut x);
+  return r as i32;
+}
