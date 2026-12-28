@@ -391,7 +391,8 @@ impl<'a> TypeChecker<'a> {
                     };
                     // A captured reference or borrowed holder: the closure holds what it borrows.
                     let source = self.holder_of_use(id);
-                    self.copy_borrows_tracked(&source, name, self.scopes.len());
+                    let to = self.holder_of(name);
+                    self.copy_borrows_tracked(&source, &to, self.scopes.len());
                 }
                 if let Some(PreparedView::Closure(closure_views)) = prepared {
                     for (view, view_is_mut) in closure_views {

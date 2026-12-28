@@ -870,13 +870,6 @@ impl AssignmentTarget {
         }
     }
 
-    pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
-        match self {
-            Self::BorrowHolder { name, .. } => Some(name.clone()),
-            _ => None,
-        }
-    }
-
     /// The variable that holds the borrows of the value.
     pub(crate) fn holder(&self) -> Option<Holder> {
         match self {
@@ -899,9 +892,13 @@ impl AssignmentTarget {
         }
     }
 
-    pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
+    pub(crate) fn depth_for(&self, holder: &Holder) -> Option<usize> {
         match self {
-            Self::BorrowHolder { name, depth, .. } if name.as_ref() == holder => Some(*depth),
+            Self::BorrowHolder { name, local, depth }
+                if name.as_ref() == holder.name && *local == holder.local =>
+            {
+                Some(*depth)
+            }
             _ => None,
         }
     }
@@ -1568,24 +1565,39 @@ impl<'a> TypeChecker<'a> {
         declared.max(pending)
     }
 
-    pub(crate) fn declared_holder_depth(&self, name: &str) -> Option<usize> {
-        self.scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1)
+    /// [`Self::holder_depth`] for the variable of `holder`, also when a later variable of its
+    /// name hides it.
+    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
+        let pending = (self.borrow.pending_lets.iter().rev())
+            .find(|(n, _)| *n == holder.name)
+            .map(|(_, d)| *d);
+        self.declared_holder_depth(holder).max(pending)
     }
 
-    pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
-        if let Some(depth) = self.current_assignment_target.depth_for(name) {
+    /// One past the innermost scope that declares the variable of `holder`, also when a later
+    /// variable of its name hides it.
+    pub(crate) fn declared_holder_depth(&self, holder: &Holder) -> Option<usize> {
+        let declares = |s: &HashMap<crate::symbol::Symbol, ScopeVar>| {
+            let var = s.get(holder.name.as_str());
+            match holder.local {
+                Some(l) => var.is_some_and(|v| v.of_local(l).is_some()),
+                None => var.is_some(),
+            }
+        };
+        self.scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
+    }
+
+    pub(crate) fn borrow_holder_depth(&self, holder: &Holder) -> usize {
+        if let Some(depth) = self.current_assignment_target.depth_for(holder) {
             return depth;
         }
-        self.declared_holder_depth(name)
+        self.declared_holder_depth(holder)
             .unwrap_or(self.scopes.len())
     }
 
-    pub(crate) fn target_borrow_depth(&self, holder: Option<&str>) -> usize {
-        if let Some(name) = holder {
-            return self.borrow_holder_depth(name);
+    pub(crate) fn target_borrow_depth(&self, holder: Option<&Holder>) -> usize {
+        if let Some(holder) = holder {
+            return self.borrow_holder_depth(holder);
         }
         self.current_assignment_target
             .borrow_depth()
@@ -1659,18 +1671,19 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_borrows_since(
         &mut self,
         before: &crate::hir::borrow_cx::BorrowTable,
-        holder: Option<&str>,
+        holder: Option<&Holder>,
     ) {
-        let held = |n: &str| {
-            holder != Some(n)
-                && (self.borrow.is_running_task(n)
-                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some())
+        let held = |h: &Holder| {
+            holder != Some(h)
+                && (self.borrow.is_running_task(&h.name)
+                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, &h.name)
+                        .is_some())
         };
         let unheld: Vec<_> = self
             .borrow
             .added_copies_since(before)
             .into_iter()
-            .filter(|(_, r)| !r.holder_name().is_some_and(held))
+            .filter(|(_, r)| !r.borrower.as_ref().is_some_and(held))
             .collect();
         self.borrow.forget_one_copy_each(unheld);
     }
@@ -1742,6 +1755,19 @@ impl<'a> TypeChecker<'a> {
         Holder {
             name: id.name.to_string(),
             local: self.local_of_this_use(id),
+        }
+    }
+
+    /// The variable of the use `id` as the target of a store, which holds the borrows of the
+    /// value until the scope of that variable ends.
+    pub(crate) fn borrow_holder_target(&self, id: &IdentifierExpr) -> AssignmentTarget {
+        let holder = self.holder_of_use(id);
+        AssignmentTarget::BorrowHolder {
+            depth: self
+                .declared_holder_depth(&holder)
+                .unwrap_or(self.scopes.len()),
+            name: id.name.clone(),
+            local: holder.local,
         }
     }
 

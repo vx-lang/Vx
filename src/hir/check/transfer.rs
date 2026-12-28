@@ -1877,8 +1877,8 @@ impl<'a> TypeChecker<'a> {
         // `wait`, so the token holds the borrow until then.
         if let Some(borrows) = async_borrows {
             if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
-                let token = self.current_assignment_target.borrower();
-                self.end_borrows_since(&borrows, token.as_deref());
+                let token = self.current_assignment_target.holder();
+                self.end_borrows_since(&borrows, token.as_ref());
             }
         }
         let target_mem = t.space.clone();

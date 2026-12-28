@@ -747,8 +747,8 @@ impl<'a> TypeChecker<'a> {
                                 base_snapshots
                                     .entry(base.clone())
                                     .or_insert_with(|| self.borrow.snapshot_base(&base));
-                                if let Some(target) = self.current_assignment_target.borrower() {
-                                    if self.borrow.has_borrowed(&base, &self.holder_of(&target)) {
+                                if let Some(target) = self.current_assignment_target.holder() {
+                                    if self.borrow.has_borrowed(&base, &target) {
                                         borrowed_before.insert(base.clone());
                                     }
                                 }
@@ -1025,7 +1025,7 @@ impl<'a> TypeChecker<'a> {
         span: &Span,
     ) {
         let (result_is_mut, result_holds_ref) = result;
-        let target = self.current_assignment_target.borrower();
+        let target = self.current_assignment_target.holder();
         let mut deriving = std::collections::HashSet::new();
         if summary.includes(0) {
             if let Some((base, _)) = self.arg_reborrow_var(receiver) {
@@ -1071,9 +1071,9 @@ impl<'a> TypeChecker<'a> {
             prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
             if deriving.contains(&base) {
                 self.borrow
-                    .coarsen_new_borrows(&base, &prev, target.as_deref());
+                    .coarsen_new_borrows(&base, &prev, target.as_ref());
             } else {
-                self.borrow.retain_present(&base, &prev, target.as_deref());
+                self.borrow.retain_present(&base, &prev, target.as_ref());
             }
         }
     }
@@ -1142,9 +1142,9 @@ impl<'a> TypeChecker<'a> {
         if !self.current_assignment_target.collects_borrows() {
             return;
         }
-        let target = self.current_assignment_target.borrower();
-        let depth = self.target_borrow_depth(target.as_deref());
-        self.copy_borrows_through_to_coarsened_tracked(source, target.as_deref(), depth);
+        let target = self.current_assignment_target.holder();
+        let depth = self.target_borrow_depth(target.as_ref());
+        self.copy_borrows_through_to_coarsened_tracked(source, target.as_ref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -1251,7 +1251,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.coarsen_new_borrows(
                     base,
                     &prev,
-                    self.current_assignment_target.borrower().as_deref(),
+                    self.current_assignment_target.holder().as_ref(),
                 );
                 continue;
             }
@@ -1262,12 +1262,12 @@ impl<'a> TypeChecker<'a> {
             self.borrow.retain_present(
                 base,
                 &prev,
-                self.current_assignment_target.borrower().as_deref(),
+                self.current_assignment_target.holder().as_ref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
-                if let Some(target) = self.current_assignment_target.borrower() {
-                    self.borrow.forget_borrower(base, &self.holder_of(&target));
+                if let Some(target) = self.current_assignment_target.holder() {
+                    self.borrow.forget_borrower(base, &target);
                 }
             }
         }
@@ -1282,7 +1282,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.retain_present(
                     &base,
                     prev,
-                    self.current_assignment_target.borrower().as_deref(),
+                    self.current_assignment_target.holder().as_ref(),
                 );
             }
         }
@@ -1823,7 +1823,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.retain_present(
                         base,
                         snap.as_deref().unwrap_or(&[]),
-                        self.current_assignment_target.borrower().as_deref(),
+                        self.current_assignment_target.holder().as_ref(),
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
@@ -5240,7 +5240,7 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let before_arg = (self.current_assignment_target.borrower().is_some()
+                    let before_arg = (self.current_assignment_target.holder().is_some()
                         && !self.speculating)
                         .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let expected = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty);
@@ -5258,7 +5258,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     });
                     if let (Some((before, mark)), Some(target)) =
-                        (&before_arg, self.current_assignment_target.borrower())
+                        (&before_arg, self.current_assignment_target.holder())
                     {
                         if !self.type_can_hold_reference(&ty) {
                             self.forget_new_borrows_of_tracked(&target, before, mark);
@@ -5618,7 +5618,7 @@ impl<'a> TypeChecker<'a> {
                                 self.borrow.retain_present(
                                     &base,
                                     prev,
-                                    self.current_assignment_target.borrower().as_deref(),
+                                    self.current_assignment_target.holder().as_ref(),
                                 );
                             }
                         }

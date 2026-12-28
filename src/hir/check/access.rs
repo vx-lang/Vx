@@ -2361,7 +2361,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn reborrow_mut_variable(
         &mut self,
         from: &IdentifierExpr,
-        holder: &str,
+        holder: &crate::hir::env::Holder,
         holder_ty: Option<&Type>,
     ) {
         self.reborrow_mut_variable_to(from, Some(holder), holder_ty);
@@ -2370,11 +2370,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn reborrow_mut_variable_to(
         &mut self,
         from: &IdentifierExpr,
-        holder: Option<&str>,
+        holder: Option<&crate::hir::env::Holder>,
         holder_ty: Option<&Type>,
     ) {
         if self.speculating
-            || holder.map(|h| self.holder_of(h)) == Some(self.holder_of_use(from))
+            || holder == Some(&self.holder_of_use(from))
             || !matches!(
                 self.type_of_local(from),
                 Some(Type::Borrow { is_mut: true, .. })
@@ -2384,7 +2384,8 @@ impl<'a> TypeChecker<'a> {
         }
         // Inside the value of `let holder = ..`, as for a branch's value, the `let` checks the
         // reborrow when the value is done.
-        let in_a_let = holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h));
+        let in_a_let =
+            holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| *p == h.name));
         if !in_a_let {
             self.refuse_a_mut_copy_while_shared(from, holder_ty);
         }
@@ -2395,7 +2396,7 @@ impl<'a> TypeChecker<'a> {
                 through_reference: false,
                 is_mut: true,
                 scope_depth: self.target_borrow_depth(holder),
-                borrower: holder.map(|h| self.holder_of(h)),
+                borrower: holder.cloned(),
                 path: Vec::new(),
             },
         );
@@ -2447,11 +2448,11 @@ impl<'a> TypeChecker<'a> {
     /// So a field of a literal, or a payload of a variant, checks the copy of a `&mut` itself.
     pub(crate) fn refuse_a_mut_copy_into_a_pending_let(
         &mut self,
-        holder: Option<&str>,
+        holder: Option<&crate::hir::env::Holder>,
         value: &Expr,
         part_ty: &Type,
     ) {
-        if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| p == h)) {
+        if holder.is_some_and(|h| self.borrow.pending_lets.iter().any(|(p, _)| *p == h.name)) {
             for from in Self::value_variables(value) {
                 self.refuse_a_mut_copy_while_shared(&from, Some(part_ty));
             }
@@ -2476,8 +2477,8 @@ impl<'a> TypeChecker<'a> {
         is_mut: bool,
         through_reference: bool,
     ) {
-        let borrower = self.current_assignment_target.borrower();
-        let depth = self.target_borrow_depth(borrower.as_deref());
+        let borrower = self.current_assignment_target.holder();
+        let depth = self.target_borrow_depth(borrower.as_ref());
         self.borrow.record(
             base,
             BorrowRecord {
@@ -2485,7 +2486,7 @@ impl<'a> TypeChecker<'a> {
                 through_reference,
                 is_mut,
                 scope_depth: depth,
-                borrower: self.current_assignment_target.holder(),
+                borrower,
                 path,
             },
         );
@@ -4256,7 +4257,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         use crate::hir::check::escape::ValuePart;
         use crate::hir::provenance::ReturnProvenance;
-        let Some(holder) = self.current_assignment_target.borrower() else {
+        let Some(holder) = self.current_assignment_target.holder() else {
             return;
         };
         let mut places = Vec::new();
@@ -4290,7 +4291,7 @@ impl<'a> TypeChecker<'a> {
             crate::hir::places::push_whole(&mut coarsened);
             let Some(at) = added.iter().position(|(base, r)| {
                 base.name.as_ref() == root
-                    && r.holder_name() == Some(holder.as_ref())
+                    && r.is_held_by(&holder)
                     && (r.path == path || r.path == coarsened)
                     && r.carried_from.is_none()
                     && !r.through_reference
@@ -4299,17 +4300,13 @@ impl<'a> TypeChecker<'a> {
             };
             let was_coarsened = added[at].1.path == coarsened && path != coarsened;
             ended.push(added.swap_remove(at));
-            let depth = self.target_borrow_depth(Some(holder.as_ref()));
+            let depth = self.target_borrow_depth(Some(&holder));
             if was_coarsened {
                 let source = self.visible_holder(&root);
-                self.copy_borrows_through_to_coarsened_tracked(
-                    &source,
-                    Some(holder.as_ref()),
-                    depth,
-                );
+                self.copy_borrows_through_to_coarsened_tracked(&source, Some(&holder), depth);
             } else {
                 let source = self.visible_holder(&root);
-                self.copy_borrows_through_to_tracked(&source, Some(holder.as_ref()), depth);
+                self.copy_borrows_through_to_tracked(&source, Some(&holder), depth);
             }
         }
         self.borrow.forget_one_copy_each(ended);
@@ -4385,7 +4382,7 @@ impl<'a> TypeChecker<'a> {
                     if !self.type_can_hold_reference(&resolved_ty)
                         && !matches!(resolved_ty, Type::Pointer(..))
                     {
-                        if let Some(target) = self.current_assignment_target.borrower() {
+                        if let Some(target) = self.current_assignment_target.holder() {
                             self.forget_new_borrows_of_tracked(&target, before, mark);
                         }
                         self.end_unheld_borrows_since(before);

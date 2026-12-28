@@ -1137,7 +1137,8 @@ impl<'a> TypeChecker<'a> {
                 for var in passed_on {
                     if var != holder.as_ref() {
                         let source = self.visible_holder(&var);
-                        self.copy_borrows_through_tracked(&source, holder.as_ref(), depth);
+                        let to = self.holder_of(holder.as_ref());
+                        self.copy_borrows_through_tracked(&source, &to, depth);
                     }
                 }
             }
