@@ -1985,18 +1985,21 @@ impl<'a> TypeChecker<'a> {
     /// A variable from outside a `spawn on` region, with the statements `stmts` and the value
     /// `ret`, that can free memory. The task of the region reaches the memory of the code around
     /// it only through such a variable. `declared` holds the variables of a loop body that the
-    /// checker has not checked yet.
+    /// checker has not checked yet. A variable that the region declares is not in scope yet.
     pub(crate) fn region_frees_through(
         &mut self,
         stmts: &[Statement],
         ret: Option<&Expr>,
         declared: &HashMap<String, Type>,
     ) -> Option<crate::symbol::Symbol> {
-        let mut names = Vec::new();
+        let mut uses: Vec<IdentifierExpr> = Vec::new();
         let mut note = |e: &Expr| {
             if let Expr::Identifier(id) = e {
-                if !names.contains(&id.name) {
-                    names.push(id.name.clone());
+                if !uses
+                    .iter()
+                    .any(|u| u.name == id.name && u.local == id.local)
+                {
+                    uses.push(id.clone());
                 }
             }
         };
@@ -2004,16 +2007,15 @@ impl<'a> TypeChecker<'a> {
         if let Some(r) = ret {
             crate::syntax::visit_expr(r, &mut note);
         }
-        names.into_iter().find(|name| {
-            let outside =
-                declared.contains_key(name.as_ref()) || self.lookup(name.as_ref()).is_some();
-            let use_of = Expr::Identifier(IdentifierExpr {
-                local: None,
-                name: name.clone(),
-                span: Span::default(),
-            });
-            outside && self.scan_can_free(&use_of, None, declared)
-        })
+        let found = uses.into_iter().find(|id| {
+            let outside = declared.contains_key(id.name.as_ref())
+                || match id.local {
+                    Some(l) => self.is_a_local_in_scope(l),
+                    None => self.lookup(id.name.as_ref()).is_some(),
+                };
+            outside && self.scan_can_free(&Expr::Identifier(id.clone()), None, declared)
+        });
+        found.map(|id| id.name)
     }
 
     /// Whether the drop of a value of the type `ty` can free memory.
