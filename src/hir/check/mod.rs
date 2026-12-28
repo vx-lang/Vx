@@ -53,6 +53,7 @@ pub mod projection;
 pub mod range_facts;
 pub mod range_quantifiers;
 pub mod raw;
+pub mod reference_places;
 pub mod region_traffic;
 pub mod repeated_transfers;
 pub mod safe_mlir;

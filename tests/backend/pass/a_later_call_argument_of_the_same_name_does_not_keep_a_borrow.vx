@@ -1,0 +1,103 @@
+//===- a_later_call_argument_of_the_same_name_does_not_keep_a_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call keeps the borrows of the variables that its other arguments use. Here the first `a`
+// borrows `x` and is not used after `*a = 5`. The argument `a` is a second variable, which
+// borrows `y`. So `&x` is correct, in the same block, in an inner block, in a method call, and
+// after the argument `a`. In the last function, the call calls a second closure `g`, so the
+// borrow of the first `g` ends too.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}57 57 57 57 33{{$}}
+
+fn f(p : &i64, q : &mut i64) -> void {
+  *q = *q + *p;
+}
+
+fn g(q : &mut i64, p : &i64) -> void {
+  *q = *q + *p;
+}
+
+struct Adder {
+  k : i64,
+}
+
+impl Adder {
+  fn add(self : &Self, p : &i64, q : &mut i64) -> void {
+    *q = *q + *p + self.k;
+  }
+}
+
+fn in_the_same_block() -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let a = &mut x;
+  *a = 5;
+  let a = &mut y;
+  f(&x, a);
+  return x * 10 + y;
+}
+
+fn in_an_inner_block() -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let a = &mut x;
+  *a = 5;
+  if y > 0 {
+    let a = &mut y;
+    f(&x, a);
+  }
+  return x * 10 + y;
+}
+
+fn in_a_method_call() -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let s = Adder { k: 0i64 };
+  let a = &mut x;
+  *a = 5;
+  let a = &mut y;
+  s.add(&x, a);
+  return x * 10 + y;
+}
+
+fn after_the_argument() -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let a = &mut x;
+  *a = 5;
+  let a = &mut y;
+  g(a, &x);
+  return x * 10 + y;
+}
+
+fn a_closure_of_the_same_name() -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let g = |p : &i64| -> void {
+    x = x + *p;
+  };
+  g(&y);
+  let g = |p : &i64| -> i64 {
+    return *p;
+  };
+  let r = g(&x);
+  return x * 10 + r;
+}
+
+fn main() -> i32 {
+  println!(
+    "{} {} {} {} {}",
+    in_the_same_block(),
+    in_an_inner_block(),
+    in_a_method_call(),
+    after_the_argument(),
+    a_closure_of_the_same_name()
+  );
+  return 0;
+}

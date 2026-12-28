@@ -17,26 +17,35 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
-use crate::hir::borrow_cx::BorrowKey;
+use crate::hir::borrow_cx::BorrowedVar;
 use crate::hir::env::RefProvenance;
 use crate::hir::places;
 
 /// What a view borrows: each tensor it may point into, with the path inside it, and where
 /// those tensors live (`None` when the checker cannot tell). A view chosen by an `if` or a
-/// `match` may point into any of several tensors.
-#[derive(Clone, PartialEq, Eq)]
+/// `match` may point into any of several tensors. Each tensor is a variable with its ID, so a
+/// view of the view borrows the same variable after a later `let` hides its name.
+#[derive(Clone)]
 pub(crate) struct View {
-    pub(crate) owners: Vec<(BorrowKey, Vec<String>)>,
+    pub(crate) owners: Vec<(BorrowedVar, Vec<String>)>,
     /// The tensors behind a reference among `owners`: `q` for `rq[1]` with `rq = &q`. The
     /// view keeps them borrowed too, but conflicts are checked on the reference, which
     /// already holds its own borrow of them.
-    pub(crate) behind: Vec<(BorrowKey, Vec<String>)>,
+    pub(crate) behind: Vec<(BorrowedVar, Vec<String>)>,
     pub(crate) provenance: Option<RefProvenance>,
     /// A broadcast, or a view made from one. It repeats elements, so they are not in one block.
     pub(crate) repeats: bool,
     /// The shared reference (`&`) that the view goes through, as the program names it: `t` for
     /// `t[2]` with `t : &Tensor<..>`. Such a view only allows reading.
     pub(crate) through_shared: Option<String>,
+}
+
+/// View borrows resolved from a `let` initializer before the new binding shadows an outer name.
+pub(crate) enum PreparedView {
+    /// A tensor view value (`q[i]`, `h.t`, `r.reshape(..)`).
+    View(View),
+    /// Views captured by a closure literal, each with whether the captured view is mutable.
+    Closure(Vec<(View, bool)>),
 }
 
 impl View {
@@ -84,23 +93,91 @@ pub(crate) struct ExprTailSummary {
 }
 
 impl<'a> TypeChecker<'a> {
-    pub(crate) fn view_for(&self, name: &str) -> Option<&View> {
-        let key = self.var_key(name)?;
-        self.borrow.views.get(&key)
+    /// The view that the variable `local` holds.
+    pub(crate) fn view_of_local(&self, local: LocalId) -> Option<&View> {
+        self.borrow.views.get(&local)
     }
 
-    pub(crate) fn remove_view(&mut self, name: &str) {
-        if let Some(key) = self.var_key(name) {
-            self.borrow.views.remove(&key);
+    /// The view that the variable of the use `id` holds.
+    pub(crate) fn view_for_use(&self, id: &IdentifierExpr) -> Option<&View> {
+        self.view_of_local(self.local_of_use(id)?)
+    }
+
+    /// The view that the variable of `name` here holds.
+    pub(crate) fn view_for(&self, name: &str) -> Option<&View> {
+        self.view_of_local(self.local_of(name)?)
+    }
+
+    /// The variable of the use `id` holds no view now: it got a new value.
+    pub(crate) fn remove_view_of_use(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
+            self.borrow.views.remove(&local);
         }
+    }
+
+    /// Removes a branch-local reference from `view.owners` before its scope closes, promoting any
+    /// entry in `view.behind` that no surviving reference in `view.owners` aliases into
+    /// `view.owners`. A branch-local tensor stays in `view.owners` so E4005 can still report it.
+    fn close_branch_view(&self, mut view: View) -> View {
+        let Some(closing) = self.scopes.last() else {
+            return view;
+        };
+        let in_closing_scope = |owner: &BorrowedVar| {
+            closing
+                .get(&owner.name)
+                .is_some_and(|v| owner.local.is_none_or(|l| v.of_local(l).is_some()))
+        };
+        let mut dropped_ref = false;
+        view.owners.retain(|(owner, _)| {
+            let is_closing_ref = in_closing_scope(owner)
+                && self
+                    .type_of_local(&owner.as_use())
+                    .is_some_and(Self::is_ref_type);
+            dropped_ref |= is_closing_ref;
+            !is_closing_ref
+        });
+        if !dropped_ref {
+            return view;
+        }
+        view.behind.retain(|(owner, _)| !in_closing_scope(owner));
+        let still_behind: Vec<(BorrowedVar, Vec<String>)> = view
+            .owners
+            .iter()
+            .filter(|(owner, _)| {
+                self.type_of_local(&owner.as_use())
+                    .is_some_and(Self::is_ref_type)
+            })
+            .flat_map(|(owner, view_path)| {
+                let holder = crate::hir::env::Holder {
+                    name: owner.name.to_string(),
+                    local: owner.local,
+                };
+                self.borrow
+                    .borrowed_by(&holder)
+                    .into_iter()
+                    .map(move |(target, path)| (target, places::join_paths(&path, view_path)))
+            })
+            .collect();
+        let mut kept_behind = Vec::new();
+        for entry in std::mem::take(&mut view.behind) {
+            let covered = still_behind
+                .iter()
+                .any(|(target, path)| *target == entry.0 && self.places_may_alias(path, &entry.1));
+            if covered {
+                kept_behind.push(entry);
+            } else if !view.owners.contains(&entry) {
+                view.owners.push(entry);
+            }
+        }
+        view.behind = kept_behind;
+        view
     }
 
     pub(crate) fn capture_expr_tail(&self, expr: &Expr, ty: &Type, summary: &mut ExprTailSummary) {
         if self.speculating {
             return;
         }
-        if let Some(v) = self.view_of(expr, ty) {
-            let v = self.close_branch_view(v, self.scopes.len());
+        if let Some(v) = self.view_of(expr, ty).map(|v| self.close_branch_view(v)) {
             summary.view = match summary.view.take() {
                 Some(prev) => View::join(vec![prev, v]),
                 None => Some(v),
@@ -142,10 +219,11 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         match expr {
-            Expr::Identifier(id) => self.view_for(id.name.as_ref()).cloned(),
+            Expr::Identifier(id) => self.view_for_use(id).cloned(),
             Expr::MemberAccess(m) if self.closure_moves_field(m) => None,
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
-                let (root, path) = Self::extract_base_and_path(expr)?;
+                let (_, path) = Self::extract_base_and_path(expr)?;
+                let root = places::root_use(expr).expect("a place with a path has a root");
                 let mut view = self.view_into(root, path);
                 // `h.r[2]` with `h.r : &Tensor<..>`, or `(*t)[2]`.
                 if view.through_shared.is_none() {
@@ -158,7 +236,7 @@ impl<'a> TypeChecker<'a> {
                     || mc.method_name.as_ref() == "broadcast" =>
             {
                 let mut view = match &*mc.base {
-                    Expr::Identifier(id) => self.view_into(id.name.to_string(), Vec::new()),
+                    Expr::Identifier(id) => self.view_into(id, Vec::new()),
                     base => self.view_of(base, ty)?,
                 };
                 for (_, path) in view.owners.iter_mut().chain(&mut view.behind) {
@@ -166,11 +244,6 @@ impl<'a> TypeChecker<'a> {
                 }
                 view.repeats |= mc.method_name.as_ref() == "broadcast";
                 Some(view)
-            }
-            // The views that the branches kept when they ended. A name in them can mean a
-            // variable that has ended.
-            Expr::If(_) | Expr::Match(_) if self.borrow.expr_views.contains_key(&expr.span()) => {
-                View::join(self.borrow.expr_views[&expr.span()].clone())
             }
             Expr::If(i) => {
                 if let Some(summary) = self.borrow.expr_tails.get(&i.span) {
@@ -221,11 +294,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A view of `path` inside the variable `root`. When `root` is itself a view, or a
-    /// reference, the view borrows what `root` borrows.
-    pub(crate) fn view_into(&self, root: String, path: Vec<String>) -> View {
-        if let Some(outer) = self.view_for(root.as_str()) {
-            let extend = |list: &[(BorrowKey, Vec<String>)]| {
+    /// A view of `path` inside the variable of the use `root`. When that variable is itself a
+    /// view, or a reference, the view borrows what it borrows.
+    pub(crate) fn view_into(&self, root: &IdentifierExpr, path: Vec<String>) -> View {
+        if let Some(outer) = self.view_for_use(root) {
+            let extend = |list: &[(BorrowedVar, Vec<String>)]| {
                 list.iter()
                     .map(|(o, p)| (o.clone(), places::join_paths(p, &path)))
                     .collect()
@@ -238,19 +311,17 @@ impl<'a> TypeChecker<'a> {
                 through_shared: outer.through_shared.clone(),
             };
         }
+        let owner = self.borrowed_var_of_use(root);
+        let root = root.name.to_string();
         let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
         if root_ty.as_ref().is_some_and(Self::is_ref_type) {
-            let provenance = match self.borrow.current_params.get(root.as_str()) {
-                Some(_) => Some(RefProvenance::External),
-                None => self.borrow.ref_provenance.get(root.as_str()).copied(),
-            };
+            let provenance = self.binding_ref_provenance(&root);
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
-            let root_key = self.base_key(&root);
             let repeats = self.refers_to_a_broadcast(&root);
             let behind = self
                 .borrow
-                .borrowed_by(&root_key)
+                .borrowed_by(&self.visible_holder(&root))
                 .into_iter()
                 .map(|(o, p)| (o, places::join_paths(&p, &path)))
                 .collect();
@@ -261,97 +332,43 @@ impl<'a> TypeChecker<'a> {
             let through_shared =
                 matches!(root_ty, Some(Type::Borrow { is_mut: false, .. })).then(|| root.clone());
             return View {
-                owners: vec![(root_key, owner_path)],
+                owners: vec![(owner, owner_path)],
                 behind,
                 provenance,
                 repeats,
                 through_shared,
             };
         }
-        let (owner, provenance) = match root_ty {
-            Some(_) => (
-                self.base_key(&root),
-                RefProvenance::Local(self.scope_depth_of(&root)),
-            ),
+        let provenance = match root_ty {
+            Some(_) => Some(RefProvenance::Local(self.scope_depth_of(&root))),
             // The owner was declared in a block that has ended: the block of an `if` arm
             // whose value is this view.
-            None => (
-                BorrowKey::new(root, self.scopes.len() + 1),
-                RefProvenance::Local(self.current_scope_depth() + 1),
-            ),
+            None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
         View {
             owners: vec![(owner, path)],
             behind: Vec::new(),
-            provenance: Some(provenance),
+            provenance,
             repeats: false,
             through_shared: None,
         }
     }
 
-    /// Drops branch-local references from `view` when their scope (`closing_depth`) ends, so a
-    /// later block at the same depth with the same name does not inherit a stale borrow. Any
-    /// surviving tensor in `behind` that is no longer fronted by a surviving reference moves into
-    /// `owners` so conflict and mutability checks still run on it.
-    pub(crate) fn close_branch_view(&self, mut view: View, closing_depth: usize) -> View {
-        let mut dropped_ref = false;
-        view.owners.retain(|(owner, _)| {
-            let local_ref = owner.scope_depth >= closing_depth
-                && self.type_at_key(owner).is_some_and(Self::is_ref_type);
-            dropped_ref |= local_ref;
-            !local_ref
-        });
-        view.behind
-            .retain(|(owner, _)| owner.scope_depth < closing_depth);
-        if dropped_ref {
-            let still_behind: Vec<(BorrowKey, Vec<String>)> = view
-                .owners
-                .iter()
-                .chain(&view.behind)
-                .filter(|(owner, _)| self.type_at_key(owner).is_some_and(Self::is_ref_type))
-                .flat_map(|(owner, path)| {
-                    self.borrow
-                        .borrowed_by(owner)
-                        .into_iter()
-                        .map(|(target, target_path)| {
-                            (target, places::join_paths(&target_path, path))
-                        })
-                })
-                .collect();
-            let mut remaining_behind = Vec::new();
-            for entry in std::mem::take(&mut view.behind) {
-                let covered = still_behind.iter().any(|(target, path)| {
-                    *target == entry.0 && self.places_may_alias(path, &entry.1)
-                });
-                if covered {
-                    remaining_behind.push(entry);
-                } else if !view.owners.contains(&entry) {
-                    view.owners.push(entry);
-                }
-            }
-            view.behind = remaining_behind;
-        }
-        view
-    }
-
-    /// `let name = expr`: when `expr` is a view, record that `name` borrows each tensor it
-    /// may point into, mutably when `name` is declared `mut`. A closure that uses a view
-    /// borrows what the view borrows, for as long as the closure is used.
-    pub(crate) fn bind_view(
+    /// Resolve a view or closure's view captures and check owner permissions before the new `let`
+    /// shadows any outer variable of the same name.
+    pub(crate) fn prepare_view(
         &mut self,
-        key: &crate::hir::borrow_cx::BorrowKey,
-        local: crate::syntax::LocalId,
-        is_mut: bool,
         expr: &Expr,
         ty: &Type,
+        is_mut: bool,
         span: &crate::syntax::Span,
-    ) {
+    ) -> Option<PreparedView> {
         if self.speculating {
-            return;
+            return None;
         }
-        self.borrow.declared_views.remove(&local);
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
+                let mut closure_views = Vec::new();
                 for (_, field) in &s.fields {
                     let captured = match field {
                         Expr::Borrow(b) => &*b.expr,
@@ -360,39 +377,18 @@ impl<'a> TypeChecker<'a> {
                     let Expr::Identifier(id) = captured else {
                         continue;
                     };
-                    // A captured view or reference: check view conflicts before copying borrows
-                    // onto `key` so the new closure does not conflict with its own borrow.
-                    let Some(from) = self.var_key(id.name.as_ref()) else {
-                        continue;
-                    };
-                    if let Some(view) = self.borrow.views.get(&from).cloned() {
-                        let view_is_mut = self.is_mutable(id.name.as_ref());
-                        self.borrow_for_view(key, &view, view_is_mut, span);
+                    if let Some(view) = self.view_for_use(id).cloned() {
+                        let view_is_mut = self.is_mutable_use(id);
+                        for (owner, path) in &view.owners {
+                            self.check_borrow_conflicts_of(owner, path, view_is_mut, None, span);
+                        }
+                        closure_views.push((view, view_is_mut));
                     }
-                    self.copy_borrows_tracked(&from, key);
                 }
-                self.borrow.views.remove(key);
-                return;
+                return Some(PreparedView::Closure(closure_views));
             }
         }
-        // In `let r = r[0]` the value reads the view of the old `r`, which has the same key.
-        let view = self.view_of(expr, ty);
-        self.borrow.views.remove(key);
-        let Some(view) = view else {
-            self.borrow.view_owners_by_let.remove(span);
-            return;
-        };
-        let owners = view
-            .owners
-            .iter()
-            .map(|(owner, _)| owner.name.to_string())
-            .collect();
-        self.borrow.view_owners_by_let.insert(*span, owners);
-        if let Some(RefProvenance::Local(depth)) = view.provenance {
-            if depth > self.current_scope_depth() {
-                self.report_block_escape(&key.name, depth, span);
-            }
-        }
+        let view = self.view_of(expr, ty)?;
         if let (true, Some(shared)) = (is_mut, &view.through_shared) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4006,
@@ -405,56 +401,118 @@ impl<'a> TypeChecker<'a> {
             );
         } else {
             for (owner, _) in &view.owners {
-                // Skip an owner whose block has ended; a live outer owner shadowed by an inner
-                // variable of the same name still runs the read-only check at its own scope depth.
-                let Some((owner_ty, owner_is_mut)) = self.var_at_key(owner) else {
+                let owner_ty = self.type_of_local(&owner.as_use());
+                let through_reference = owner_ty.is_some_and(Self::is_ref_type);
+                let Some(local) = owner.local.filter(|_| owner_ty.is_some()) else {
                     continue;
                 };
-                let through_reference = Self::is_ref_type(owner_ty);
                 if is_mut && !through_reference {
-                    let owner_name: &str = owner.name.as_ref();
-                    self.changed_vars.insert(owner_name.to_string());
-                    if !owner_is_mut {
-                        self.report_read_only(
-                            owner_name,
-                            "a view of it cannot be declared `mut`",
-                            span,
-                        );
+                    self.changed_vars.insert(local);
+                    if !self.is_mutable_local(local) {
+                        let what = "a view of it cannot be declared `mut`";
+                        self.report_read_only(&owner.name, what, span);
                     }
                 }
             }
         }
-        self.borrow_for_view(key, &view, is_mut, span);
+        for (owner, path) in &view.owners {
+            self.check_borrow_conflicts_of(owner, path, is_mut, None, span);
+        }
+        Some(PreparedView::View(view))
+    }
+
+    /// `let name = expr`: when `expr` is a view, record that `name` borrows each tensor it
+    /// may point into, mutably when `name` is declared `mut`. A closure that uses a view
+    /// borrows what the view borrows, for as long as the closure is used.
+    pub(crate) fn bind_view(
+        &mut self,
+        name: &str,
+        is_mut: bool,
+        expr: &Expr,
+        prepared: Option<PreparedView>,
+        span: &crate::syntax::Span,
+    ) {
+        if self.speculating {
+            return;
+        }
+        let declared = self
+            .local_of(name)
+            .expect("a `let` declares its variable first");
+        self.borrow.views.remove(&declared);
+        self.borrow.declared_views.remove(&declared);
+        if let Expr::StructInit(s) = expr {
+            if s.name.starts_with("Closure_") {
+                for (_, field) in &s.fields {
+                    let captured = match field {
+                        Expr::Borrow(b) => &*b.expr,
+                        other => other,
+                    };
+                    let Expr::Identifier(id) = captured else {
+                        continue;
+                    };
+                    // A captured reference or borrowed holder: the closure holds what it borrows.
+                    let source = self.holder_of_use(id);
+                    let to = self.holder_of(name);
+                    self.copy_borrows_tracked(&source, &to, self.scopes.len());
+                }
+                if let Some(PreparedView::Closure(closure_views)) = prepared {
+                    for (view, view_is_mut) in closure_views {
+                        self.borrow_for_view(name, &view, view_is_mut);
+                    }
+                }
+                return;
+            }
+        }
+        let Some(PreparedView::View(view)) = prepared else {
+            self.borrow.view_owners_by_let.remove(span);
+            return;
+        };
+        let owners = view
+            .owners
+            .iter()
+            .map(|(owner, _)| owner.name.to_string())
+            .collect();
+        self.borrow.view_owners_by_let.insert(*span, owners);
+        if let Some(RefProvenance::Local(depth)) = view.provenance {
+            if depth > self.current_scope_depth() {
+                self.report_block_escape(name, depth, span);
+            }
+        }
+        self.borrow_for_view(name, &view, is_mut);
         self.borrow
             .declared_views
-            .insert(local, view.owner().to_string());
-        self.borrow.views.insert(key.clone(), view);
+            .insert(declared, view.owner().to_string());
+        self.borrow.views.insert(declared, view);
     }
 
     /// Record that `borrower` borrows each tensor `view` may point into.
-    fn borrow_for_view(
-        &mut self,
-        borrower: &crate::hir::borrow_cx::BorrowKey,
-        view: &View,
-        is_mut: bool,
-        span: &crate::syntax::Span,
-    ) {
-        for (owner, path) in &view.owners {
-            if self.type_at_key(owner).is_some() {
-                self.check_borrow_conflicts_key(owner, path, is_mut, None, span);
-            }
-        }
+    fn borrow_for_view(&mut self, borrower: &str, view: &View, is_mut: bool) {
+        let holder = self.holder_of(borrower);
         for (owner, path) in view.owners.iter().chain(&view.behind) {
-            if self.type_at_key(owner).is_none() {
+            if owner.local.is_some() && owner.local == holder.local {
                 continue;
             }
-            self.borrow
-                .record(owner, BorrowRecord::held_by(borrower, is_mut, path.clone()));
+            self.borrow.record(
+                owner,
+                BorrowRecord {
+                    carried_from: None,
+                    through_reference: false,
+                    is_mut,
+                    scope_depth: self.scopes.len(),
+                    borrower: Some(holder.clone()),
+                    path: path.clone(),
+                },
+            );
             if is_mut {
-                self.consteval_forget(owner.name.as_ref());
+                if let Some((local, _, scope)) = self.local_with_depth(&owner.as_use()) {
+                    self.consteval.forget_value(scope, local);
+                }
                 // A write through the view changes `owner`, so its facts end here, as at
                 // `&mut owner`. The borrow checker refuses a read that could start a new one.
-                self.note_a_change_to_variable(owner.name.to_string());
+                self.note_a_change_to_var(crate::hir::prover::Var {
+                    name: owner.name.clone(),
+                    local: owner.local,
+                });
             }
         }
     }
@@ -474,13 +532,38 @@ impl<'a> TypeChecker<'a> {
                 },
             ) => {
                 let owner = view.owner();
-                self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E4005,
+                let is_ref =
+                    |o: &BorrowedVar| self.type_of_local(&o.as_use()).map(Self::is_ref_type);
+                let message = if is_ref(&view.owners[0].0) == Some(true) {
+                    let mut owned: Vec<&str> = (view.behind.iter())
+                        .filter(|(o, _)| is_ref(o) == Some(false))
+                        .map(|(o, _)| o.name.as_ref())
+                        .collect();
+                    owned.dedup();
+                    match owned.as_slice() {
+                        [target] => format!(
+                            "this returns a view through `{owner}` into `{target}`, a tensor this \
+                             function owns, which is gone once the function returns. Take \
+                             `{target}` by reference (`&`) and return the view as a reference, or \
+                             return `.clone()` to give the caller a copy"
+                        ),
+                        _ => format!(
+                            "this returns a view through `{owner}` into a tensor this function \
+                             owns, which is gone once the function returns. Take that tensor by \
+                             reference (`&`) and return the view as a reference, or return \
+                             `.clone()` to give the caller a copy"
+                        ),
+                    }
+                } else {
                     format!(
                         "this returns a view of `{owner}`, a tensor this function owns, which is \
                          gone once the function returns. Take `{owner}` by reference (`&`), and \
                          return the view as a reference, so it points into the caller's tensor"
-                    ),
+                    )
+                };
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E4005,
+                    message,
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
                 return;
@@ -505,24 +588,10 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// Where the memory points that the variable `name` is a view of, when `name` is bound to
-    /// a view of memory from a raw pointer. The inner `Option` is `None` when the checker
-    /// cannot tell.
-    pub(crate) fn foreign_view_of(&self, name: &str) -> Option<Option<RefProvenance>> {
-        let key = self.var_key(name)?;
-        self.borrow.foreign_views.get(&key).copied()
-    }
-
-    /// Whether the variable `name` is bound to a view of memory from a `*const` pointer.
-    pub(crate) fn is_const_view(&self, name: &str) -> bool {
-        self.var_key(name)
-            .is_some_and(|key| self.borrow.const_views.contains(&key))
-    }
-
     /// `tensor_view_1d(..)` or `tensor_view_2d(..)`, or a variable bound to one.
     fn is_foreign_view(&self, expr: &Expr) -> bool {
         match crate::syntax::expr::bare_unsafe_value(expr) {
-            Expr::Identifier(id) => self.foreign_view_of(id.name.as_ref()).is_some(),
+            Expr::Identifier(id) => self.is_foreign_view_var(&id.name),
             e => Self::views_foreign_memory(e),
         }
     }
@@ -606,6 +675,14 @@ impl<'a> TypeChecker<'a> {
     /// A broadcast repeats elements, so different indices on it can alias.
     pub(crate) fn is_broadcast_root(&self, name: &str) -> bool {
         self.view_for(name).is_some_and(|v| v.repeats) || self.refers_to_a_broadcast(name)
+    }
+
+    /// [`Self::is_broadcast_root`] for the variable of the use `id`.
+    pub(crate) fn is_broadcast_root_use(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id).is_some_and(|local| {
+            self.view_of_local(local).is_some_and(|v| v.repeats)
+                || self.borrow.refs_to_broadcasts.contains(&local)
+        })
     }
 
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
@@ -768,10 +845,10 @@ impl<'a> TypeChecker<'a> {
     /// with `row` a view through one, as after `let row = r[1]`.
     fn writes_through_a_shared_reference(&self, place: &Expr) -> bool {
         self.shared_reference_in_place(place).is_some()
-            || Self::extract_base_and_path(place).is_some_and(|(root, _)| {
-                self.view_for(root.as_str())
-                    .is_some_and(|v| v.through_shared.is_some())
-            })
+            || (places::base_and_path(place).is_some()
+                && places::root_use(place)
+                    .and_then(|root| self.view_for_use(root))
+                    .is_some_and(|v| v.through_shared.is_some()))
     }
 
     /// E4018 for each argument of a call to `callee` that is a broadcast, or a view made from

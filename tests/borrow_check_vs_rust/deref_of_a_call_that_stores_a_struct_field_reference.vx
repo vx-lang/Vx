@@ -20,9 +20,7 @@ fn main() -> i32 {
   let mut x = 1i64;
   let z = 5i64;
   let mut s = &z;
-  let c = *keep5(&mut s, get_p(&W {
-    p : &x
-  }));
+  let c = *keep5(&mut s, get_p(&W { p : &x }));
   x = 7i64;
   println!("{}", *c);
   return 0;

@@ -15,9 +15,7 @@ fn id(a : &i64) -> &i64 {
 fn main() -> i32 {
   let mut x2 = 6i64;
   let mut y = 7i64;
-  let mut s3 = S {
-    r : &y, n : *id(&x2)
-  };
+  let mut s3 = S { r : &y, n : *id(&x2) };
   let mut m5 = &mut x2;
   *m5 = 1i64;
   println!("{} {}", *s3.r, s3.n);

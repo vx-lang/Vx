@@ -377,6 +377,63 @@ pub fn push_index<T: AsRef<str> + From<String>>(path: &mut Vec<T>, index: &Expr)
     push(path, Step::of_index(index));
 }
 
+/// An end of a range in a place that a call summary names: a number, or a parameter of the
+/// callee plus a number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SummaryEnd {
+    Number(i128),
+    Param { slot: usize, offset: i128 },
+}
+
+/// A step of a place that a call summary names: a field, or the rows `start..end` of the first
+/// axis.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SummaryStep {
+    Field(Symbol),
+    Rows { start: SummaryEnd, end: SummaryEnd },
+}
+
+/// `end` at a call with the arguments `args`. An argument that is not a number or a variable
+/// plus a number gives `None`.
+fn end_at_call<'a>(end: &SummaryEnd, args: &'a [Expr]) -> Option<End<'a>> {
+    match *end {
+        SummaryEnd::Number(n) => Some(End::Number(n)),
+        SummaryEnd::Param { slot, offset } => match End::of(args.get(slot)?)? {
+            End::Number(n) => n.checked_add(offset).map(End::Number),
+            End::Term(t) => Some(End::Term(Term {
+                offset: t.offset.checked_add(offset)?,
+                ..t
+            })),
+        },
+    }
+}
+
+/// Push `step` of a call summary onto `path`, with the arguments `args` of the call in place of
+/// the parameters. A range with an end that no argument gives as a number or a variable plus a
+/// number holds any row.
+pub fn push_summary_step<T: AsRef<str> + From<String>>(
+    path: &mut Vec<T>,
+    step: &SummaryStep,
+    args: &[Expr],
+) {
+    let (start, end) = match step {
+        SummaryStep::Field(f) => return push(path, Step::Field(f.as_ref())),
+        SummaryStep::Rows { start, end } => (end_at_call(start, args), end_at_call(end, args)),
+    };
+    let step = match (start, end) {
+        (Some(End::Number(a)), Some(End::Number(b))) => {
+            let rows = match (u64::try_from(a), u64::try_from(b)) {
+                (Ok(a), Ok(b)) => Rows::known(a, b),
+                _ => Rows::Any,
+            };
+            Step::Range(RangeBox::first_axis(rows))
+        }
+        (Some(start), Some(end)) => Step::Span { start, end },
+        _ => Step::Range(RangeBox::first_axis(Rows::Any)),
+    };
+    push(path, step);
+}
+
 /// Resolve a path within a view relative to the view's owner.
 pub fn join_paths<T: AsRef<str> + From<String> + Clone>(outer: &[T], inner: &[T]) -> Vec<T> {
     let mut path = outer.to_vec();
@@ -453,6 +510,49 @@ fn push<T: AsRef<str> + From<String>>(path: &mut Vec<T>, step: Step<'_>) {
         (_, step) => step,
     };
     path.push(T::from(step.spell()));
+}
+
+/// The variable at the root of the place `e`, as `v` in `v[i].f` or in `*v`.
+pub fn root_use(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+    match e {
+        Expr::Identifier(id) => Some(id),
+        Expr::IndexAccess(ix) => root_use(&ix.base),
+        Expr::MemberAccess(m) => root_use(&m.base),
+        Expr::Dereference(d) => root_use(&d.expr),
+        _ => None,
+    }
+}
+
+/// The variable at the root of the place that the argument `arg` reborrows, as the root that
+/// `TypeChecker::arg_reborrow_base` gives: `m` in `m`, `&m.slot` and `(&mut m) as *mut T`.
+/// A place through `*` has none.
+pub fn reborrow_base_use(arg: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+    fn base(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+        match e {
+            Expr::Identifier(id) => Some(id),
+            Expr::MemberAccess(m) => base(&m.base),
+            Expr::IndexAccess(ix) => base(&ix.base),
+            _ => None,
+        }
+    }
+    match arg {
+        Expr::AsCast(cast) => reborrow_base_use(&cast.expr),
+        Expr::Borrow(b) => base(&b.expr),
+        other => base(other),
+    }
+}
+
+/// The variable at the root of `e`, as `TypeChecker::place_root_through` finds it, and whether
+/// the place is behind a `*`: `c` and `true` in `&mut (*c).n`.
+pub fn root_use_through(e: &Expr) -> Option<(&crate::syntax::IdentifierExpr, bool)> {
+    match e {
+        Expr::Identifier(id) => Some((id, false)),
+        Expr::MemberAccess(m) => root_use_through(&m.base),
+        Expr::IndexAccess(ix) => root_use_through(&ix.base),
+        Expr::Borrow(b) => root_use_through(&b.expr),
+        Expr::Dereference(d) => root_use_through(&d.expr).map(|(id, _)| (id, true)),
+        _ => None,
+    }
 }
 
 /// The root local and path of a place, such as `q[0].x`, or `None` for an unnamed value.
@@ -613,6 +713,40 @@ mod tests {
 
     fn path(elements: &[&str]) -> Vec<String> {
         elements.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn parse(input: &str) -> Expr {
+        let tokens = crate::lexer::Lexer::new(input).tokenize();
+        (crate::parser::Parser::new(&tokens, input).parse_expr()).expect("an expression")
+    }
+
+    #[test]
+    fn a_root_use_is_the_root_that_the_name_forms_give() {
+        use crate::hir::TypeChecker;
+        let args = [
+            "m",
+            "&m.slot",
+            "&mut m[1].f",
+            "(&mut m) as *mut u8",
+            "*p",
+            "&mut *c",
+            "&mut (*c).n",
+            "f(m)",
+            "&5",
+        ];
+        for arg in args {
+            let e = parse(arg);
+            assert_eq!(
+                reborrow_base_use(&e).map(|id| id.name.to_string()),
+                TypeChecker::arg_reborrow_base(&e).map(|(root, _)| root),
+                "{arg}"
+            );
+            assert_eq!(
+                root_use_through(&e).map(|(id, behind)| (id.name.clone(), behind)),
+                TypeChecker::place_root_through(&e),
+                "{arg}"
+            );
+        }
     }
 
     #[test]

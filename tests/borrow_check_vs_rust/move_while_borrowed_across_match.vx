@@ -10,9 +10,7 @@ struct S {
 fn f(k : i64) -> i64 {
   let mut x = 1i64;
   let mut y = 0i64;
-  let s = S {
-    v : 1i64
-  };
+  let s = S { v : 1i64 };
   let a = &s;
   match k {
     1 => {

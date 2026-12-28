@@ -16,9 +16,7 @@ fn take(b : Vec<i64>) -> i32 {
 }
 
 fn main() -> i32 {
-  let x = A {
-    a : 1i64, b : Vec<i64>::new()
-  };
+  let x = A { a : 1i64, b : Vec<i64>::new() };
   let p = &x.b;
   let n = take(x.b);
   println!("{} {} {}", n, p.len(), x.a);

@@ -19,9 +19,7 @@ fn main() -> i32 {
   let mut i9 = 0i64;
   while i9 < 2i64 {
     let mut x11 = i9;
-    let mut q10 = R {
-      p : &x11, n : 3i64
-    };
+    let mut q10 = R { p : &x11, n : 3i64 };
     r4 = get_p(&q10);
     i9 = i9 + 1i64;
   }

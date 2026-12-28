@@ -64,12 +64,8 @@ fn set_first<T>(v : &mut Vec<Pair<T>>, x : T) -> void {
 fn main() -> i32 {
   let mut v = Vec<Slot>::new();
   v.push(Slot {
-    name : Noisy {
-      id : 1
-    },
-    inner : Inner {
-      a : 2
-    },
+    name : Noisy { id : 1 },
+    inner : Inner { a : 2 },
     n : 3
   });
   v[0].n = 5;
@@ -79,25 +75,17 @@ fn main() -> i32 {
   v[at(0)].n += 1;
   println!("once");
   bump(&mut v, 0);
-  v[0].name = Noisy {
-    id : 4
-  };
+  v[0].name = Noisy { id : 4 };
   println!("replaced");
   println!("{} {} {}", v[0].n, v[0].inner.a, v[0].name.id);
   v.push(Slot {
-    name : Noisy {
-      id : 5
-    },
-    inner : Inner {
-      a : 0
-    },
+    name : Noisy { id : 5 },
+    inner : Inner { a : 0 },
     n : 0
   });
   println!("len {}", v.len());
   let mut p = Vec<Pair<i64>>::new();
-  p.push(Pair<i64> {
-    a : 1i64, b : 2i64
-  });
+  p.push(Pair<i64> { a : 1i64, b : 2i64 });
   set_first(&mut p, 9i64);
   p[0].b -= 5i64;
   println!("{} {}", p[0].a, p[0].b);

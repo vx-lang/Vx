@@ -1,0 +1,41 @@
+//===- a_view_of_a_view_still_borrows_a_hidden_owner.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `cell = row` makes a view of the first `t`, also after a later `let` hides that `t`. So the
+// checks of `let mut cell` apply to the first `t`: it must be `mut`, and no other view of the row
+// may read it while `cell` writes it.
+
+// CHECK: Error[E4010] at {{.*}}.vx:[[@LINE+5]]:3: `t` is not declared `mut`, so a view of it cannot be declared `mut`
+fn a_mut_view_of_a_fixed_tensor() -> i32 {
+  let t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let mut t = Tensor<i32, [2, 3]>::fill(5);
+  let mut cell = row;
+  cell[0] = 7;
+  t[1][1] = 2;
+  return cell[0];
+}
+
+// CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+6]]:3: Cannot borrow 't' as mutable because it is also borrowed as immutable.
+fn a_mut_view_while_another_view_reads() -> i32 {
+  let mut t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let other = t[0];
+  let mut t = 5;
+  let mut cell = row;
+  cell[0] = 7;
+  t = t + 1;
+  return other[0] + t;
+}
+
+// CHECK: 2 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

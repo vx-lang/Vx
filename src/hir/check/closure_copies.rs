@@ -19,31 +19,27 @@ use super::super::*;
 #[derive(Clone)]
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
-    closure: crate::hir::borrow_cx::BorrowKey,
-    name: String,
-    /// The scope that declares the copied variable.
-    depth: usize,
+    closure: crate::hir::env::Holder,
+    /// The copied variable.
+    local: crate::syntax::LocalId,
     line: usize,
 }
 
 impl TypeChecker<'_> {
-    /// The closure in `let closure = |..| ..` at `at` copied `copied`, the captures that it does
-    /// not move.
+    /// The closure in `let closure = |..| ..` at `at` copied the variables `copied`, the captures
+    /// that it does not move.
     pub(crate) fn note_closure_copies(
         &mut self,
-        closure: crate::hir::borrow_cx::BorrowKey,
-        copied: &[String],
+        closure: crate::hir::env::Holder,
+        copied: &[crate::syntax::LocalId],
         at: &crate::syntax::Span,
     ) {
-        for name in copied {
-            if let Some((_, _, depth)) = self.lookup_with_depth(name) {
-                self.closure_copies.push(ClosureCopy {
-                    closure: closure.clone(),
-                    name: name.clone(),
-                    depth,
-                    line: at.line,
-                });
-            }
+        for &local in copied {
+            self.closure_copies.push(ClosureCopy {
+                closure: closure.clone(),
+                local,
+                line: at.line,
+            });
         }
     }
 
@@ -52,12 +48,12 @@ impl TypeChecker<'_> {
         if self.speculating || self.closure_copies.is_empty() {
             return;
         }
-        let Some(depth) = self.lookup_with_depth(name).map(|(_, _, d)| d) else {
+        let Some(local) = self.local_of(name) else {
             return;
         };
-        let Some(c) = self.closure_copies.iter().find(|c| {
-            c.name == name && c.depth == depth && self.borrow.is_variable_used_after(&c.closure)
-        }) else {
+        let Some(c) = (self.closure_copies.iter())
+            .find(|c| c.local == local && self.borrow.is_variable_used_after(&c.closure))
+        else {
             return;
         };
         let message = format!(

@@ -299,9 +299,7 @@ fn main() -> i32 {
   println!("if statement that leaves a loop: {} {}", an_if_statement_that_leaves_a_loop(0), an_if_statement_that_leaves_a_loop(1));
   // CHECK-NEXT: {{^}}return after a match in an arm: 1 2 3 5{{$}}
   println!("return after a match in an arm: {} {} {} {}", a_return_after_a_match_in_an_arm(0, 0), a_return_after_a_match_in_an_arm(0, 1), a_return_after_a_match_in_an_arm(0, 5), a_return_after_a_match_in_an_arm(5, 0));
-  let failure = Failure {
-    code: 3
-  };
+  let failure = Failure { code: 3 };
   // CHECK-NEXT: {{^}}arms that the compiler does not follow: 1 1 5 1 50 1 5{{$}}
   println!("arms that the compiler does not follow: {} {} {} {} {} {} {}", an_arm_that_calls_a_method_that_never_returns(0, &failure), a_match_and_then_a_method_that_never_returns(0, 0, &failure), a_match_and_then_a_method_that_never_returns(5, 0, &failure), an_arm_with_a_while_true_loop(0), an_arm_with_a_while_true_loop(3), an_arm_with_an_if_comptime(0), an_arm_with_an_if_comptime(5));
   return 0;

@@ -1,0 +1,31 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s
+//
+// `decaps_internal` of ML-KEM gives K-PKE a plain copy of the decapsulation key. The checks read
+// the LLVM IR with no `-O` option, where each function stays whole. `declassify_bytes` returns the
+// copy, the function stores it in a stack slot, and `Vec::wipe` gets that slot before the
+// function returns. Two tests of std check what `wipe` does:
+// `vec_wipe_drops_each_element_and_sets_each_byte_to_zero.vx` and
+// `a_wiped_vector_keeps_its_zeroing_write.vx`.
+//
+// CHECK-LABEL: define hidden {{.*}}@"MlKem$decaps_internal"(
+// CHECK: [[COPY:%[0-9]+]] = call { ptr, i32, i32 } @declassify_bytes(
+// CHECK: store { ptr, i32, i32 } [[COPY]], ptr [[SLOT:%[0-9]+]]
+// CHECK-NOT: ret { {
+// CHECK: call void @"Vec$u8$wipe$u8"(ptr [[SLOT]])
+// CHECK: ret { {
+import core::ct;
+import core::option;
+import core::slice;
+import std::ct_bytes;
+import std::root;
+import std::vec;
+import vx_pqc::ml_kem;
+
+fn main(root : Root) -> i32 {
+  let kem = MlKem::ml_kem_768();
+  let (ek, dk) = kem.keygen(&root.entropy);
+  let (bob, c) = kem.encaps(&root.entropy, &ek.slice(0, ek.len())).unwrap();
+  let alice = kem.decaps_internal(&dk.slice(0, dk.len()), &c.slice(0, c.len()));
+  println!("same first byte: {}", alice[0].ct_eq(bob[0]).declassify());
+  return 0;
+}

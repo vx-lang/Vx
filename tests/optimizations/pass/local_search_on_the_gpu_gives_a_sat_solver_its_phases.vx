@@ -49,16 +49,8 @@ fn false_by_phases(s : &Solver, clauses : &Vec<Vec<i32>>) -> i32 {
     let mut any = false;
     for k in 0..clauses[i].len() {
       let x = clauses[i].get(k);
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
-      let value = if s.current(v) != 0 {
-        s.current(v) == 1
-      } else {
-        s.phase(v)
-      };
+      let v = if x > 0 { x } else { -x };
+      let value = if s.current(v) != 0 { s.current(v) == 1 } else { s.phase(v) };
       if value == (x > 0) {
         any = true;
       }
@@ -90,11 +82,7 @@ fn planted(s : &mut Solver) -> Vec<Vec<i32>> {
       if hidden.get(v - 1) != negative {
         any = true;
       }
-      c.push(if negative {
-        -v
-      } else {
-        v
-      });
+      c.push(if negative { -v } else { v });
     }
     if any {
       s.add_clause(&c);
@@ -104,11 +92,7 @@ fn planted(s : &mut Solver) -> Vec<Vec<i32>> {
   // The unit clauses come last, so the clauses before them keep the literals that they make false.
   for v in 1..201 {
     let mut c = Vec<i32>::new();
-    c.push(if hidden.get(v - 1) {
-      v
-    } else {
-      -v
-    });
+    c.push(if hidden.get(v - 1) { v } else { -v });
     s.add_clause(&c);
     clauses.push(c);
   }

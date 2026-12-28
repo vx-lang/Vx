@@ -129,18 +129,7 @@ impl<'a> TypeChecker<'a> {
         tail: Option<&Expr>,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, tail, None, &[], consume)
-    }
-
-    /// Checks the body of a `match` arm whose pattern declares `names`. In the body, each of
-    /// them means the arm's variable from the first statement on.
-    pub(crate) fn check_arm_block(
-        &mut self,
-        stmts: &mut Vec<Statement>,
-        names: &[crate::symbol::Symbol],
-        consume: bool,
-    ) -> Type {
-        self.check_block_and_value(stmts, None, None, names, consume)
+        self.check_block_and_value(stmts, tail, None, consume)
     }
 
     /// A block with a separate value, `v` in `unsafe { ..; v }`. The value is checked inside
@@ -153,25 +142,24 @@ impl<'a> TypeChecker<'a> {
         unused: bool,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, None, Some((value, unused)), &[], consume)
+        self.check_block_and_value(stmts, None, Some((value, unused)), consume)
     }
 
     /// `tail` is a separate value checked after the block closes, and `value` one checked
-    /// inside it. A block has at most one of the two. `headers` are the names that the block
-    /// declares before its first statement.
+    /// inside it. A block has at most one of the two.
     fn check_block_and_value(
         &mut self,
         stmts: &mut Vec<Statement>,
         tail: Option<&Expr>,
         value: Option<(&mut Expr, bool)>,
-        headers: &[crate::symbol::Symbol],
         consume: bool,
     ) -> Type {
         let has_value = value.is_some();
         // Taken here, so that a block inside this one does not see it.
         let closure_body = std::mem::take(&mut self.closure_body_next);
+        let keeps_last_type = std::mem::take(&mut self.last_statement_type_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
-        Self::name_loop_literals(stmts);
+        self.name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
         let block_unused = std::mem::replace(&mut self.value_unused, false);
         let mut ret_ty = Type::Struct("void".into(), None);
@@ -185,13 +173,7 @@ impl<'a> TypeChecker<'a> {
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
         self.drops_enter_block(stmts, tail);
-        let mut uses = Self::block_uses(stmts, tail, self.scopes.len());
-        for name in headers {
-            uses.decl_at
-                .insert(name.clone(), crate::hir::borrow_cx::DeclSite::Header);
-            uses.last_use_before_decl.remove(name);
-        }
-        self.borrow.enter_block(uses);
+        self.borrow.enter_block(Self::block_uses(stmts, tail));
 
         let mut declared = std::collections::HashMap::new();
         for (i, s) in stmts.iter_mut().enumerate() {
@@ -239,8 +221,11 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
-                if is_value && !target.is_block_value() && target.collects_borrows() {
-                    self.transfer_value_borrows_to_target(expr, &ty, None);
+                if keeps_last_type && i == last {
+                    self.last_statement_type = Some(ty.clone());
+                }
+                if is_value && target.collects_borrows() {
+                    self.hold_borrows_of_stored_value_to(target.holder().as_ref(), expr, &ty);
                 }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
@@ -252,7 +237,20 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    let holders: Vec<_> = Self::value_variables(expr)
+                        .iter()
+                        .map(|id| self.holder_of_use(id))
+                        .collect();
+                    self.borrows_held_by(&holders)
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
                 let value_ty = (!*has_semi).then(|| ret_ty.clone());
@@ -292,11 +290,9 @@ impl<'a> TypeChecker<'a> {
                 self.expected_type = Some(t);
             }
             let ty = self.check_expr_type_flag(value, consume);
-            if !unused
-                && !self.current_assignment_target.is_block_value()
-                && self.current_assignment_target.collects_borrows()
-            {
-                self.transfer_value_borrows_to_target(value, &ty, None);
+            if !unused && self.current_assignment_target.collects_borrows() {
+                let holder = self.current_assignment_target.holder();
+                self.hold_borrows_of_stored_value_to(holder.as_ref(), value, &ty);
             }
             self.expected_type = outer;
             self.check_frame_escape_of_a_block_value(value, &ty);
@@ -710,11 +706,13 @@ impl<'a> TypeChecker<'a> {
 
     /// A located tensor split into what it holds and where it is, for either
     /// spelling. `None` for a type that says nothing about where it lives.
-    fn located_parts(t: &Type) -> Option<(Type, Topology)> {
+    fn located_parts(t: &Type) -> Option<(Type, crate::syntax::Placement)> {
         match t {
-            Type::Pinned(inner, top) => Some(((**inner).clone(), top.clone())),
+            Type::Pinned(inner, top) => {
+                Some(((**inner).clone(), crate::syntax::Placement::on(top.clone())))
+            }
             Type::Tensor(e, d, Some(p)) => {
-                Some((Type::Tensor(e.clone(), d.clone(), None), p.topology.clone()))
+                Some((Type::Tensor(e.clone(), d.clone(), None), p.clone()))
             }
             _ => None,
         }
@@ -734,7 +732,7 @@ impl<'a> TypeChecker<'a> {
         // `Memory::` annotation produce the placed tensor. Comparing them by
         // constructor made a transferred tensor unassignable to a parameter that
         // named the same device.
-        if let (Some((t_inner, t_top)), Some((s_inner, s_top))) =
+        if let (Some((t_inner, t_place)), Some((s_inner, s_place))) =
             (Self::located_parts(target), Self::located_parts(source))
         {
             // A tensor fits where a smaller alignment is asked, not a larger one.
@@ -743,7 +741,8 @@ impl<'a> TypeChecker<'a> {
                     return false;
                 }
             }
-            return t_top == s_top && self.is_assignable(&t_inner, &s_inner);
+            return self.transfer_cost_graph.is_same_place(&t_place, &s_place)
+                && self.is_assignable(&t_inner, &s_inner);
         }
 
         if let Type::Struct(n_target, id_target) = target {
@@ -843,7 +842,7 @@ impl<'a> TypeChecker<'a> {
                 // it: that is where an unplaced tensor lives.
                 if top_target.is_none() {
                     if let Some(p) = top_source {
-                        if p.space != MemorySpace::CPUDRAM {
+                        if self.transfer_cost_graph.placement_space(p) != MemorySpace::CPUDRAM {
                             return false;
                         }
                     }
@@ -861,13 +860,18 @@ impl<'a> TypeChecker<'a> {
                     let Some(es) = ds.as_static() else {
                         return false;
                     };
-                    let vt = self.eval_expr(et, &empty_env);
-                    let vs = self.eval_expr(es, &empty_env);
+                    // A variable that keeps its value gives that value.
+                    let vt = self
+                        .eval_expr(et, &empty_env)
+                        .or_else(|| self.fixed_extent_value(et));
+                    let vs = self
+                        .eval_expr(es, &empty_env)
+                        .or_else(|| self.fixed_extent_value(es));
                     if vt.is_some() && vs.is_some() {
                         if vt != vs {
                             return false;
                         }
-                    } else if et != es {
+                    } else if dt != ds {
                         return false;
                     }
                 }
@@ -1051,7 +1055,11 @@ impl<'a> TypeChecker<'a> {
 
         if let Type::Pointer(target_inner, target_mem, target_mut) = target {
             if let Type::Pointer(source_inner, source_mem, source_mut) = source {
-                if target_mem == source_mem && (!*target_mut || *source_mut) {
+                if self
+                    .transfer_cost_graph
+                    .is_same_pointer_place(target_mem, source_mem)
+                    && (!*target_mut || *source_mut)
+                {
                     if let Type::Scalar(ElementType::I8) = &**source_inner {
                         return true; // allow casting *mut i8 (void*) to any pointer
                     }

@@ -120,7 +120,7 @@ impl<'a> TypeChecker<'a> {
         };
         let placed = match self.check_expr_type_flag(&mut mc.base, false) {
             Type::Pinned(_, top) => Some(top),
-            Type::Tensor(_, _, Some(p)) => Some(p.topology),
+            Type::Tensor(_, _, Some(p)) => Some(self.transfer_cost_graph.placement_topology(&p)),
             Type::Tensor(_, _, None) => None,
             _ => return None, // a user method that happens to be called `topology`
         };
@@ -367,6 +367,7 @@ impl<'a> TypeChecker<'a> {
             (Type::Pointer(from, from_space, _), Type::Pointer(to, to_space, _))
                 if from == to && from_space == to_space =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             // A pointer to an integer to a pointer to an integer of the same width, as
@@ -378,6 +379,7 @@ impl<'a> TypeChecker<'a> {
                         (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
                     ) =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             // Any pointer to `*const void` in the same memory: an address that no program can
@@ -386,6 +388,7 @@ impl<'a> TypeChecker<'a> {
                 if matches!(to.as_ref(), Type::Struct(n, None) if n.as_ref() == "void")
                     && from_space == to_space =>
             {
+                self.require_unsafe_for_a_cast_to_mut(&source_ty, &target_ty, &expr.span);
                 return target_ty;
             }
             (Type::Scalar(_), Type::Pointer(_, _, _)) => {
@@ -406,6 +409,22 @@ impl<'a> TypeChecker<'a> {
             Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
         );
         Type::Unknown
+    }
+
+    /// A `*const T` can point to memory that a `&` borrow keeps unchanged, and a write to that
+    /// memory is undefined behavior. So a cast from a `*const` to a `*mut` pointer needs `unsafe`.
+    fn require_unsafe_for_a_cast_to_mut(
+        &mut self,
+        source: &Type,
+        target: &Type,
+        span: &crate::syntax::Span,
+    ) {
+        if matches!(
+            (source, target),
+            (Type::Pointer(_, _, false), Type::Pointer(_, _, true))
+        ) {
+            self.require_unsafe_raw_access(&format!("a cast from `{source}` to `{target}`"), span);
+        }
     }
 
     /// The element type of a vector, or of a tensor that may be borrowed. `None` for any other
@@ -459,7 +478,7 @@ impl<'a> TypeChecker<'a> {
         let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
         let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
-            let lt = self.check_expr_type_flag(lhs, consume);
+            let lt = self.check_left_operand(lhs, rhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
             (lt, rt)
         } else if lhs_untyped_lit && !rhs_untyped_lit {
@@ -467,10 +486,22 @@ impl<'a> TypeChecker<'a> {
             let lt = self.check_expr_expecting(lhs, Some(rt.clone()), consume);
             (lt, rt)
         } else {
-            let lt = self.check_expr_type_flag(lhs, consume);
+            let lt = self.check_left_operand(lhs, rhs, consume);
             let rt = self.check_expr_type_flag(rhs, consume);
             (lt, rt)
         }
+    }
+
+    /// Checks `lhs`, the left operand. The right operand `rhs` runs after it (E1 in
+    /// `borrow_check_sequence_points_for_calls.md`), so each variable that `rhs` uses keeps its
+    /// borrows while `lhs` runs.
+    fn check_left_operand(&mut self, lhs: &mut Expr, rhs: &Expr, consume: bool) -> Type {
+        let mut later = std::collections::HashSet::new();
+        Self::extract_uses_expr(rhs, &mut later);
+        let started = self.start_the_operands(later);
+        let ty = self.check_expr_type_flag(lhs, consume);
+        self.end_the_operands(started);
+        ty
     }
 
     /// A number beside a vector applies to each lane: `v * 2.0` is `v * splat(2.0)`. When
@@ -1266,10 +1297,9 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {
-                let scope = self.scope_of(&id.name)?;
-                self.string_literal_lets[scope]
-                    .get(id.name.as_ref())
-                    .copied()
+                let local = self.local_of_use(id)?;
+                let mut scopes = self.string_literal_lets.iter().rev();
+                scopes.find_map(|s| s.get(&local)).copied()
             }
             _ => None,
         }
@@ -1414,6 +1444,7 @@ impl<'a> TypeChecker<'a> {
                 let mut call = Expr::FunctionCall(crate::syntax::expr::FunctionCallExpr {
                     owner_type_args: None,
                     name: helper.into(),
+                    local: None,
                     type_args: None,
                     args: vec![lhs_ref, rhs_ref],
                     span,

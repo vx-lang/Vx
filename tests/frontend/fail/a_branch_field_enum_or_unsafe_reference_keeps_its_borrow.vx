@@ -74,16 +74,12 @@ struct PtrHolder {
 
 impl PtrHolder {
   fn wrap(self : &PtrHolder, r : &i64) -> PtrHolder {
-    return PtrHolder {
-      p : r as *const i64
-    };
+    return PtrHolder { p : r as *const i64 };
   }
 }
 
 fn make_ptr_holder(r : &i64) -> PtrHolder {
-  return PtrHolder {
-    p : r as *const i64
-  };
+  return PtrHolder { p : r as *const i64 };
 }
 
 fn id_ref(x : &i64) -> &i64 {
@@ -94,9 +90,7 @@ fn struct_field_returned_from_an_if(c : bool) -> i64 {
   let mut v = one();
   let w = one();
   let s = if c {
-    let h = Holder {
-      r : v.get_ref(0)
-    };
+    let h = Holder { r : v.get_ref(0) };
     h.r
   } else {
     w.get_ref(0)
@@ -111,9 +105,7 @@ fn struct_field_returned_from_a_match(n : i32) -> i64 {
   let w = one();
   let s = match n {
     0 => {
-      let h = Holder {
-        r : v.get_ref(0)
-      };
+      let h = Holder { r : v.get_ref(0) };
       h.r
     }
     _ => {
@@ -128,13 +120,9 @@ fn struct_field_returned_from_a_match(n : i32) -> i64 {
 fn field_assigned_from_struct_field_in_an_if(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   h.r = if c {
-    let h2 = Holder {
-      r : v.get_ref(0)
-    };
+    let h2 = Holder { r : v.get_ref(0) };
     h2.r
   } else {
     &zero
@@ -147,9 +135,7 @@ fn field_assigned_from_struct_field_in_an_if(c : bool) -> i64 {
 fn field_assigned_from_an_unsafe_block() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   h.r = unsafe { let q = v.get_ref(0); q };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -219,9 +205,7 @@ fn by_value_match_binding_from_an_enum_with_a_local_reference() -> i64 {
 fn call_stores_reference_from_a_branch_local(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   keep(&mut h, if c {
     let q = v.get_ref(0);
     q
@@ -236,13 +220,9 @@ fn call_stores_reference_from_a_branch_local(c : bool) -> i64 {
 fn call_stores_struct_field_from_a_branch_local(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   keep(&mut h, if c {
-    let h2 = Holder {
-      r : v.get_ref(0)
-    };
+    let h2 = Holder { r : v.get_ref(0) };
     h2.r
   } else {
     &zero
@@ -344,9 +324,7 @@ fn if_argument_and_mut_argument_of_one_call(c : bool) -> i64 {
 // `rr = &h.r` reaches `v` through `h`.
 fn reference_to_a_field_read_after_the_push() -> i64 {
   let mut v = one();
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   let rr = &h.r;
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -415,11 +393,7 @@ fn generic_call_returns_a_branch_reference(c : bool) -> i64 {
 fn method_receiver_from_a_branch_keeps_its_borrow(c : bool) -> i64 {
   let mut v = one();
   let w = one();
-  let s = (if c {
-    &v
-  } else {
-    &w
-  }).get_ref(0);
+  let s = (if c { &v } else { &w }).get_ref(0);
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
   return *s;
@@ -442,11 +416,7 @@ fn method_receiver_from_a_branch_conflicts_with_an_argument(c : bool) -> i64 {
 fn reborrow_of_a_branch_value_keeps_its_borrow(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let s = &*(if c {
-    v.get_ref(0)
-  } else {
-    &zero
-  });
+  let s = &*(if c { v.get_ref(0) } else { &zero });
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
   return *s;
@@ -456,14 +426,8 @@ fn reborrow_of_a_branch_value_keeps_its_borrow(c : bool) -> i64 {
 fn indirect_call_returns_a_branch_reference(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
-  let box_ = FnBox {
-    f : id_ref
-  };
-  let r = (box_.f)(if c {
-    &a
-  } else {
-    &b
-  });
+  let box_ = FnBox { f : id_ref };
+  let r = (box_.f)(if c { &a } else { &b });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 10i64;
   return *r + a;
@@ -497,15 +461,9 @@ fn generic_holder_arg_keeps_branch_borrow(c : bool) -> i64 {
   let mut b = 2i64;
   let z = 0i64;
   let r = get_v(if c {
-    GenericHolder<&i64> {
-      r : &z,
-      v : &a
-    }
+    GenericHolder<&i64> { r : &z, v : &a }
   } else {
-    GenericHolder<&i64> {
-      r : &z,
-      v : &b
-    }
+    GenericHolder<&i64> { r : &z, v : &b }
   });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 99i64;
@@ -517,13 +475,9 @@ fn generic_ref_box_arg_keeps_branch_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let mut b = 2i64;
   let r = unbox(if c {
-    &Box1<&i64> {
-      val : &a
-    }
+    &Box1<&i64> { val : &a }
   } else {
-    &Box1<&i64> {
-      val : &b
-    }
+    &Box1<&i64> { val : &b }
   });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 99i64;
@@ -534,11 +488,7 @@ fn generic_ref_box_arg_keeps_branch_borrow(c : bool) -> i64 {
 fn raw_pointer_from_an_if_keeps_its_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let mut b = 2i64;
-  let p = if c {
-    (&a) as *const i64
-  } else {
-    (&b) as *const i64
-  };
+  let p = if c { (&a) as *const i64 } else { (&b) as *const i64 };
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 99i64;
   return unsafe { *p };
@@ -547,9 +497,7 @@ fn raw_pointer_from_an_if_keeps_its_borrow(c : bool) -> i64 {
 // A raw pointer copied out of a struct field keeps what the struct borrows.
 fn raw_pointer_struct_field_keeps_its_borrow() -> i64 {
   let mut a = 1i64;
-  let h = PtrHolder {
-    p : (&a) as *const i64
-  };
+  let h = PtrHolder { p : (&a) as *const i64 };
   let p = h.p;
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 99i64;
@@ -561,11 +509,7 @@ fn raw_pointer_struct_field_keeps_its_borrow() -> i64 {
 fn call_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
-  let s = make_ptr_holder(if c {
-    &a
-  } else {
-    &b
-  });
+  let s = make_ptr_holder(if c { &a } else { &b });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 5i64;
   return unsafe { *s.p };
@@ -575,14 +519,8 @@ fn method_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
   let z = 0i64;
-  let base = PtrHolder {
-    p : (&z) as *const i64
-  };
-  let s = base.wrap(if c {
-    &a
-  } else {
-    &b
-  });
+  let base = PtrHolder { p : (&z) as *const i64 };
+  let s = base.wrap(if c { &a } else { &b });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 5i64;
   return unsafe { *s.p };
@@ -592,11 +530,7 @@ fn fn_var_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
   let f : fn(&i64) -> PtrHolder = make_ptr_holder;
-  let s = f(if c {
-    &a
-  } else {
-    &b
-  });
+  let s = f(if c { &a } else { &b });
   // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
   a = 5i64;
   return unsafe { *s.p };

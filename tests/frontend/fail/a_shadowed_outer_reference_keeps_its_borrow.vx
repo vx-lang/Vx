@@ -97,9 +97,7 @@ fn read_outer_r_before_inner_r_in_a_while_loop() -> i64 {
 // The closure `f` borrows `h`, and `h` holds a reference into `v`.
 fn closure_borrows_a_struct_holding_a_reference() -> i64 {
   let mut v = one();
-  let h = Holder {
-    r : v.get_ref(0)
-  };
+  let h = Holder { r : v.get_ref(0) };
   let f = || -> i64 {
     *h.r
   };
@@ -192,9 +190,7 @@ fn outer_reference_assigned_in_the_value_of_an_inner_let(c : bool) -> i64 {
 fn outer_field_assigned_in_the_value_of_an_inner_let(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut sum = 0i64;
   if c {
     let h = if c {

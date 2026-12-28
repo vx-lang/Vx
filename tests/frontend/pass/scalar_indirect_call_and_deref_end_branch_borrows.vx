@@ -24,21 +24,13 @@ fn indirect_call_returning_scalar_ends_branch_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
   let f : fn(&i64) -> i64 = read;
-  return pair_sum((f)(if c {
-    &a
-  } else {
-    &b
-  }), &mut a);
+  return pair_sum((f)(if c { &a } else { &b }), &mut a);
 }
 
 fn deref_of_branch_scalar_arg_ends_borrow(c : bool) -> i64 {
   let mut a = 1i64;
   let b = 2i64;
-  return pair_sum(*(if c {
-    &a
-  } else {
-    &b
-  }), &mut a);
+  return pair_sum(*(if c { &a } else { &b }), &mut a);
 }
 
 fn main() -> i32 {

@@ -1,0 +1,41 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Through a `&mut` borrow, or in a value that the function owns, a field of type `*mut i64`
+// stays a `*mut i64`, so a write through it compiles. Through a `&` borrow, it reads as
+// `*const i64`, and a read through it compiles.
+//
+// CHECK: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}8{{$}}
+// CHECK-NEXT: {{^}}8{{$}}
+
+struct Holder {
+  p : *mut i64,
+}
+
+fn _write_through_a_mut_borrow(w : &mut Holder) -> void {
+  let p = w.p;
+  unsafe { *p = 7i64; }
+}
+
+fn _write_through_an_owned_value(w : Holder) -> void {
+  let p : *mut i64 = w.p;
+  unsafe { *p = 8i64; }
+}
+
+fn _read_through_a_borrow(w : &Holder) -> i64 {
+  let p : *const i64 = w.p;
+  return unsafe { *p };
+}
+
+fn main() -> i32 {
+  let mut x = 3i64;
+  let mut h = Holder { p : &mut x as *mut i64 };
+  _write_through_a_mut_borrow(&mut h);
+  println!("{}", x);
+  _write_through_an_owned_value(Holder { p : &mut x as *mut i64 });
+  println!("{}", x);
+  let r = Holder { p : &mut x as *mut i64 };
+  println!("{}", _read_through_a_borrow(&r));
+  return 0;
+}

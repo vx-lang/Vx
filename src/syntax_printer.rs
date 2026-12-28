@@ -146,6 +146,7 @@ impl AstPrinter {
                     placement: _,
                     expr,
                     flag,
+                    flag_local: _,
                     after_value,
                     ends_lifetime,
                     span: _,

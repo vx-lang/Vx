@@ -91,9 +91,7 @@ fn ignore_first<T>(_first : &T, second : &T) -> &T {
 }
 
 fn clone_box<T>(r : &T) -> Box1<T> {
-  return Box1 {
-    val : *r
-  };
+  return Box1 { val : *r };
 }
 
 fn swap_ref(rr : &mut &i64, n : &i64) -> &i64 {
@@ -241,11 +239,7 @@ fn call_result_holds_no_borrow_of_an_if_argument(c : bool) -> i64 {
 fn call_result_holds_no_borrow_of_a_method_in_an_if(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let u = copy_into_a_vec(if c {
-    v.get_ref(0)
-  } else {
-    &zero
-  });
+  let u = copy_into_a_vec(if c { v.get_ref(0) } else { &zero });
   v.push(6i64);
   return *u.get_ref(0);
 }
@@ -266,10 +260,7 @@ fn call_returns_its_other_argument(c : bool) -> i64 {
 fn number_field_assigned_from_a_call_on_an_if(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Pair {
-    r : &zero,
-    n : 0i64
-  };
+  let mut h = Pair { r : &zero, n : 0i64 };
   h.n = read(if c {
     let q = v.get_ref(0);
     q
@@ -331,9 +322,7 @@ fn branch_name_hides_a_dead_reference_in_a_call(c : bool) -> i64 {
   let zero = 0i64;
   let r = v.get_ref(0);
   let a = *r;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   keep(&mut h, if c {
     let r = w.get_ref(0);
     r
@@ -368,9 +357,7 @@ fn branch_name_hides_a_dead_reference_in_a_match(c : bool) -> i64 {
 fn branch_vector_hides_the_outer_vector(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   keep(&mut h, if c {
     let v = one();
     let _x = *v.get_ref(0);
@@ -454,29 +441,10 @@ fn copy_ref_through_shared_ref_to_ref() -> i64 {
 }
 
 fn generic_unbox_of_plain_struct_ends_branch_borrow(c : bool) -> i64 {
-  let mut b1 = Box1<PlainPair> {
-    val : PlainPair {
-      x : 1i64,
-      y : 2i64
-    }
-  };
-  let b2 = Box1<PlainPair> {
-    val : PlainPair {
-      x : 3i64,
-      y : 4i64
-    }
-  };
-  let p = unbox(if c {
-    &b1
-  } else {
-    &b2
-  });
-  b1 = Box1<PlainPair> {
-    val : PlainPair {
-      x : 9i64,
-      y : 9i64
-    }
-  };
+  let mut b1 = Box1<PlainPair> { val : PlainPair { x : 1i64, y : 2i64 } };
+  let b2 = Box1<PlainPair> { val : PlainPair { x : 3i64, y : 4i64 } };
+  let p = unbox(if c { &b1 } else { &b2 });
+  b1 = Box1<PlainPair> { val : PlainPair { x : 9i64, y : 9i64 } };
   return p.x + b1.val.x;
 }
 
@@ -501,11 +469,7 @@ fn generic_ignore_first_drops_unused_branch_borrow(c : bool) -> i64 {
   let x = 3i64;
   let ra = &a;
   let rb = &b;
-  let r = ignore_first(if c {
-    ra
-  } else {
-    rb
-  }, &x);
+  let r = ignore_first(if c { ra } else { rb }, &x);
   a = 99i64;
   return *r + a;
 }
@@ -515,11 +479,7 @@ fn generic_wrap_of_scalar_drops_branch_borrow(c : bool) -> i64 {
   let b = 2i64;
   let ra = &a;
   let rb = &b;
-  let w = clone_box(if c {
-    ra
-  } else {
-    rb
-  });
+  let w = clone_box(if c { ra } else { rb });
   a = 99i64;
   return w.val + a;
 }

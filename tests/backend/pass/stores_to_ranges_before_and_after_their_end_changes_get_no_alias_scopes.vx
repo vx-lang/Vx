@@ -73,9 +73,7 @@ fn ranges_that_look_apart(start : i64) -> i32 {
 }
 
 fn two_fields() -> i32 {
-  let mut p = Pair {
-    a: 0, b: 0
-  };
+  let mut p = Pair { a: 0, b: 0 };
   let x = &mut p.a;
   let y = &mut p.b;
   *x = 1;

@@ -5,6 +5,7 @@
 //
 // CHECK: SLH-DSA: a context string has at most 255 bytes
 
+import core::ct;
 import core::slice;
 import std::vec;
 import vx_pqc::slh_dsa;
@@ -15,7 +16,11 @@ fn main() -> i32 {
   for i in 0..256 {
     bytes.push(i as u8);
   }
-  let sk = bytes.slice(0, p.secret_key_bytes());
+  let mut key = Vec<Secret<u8>>::with_capacity(p.secret_key_bytes());
+  for i in 0..p.secret_key_bytes() {
+    key.push(secret(i as u8));
+  }
+  let sk = key.slice(0, p.secret_key_bytes());
   let addrnd = bytes.slice(0, 16);
   let sig = p.sign(&bytes.slice(0, 3), &bytes.slice(0, 256), &sk, &addrnd);
   println!("{}", sig.len());
