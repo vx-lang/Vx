@@ -1127,8 +1127,6 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// Names of all `let` bindings in this function, including bindings outside the current scope.
-    pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
     pub(crate) declared_mut_vars: Vec<(
@@ -1328,7 +1326,6 @@ impl<'a> TypeChecker<'a> {
             current_let_local: None,
             used_vars: Default::default(),
             declared_vars: Vec::new(),
-            declared_names: Default::default(),
             proof_cache: None,
             declared_mut_vars: Vec::new(),
             literal_typed_lets: vec![Rc::default()],
@@ -3409,7 +3406,6 @@ impl<'a> TypeChecker<'a> {
         // changes that the caller's calls wait to apply.
         let prev_constraints = std::mem::take(&mut self.consteval.constraints);
         let prev_proof_cache = self.proof_cache.take();
-        let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_references_from_raw_pointers =
             std::mem::take(&mut self.references_from_raw_pointers);
@@ -3822,7 +3818,6 @@ impl<'a> TypeChecker<'a> {
         self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
         self.proof_cache = prev_proof_cache;
-        self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
         self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.places_behind_references = prev_places_behind_references;
