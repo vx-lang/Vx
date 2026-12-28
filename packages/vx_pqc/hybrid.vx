@@ -67,7 +67,7 @@ impl X25519MlKem768Client {
   /// A client and its key share, from 96 random bytes of `entropy`.
   pub fn new(entropy : &Entropy) -> (X25519MlKem768Client, Vec<u8>) {
     let (ek, dk) = MlKem::ml_kem_768().keygen(entropy);
-    let scalar = SecretBytes::from_vec(secret_bytes(&entropy.bytes(X25519_BYTES)));
+    let scalar = SecretBytes::random(entropy, X25519_BYTES);
     return client(&ek, dk, scalar);
   }
 
@@ -102,8 +102,8 @@ impl X25519MlKem768Client {
 /// The key share of the server and the shared secret, for the key share of the client. The
 /// server takes 64 random bytes of `entropy`.
 pub fn x25519_mlkem768_server(entropy : &Entropy, client_share : &Slice<u8>) -> Result<(Vec<u8>, SecretBytes), X25519MlKem768Error> {
-  let m = SecretBytes::from_vec(secret_bytes(&entropy.bytes(32)));
-  let scalar = SecretBytes::from_vec(secret_bytes(&entropy.bytes(X25519_BYTES)));
+  let m = SecretBytes::random(entropy, 32);
+  let scalar = SecretBytes::random(entropy, X25519_BYTES);
   return x25519_mlkem768_server_internal(client_share, &m.slice(0, 32), &scalar.slice(0, X25519_BYTES));
 }
 
@@ -182,13 +182,4 @@ fn append(out : &mut Vec<u8>, bytes : &Slice<u8>) -> void {
   for i in 0..bytes.len() {
     out.push(bytes[i]);
   }
-}
-
-// Each byte of `v` as a secret.
-fn secret_bytes(v : &Vec<u8>) -> Vec<Secret<u8>> {
-  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
-  for i in 0..v.len() {
-    out.push(secret(v[i]));
-  }
-  return out;
 }

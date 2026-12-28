@@ -27,6 +27,9 @@
 // branch, no division and no index that depends on a secret. `declassify_bytes` turns secret
 // bytes into plain ones where that arithmetic starts, and `vxc --audit` lists it. Decapsulation
 // compares the ciphertexts with `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
+//
+// Each function wipes its plain copies of secrets on the heap with `Vec::wipe` before it returns.
+// The copies on the stack stay, such as the tensors of K-PKE and the states of SHA-3.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
@@ -116,7 +119,7 @@ impl MlKem {
   /// Algorithm 19, ML-KEM.KeyGen: a key pair from 64 random bytes of `entropy`. The
   /// encapsulation key is public, and the decapsulation key is secret.
   pub fn keygen(self : &MlKem, entropy : &Entropy) -> (Vec<u8>, SecretBytes) {
-    let seeds = SecretBytes::from_vec(secret_bytes(&entropy.bytes(64).slice(0, 64)));
+    let seeds = SecretBytes::random(entropy, 64);
     return self.keygen_internal(&seeds.slice(0, 32), &seeds.slice(32, 64));
   }
 
@@ -126,10 +129,11 @@ impl MlKem {
     if d.len() != 32 || z.len() != 32 {
       panic("ML-KEM: each seed of a key pair has 32 bytes");
     }
-    let (ek, dk_pke) = self.kpke_keygen(&declassify_bytes(d).slice(0, 32));
-    let h = sha3_256(&ek.slice(0, ek.len()));
     let mut dk = Vec<Secret<u8>>::with_capacity(self.decapsulation_key_bytes());
-    append_secret(&mut dk, &dk_pke.slice(0, dk_pke.len()));
+    let mut seed = declassify_bytes(d);
+    let ek = self.kpke_keygen(&seed.slice(0, 32), &mut dk);
+    seed.wipe();
+    let h = sha3_256(&ek.slice(0, ek.len()));
     append_secret(&mut dk, &ek.slice(0, ek.len()));
     append_secret(&mut dk, &h.slice(0, 32));
     for i in 0..32 {
@@ -144,7 +148,7 @@ impl MlKem {
     if !self.check_encapsulation_key(ek) {
       return Option<(SecretBytes, Vec<u8>)>::None();
     }
-    let m = SecretBytes::from_vec(secret_bytes(&entropy.bytes(32).slice(0, 32)));
+    let m = SecretBytes::random(entropy, 32);
     return Option<(SecretBytes, Vec<u8>)>::Some(self.encaps_internal(ek, &m.slice(0, 32)));
   }
 
@@ -154,7 +158,7 @@ impl MlKem {
     if ek.len() != self.encapsulation_key_bytes() || m.len() != 32 {
       panic("ML-KEM: an encapsulation key or a message of the wrong length");
     }
-    let message = declassify_bytes(m);
+    let mut message = declassify_bytes(m);
     // (K, r) = G(m || H(ek))
     let h = sha3_256(ek);
     let mut g = Keccak::sha3_512();
@@ -163,7 +167,10 @@ impl MlKem {
     let mut kr = Vec<u8>::with_capacity(64);
     g.squeeze(&mut kr, 64);
     let c = self.kpke_encrypt(ek, &message.slice(0, 32), &kr.slice(32, 64));
-    return (SecretBytes::from_vec(secret_bytes(&kr.slice(0, 32))), c);
+    let key = SecretBytes::from_vec(secret_bytes(&kr.slice(0, 32)));
+    message.wipe();
+    kr.wipe();
+    return (key, c);
   }
 
   /// Algorithm 21, ML-KEM.Decaps: the shared secret for the decapsulation key `dk` and the
@@ -181,13 +188,13 @@ impl MlKem {
     if dk_secret.len() != self.decapsulation_key_bytes() || c.len() != self.ciphertext_bytes() {
       panic("ML-KEM: a decapsulation key or a ciphertext of the wrong length");
     }
-    let dk = declassify_bytes(dk_secret);
+    let mut dk = declassify_bytes(dk_secret);
     let k = self.rank();
     let dk_pke = dk.slice(0, 384 * k);
     let ek_pke = dk.slice(384 * k, 768 * k + 32);
     let h = dk.slice(768 * k + 32, 768 * k + 64);
     let z = dk.slice(768 * k + 64, 768 * k + 96);
-    let m = self.kpke_decrypt(&dk_pke, c);
+    let mut m = self.kpke_decrypt(&dk_pke, c);
     // (K', r') = G(m' || h)
     let mut g = Keccak::sha3_512();
     g.absorb(&m.slice(0, 32));
@@ -200,11 +207,18 @@ impl MlKem {
     j.absorb(c);
     let mut rejected = Vec<u8>::with_capacity(32);
     j.squeeze(&mut rejected, 32);
-    let c_again = self.kpke_encrypt(&ek_pke, &m.slice(0, 32), &kr.slice(32, 64));
+    let mut c_again = self.kpke_encrypt(&ek_pke, &m.slice(0, 32), &kr.slice(32, 64));
     let same = ct_eq_bytes(c, &c_again.slice(0, c_again.len()));
     let key = SecretBytes::from_vec(secret_bytes(&kr.slice(0, 32)));
     let key_of_rejection = SecretBytes::from_vec(secret_bytes(&rejected.slice(0, 32)));
-    return SecretBytes::from_vec(ct_select_bytes(same, &key.slice(0, 32), &key_of_rejection.slice(0, 32)));
+    let shared = SecretBytes::from_vec(ct_select_bytes(same, &key.slice(0, 32), &key_of_rejection.slice(0, 32)));
+    // A forged `c` gives a `c_again` that differs from it, and that depends on the secret key.
+    dk.wipe();
+    m.wipe();
+    kr.wipe();
+    rejected.wipe();
+    c_again.wipe();
+    return shared;
   }
 
   /// The check of an encapsulation key in section 7.2 of FIPS 203: its length, and each
@@ -239,9 +253,9 @@ impl MlKem {
     return true;
   }
 
-  /// Algorithm 13, K-PKE.KeyGen: the encryption key and the decryption key of K-PKE from the seed
-  /// `d`.
-  fn kpke_keygen(self : &MlKem, d : &Slice<u8>) -> (Vec<u8>, Vec<u8>) {
+  /// Algorithm 13, K-PKE.KeyGen: the encryption key of K-PKE from the seed `d`. The decryption key
+  /// goes at the end of `dk`, as secret bytes.
+  fn kpke_keygen(self : &MlKem, d : &Slice<u8>, dk : &mut Vec<Secret<u8>>) -> Vec<u8> {
     let k = self.rank();
     // (rho, sigma) = G(d || k)
     let mut g = Keccak::sha3_512();
@@ -259,7 +273,7 @@ impl MlKem {
     let mut s_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
     let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
     for i in 0..k {
-      sample_poly_cbd(&prf(&sigma, i as u8, self.eta1), self.eta1, &mut f);
+      sample_noise(&sigma, i as u8, self.eta1, &mut f);
       ntt(&mut f);
       copy_poly(&f, &mut s_hat[i as usize]);
     }
@@ -270,19 +284,19 @@ impl MlKem {
       let mut t : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
       self.matrix_row_times(&rho, i, false, &s_hat, &mut t);
       to_montgomery(&mut t);
-      sample_poly_cbd(&prf(&sigma, (k + i) as u8, self.eta1), self.eta1, &mut f);
+      sample_noise(&sigma, (k + i) as u8, self.eta1, &mut f);
       ntt(&mut f);
       add_small(&mut t, &f);
       poly_to_bytes(&t, &mut bytes);
       append_384(&mut ek, &bytes);
     }
     append(&mut ek, &rho);
-    let mut dk = Vec<u8>::with_capacity(384 * k);
     for i in 0..k {
       poly_to_bytes(&s_hat[i as usize], &mut bytes);
-      append_384(&mut dk, &bytes);
+      append_384_secret(dk, &bytes);
     }
-    return (ek, dk);
+    rho_sigma.wipe();
+    return ek;
   }
 
   /// Algorithm 14, K-PKE.Encrypt: the ciphertext of the message `m` with the encryption key `ek`
@@ -301,7 +315,7 @@ impl MlKem {
     let mut y_hat : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
     let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
     for i in 0..k {
-      sample_poly_cbd(&prf(r, i as u8, self.eta1), self.eta1, &mut f);
+      sample_noise(r, i as u8, self.eta1, &mut f);
       ntt(&mut f);
       copy_poly(&f, &mut y_hat[i as usize]);
     }
@@ -311,7 +325,7 @@ impl MlKem {
       let mut u : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
       self.matrix_row_times(&rho, i, true, &y_hat, &mut u);
       inv_ntt_to_montgomery(&mut u);
-      sample_poly_cbd(&prf(r, (k + i) as u8, self.eta2), self.eta2, &mut f);
+      sample_noise(r, (k + i) as u8, self.eta2, &mut f);
       add_small(&mut u, &f);
       self.append_compressed(&mut c, &u, self.du);
     }
@@ -319,7 +333,7 @@ impl MlKem {
     let mut v : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
     dot(k, &t_hat, &y_hat, &mut v);
     inv_ntt_to_montgomery(&mut v);
-    sample_poly_cbd(&prf(r, (2 * k) as u8, self.eta2), self.eta2, &mut f);
+    sample_noise(r, (2 * k) as u8, self.eta2, &mut f);
     add_small(&mut v, &f);
     let mut msg : Tensor<u8, [32]> = Tensor<u8, [32]>::new();
     for i in 0..32 {
@@ -535,6 +549,15 @@ ensures 0 <= return && return <= 1 {
   return (t >> k) & 1;
 }
 
+// SamplePolyCBD_eta(PRF_eta(s, n)): a polynomial of noise. The function wipes the bytes of PRF
+// before it returns.
+fn sample_noise(s : &Slice<u8>, n : u8, eta : i32, f : &mut Tensor<i16, [256]>) -> void
+ensures range(0, 256).all(| x : i64 | -3i16 <= f[x as usize] && f[x as usize] <= 3i16) {
+  let mut bytes = prf(s, n, eta);
+  sample_poly_cbd(&bytes, eta, f);
+  bytes.wipe();
+}
+
 // PRF_eta(s, n) of section 4.1: 64 * eta bytes of SHAKE256(s || n).
 fn prf(s : &Slice<u8>, n : u8, eta : i32) -> Vec<u8> {
   let mut sponge = Keccak::shake256();
@@ -652,6 +675,12 @@ fn read_384(src : &Slice<u8>, at : i32, dst : &mut Tensor<u8, [384]>) -> void {
 fn append_384(out : &mut Vec<u8>, src : &Tensor<u8, [384]>) -> void {
   for i in 0..384 {
     out.push(src[i]);
+  }
+}
+
+fn append_384_secret(out : &mut Vec<Secret<u8>>, src : &Tensor<u8, [384]>) -> void {
+  for i in 0..384 {
+    out.push(secret(src[i]));
   }
 }
 

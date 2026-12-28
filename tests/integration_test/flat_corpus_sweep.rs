@@ -288,6 +288,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_pqc_hybrid.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_cctv.vx",    // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem_decaps_wipes_its_copy_of_the_key.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_with_random_keys.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
