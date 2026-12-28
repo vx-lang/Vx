@@ -373,24 +373,25 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
             return;
         }
-        if Self::holder_depth(&self.scopes, &self.borrow.pending_lets, &from.name).is_none() {
+        if self.holder_depth_of(from).is_none() {
             return;
         }
         let name = to.name.as_str();
-        let to_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, name)
-            .unwrap_or(self.scopes.len());
+        let to_depth = self.holder_depth_of(to).unwrap_or(self.scopes.len());
         let is_pending = self
             .borrow
             .pending_lets
             .iter()
             .any(|(n, d)| n == name && *d == to_depth);
+        let ty = |v: &crate::hir::env::ScopeVar| match to.local {
+            Some(local) => v.of_local(local).map(|(ty, _)| ty.clone()),
+            None => Some(v.ty.0.clone()),
+        };
         if !is_pending
             && to_depth > 0
-            && self
-                .scopes
-                .get(to_depth - 1)
-                .and_then(|s| s.get(name))
-                .is_some_and(|v| !self.type_can_hold_reference(&v.ty.0))
+            && (self.scopes.get(to_depth - 1))
+                .and_then(|s| ty(s.get(name)?))
+                .is_some_and(|t| !self.type_can_hold_reference(&t))
         {
             return;
         }
@@ -489,14 +490,14 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    /// Whether a variable from before the loop holds the borrow `record`. When a variable of
-    /// the body has the name of the holder, the depth of the borrow tells which of the two
+    /// Whether a variable from before the loop holds the borrow `record`. While the body checks
+    /// the value of a `let` of the holder's name, the depth of the borrow tells which of the two
     /// holds it.
     fn holder_is_outer(&self, record: &BorrowRecord, outer_depth: usize) -> bool {
-        let Some(holder) = record.holder_name() else {
+        let Some(holder) = record.borrower.as_ref() else {
             return false;
         };
-        match Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder) {
+        match self.holder_depth_of(holder) {
             Some(d) if d <= outer_depth => true,
             Some(_) => record.scope_depth <= outer_depth,
             None => false,

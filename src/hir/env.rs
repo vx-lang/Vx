@@ -1422,6 +1422,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets.pop();
         self.assert_scope_tables_in_step();
         let mut declared_here = std::collections::HashSet::new();
+        let mut declared_locals = std::collections::HashSet::new();
         if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
@@ -1446,6 +1447,9 @@ impl<'a> TypeChecker<'a> {
                 let ending: Vec<_> = locals().map(|(var, _)| var).collect();
                 self.forget_value_facts_about_vars(&ending);
             }
+            declared_locals = (vars.values())
+                .flat_map(|v| v.locals().map(|(local, _)| local))
+                .collect();
             declared_here = Rc::try_unwrap(vars).map_or_else(
                 |vars| vars.keys().cloned().collect(),
                 |vars| vars.into_keys().collect(),
@@ -1455,15 +1459,19 @@ impl<'a> TypeChecker<'a> {
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
-        // even when an outer variable has the same name.
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it.
+        // A borrow that an outer variable of the same name holds stays.
         let pending = self.borrow.pending_lets.clone();
         let scopes = &self.scopes;
-        self.borrow.retain_scope(depth, |name| {
-            if declared_here.contains(name) {
+        self.borrow.retain_scope(depth, |holder| {
+            let of_this_scope = match holder.local {
+                Some(local) => declared_locals.contains(&local),
+                None => declared_here.contains(holder.name.as_str()),
+            };
+            if of_this_scope {
                 return None;
             }
-            Self::holder_depth(scopes, &pending, name)
+            Self::holder_depth(scopes, &pending, holder)
         });
     }
 
@@ -1546,37 +1554,35 @@ impl<'a> TypeChecker<'a> {
         out
     }
 
-    /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
-    /// declares `name`, or the depth of a `let` that declares it once its value is checked.
+    /// The depth to which a borrow that `holder` holds lasts: one past the innermost scope that
+    /// declares its variable, also when a later variable of its name hides it, or the depth of
+    /// a `let` of its name once the value of that `let` is checked.
     pub(crate) fn holder_depth(
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
         pending_lets: &[(String, usize)],
-        name: &str,
+        holder: &Holder,
     ) -> Option<usize> {
-        let declared = scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1);
-        let pending = pending_lets
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, d)| *d);
-        declared.max(pending)
-    }
-
-    /// [`Self::holder_depth`] for the variable of `holder`, also when a later variable of its
-    /// name hides it.
-    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
-        let pending = (self.borrow.pending_lets.iter().rev())
+        let pending = (pending_lets.iter().rev())
             .find(|(n, _)| *n == holder.name)
             .map(|(_, d)| *d);
-        self.declared_holder_depth(holder).max(pending)
+        Self::declared_depth(scopes, holder).max(pending)
+    }
+
+    /// [`Self::holder_depth`] in the scopes of now.
+    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
+        Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder)
     }
 
     /// One past the innermost scope that declares the variable of `holder`, also when a later
     /// variable of its name hides it.
     pub(crate) fn declared_holder_depth(&self, holder: &Holder) -> Option<usize> {
+        Self::declared_depth(&self.scopes, holder)
+    }
+
+    fn declared_depth(
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        holder: &Holder,
+    ) -> Option<usize> {
         let declares = |s: &HashMap<crate::symbol::Symbol, ScopeVar>| {
             let var = s.get(holder.name.as_str());
             match holder.local {
@@ -1584,7 +1590,7 @@ impl<'a> TypeChecker<'a> {
                 None => var.is_some(),
             }
         };
-        self.scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
+        scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
     }
 
     pub(crate) fn borrow_holder_depth(&self, holder: &Holder) -> usize {
@@ -1650,9 +1656,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.record_again(&base, record);
                 continue;
             }
-            let Some(held_at) = record
-                .holder_name()
-                .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
+            let Some(held_at) = (record.borrower.as_ref()).and_then(|h| self.holder_depth_of(h))
             else {
                 continue;
             };
@@ -1675,9 +1679,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         let held = |h: &Holder| {
             holder != Some(h)
-                && (self.borrow.is_running_task(&h.name)
-                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, &h.name)
-                        .is_some())
+                && (self.borrow.is_running_task(&h.name) || self.holder_depth_of(h).is_some())
         };
         let unheld: Vec<_> = self
             .borrow
