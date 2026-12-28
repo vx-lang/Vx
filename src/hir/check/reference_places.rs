@@ -15,11 +15,18 @@
 // that the function uses in another way gets no place. For example, a call that gets `r` can
 // change `x`, so `*r` before the call and `*r` after it are not one value.
 //
+// A parameter `r : &i64` has no place in the function. No code can change `*r` while the function
+// runs, so the prover gives `*r` a name of its own, `*r`. At a call `f(&x)`, the `*r` in the
+// contract of `f` is `x`.
+//
 //===----------------------------------------------------------------------===//
 
 use crate::hir::env::TypeChecker;
 use crate::hir::prover::Var;
-use crate::syntax::{DereferenceExpr, Expr, IndexAccessExpr, LocalId, Statement, Type};
+use crate::symbol::Symbol;
+use crate::syntax::{
+    DereferenceExpr, ElementType, Expr, IdentifierExpr, IndexAccessExpr, LocalId, Statement, Type,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The places behind the references of the function that the checker checks.
@@ -30,6 +37,9 @@ pub(crate) struct ReferencePlaces {
     places: HashMap<LocalId, Expr>,
     /// The locals of the `let r = &mut ..` that the function uses only as `*r` and `r[i]`.
     mut_references_that_stay: HashSet<LocalId>,
+    /// The type of the number behind each parameter `r : &i64`, by the name `*r` that the
+    /// prover gives that number.
+    numbers_behind_parameters: HashMap<Symbol, ElementType>,
 }
 
 impl ReferencePlaces {
@@ -38,11 +48,54 @@ impl ReferencePlaces {
         ReferencePlaces {
             places: HashMap::new(),
             mut_references_that_stay: mut_references_that_stay(body),
+            numbers_behind_parameters: HashMap::new(),
         }
     }
 }
 
 impl TypeChecker<'_> {
+    /// For the parameter `r` of the local `local`: when `r` is not `mut` and `ty` is `&` of an
+    /// integer, the prover reads `*r` as a number with the name `*r`.
+    pub(crate) fn note_the_number_behind_a_parameter(
+        &mut self,
+        r: &Symbol,
+        local: LocalId,
+        r_is_mut: bool,
+        ty: &Type,
+    ) {
+        let Type::Borrow {
+            inner,
+            is_mut: false,
+            ..
+        } = ty
+        else {
+            return;
+        };
+        let Type::Scalar(int) = &**inner else {
+            return;
+        };
+        if r_is_mut || int.int_bits().is_none() || *int == ElementType::Bool {
+            return;
+        }
+        let name: Symbol = format!("*{r}").into();
+        let places = &mut self.places_behind_references;
+        places
+            .numbers_behind_parameters
+            .insert(name.clone(), int.clone());
+        let number = Expr::Identifier(IdentifierExpr {
+            local: None,
+            name,
+            span: Default::default(),
+        });
+        places.places.insert(local, number);
+    }
+
+    /// The type of the number with the name `name`, when it is `*r` of a parameter `r : &i64`.
+    pub(crate) fn type_of_the_number_behind_a_parameter(&self, name: &str) -> Option<ElementType> {
+        let numbers = &self.places_behind_references.numbers_behind_parameters;
+        numbers.get(name).cloned()
+    }
+
     /// After `let r = value`: when `value` is `&place`, and `r` is not `mut`, notes the place
     /// behind the local `r`. A `&mut` gets a place only when the function uses `r` only as `*r`
     /// and `r[i]`, and `ty` is a reference to a number or a tensor. Returns whether it noted a
@@ -216,4 +269,43 @@ fn lets_of_mut_references(body: &[Statement], out: &mut HashSet<(LocalId, crate:
         Expr::UnsafeBlock(u) => own(&u.stmts, out),
         _ => {}
     });
+}
+
+/// The contract `contract` of a callee with the parameters `params`, at a call with the arguments
+/// `args`. Each `*r` of a parameter `r` whose argument is `&x` reads as `r`, and the call then
+/// gives `r` the value `x`, as it does for each other use of `r`. For the argument `&*q`, the call
+/// gives `r` the value `q`, so `*r` stays and reads as `*q`.
+pub(crate) fn read_through_borrowed_arguments(
+    contract: &Expr,
+    params: &[Symbol],
+    args: &[Expr],
+) -> Expr {
+    let borrowed: HashSet<&Symbol> = params
+        .iter()
+        .zip(args)
+        .filter(|(_, a)| {
+            matches!(a, Expr::Borrow(b) if !b.is_mut && !matches!(*b.expr, Expr::Dereference(_)))
+        })
+        .map(|(p, _)| p)
+        .collect();
+    let mut read = contract.clone();
+    if borrowed.is_empty() {
+        return read;
+    }
+    crate::syntax::visit_expr_mut_pruned(&mut read, &mut |e| {
+        let r = match e {
+            // A closure can declare a name of its own.
+            Expr::Closure(_) => return false,
+            Expr::Dereference(DereferenceExpr { expr, .. }) => match &**expr {
+                Expr::Identifier(id) if borrowed.contains(&id.name) => Some((**expr).clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(r) = r {
+            *e = r;
+        }
+        true
+    });
+    read
 }

@@ -1,0 +1,109 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_wrong_value' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_mut_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_mut_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_variable_with_the_name_of_the_parameter' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_three' may not meet its precondition
+// CHECK: Error[E8001] {{.*}} Function '_a_wrong_result' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_one_and_two' may not meet its precondition
+// CHECK: Error[E8001] {{.*}} Function '_a_result_of_a_call_with_a_reference' cannot prove postcondition
+//
+// The prover reads `*r` of a parameter `r : &i64` as a number, and at a call `f(&x)` as `x`.
+// Each contract below is false, and the prover must refuse it:
+// - In the first function, 4 is the wrong value.
+// - A `mut` parameter can point at another place later, and a call can change `*r` through a
+//   `&mut`. So the prover does not give `*r` a name there.
+// - The `let` gives `r` a new value, and `*r` reads that one.
+// - `x` is not 3 at the call of `_three`, and `_plus_one(&x)` is `x + 1`.
+// - At a call, `*r` in the contract of the callee is the argument, not a variable of the caller
+//   with the same name or with the same place in its function.
+// `contracts_that_read_through_a_reference_parameter.vx` has the proofs that the prover makes.
+
+fn _set_five(r : &mut i64) -> void {
+  *r = 5i64;
+}
+
+fn _three(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  return *r;
+}
+
+fn _plus_one(r : &i64) -> i64
+requires *r < 100i64
+ensures return == *r + 1i64 {
+  return *r + 1i64;
+}
+
+fn _a_wrong_value(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 4i64 {
+  return *r;
+}
+
+fn _a_mut_parameter(mut r : &i64, s : &i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  r = s;
+  return *r;
+}
+
+fn _a_mut_reference(r : &mut i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  _set_five(r);
+  return *r;
+}
+
+fn _a_variable_with_the_name_of_the_parameter(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  let y = 4i64;
+  let r = &y;
+  return *r;
+}
+
+fn _a_call_that_does_not_meet_the_requires(x : i64) -> i64 {
+  return _three(&x);
+}
+
+fn _a_wrong_result(x : i64) -> i64
+requires x < 10i64
+ensures return == x + 2i64 {
+  return _plus_one(&x);
+}
+
+fn _one_and_two(r : &i64, x : &i64) -> i64
+requires *r == 1i64 && *x == 2i64 {
+  return *r + *x;
+}
+
+// The call gets `&x` for the parameter `r`, and `x` is 2.
+fn _arguments_with_the_names_of_the_parameters() -> i64 {
+  let x = 2i64;
+  let r = 1i64;
+  return _one_and_two(&x, &r);
+}
+
+fn _read(a : i64, r : &i64) -> i64
+ensures return == *r + a {
+  return *r + a;
+}
+
+// `*q` is 3 and `*w` is 5, and the call gets `w`. The parameter `r` of `_read` and the variable
+// `q` are each the second name of their function.
+fn _a_result_of_a_call_with_a_reference() -> i64
+ensures return == 3i64 {
+  let y = 3i64;
+  let q = &y;
+  let z = 5i64;
+  let w = &z;
+  let v = _read(0i64, w);
+  let _u = *q;
+  return v;
+}
+
+fn main() -> i32 {
+  return 0;
+}
