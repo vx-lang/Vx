@@ -710,8 +710,8 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn block_uses(body: &[Statement], tail: Option<&Expr>) -> BlockUses {
         use crate::hir::borrow_cx::uses_by_name;
         let mut uses = BlockUses::default();
-        // A use with no ID, such as the call of a closure variable, of a name that an earlier
-        // `let` of the block declares is a use of that variable.
+        // A use with no ID, of a name that an earlier `let` of the block declares, is a use of
+        // that variable.
         let mut lets: HashMap<crate::symbol::Symbol, crate::syntax::LocalId> = HashMap::new();
         let resolve = |found: HashSet<crate::hir::env::Use>, lets: &HashMap<_, _>| {
             found

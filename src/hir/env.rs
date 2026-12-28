@@ -782,8 +782,7 @@ impl Holder {
 }
 
 /// A use of a name in the program, with the variable that it names. `local` is `None` for a
-/// name with no variable, such as a function, and for a call by name, which can call a closure
-/// variable.
+/// name with no variable, such as a function that a call names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Use {
     pub(crate) name: crate::symbol::Symbol,
