@@ -30,12 +30,10 @@ impl TypeChecker<'_> {
     /// that it does not move.
     pub(crate) fn note_closure_copies(
         &mut self,
-        closure: String,
+        closure: crate::hir::env::Holder,
         copied: &[crate::syntax::LocalId],
         at: &crate::syntax::Span,
     ) {
-        // The variable of the `let`, also when a later variable of the name hides it.
-        let closure = self.holder_of(&closure);
         for &local in copied {
             self.closure_copies.push(ClosureCopy {
                 closure: closure.clone(),

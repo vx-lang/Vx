@@ -267,14 +267,13 @@ impl<'a> TypeChecker<'a> {
     /// `BorrowCx::forget_new_borrows_of`, and removes copies to `holder` logged since `mark`.
     pub(crate) fn forget_new_borrows_of_tracked(
         &mut self,
-        holder: &str,
+        holder: &Holder,
         before: &crate::hir::borrow_cx::BorrowTable,
         mark: &[usize],
     ) {
-        let holder_depth = Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder);
-        let holder = self.holder_of(holder);
+        let holder_depth = self.holder_depth_of(holder);
         self.borrow
-            .forget_new_borrows_of(&holder, holder_depth.unwrap_or(0), before);
+            .forget_new_borrows_of(holder, holder_depth.unwrap_or(0), before);
         if self.speculating || mark.is_empty() {
             return;
         }
@@ -289,7 +288,7 @@ impl<'a> TypeChecker<'a> {
             let mut idx = 0usize;
             log.events.retain(|event| {
                 let keep =
-                    idx < start || !matches!(event, LoopEvent::Copy { to, .. } if to == &holder);
+                    idx < start || !matches!(event, LoopEvent::Copy { to, .. } if to == holder);
                 idx += 1;
                 keep
             });
@@ -317,23 +316,21 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `BorrowCx::copy_borrows`, with a `Copy` event in the log of each open loop.
-    pub(crate) fn copy_borrows_tracked(&mut self, from: &Holder, to: &str, scope_depth: usize) {
-        let holder = self.holder_of(to);
-        self.borrow.copy_borrows(from, &holder, scope_depth);
-        self.record_loop_copy(from, &holder);
+    pub(crate) fn copy_borrows_tracked(&mut self, from: &Holder, to: &Holder, scope_depth: usize) {
+        self.borrow.copy_borrows(from, to, scope_depth);
+        self.record_loop_copy(from, to);
     }
 
     /// `BorrowCx::copy_borrows_through`, with a `Copy` event for each variable it reached.
     pub(crate) fn copy_borrows_through_tracked(
         &mut self,
         from: &Holder,
-        to: &str,
+        to: &Holder,
         scope_depth: usize,
     ) {
-        let holder = self.holder_of(to);
-        let reached = self.borrow.copy_borrows_through(from, &holder, scope_depth);
+        let reached = self.borrow.copy_borrows_through(from, to, scope_depth);
         for var in reached {
-            self.record_loop_copy(&var, &holder);
+            self.record_loop_copy(&var, to);
         }
     }
 
@@ -342,16 +339,13 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn copy_borrows_through_to_tracked(
         &mut self,
         from: &Holder,
-        to: Option<&str>,
+        to: Option<&Holder>,
         scope_depth: usize,
     ) {
-        let holder = to.map(|to| self.holder_of(to));
-        let reached = self
-            .borrow
-            .copy_borrows_through_to(from, holder.as_ref(), scope_depth);
-        if let Some(holder) = holder {
+        let reached = self.borrow.copy_borrows_through_to(from, to, scope_depth);
+        if let Some(holder) = to {
             for var in reached {
-                self.record_loop_copy(&var, &holder);
+                self.record_loop_copy(&var, holder);
             }
         }
     }
@@ -361,16 +355,15 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn copy_borrows_through_to_coarsened_tracked(
         &mut self,
         from: &Holder,
-        to: Option<&str>,
+        to: Option<&Holder>,
         scope_depth: usize,
     ) {
-        let holder = to.map(|to| self.holder_of(to));
-        let reached =
-            self.borrow
-                .copy_borrows_through_to_coarsened(from, holder.as_ref(), scope_depth);
-        if let Some(holder) = holder {
+        let reached = self
+            .borrow
+            .copy_borrows_through_to_coarsened(from, to, scope_depth);
+        if let Some(holder) = to {
             for var in reached {
-                self.record_loop_copy(&var, &holder);
+                self.record_loop_copy(&var, holder);
             }
         }
     }

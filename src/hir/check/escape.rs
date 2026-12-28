@@ -1137,7 +1137,12 @@ impl<'a> TypeChecker<'a> {
                 for var in passed_on {
                     if var != holder.as_ref() {
                         let source = self.visible_holder(&var);
-                        self.copy_borrows_through_tracked(&source, holder.as_ref(), depth);
+                        // By its ID: in the value of `let h = ..`, the name `h` finds that `let`.
+                        let to = crate::hir::env::Holder {
+                            name: holder.to_string(),
+                            local,
+                        };
+                        self.copy_borrows_through_tracked(&source, &to, depth);
                     }
                 }
             }

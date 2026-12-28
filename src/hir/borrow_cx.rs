@@ -1331,7 +1331,7 @@ impl BorrowCx {
         &mut self,
         base: &BorrowedVar,
         prev: &[BorrowRecord],
-        call_target: Option<&str>,
+        call_target: Option<&Holder>,
     ) {
         // Each record an assignment stored stays once. The holder's block may have moved it
         // since, so its depth is not compared.
@@ -1343,7 +1343,7 @@ impl BorrowCx {
             .collect();
         if let Some(list) = self.active_borrows.get_mut(base) {
             list.retain(|r| {
-                if prev.contains(r) || r.borrower.is_some() && r.holder_name() != call_target {
+                if prev.contains(r) || r.borrower.is_some() && r.borrower.as_ref() != call_target {
                     return true;
                 }
                 let same = |s: &&BorrowRecord| s.same_borrow(r);
@@ -1368,11 +1368,11 @@ impl BorrowCx {
         &mut self,
         base: &BorrowedVar,
         prev: &[BorrowRecord],
-        call_target: Option<&str>,
+        call_target: Option<&Holder>,
     ) {
         if let Some(list) = self.active_borrows.get_mut(base) {
             for r in list.iter_mut() {
-                if !prev.contains(r) && r.holder_name() == call_target {
+                if !prev.contains(r) && r.borrower.as_ref() == call_target {
                     crate::hir::places::push_whole(&mut r.path);
                 }
             }

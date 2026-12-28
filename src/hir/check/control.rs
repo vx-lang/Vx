@@ -1692,10 +1692,14 @@ impl<'a> TypeChecker<'a> {
         for binder in bound {
             let binder_local = binder.local;
             let name = binder.name;
+            let holder = crate::hir::env::Holder {
+                name: name.to_string(),
+                local: binder_local,
+            };
             if let Some(from) = &root {
                 let source = self.holder_of_use(from);
-                self.copy_borrows_through_tracked(&source, name.as_ref(), depth);
-                self.reborrow_mut_variable(from, name.as_ref(), None);
+                self.copy_borrows_through_tracked(&source, &holder, depth);
+                self.reborrow_mut_variable(from, &holder, None);
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
@@ -1705,10 +1709,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
-                            borrower: Some(crate::hir::env::Holder {
-                                name: name.to_string(),
-                                local: binder_local,
-                            }),
+                            borrower: Some(holder.clone()),
                             scope_depth: depth,
                             carried_from: None,
                             ..record.clone()
@@ -1759,12 +1760,16 @@ impl<'a> TypeChecker<'a> {
             {
                 continue;
             }
+            let holder = crate::hir::env::Holder {
+                name: name.to_string(),
+                local: binder_local,
+            };
             for from in &sources {
                 let source = self.holder_of_use(from);
-                if source.local != binder_local || source.name != name.as_ref() {
-                    self.copy_borrows_through_tracked(&source, name.as_ref(), depth);
+                if source != holder {
+                    self.copy_borrows_through_tracked(&source, &holder, depth);
                     if matches!(ty, Type::Borrow { is_mut: true, .. }) {
-                        self.reborrow_mut_variable(from, name.as_ref(), Some(&ty));
+                        self.reborrow_mut_variable(from, &holder, Some(&ty));
                     }
                 }
             }
@@ -1776,10 +1781,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
-                            borrower: Some(crate::hir::env::Holder {
-                                name: name.to_string(),
-                                local: binder_local,
-                            }),
+                            borrower: Some(holder.clone()),
                             scope_depth: depth,
                             carried_from: None,
                             ..record.clone()
@@ -2557,11 +2559,7 @@ impl<'a> TypeChecker<'a> {
                 // A `let` with a type makes the closure a value of that type, which copies.
                 let typed = self.expected_type.is_some();
                 // The `let` whose value this closure is. A `let` in the body changes the field.
-                let in_let = self.let_closure.take().zip(
-                    self.current_assignment_target
-                        .borrower()
-                        .map(|n| n.to_string()),
-                );
+                let in_let = (self.let_closure.take()).zip(self.current_assignment_target.holder());
                 // The variable that holds the closure. A closure in another place, such as a
                 // call argument, holds its borrows until the end of its statement.
                 let holder = in_let.as_ref().map(|(_, closure)| closure.clone());
@@ -2940,7 +2938,7 @@ impl<'a> TypeChecker<'a> {
                                     through_reference: false,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
-                                    borrower: holder.as_deref().map(|h| self.holder_of(h)),
+                                    borrower: holder.clone(),
                                     path: Vec::new(),
                                 },
                             );

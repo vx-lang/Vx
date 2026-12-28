@@ -225,7 +225,7 @@ impl<'a> TypeChecker<'a> {
                     self.last_statement_type = Some(ty.clone());
                 }
                 if is_value && target.collects_borrows() {
-                    self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
+                    self.hold_borrows_of_stored_value_to(target.holder().as_ref(), expr, &ty);
                 }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
@@ -291,8 +291,8 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_flag(value, consume);
             if !unused && self.current_assignment_target.collects_borrows() {
-                let holder = self.current_assignment_target.borrower();
-                self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
+                let holder = self.current_assignment_target.holder();
+                self.hold_borrows_of_stored_value_to(holder.as_ref(), value, &ty);
             }
             self.expected_type = outer;
             self.check_frame_escape_of_a_block_value(value, &ty);
