@@ -493,8 +493,9 @@ impl<'a> TypeChecker<'a> {
                 if self.kept_from_probe.is_none() {
                     match id.local {
                         Some(local) => self.assert_same_local(&name, local, span),
-                        // A use that the checker added gets the local that the scopes find.
-                        None => id.local = self.local_of(&name),
+                        // A use with no ID is a function or a constant. Each pass that adds a
+                        // use of a variable gives it the variable's ID.
+                        None => crate::hir::env::assert_names_no_variable(&self.scopes, id),
                     }
                 }
 
