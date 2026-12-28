@@ -114,15 +114,16 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// Whether `e` is a call of the built-in `splat`, which no function of the program hides.
+    /// Whether `e` is a call of the built-in `splat`, which no function or variable of the
+    /// program hides. A call through a variable has the ID of that variable.
     fn is_the_builtin_splat(&self, e: &Expr) -> bool {
         let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(e) else {
             return false;
         };
         call.name.as_ref() == "splat"
             && call.args.len() == 1
+            && call.local.is_none()
             && !self.env.functions.contains_key("splat")
             && !self.env.generic_functions.contains_key("splat")
-            && self.lookup("splat").is_none()
     }
 }

@@ -1748,7 +1748,10 @@ impl<'a> TypeChecker<'a> {
                 found
             }
             Some(used) => Some(used),
-            None => found,
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
         }
     }
 
@@ -1858,7 +1861,8 @@ impl<'a> TypeChecker<'a> {
     /// this stops the compiler.
     pub(crate) fn lookup_local(&self, id: &IdentifierExpr) -> Option<&(Type, Topology)> {
         let Some(l) = id.local else {
-            return self.lookup(id.name.as_ref());
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         let found = (self.scopes.iter().rev()).find_map(|s| s.get(&id.name)?.of_local(l));
         assert!(
@@ -1874,7 +1878,10 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
         match id.local {
             Some(l) => self.lookup_local(id).map(|_| l),
-            None => self.local_of(id.name.as_ref()),
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
         }
     }
 
@@ -2135,7 +2142,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(f) => {
-                uses.insert(Use::by_name(&f.name));
+                uses.insert(Use {
+                    name: f.name.clone(),
+                    local: f.local,
+                });
                 for a in &f.args {
                     Self::extract_uses_expr(a, uses);
                 }
@@ -2663,12 +2673,13 @@ impl<'a> TypeChecker<'a> {
         &self,
         id: &IdentifierExpr,
     ) -> Option<(crate::syntax::LocalId, &Type, usize)> {
+        let Some(l) = id.local else {
+            assert_names_no_variable(&self.scopes, id);
+            return None;
+        };
         (self.scopes.iter().enumerate().rev()).find_map(|(i, scope)| {
             let var = scope.get(&id.name)?;
-            match id.local {
-                None => Some((var.local, &var.ty.0, i)),
-                Some(l) => var.of_local(l).map(|(ty, _)| (l, ty, i)),
-            }
+            var.of_local(l).map(|(ty, _)| (l, ty, i))
         })
     }
 
@@ -4420,11 +4431,27 @@ pub(crate) fn type_of_local_in<'s>(
     scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
     id: &IdentifierExpr,
 ) -> Option<&'s Type> {
+    let Some(l) = id.local else {
+        assert_names_no_variable(scopes, id);
+        return None;
+    };
     scopes.iter().rev().find_map(|s| {
         let v = s.get(&id.name)?;
-        match id.local {
-            None => Some(&v.ty.0),
-            Some(l) => v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty),
-        }
+        v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty)
     })
+}
+
+/// A use with no ID names no variable. The numbering pass gives an ID to each use of a variable,
+/// and the checker gives one to each variable that it adds. So a use with no ID is a function or
+/// another name that no open scope declares, and a variable of its name here is a bug in the pass
+/// that made the use.
+pub(crate) fn assert_names_no_variable(
+    scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+    id: &IdentifierExpr,
+) {
+    assert!(
+        !scopes.iter().any(|s| s.contains_key(&id.name)),
+        "the use of `{}` has no variable ID, but a variable of that name is in scope",
+        id.name
+    );
 }

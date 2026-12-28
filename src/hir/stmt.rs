@@ -5060,10 +5060,9 @@ impl<'a> TypeChecker<'a> {
         };
         match id.local {
             Some(l) => param(l),
-            // A name with no ID is the nearest variable of the name, which a `let` can declare.
             None => {
-                !self.declared_names.contains(&id.name)
-                    && self.local_of(&id.name).is_some_and(param)
+                crate::hir::env::assert_names_no_variable(&self.scopes, id);
+                false
             }
         }
     }
@@ -7660,8 +7659,8 @@ fn main() -> i32 { return f(9); }";
         }
     }
 
-    /// A use with a local finds that local, also the hidden `n`. A use with no local finds the
-    /// nearest variable of its name.
+    /// A use with a local finds that local, also the hidden `n`. A use with no local names no
+    /// variable, so it finds nothing.
     #[test]
     fn a_use_finds_the_variable_of_its_local() {
         let env = GlobalAstEnv::build(&[]);
@@ -7674,14 +7673,13 @@ fn main() -> i32 { return f(9); }";
         let i64_type = Some(Type::Scalar(ElementType::I64));
         assert_eq!(type_of(use_of("n", Some(first))), i32_type);
         assert_eq!(type_of(use_of("n", Some(second))), i64_type);
-        assert_eq!(type_of(use_of("n", None)), i64_type);
         assert_eq!(
             type_of(use_of("m", Some(m))),
             Some(Type::Scalar(ElementType::Bool))
         );
         assert_eq!(type_of(use_of("k", None)), None);
         assert_eq!(checker.local_of_use(&use_of("n", Some(first))), Some(first));
-        assert_eq!(checker.local_of_use(&use_of("n", None)), Some(second));
+        assert_eq!(checker.local_of_use(&use_of("k", None)), None);
         // With the index of its scope, which tells whether a closure captures it.
         let at = |id| (checker.local_with_depth(&id)).map(|(l, ty, d)| (l, ty.clone(), d));
         let inner = checker.scopes.len() - 1;
@@ -7689,10 +7687,7 @@ fn main() -> i32 { return f(9); }";
             at(use_of("n", Some(first))),
             Some((first, Type::Scalar(ElementType::I32), inner))
         );
-        assert_eq!(
-            at(use_of("n", None)),
-            Some((second, Type::Scalar(ElementType::I64), inner))
-        );
+        assert_eq!(at(use_of("k", None)), None);
         assert_eq!(
             at(use_of("m", Some(m))),
             Some((m, Type::Scalar(ElementType::Bool), inner - 1))
@@ -7702,7 +7697,19 @@ fn main() -> i32 { return f(9); }";
             checker.var_of_use(&use_of("n", Some(first))).local,
             Some(first)
         );
-        assert_eq!(checker.var_of_use(&use_of("n", None)).local, Some(second));
+    }
+
+    /// A use with no local while a variable of its name is in scope is a bug in the pass that
+    /// made the use, so the compiler stops.
+    #[test]
+    #[should_panic(expected = "the use of `n` has no variable ID")]
+    fn a_use_with_no_local_of_a_variable_stops_the_compiler() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let (checker, ..) = a_checker_with_a_hidden_n(&env, &mut worker);
+        checker.lookup_local(&use_of("n", None));
     }
 
     /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds
@@ -7741,7 +7748,6 @@ fn main() -> i32 { return f(9); }";
         checker.insert_local("n".into(), i32_ty.clone(), second);
         assert!(checker.is_bound_behind_ref(&use_of("n", Some(first))));
         assert!(!checker.is_bound_behind_ref(&use_of("n", Some(second))));
-        assert!(!checker.is_bound_behind_ref(&use_of("n", None)));
         // A second check of a binder, as in a loop body, starts its variable with no mark.
         Rc::make_mut(&mut checker.borrow.bound_behind_ref).insert(second);
         checker.insert_local("n".into(), i32_ty, second);
