@@ -1410,14 +1410,14 @@ impl<'a> TypeChecker<'a> {
         };
         let ty = self.check_named_call_expr(expr);
         if let Some(closure) = runs_once {
-            self.consume(&closure);
+            self.consume_use(&closure);
         }
         ty
     }
 
     /// `f` in `Closure_1_call(&mut f)`, when the closure `f` holds a value that its body moves.
     /// Its struct has a drop just then, and the call takes the value.
-    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<String> {
+    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<IdentifierExpr> {
         let struct_name = fc.name.as_ref().strip_suffix("_call")?;
         if !struct_name.starts_with("Closure_") {
             return None;
@@ -1429,7 +1429,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let ty = Type::Struct(struct_name.into(), None);
-        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.name.to_string())
+        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.clone())
     }
 
     fn check_named_call_expr(&mut self, expr: &mut Expr) -> Type {

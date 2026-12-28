@@ -529,7 +529,7 @@ impl<'a> TypeChecker<'a> {
         return_type: &Type,
         header: Option<LoopHeader>,
     ) -> Option<crate::hir::check::loop_borrows::LoopPassEnd> {
-        Self::name_loop_literals(body);
+        self.name_loop_literals(body);
         let mut terminated = false;
         // Only a loop body has a header; the other block checked here is a function's body.
         let is_function_body = header.is_none();
@@ -1786,8 +1786,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `for x in [1, 2, 3]` loops over the tensor the literal makes. The literal is bound to a
-    /// variable first, so the loop reads it by index as it does a tensor variable.
-    pub(crate) fn name_loop_literals(stmts: &mut Vec<Statement>) {
+    /// variable first, so the loop reads it by index as it does a tensor variable. That variable
+    /// gets a new ID.
+    pub(crate) fn name_loop_literals(&mut self, stmts: &mut Vec<Statement>) {
         let mut i = 0;
         while i < stmts.len() {
             if let Statement::ForLoop(f) = &mut stmts[i] {
@@ -1796,19 +1797,21 @@ impl<'a> TypeChecker<'a> {
                 {
                     let name = format!("$for_items_{}_{}", f.span.line, f.span.column);
                     let span = f.span;
+                    let local = self.new_local(&name, syntax::LocalKind::Let);
                     let literal = std::mem::replace(
                         &mut *f.iterable,
                         Expr::Identifier(syntax::expr::IdentifierExpr {
-                            local: None,
+                            local: Some(local),
                             name: name.as_str().into(),
                             span,
                         }),
                     );
                     stmts.insert(
                         i,
-                        Statement::LetDecl(syntax::stmt::LetDeclStmt::new(
-                            name, false, None, literal, span,
-                        )),
+                        Statement::LetDecl(syntax::stmt::LetDeclStmt {
+                            local: Some(local),
+                            ..syntax::stmt::LetDeclStmt::new(name, false, None, literal, span)
+                        }),
                     );
                     i += 1;
                 }
