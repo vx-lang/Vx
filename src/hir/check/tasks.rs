@@ -822,13 +822,8 @@ impl TypeChecker<'_> {
             self.check_expr_type(inner);
             return ok_ty;
         }
-        let n = self.tasks.next_id;
-        self.tasks.next_id += 1;
-        let (ok, err): (crate::symbol::Symbol, crate::symbol::Symbol) =
-            (format!("$ok{n}").into(), format!("$err{n}").into());
-        let ident = |name: &crate::symbol::Symbol| {
-            Expr::Identifier(IdentifierExpr::new(name.clone(), span))
-        };
+        let (ok, err) = self.result_variables(span);
+        let ident = |id: &IdentifierExpr| Expr::Identifier(id.clone());
         let pass_up = if leaves_region {
             if !self.speculating {
                 if let Some(Frame::Tasks { passed_up, .. } | Frame::Spawn { passed_up, .. }) =
@@ -850,11 +845,11 @@ impl TypeChecker<'_> {
                 span,
             })
         };
-        let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
+        let arm = |variant: &str, bind: &IdentifierExpr, body: Statement| MatchArm {
             pattern: Pattern::variant_of(
                 &inner_ty,
                 variant.into(),
-                Some(vec![Pattern::Identifier(bind.clone(), None)]),
+                Some(vec![Pattern::Identifier(bind.name.clone(), bind.local)]),
             ),
             body: vec![body],
             span: Span::default(),
@@ -883,6 +878,21 @@ impl TypeChecker<'_> {
             *expr = lowered;
         }
         ty
+    }
+
+    /// The variables that the `match` of a `?` binds: `$okN` for the value and `$errN` for the
+    /// error. Each gets a new ID. No program can write these names.
+    fn result_variables(&mut self, span: Span) -> (IdentifierExpr, IdentifierExpr) {
+        let n = self.tasks.next_id;
+        self.tasks.next_id += 1;
+        let mut variable = |name: String| {
+            let local = self.new_local(&name, crate::syntax::LocalKind::Pattern);
+            IdentifierExpr {
+                local: Some(local),
+                ..IdentifierExpr::new(name.into(), span)
+            }
+        };
+        (variable(format!("$ok{n}")), variable(format!("$err{n}")))
     }
 
     fn check_spawn(&mut self, expr: &mut Expr, consume: bool) -> Type {
