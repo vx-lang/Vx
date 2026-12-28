@@ -8,6 +8,8 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_wrong_result' cannot prove postcondition
 // CHECK: Error[E8006] {{.*}} this call to '_one_and_two' may not meet its precondition
 // CHECK: Error[E8001] {{.*}} Function '_a_result_of_a_call_with_a_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_raw_pointer_write_in_a_call' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_raw_pointer_write_after_an_if' cannot prove postcondition
 //
 // The prover reads `*r` of a parameter `r : &i64` as a number, and at a call `f(&x)` as `x`.
 // Each contract below is false, and the prover must refuse it:
@@ -18,6 +20,8 @@
 // - `x` is not 3 at the call of `_three`, and `_plus_one(&x)` is `x + 1`.
 // - At a call, `*r` in the contract of the callee is the argument, not a variable of the caller
 //   with the same name or with the same place in its function.
+// - A write through a raw pointer can change `*r`, in a call that gets the pointer or in the
+//   function itself.
 // `contracts_that_read_through_a_reference_parameter.vx` has the proofs that the prover makes.
 
 fn _set_five(r : &mut i64) -> void {
@@ -102,6 +106,27 @@ ensures return == 3i64 {
   let v = _read(0i64, w);
   let _u = *q;
   return v;
+}
+
+fn _write_seven(p : *mut i64) -> void {
+  unsafe { *p = 7i64; }
+}
+
+// `p` can point at the number behind `r`.
+fn _a_raw_pointer_write_in_a_call(r : &i64, p : *mut i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  _write_seven(p);
+  return *r;
+}
+
+fn _a_raw_pointer_write_after_an_if(r : &i64, p : *mut i64) -> i64
+ensures return == 3i64 {
+  if *r != 3i64 {
+    return 3i64;
+  }
+  unsafe { *p = 7i64; }
+  return *r;
 }
 
 fn main() -> i32 {

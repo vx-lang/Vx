@@ -1763,9 +1763,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// A write through a raw pointer can change an element of any tensor or `Vec`, because
-    /// `as_mut_ptr` gives the address of the elements and keeps no borrow. So each part of a fact
-    /// that reads an element ends. A part with a call that gets more than numbers ends too,
-    /// because the next proof reads the elements again through the call. `v.len` stays.
+    /// `as_mut_ptr` gives the address of the elements and keeps no borrow. It can also change
+    /// `*r` of a parameter `r : &i64`. So each part of a fact that reads one of them ends. A part
+    /// with a call that gets more than numbers ends too, because the next proof reads the
+    /// elements again through the call. `v.len` stays.
     pub(crate) fn end_the_facts_that_a_raw_pointer_can_change(&mut self) {
         let ended = Fact::new(no_fact());
         for at in 0..self.consteval.constraints.len() {
@@ -1783,8 +1784,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `e` reads an element, reads through a pointer, names a whole tensor or `Vec`, as
-    /// `u == t` does, or calls a function with an argument that is not a number. A name that the
-    /// prover made, such as the old value `$tensor_N`, does not change.
+    /// `u == t` does, names `*r` of a parameter, or calls a function with an argument that is not
+    /// a number. A name that the prover made, such as the old value `$tensor_N`, does not change.
     fn reads_what_a_raw_pointer_can_change(&self, e: &Expr) -> bool {
         let whole = |e: &Expr| {
             let mut ty = self.check_expr_type_probe(e);
@@ -1799,7 +1800,12 @@ impl<'a> TypeChecker<'a> {
             | Expr::Dereference(_)
             | Expr::MethodCall(_)
             | Expr::IndirectCall(_) => true,
-            Expr::Identifier(id) => !id.name.starts_with('$') && whole(e),
+            Expr::Identifier(id) => {
+                let behind = self
+                    .type_of_the_number_behind_a_parameter(&id.name)
+                    .is_some();
+                !id.name.starts_with('$') && (behind || whole(e))
+            }
             // A field of a variable, such as `v.len` or `self.vec.len`, is not an element.
             Expr::MemberAccess(m) => whole(e) || (field_path(&m.base).is_none() && reads(&m.base)),
             // `$all` and the other calls that the prover makes hold their parts as arguments.
