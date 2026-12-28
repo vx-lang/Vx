@@ -1219,7 +1219,9 @@ impl<'a> TypeChecker<'a> {
         let FrameKind::Block(block) = &frames[k] else {
             unreachable!("a moved owner is in the block of its frame");
         };
-        let ty = block.owners[idx].ty.clone();
+        // The owner is the variable that the task body uses: the checker declares a task's copy
+        // of a moved variable before the task.
+        let (ty, local) = (block.owners[idx].ty.clone(), block.owners[idx].local);
         let mut paths = Vec::new();
         self.drops_channel_end_paths(&ty, &mut Vec::new(), &mut paths, 0);
         let frames = &mut self.borrow.drops.frames;
@@ -1231,7 +1233,7 @@ impl<'a> TypeChecker<'a> {
         }
         holds.push(name.to_string());
         calls.extend(paths.into_iter().map(|(path, end_ty, sender)| {
-            let mut place = ident(name);
+            let mut place = ident_of(name, Some(local));
             for (field, struct_ty) in path {
                 let mut access = MemberAccessExpr::new(Box::new(place), field, Span::default());
                 access.struct_ty = Some(struct_ty);

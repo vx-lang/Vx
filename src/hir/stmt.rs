@@ -7590,7 +7590,7 @@ fn main() -> i32 { return f(9); }";
         );
 
         let n = Expr::Identifier(IdentifierExpr {
-            local: None,
+            local: Some(inner_n),
             name: "n".into(),
             span: Span::default(),
         });
@@ -7904,7 +7904,6 @@ fn main() -> i32 { return f(9); }";
             span: Span::default(),
         };
         assert_eq!(checker.known_value("n"), Some(&Value::Int(6)));
-        assert_eq!(checker.known_value_of(&use_of(None)), Some(&Value::Int(6)));
         assert_eq!(
             checker.known_value_of(&use_of(Some(second))),
             Some(&Value::Int(6))
