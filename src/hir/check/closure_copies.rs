@@ -43,14 +43,20 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// W1034: the program writes `name`, and a closure that copied `name` is used later.
-    pub(crate) fn warn_write_to_closure_copy(&mut self, name: &str, at: &crate::syntax::Span) {
+    /// W1034: the program writes the variable of `root`, and a closure that copied it is used
+    /// later.
+    pub(crate) fn warn_write_to_closure_copy(
+        &mut self,
+        root: &crate::syntax::IdentifierExpr,
+        at: &crate::syntax::Span,
+    ) {
         if self.speculating || self.closure_copies.is_empty() {
             return;
         }
-        let Some(local) = self.local_of(name) else {
+        let Some(local) = self.local_of_use(root) else {
             return;
         };
+        let name = &root.name;
         let Some(c) = (self.closure_copies.iter())
             .find(|c| c.local == local && self.borrow.is_variable_used_after(&c.closure))
         else {
