@@ -534,18 +534,20 @@ impl TypeChecker<'_> {
         if held && !stmts.is_empty() {
             let value = ret.take().expect("matched above");
             let span = value.span();
+            let local = self.new_local("$value", crate::syntax::LocalKind::Let);
             stmts.push(Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
-                local: None,
+                local: Some(local),
                 name: "$value".into(),
                 is_mut: false,
                 ty_ann: None,
                 expr: *value,
                 span,
             }));
-            *ret = Some(Box::new(Expr::Identifier(IdentifierExpr::new(
-                "$value".into(),
+            *ret = Some(Box::new(Expr::Identifier(IdentifierExpr {
+                local: Some(local),
+                name: "$value".into(),
                 span,
-            ))));
+            })));
         }
         self.push_scope();
         before(self);
@@ -653,7 +655,7 @@ impl TypeChecker<'_> {
             });
         });
         if let Some(join_at) = self.drops_exit_tasks() {
-            value_before_tasks_join(expr, join_at, &ty);
+            value_before_tasks_join(expr, join_at, &ty, &mut self.locals);
         }
         // The end of the block joins each task that the program did not join (T2).
         let Some(Frame::Tasks {
@@ -1897,8 +1899,14 @@ impl TypeChecker<'_> {
 
 /// The checked `tasks` block `expr` joins its tasks at statement `join_at`, and then drops what
 /// they use. Its last value of type `ty` moves before the join, so it still runs while the tasks
-/// do. A value that names a variable only reads it, so it stays.
-fn value_before_tasks_join(expr: &mut Expr, join_at: usize, ty: &Type) {
+/// do. A value that names a variable only reads it, so it stays. A new variable of `locals`
+/// holds a value that is not `void`.
+fn value_before_tasks_join(
+    expr: &mut Expr,
+    join_at: usize,
+    ty: &Type,
+    locals: &mut Vec<crate::syntax::LocalInfo>,
+) {
     let Expr::TaskBlock(tb) = expr else {
         unreachable!("only a task block reaches here")
     };
@@ -1922,12 +1930,15 @@ fn value_before_tasks_join(expr: &mut Expr, join_at: usize, ty: &Type) {
             span,
         })
     } else {
-        tb.ret = Some(Box::new(Expr::Identifier(IdentifierExpr::new(
-            "$value".into(),
+        let local =
+            crate::syntax::locals::add_local(locals, "$value", crate::syntax::LocalKind::Let);
+        tb.ret = Some(Box::new(Expr::Identifier(IdentifierExpr {
+            local: Some(local),
+            name: "$value".into(),
             span,
-        ))));
+        })));
         Statement::LetDecl(LetDeclStmt {
-            local: None,
+            local: Some(local),
             name: "$value".into(),
             is_mut: false,
             ty_ann: Some(ty.clone()),
