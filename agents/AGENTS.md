@@ -58,6 +58,11 @@ These keep commands clean and avoid unnecessary permission prompts:
   so a squash puts new commits on `main` that git cannot match to the copies in a hand-made
   stack, and every PR above it then conflicts. A GitHub stack is rebased by GitHub itself
   after each merge.
+- Before you start work, run `git fetch origin main` and
+  `git log -1 --format=%cr $(git merge-base HEAD origin/main)`. The second command shows the age
+  of the commit that your branch starts from. If it is more than 7 days old, rebase your branch
+  onto `origin/main`. Do not rebase a branch that you already pushed, because that needs a
+  force-push.
 - Keep each branch in a stack a few plain commits, with no merges from `main` in it:
   GitHub's rebase replays every commit, and an old copy of a commit `main` already has will
   conflict.
