@@ -1151,6 +1151,10 @@ pub struct TypeChecker<'a> {
     /// The copy gets no W1004, and a change of the copy is a change of that variable.
     pub(crate) task_copies:
         std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
+    /// The type of each variable of this function that `insert_local` declared, by its ID. It
+    /// stays after the scope of the variable ends, so a probe of the value of a block can read
+    /// a variable of the block after the block.
+    pub(crate) local_types: std::collections::HashMap<crate::syntax::LocalId, Type>,
     /// One frame for each call being checked: the variables that the call can change, by ID.
     /// Their prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
@@ -1333,6 +1337,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
             task_copies: std::collections::HashMap::new(),
+            local_types: std::collections::HashMap::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
             places_behind_references: Default::default(),
@@ -1973,6 +1978,7 @@ impl<'a> TypeChecker<'a> {
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
+        self.local_types.insert(local, ty.clone());
         // A second check of a binder, as in a loop body, starts its variable with no facts. A
         // variable that this one hides keeps its entries.
         self.borrow.ref_provenance.remove(&local);
@@ -3485,6 +3491,7 @@ impl<'a> TypeChecker<'a> {
         self.assert_scope_tables_in_step();
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
         let prev_task_copies = std::mem::take(&mut self.task_copies);
+        let prev_local_types = std::mem::take(&mut self.local_types);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
         let prev_in_unsafe = std::mem::take(&mut self.in_unsafe_block);
@@ -3896,6 +3903,7 @@ impl<'a> TypeChecker<'a> {
         self.declared_mut_vars = prev_declared_mut_vars;
         self.changed_vars = prev_changed_vars;
         self.task_copies = prev_task_copies;
+        self.local_types = prev_local_types;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
         self.in_unsafe_fn = prev_in_unsafe_fn;

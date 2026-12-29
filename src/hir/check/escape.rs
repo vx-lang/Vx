@@ -59,8 +59,9 @@ impl<'a> TypeChecker<'a> {
         match stmt {
             Statement::LetDecl(decl) => {
                 self.check_escape_in_calls(&decl.expr);
-                let kept = match self.lookup(decl.name.as_ref()) {
-                    Some((ty, _)) => ty.clone(),
+                let declared = decl.local.and_then(|local| self.local_types.get(&local));
+                let kept = match declared {
+                    Some(ty) => ty.clone(),
                     None => self.check_expr_type_probe(&decl.expr),
                 };
                 self.check_values_of_ended_blocks(&decl.expr, UseOfTheValue::Kept(kept));
@@ -1509,10 +1510,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_expr_type_probe(&self, expr: &Expr) -> Type {
         match expr {
             // A name with an ID has the type of its local, also when a nearer variable of its name
-            // hides it, as in a fact of the prover. A local that no scope here has is found by
-            // its name.
+            // hides it, as in a fact of the prover, and after the scope of the local ends.
             Expr::Identifier(id) => (self.type_of_local(id))
-                .or_else(|| self.lookup(id.name.as_ref()).map(|(t, _)| t))
+                .or_else(|| self.local_types.get(&id.local?))
                 .cloned()
                 .unwrap_or(Type::Unknown),
             Expr::Borrow(b) => Type::Borrow {
