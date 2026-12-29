@@ -2198,6 +2198,27 @@ fn pointer_field_and_raw_index_lower_through_self_pointer() {
 }
 
 #[test]
+fn a_function_can_start_with_a_return_of_no_value() {
+    // The `Ret` is the first instruction, and it reads no operand.
+    let f = parse_fn("fn noop() -> void { return; }");
+    let mut w = worker();
+    lower_function_to_hir(&f, &mut w).expect("a lone `return;` should lower");
+    assert_eq!(opcodes(&w), vec![Opcode::Ret]);
+    verify_hir_stream(&w);
+}
+
+#[test]
+#[should_panic(expected = "HIR operand not dominated at instruction 0")]
+fn a_return_of_a_value_needs_an_earlier_instruction() {
+    let f = parse_fn("fn five() -> i32 { return 5; }");
+    let mut w = worker();
+    lower_function_to_hir(&f, &mut w).expect("a constant return should lower");
+    assert_eq!(opcodes(&w), vec![Opcode::Const, Opcode::Ret]);
+    w.local_hir_stream.remove(0);
+    verify_hir_stream(&w);
+}
+
+#[test]
 fn struct_field_read_lowers_to_field_load() {
     // `p.y` selects field 1, independently of its byte offset.
     let (did, w) = lower_with_registry(
