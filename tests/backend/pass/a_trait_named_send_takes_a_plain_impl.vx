@@ -40,9 +40,7 @@ fn main() -> i32 {
       println!("task got {}", *shared.get());
     };
   };
-  let letter = Letter {
-    stamps : 3
-  };
+  let letter = Letter { stamps : 3 };
   println!("letter {}", dispatch(&letter));
   return 0;
 }

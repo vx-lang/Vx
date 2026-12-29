@@ -5,18 +5,18 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// With `-fbounds-checks`, the program stops at a view `q[a..b]` unless `0 <= a <= b <= rows`.
-// So after the view, the compiler knows these facts, and can show that two borrows of `q` share
-// no row with no `requires`. Without `-fbounds-checks`, nothing checks the view, so each
-// function is an error.
+// By default, the program stops at a view `q[a..b]` unless `0 <= a <= b <= rows`. So after the
+// view, the compiler knows these facts, and can show that two borrows of `q` share no row with
+// no `requires`. With `-fno-bounds-checks`, nothing checks the view, so each function is an
+// error.
 //
 // Default code generator only: the legacy one refuses a range index with an error message.
 //
 // REQUIRES: flat-codegen
-// RUN: vxc %s -fbounds-checks 2>&1 | FileCheck %s
-// RUN: vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s -O2 2>&1 | FileCheck %s
 // RUN: vxc %s -j 2 -fbounds-checks 2>&1 | FileCheck %s
-// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=OFF --implicit-check-not=Error
+// RUN: not vxc %s -fno-bounds-checks --action emit-mlir 2>&1 | FileCheck %s --check-prefix=OFF --implicit-check-not=Error
 
 // The check of `q[k..n]` shows `k <= n`.
 // OFF: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'q' because it is already borrowed as mutable.

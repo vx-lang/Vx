@@ -1,0 +1,161 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_wrong_value' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_the_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_move_to_another_variable' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_made_from_it' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_to_an_element_made_from_it' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_method_call' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_mlir_block_that_writes_it' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_closure' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_one' may not meet its precondition `v == 1`
+// CHECK: Error[E8001] {{.*}} Function '_a_branch' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_through_a_raw_pointer' cannot prove postcondition
+//
+// After `let r = &mut x; *r = 4;`, the prover knows that `x` is 4. Each `ensures` below is false,
+// and the prover must refuse it:
+// - In the first function, 4 is the wrong value.
+// - Then a call, another variable, a reference made from `r`, a method or an `mlir!` block gets
+//   `r` and can change `x`. So the prover reads `*r = 4` as a write to `r` only, as before.
+// - A closure that writes `*r` can run later.
+// - A loop or a branch can write through `r` once, many times, or not at all. So in the loop,
+//   `x` is 1 only in the first pass.
+// - A write through a raw pointer can change the element that `r[0]` wrote.
+// `contracts_that_write_through_a_mut_reference.vx` has the proofs that the prover makes.
+
+trait Bump {
+  fn bump(self : &mut Self) -> void;
+}
+
+extern impl Bump for i64 {
+  fn bump(self : &mut i64) -> void {
+    *self = *self + 1i64;
+  }
+}
+
+fn _needs_one(v : i64) -> i64
+requires v == 1i64 {
+  return v;
+}
+
+fn _set_five(r : &mut i64) -> void {
+  *r = 5i64;
+}
+
+fn _write_seven(p : *mut i64) -> void {
+  unsafe { *p = 7i64; }
+}
+
+fn _a_wrong_value() -> i64
+ensures return == 5i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  return x;
+}
+
+fn _a_call_that_gets_the_reference() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  _set_five(r);
+  return x;
+}
+
+fn _a_move_to_another_variable() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  let s = r;
+  *s = 5i64;
+  return x;
+}
+
+fn _a_reference_made_from_it() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  let s = &mut *r;
+  _set_five(s);
+  return x;
+}
+
+fn _a_reference_to_an_element_made_from_it(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let r = &mut u;
+  r[0] = 3i64;
+  let s = &mut r[0];
+  _set_five(s);
+  return u[0];
+}
+
+fn _a_method_call() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  (*r).bump();
+  return x;
+}
+
+fn _an_mlir_block_that_writes_it() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  unsafe { mlir!(inputs : (), clobbers : [*r], returns : void, dialects : []) {
+  } };
+  return x;
+}
+
+fn _a_closure() -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  let f = | v : i64 | {
+    *r = v;
+  };
+  f(5i64);
+  return x;
+}
+
+fn _a_loop() -> i64 {
+  let mut x = 0i64;
+  let r = &mut x;
+  *r = 1i64;
+  for _i in 0..3 {
+    let _v = _needs_one(*r);
+    *r = *r + 1i64;
+  }
+  return x;
+}
+
+fn _a_branch(c : bool) -> i64
+ensures return == 4i64 {
+  let mut x = 3i64;
+  let r = &mut x;
+  *r = 4i64;
+  if c {
+    *r = 5i64;
+  }
+  return x;
+}
+
+fn _a_write_through_a_raw_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let r = &mut u;
+  r[0] = 3i64;
+  _write_seven(p);
+  return u[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

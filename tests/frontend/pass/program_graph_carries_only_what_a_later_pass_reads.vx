@@ -1,0 +1,110 @@
+//===- program_graph_carries_only_what_a_later_pass_reads.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A loop's `carried` list names the bytes that one pass produces and a later pass reads.
+//
+// In `fresh_each_pass`, each pass makes a new `tmp`, so no pass reads what an earlier pass
+// wrote, and `carried` is empty. In `ping_pong`, the transfer to the host reads `b`. The first
+// pass reads the transfer before the loop. Each later pass reads the `next` of the pass before.
+// That transfer comes earlier in the loop body, and the loop still lists it in `carried`. After
+// the loop, `b` holds the `next` of the last pass. In `rotate`, `a` holds the `next` of a pass
+// after two passes, so after four passes only that transfer gives `a`.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK: "function": "fresh_each_pass",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "spawn_region_index": {{[0-9]+}}, "route_indices": []}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 1, "buffer": "tmp", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [
+// CHECK-NEXT: {"id": 0, "parent": null, "trip_count": 4, "line": {{[0-9]+}}, "column": {{[0-9]+}}, "carried": []}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges_absent_reason": null
+// CHECK: "function": "ping_pong",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 2, "buffer": "b", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 1, "to": 3, "buffer": "next", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [
+// CHECK-NEXT: {"id": 0, "parent": null, "trip_count": 4, "line": {{[0-9]+}}, "column": {{[0-9]+}}, "carried": [{"from": 1, "to": 2, "buffer": "next", "space": "HBM", "buffer_bytes": 16}]}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges_absent_reason": null
+// CHECK: "function": "rotate",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "loop": 0, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 3, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 2, "to": 3, "buffer": "next", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn fresh_each_pass() -> void {
+  for _step in 0..4 {
+    let mut tmp = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+    spawn on(Topology::Device) {
+      for i in 0..4 {
+        tmp[i] = tmp[i] + 1.0;
+      }
+    }
+  }
+  return;
+}
+
+fn ping_pong() -> void {
+  let mut b = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  for _step in 0..4 {
+    let next = transfer(Tensor<f32, [4]>::fill(2.0), Memory::HBM);
+    let _seen = transfer(b, Memory::CPU_DRAM);
+    b = next;
+  }
+  let _last = transfer(b, Memory::CPU_DRAM);
+  return;
+}
+
+fn rotate() -> void {
+  let mut a = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let mut b = transfer(Tensor<f32, [4]>::fill(2.0), Memory::HBM);
+  for _step in 0..4 {
+    let next = transfer(Tensor<f32, [4]>::fill(3.0), Memory::HBM);
+    a = b;
+    b = next;
+  }
+  let _last = transfer(a, Memory::CPU_DRAM);
+  return;
+}
+
+fn main() -> i32 {
+  fresh_each_pass();
+  ping_pong();
+  rotate();
+  return 0;
+}

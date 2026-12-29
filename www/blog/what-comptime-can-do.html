@@ -395,11 +395,11 @@ ensures <span class="k">return</span> &gt;= <span class="n">0</span> &amp;&amp; 
 
 <p>This prints <code>91</code>. Each call became its answer (<code>27</code> and <code>64</code>), and <code>cube</code> itself is gone from the generated code. Call it with a value only known at run time, and the compiler says so:</p>
 
-<pre><code><span class="k">fn</span> <span class="f">main</span>(argc : <span class="t">i32</span>) -&gt; <span class="t">i32</span> {
+<pre><code><span class="k">fn</span> <span class="f">main</span>(_root : <span class="t">Root</span>, args : <span class="t">Vec</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">i32</span> {
   <span class="k">let</span> cube = |x : <span class="t">i32</span>| <span class="k">comptime</span> {
     x * x * x
   };
-  <span class="k">return</span> <span class="f">cube</span>(argc);
+  <span class="k">return</span> <span class="f">cube</span>(args.<span class="f">len</span>());
 }</code></pre>
 
 <pre class="diag"><code>Error[E3033] at 0:0: this call to a `comptime` lambda cannot be evaluated: a comptime lambda runs while compiling, so every argument has to be known then</code></pre>

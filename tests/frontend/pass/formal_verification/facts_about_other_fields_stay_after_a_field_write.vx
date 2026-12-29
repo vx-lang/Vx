@@ -54,17 +54,13 @@ ensures return == x + 1 {
 // In `e.n = inc(e.n)`, the argument is the old value of `e.n`, which is `d.n`.
 fn add_one_with_a_call(d : D) -> i64
 ensures return == d.n + 1 {
-  let mut e = D {
-    n : d.n
-  };
+  let mut e = D { n : d.n };
   e.n = inc(e.n);
   return e.n;
 }
 
 fn main() -> i32 {
-  let mut c = Counter {
-    n : 3i32, cap : 4i32
-  };
+  let mut c = Counter { n : 3i32, cap : 4i32 };
   if c.n < c.cap {
     bump(&mut c);
   }
@@ -73,16 +69,13 @@ fn main() -> i32 {
     reset(&mut c);
   }
   let mut o = Outer {
-    inner : Counter {
-      n : 0i32, cap : 3i32
-    }, k : 2i32
+    inner : Counter { n : 0i32, cap : 3i32 },
+    k : 2i32
   };
   if o.inner.cap == 3i32 && o.k == 2i32 {
     set_inner(&mut o);
   }
-  let d = add_one_with_a_call(D {
-    n : 5
-  });
+  let d = add_one_with_a_call(D { n : 5 });
   println!("{} {} {} {}", n, c.n, o.inner.n, d);
   return 0;
 }

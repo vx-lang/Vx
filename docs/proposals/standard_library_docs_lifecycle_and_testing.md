@@ -35,8 +35,8 @@ It does not declare any current API stable.
 | API comparison | [`vx-api diff`](../../src/bin/vx-api.rs) compares two `.vxlib` interfaces and prints the smallest safe version bump. | CI does not run it. It does not know lifecycle states. |
 | Source documentation | The parser retains `///` comments on declarations. | No required documentation or example policy for every public API. |
 | API reference | [The reference generator](../../scripts/tools/gen_stdlib_reference.py) reads library source signatures and comments. | It uses a separate source scanner, rather than the compiler's resolved declaration model. |
-| Documentation examples | [The example checker](../../scripts/tools/check_doc_examples.py) scans Markdown and HTML in CI. | Ordinary examples receive `--parse-only`. Only explicit `run` blocks compile and execute. |
-| Source comment examples | Comments can appear in the generated reference. | No CI step compiles them (#3640). |
+| Documentation examples | [The example checker](../../scripts/tools/check_doc_examples.py) scans Markdown, HTML and the `///` comments of `stdlib/` in CI. | Ordinary examples receive `--parse-only`. Only explicit `run` blocks compile and execute. |
+| Source comment examples | Comments can appear in the generated reference. The example checker reads them. | Ordinary examples are only parsed, and fragments are skipped. |
 | Example discovery | The checker recognizes declarations and excludes apparent Rust syntax or incomplete fragments. | Valid examples can disappear through heuristic exclusions. Counts do not establish complete API coverage. |
 | Version metadata | API history appears in prose and release notes. | No structured per-item introduction or stabilization metadata exists. |
 

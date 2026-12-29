@@ -47,21 +47,15 @@ fn main() -> i32 {
 
   let mut inner = Vec<i32>::new();
   inner.push(1);
-  let mut h = Holder {
-    v : inner
-  };
+  let mut h = Holder { v : inner };
   bump_first(&mut h);
   bump_first(&mut h);
   print(h.v[0]);
   print!(" ");
 
   let mut counters = Vec<Counter>::new();
-  counters.push(Counter {
-    n : 10
-  });
-  counters.push(Counter {
-    n : 20
-  });
+  counters.push(Counter { n : 10 });
+  counters.push(Counter { n : 20 });
   bump(&mut counters[1].n);
   print(counters[1].n);
   print!(" ");

@@ -189,8 +189,8 @@ print(q[1][0]);     // fine: r is not used again
   borrows the tensor behind the reference. A closure that uses a view keeps the view's tensor
   borrowed for as long as the closure is used.
 - The ends of a range can be values that the program computes, as in `q[a..b]`. Then the view
-  has `?` rows. With `-fbounds-checks`, a range with `b < a` or past the last row stops the
-  program.
+  has `?` rows. A range with `b < a` or past the last row stops the program, unless you
+  compile it with `-fno-bounds-checks`.
 - An index into a reshape or a broadcast borrows all of what the view shows. After
   `let mut v = m.reshape([4, 2])`, `f(&mut v[2], &mut m[1])` is an error (E4004). For
   `w = m[0].reshape([2, 2])`, the view borrows `m[0]` only, so `m[1]` stays free.
@@ -203,10 +203,10 @@ print(q[1][0]);     // fine: r is not used again
   `return`. So `q[j] = 1` is fine inside `if j >= 4`, and an error without the `if` (E4002). It
   knows this only for a variable that is not `mut`, and for `j + 1` only where the sum cannot
   overflow. The ends of a range work the same way. With `requires 0 <= k && k <= n`, the views
-  `q[0..k]` and `q[k..n]` can both be `mut`. Without it, `q[0..k]` can end before it starts,
-  and the second view is an error (E4004). With `-fbounds-checks`, the program stops at
-  `q[a..b]` unless `0 <= a <= b <= rows`. So in CPU code, the checker knows these facts after
-  the view, and the two views need no `requires`.
+  `q[0..k]` and `q[k..n]` can both be `mut`. In CPU code they need no `requires`: the program
+  stops at `q[a..b]` unless `0 <= a <= b <= rows`, so the checker knows these facts after the
+  view. In a GPU kernel, or with `-fno-bounds-checks`, nothing checks the view. There, without
+  the `requires`, `q[0..k]` can end before it starts, and the second view is an error (E4004).
 - The owner cannot be moved (E4007), assigned (E4009) or, under a `mut` view, read (E4002) while
   the view is still going to be used. As with `&`, the borrow ends at the view's last use. A
   reference into a view, as `&v[1]`, borrows the same elements of the owner, until the last use

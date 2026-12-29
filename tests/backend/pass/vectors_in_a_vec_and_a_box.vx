@@ -79,7 +79,9 @@ fn main() -> i32 {
   let mut bodies_aligned = true;
   for _ in 0..40 {
     bodies.push(Body {
-      pos : splat(1.0f64), vel : splat(0.5f64), mass : 2.0
+      pos : splat(1.0f64),
+      vel : splat(0.5f64),
+      mass : 2.0
     });
     let p : *mut i8 = bodies.as_mut_ptr();
     bodies_aligned = bodies_aligned && aligned_32(p);

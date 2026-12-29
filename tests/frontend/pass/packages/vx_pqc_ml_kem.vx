@@ -22,6 +22,7 @@ import core::convert;
 import core::ct;
 import core::result;
 import core::slice;
+import std::ct_bytes;
 import std::io;
 import std::root;
 import std::vec;
@@ -148,21 +149,21 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
-fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
   return v.slice(0, v.len());
 }
 
 // Each byte as a secret, for the inputs of the functions that take secrets.
-fn secrets(v : &Vec<u8>) -> Vec<Secret<u8>> {
+fn secrets(v : &Vec<u8>) -> SecretBytes {
   let mut out = Vec<Secret<u8>>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(secret(v[i]));
   }
-  return out;
+  return SecretBytes::from_vec(out);
 }
 
 // The values of secret bytes, to compare them with the vectors.
-fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn values(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(v[i].declassify());
@@ -216,7 +217,7 @@ impl Counts {
 }
 
 // An encapsulation and a decapsulation with a new key pair, and two changed ciphertexts.
-fn use_key_pair(counts : &mut Counts, p : &MlKem, test : i64, ek : &Vec<u8>, dk : &Vec<Secret<u8>>) -> void {
+fn use_key_pair(counts : &mut Counts, p : &MlKem, test : i64, ek : &Vec<u8>, dk : &SecretBytes) -> void {
   let mut m = Vec<u8>::with_capacity(32);
   for i in 0..32 {
     m.push((7 * i + (test as i32)) as u8);
@@ -243,11 +244,12 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i64, [12]>::new(), failed : Tensor<i64, [12]>::new(), own_passed : 0, own_failed : 0
+    passed : Tensor<i64, [12]>::new(),
+    failed : Tensor<i64, [12]>::new(),
+    own_passed : 0,
+    own_failed : 0
   };
   while !r.at_end() {
     let kind = r.kind();

@@ -63,9 +63,7 @@ fn keep(h : &mut Holder, value : &i64) -> void {
 // The third pass runs the `break`.
 fn a_call_that_stores_a_reference_from_the_pass_before(v : &mut Vec<i64>, w : &Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = &mut h;
   let mut next = w.get_ref(0);
   let mut k = 0;

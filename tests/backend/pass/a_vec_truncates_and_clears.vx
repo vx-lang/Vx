@@ -51,9 +51,7 @@ fn main() -> i32 {
   show(&v);
   let mut n = Vec<Noisy>::new();
   for i in 1..5 {
-    n.push(Noisy {
-      id: i
-    });
+    n.push(Noisy { id: i });
   }
   print!("drops ");
   n.truncate(2);
@@ -72,9 +70,7 @@ fn main() -> i32 {
   n.clear();
   print(n.len());
   print!(" | ");
-  n.push(Noisy {
-    id: 5
-  });
+  n.push(Noisy { id: 5 });
   print(n.get_ref(0).id);
   print!(" | ");
   n.clear();

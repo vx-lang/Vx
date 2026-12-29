@@ -142,6 +142,15 @@ written `fn main(root : Root) -> i32` gets the rights of the program in `root`. 
 `&root.files` to `File::open`, or to a function that calls it. Only `std::fs` can make a `Files`,
 so a function that gets no `&Files` cannot open a file.
 
+A private field makes this rule hold. `Files` has one field, `private : PhantomData<Files>`, with
+no level. Here `private` is the name of the field. Vx has no `private` keyword, because a field
+with no level is already private to its file. Code that cannot set each field of a struct cannot
+make a value of it. In another file, a struct literal that makes a `Files` gives E5007
+(`the_file_right_cannot_be_forged.vx`). An `mlir!` block gives E5007 too, even in `unsafe`. A
+`safe` extern function that returns a `Files` gives E8015. `PhantomData<Files>` has size 0, so a
+`Files` takes no memory. A right of your own works the same way: a struct with a private field,
+and a function in its file that decides who gets one.
+
 `File::open(files, path, mode)` opens the file at the `String` `path`. The mode is one of the
 three values of `OpenMode`:
 
@@ -428,6 +437,11 @@ connection goes only through that device. An empty `local` connects from no chos
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
 take the network right, because a connection to a local server is a connection too.
+
+`stream.peer_credentials()` gives a `PeerCredentials` for the process at the other end: its user
+ID `uid`, its group ID `gid`, and on Linux and macOS its process ID `pid`. The kernel recorded
+them when that process connected, so a server can use them to tell which user connected. It needs
+no right. `std::process::effective_uid()` gives the user ID of this program to compare with.
 
 The methods of these types take a `String` address and a `Vec<u8>` buffer, and need no `unsafe`.
 The length of the vector is the size of the buffer. Each type also has methods that take raw

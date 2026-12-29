@@ -30,9 +30,7 @@ struct Writer {
 
 fn read_in_a_task_after_the_join() -> i64 {
   let mut t = Tensor<i64, [4]>::fill(1);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   return tasks {
     let a = spawn {
       add_one(w.tensor);
@@ -47,9 +45,7 @@ fn read_in_a_task_after_the_join() -> i64 {
 
 fn write_after_the_tasks_block() -> i64 {
   let mut t = Tensor<i64, [4]>::fill(1);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     spawn {
       add_one(w.tensor);
@@ -61,9 +57,7 @@ fn write_after_the_tasks_block() -> i64 {
 
 fn join_the_task_of_each_pass() -> i64 {
   let mut t = Tensor<i64, [4]>::fill(0);
-  let w = Writer {
-    tensor : &mut t
-  };
+  let w = Writer { tensor : &mut t };
   tasks {
     for i in 0..4 {
       let h = spawn {

@@ -116,20 +116,17 @@ llvm::StringMap<std::string> mslImagesOf(gpu::GPUModuleOp gpuModule,
                                          std::string &error);
 
 namespace mlir::vx {
+SmallVector<std::pair<StringRef, LLVM::LLVMFunctionType>>
+allocatorTypes(MLIRContext *ctx);
+LLVM::LLVMFunctionType writeType(MLIRContext *ctx);
+
 // `x`, a float scalar, as an f32 (src/dialect/NarrowFloats.cpp).
 Value floatToF32(OpBuilder &b, Location loc, Value x);
 } // namespace mlir::vx
 
 namespace {
 
-// Classify what an outlined region computes, for plugins that route to vendor
-// kernels (#325). Returns "" when the region is not a single recognised
-// operation, which is the common case and carries no attribute.
-//
-// Deliberately conservative: it counts the payload operations in the region and
-// classifies only when exactly one is present, because a library call replaces
-// the whole kernel. A matmul with a bias add fused around it is not something a
-// plain GEMM call can stand in for.
+// Whether `v` is the floating-point constant 0.
 static bool isZeroConstant(Value v) {
   Operation *def = v.getDefiningOp();
   if (!def || def->getName().getStringRef() != "arith.constant")
@@ -359,61 +356,95 @@ static std::string regionInWords(vx::KernelOp kernel) {
   return text + " (kernel `" + kernel.getSymName().str() + "`)";
 }
 
-static StringRef kernelKindOf(Region &body, Operation **payloadOut = nullptr) {
-  if (payloadOut)
-    *payloadOut = nullptr;
-  Operation *matmul = nullptr;
-  Operation *fill = nullptr;
-  unsigned otherPayload = 0;
+// Whether `type` is a slot that holds one buffer. The AST code generator keeps
+// a tensor variable in such a slot.
+static bool isBufferSlotType(Type type) {
+  auto slot = dyn_cast<MemRefType>(type);
+  return slot && slot.getRank() == 0 &&
+         isa<BaseMemRefType>(slot.getElementType());
+}
 
-  // Only the region's own operations, not a deep walk: a linalg op carries its
-  // arithmetic in a nested region, and descending into it would count that
-  // op's `linalg.yield` as separate payload and classify nothing.
-  for (Block &block : body) {
-    for (Operation &opRef : block) {
-      Operation *op = &opRef;
-      StringRef name = op->getName().getStringRef();
-      // Structural and bookkeeping operations are not the payload.
-      if (name == "vx.yield" || name == "vx.return" ||
-          name.starts_with("arith.") || name.starts_with("memref.") ||
-          name.starts_with("llvm.") || name.starts_with("scf.") ||
-          name.starts_with("cf.") || name.starts_with("builtin.")) {
-        continue;
-      }
-      if (name == "linalg.matmul" && !matmul) {
-        matmul = op;
-        continue;
-      }
-      if (name == "linalg.fill" && !fill) {
-        fill = op;
-        continue;
-      }
-      ++otherPayload;
-    }
-  }
+// On a `cf.assert` that checks the size of a tensor allocation.
+constexpr StringLiteral allocCheckAttr = "vx.alloc_check";
 
-  if (!matmul || otherPayload > 0)
+static std::string matmulRolesOf(Operation *matmul, Region &body,
+                                 const SetVector<Value> &captures,
+                                 StringRef &outKind);
+
+// Classify what an outlined region computes, for plugins that route to vendor
+// kernels. Returns "" when the region is not a single recognised operation,
+// which is the common case and carries no attribute.
+//
+// Deliberately conservative: the region must be one matmul that always runs,
+// its zero fill, and setup, because a library call replaces the whole kernel. A
+// matmul with a store or a loop after it is not something a plain GEMM call can
+// stand in for.
+//
+// Fills `roles` and `outKind` when the region has a kind.
+static StringRef kernelKindOf(Region &body, const SetVector<Value> &captures,
+                              std::string &roles, StringRef &outKind) {
+  // With a branch or a loop, the matmul may not run, or may run many times. A
+  // library call also gives back no value.
+  if (!body.hasOneBlock())
+    return StringRef();
+  if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(body.getParentOp());
+      spawn && spawn.getNumResults() != 0)
     return StringRef();
 
-  // `c = a @ b` emits a zero-fill of the accumulator followed by the matmul,
-  // which is precisely GEMM with beta = 0 -- a library call subsumes both. The
-  // fill has to be zeroing *this* matmul's output for that to hold: filling
-  // with a non-zero v computes A*B + v, which no beta = 0 GEMM reproduces.
-  if (fill) {
-    if (fill->getNumOperands() < 2 || matmul->getNumOperands() < 3)
-      return StringRef();
-    if (fill->getOperand(1) != matmul->getOperand(2))
-      return StringRef();
-    if (!isZeroConstant(fill->getOperand(0)))
-      return StringRef();
+  auto madeHere = [&](Value v) { return v.getParentBlock() == &body.front(); };
+  linalg::FillOp fill;
+  linalg::MatmulOp matmul;
+  memref::AllocOp result;
+  bool published = false;
+  for (Operation &op : body.front()) {
+    if (isa<vx::YieldOp>(op))
+      continue;
+    // Setup, which nothing outside the region sees.
+    if ((isPure(&op) && op.getNumRegions() == 0) || op.hasAttr(allocCheckAttr))
+      continue;
+    if (auto load = dyn_cast<memref::LoadOp>(op);
+        load && isBufferSlotType(load.getMemRefType()))
+      continue;
+    if (auto slot = dyn_cast<memref::AllocaOp>(op);
+        slot && isBufferSlotType(slot.getType()))
+      continue;
+    if (auto alloc = dyn_cast<memref::AllocOp>(op); alloc && !result) {
+      result = alloc;
+      continue;
+    }
+    if (auto f = dyn_cast<linalg::FillOp>(op); f && !fill) {
+      fill = f;
+      continue;
+    }
+    // `c = a @ b` is a zero fill of the result and then the matmul, which is
+    // GEMM with beta = 0. A matmul adds to its result, so without a zero fill
+    // of that result before it, it is not that GEMM.
+    if (auto m = dyn_cast<linalg::MatmulOp>(op);
+        m && !matmul && fill && fill.getOutputs()[0] == m.getOutputs()[0] &&
+        isZeroConstant(fill.getInputs()[0])) {
+      matmul = m;
+      continue;
+    }
+    if (auto store = dyn_cast<memref::StoreOp>(op);
+        store && isBufferSlotType(store.getMemRefType())) {
+      Value slot = store.getMemRef();
+      if (madeHere(slot) && slot.getDefiningOp<memref::AllocaOp>())
+        continue;
+      // The one store that gives the new tensor to the code around the region.
+      // `matmulRolesOf` finds no roles when it stores another tensor.
+      if (result && !published) {
+        published = true;
+        continue;
+      }
+    }
+    return StringRef();
   }
+  if (!matmul || (result && result.getResult() != matmul.getOutputs()[0]))
+    return StringRef();
 
-  // Only on success, so a caller cannot read a payload op out of a region that
-  // was ultimately rejected.
-  if (payloadOut)
-    *payloadOut = matmul;
-
-  return "matmul";
+  // Without the roles no plugin can run the matmul.
+  roles = matmulRolesOf(matmul, body, captures, outKind);
+  return roles.empty() ? StringRef() : "matmul";
 }
 
 // Describe which launch operand plays which role in a recognised matmul, as
@@ -537,8 +568,9 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
   // A plugin reads the operands out of the slots as they stand when the launch
   // is called, which is before any of the region runs. That matches what the
   // loads above would have produced only if nothing in the region writes to an
-  // input's slot first. Nothing does today -- the region holds one matmul and
-  // at most a zero fill -- but the reading is only valid while that is true.
+  // input's slot first. The region can hold one zero fill, one matmul, one
+  // allocation, and one store of the result, so this loop rejects a store into
+  // an input slot.
   for (Block &block : body) {
     for (Operation &opRef : block) {
       if (opRef.getName().getStringRef() != "memref.store" ||
@@ -1034,6 +1066,66 @@ static void addLaneCopyTensorMaps(PatternRewriter &rewriter, Operation *spawn,
   }
 }
 
+/// A host scalar local is a stack slot. Reading it inside a device region
+/// captures the slot, but a device can neither use the host `llvm.alloca`
+/// pointer nor the descriptor of a rank-0 `memref.alloca`. Hoist the load to
+/// just before the spawn so the kernel takes the scalar value instead.
+static void hoistScalarSlotCaptures(SpawnOp op, Region &body,
+                                    PatternRewriter &rewriter) {
+  SetVector<Value> captures;
+  getUsedValuesDefinedAbove(body, captures);
+  for (Value slot : captures) {
+    Operation *def = slot.getDefiningOp();
+    if (!def || body.isAncestor(def->getParentRegion()) ||
+        !isa<LLVM::AllocaOp, memref::AllocaOp>(def))
+      continue;
+    SmallVector<Operation *> loads;
+    bool safe = true;
+    for (Operation *user : slot.getUsers()) {
+      if (!body.isAncestor(user->getParentRegion()))
+        continue;
+      Type loadedType;
+      if (auto load = dyn_cast<LLVM::LoadOp>(user)) {
+        if (load.getAddr() != slot) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else if (auto load = dyn_cast<memref::LoadOp>(user)) {
+        if (load.getMemRef() != slot || !load.getIndices().empty()) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else {
+        safe = false;
+        break;
+      }
+      if (!loadedType.isIntOrFloat()) {
+        safe = false;
+        break;
+      }
+      loads.push_back(user);
+    }
+    if (!safe || loads.empty())
+      continue;
+
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    Value loaded;
+    if (auto llvmLoad = dyn_cast<LLVM::LoadOp>(loads.front())) {
+      loaded = LLVM::LoadOp::create(rewriter, op.getLoc(),
+                                    llvmLoad.getResult().getType(), slot);
+    } else {
+      loaded = rewriter.create<memref::LoadOp>(op.getLoc(), slot);
+    }
+    for (Operation *user : loads) {
+      rewriter.replaceAllUsesWith(user->getResult(0), loaded);
+      rewriter.eraseOp(user);
+    }
+  }
+}
+
 // "file:line" of a `spawn`, or "" when the line is not known. Both code
 // generators put the line in `vx.line` and the file of the function in
 // `vx.file`. A `spawn` in an MLIR file has them in its location. The file of
@@ -1208,6 +1300,7 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     }
 
     addLaneCopyTensorMaps(rewriter, op, spawnBody);
+    hoistScalarSlotCaptures(op, spawnBody, rewriter);
 
     SetVector<Value> captures;
     getUsedValuesDefinedAbove(spawnBody, captures);
@@ -1402,29 +1495,21 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // assignment conforms, and swapping them yields a plausible matrix of wrong
     // numbers rather than a failure.
     //
-    // Matched on the operation name rather than through the Linalg headers, to
-    // avoid taking a dialect dependency here for what is a single string
-    // comparison. Only a region whose whole job is the one op is classified: a
-    // matmul with other computation around it is not a matmul the runtime can
-    // hand to cuBLAS wholesale.
+    // Only a region whose whole job is the one op is classified: a matmul with
+    // other computation around it is not a matmul the runtime can hand to
+    // cuBLAS wholesale.
     //
     // A kernel that is not recognised carries no attribute and dispatches
     // exactly as before -- routing is an optimisation, and a kernel the
     // compiler cannot classify is not an error.
-    Operation *payloadOp = nullptr;
-    StringRef kernelKind = kernelKindOf(spawnBody, &payloadOp);
+    std::string kernelRoles;
     StringRef outKind;
-    std::string kernelRoles =
-        matmulRolesOf(payloadOp, spawnBody, captures, outKind);
+    StringRef kernelKind =
+        kernelKindOf(spawnBody, captures, kernelRoles, outKind);
     if (!kernelKind.empty()) {
       kernelOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        kernelOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          kernelOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      kernelOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      kernelOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
 
     // Clone the entire region to avoid leaving SpawnOp with an invalid empty
@@ -1495,13 +1580,8 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // the dispatch call, so this is where the fact has to be to reach a plugin.
     if (!kernelKind.empty()) {
       launchOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        launchOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          launchOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      launchOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      launchOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
     // The trip count too, for the same reason: the launch's payload is how the
     // runtime learns how wide the strided kernel's work is (#251).
@@ -2001,6 +2081,11 @@ useThatNeedsTheCopy(Value copy, SmallVectorImpl<vx::DropOp> &drops) {
         continue;
       if (isa<memref::DimOp>(user))
         continue;
+      // The offset, sizes and strides are numbers. An index check reads them.
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+        work.push_back(meta.getBaseBuffer());
+        continue;
+      }
       if (isa<ViewLikeOpInterface, memref::CastOp>(user)) {
         for (Value result : user->getResults())
           work.push_back(result);
@@ -2512,13 +2597,14 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
     Region &body = spawn.getBody();
     if (body.empty())
       return;
-    std::string spirvReason;
-    if (!kernelKindOf(body).empty() ||
+    SetVector<Value> captures;
+    getUsedValuesDefinedAbove(body, captures);
+    std::string spirvReason, roles;
+    StringRef outKind;
+    if (!kernelKindOf(body, captures, roles, outKind).empty() ||
         spawnRunsOnDevice(spawn, /*valueInDeviceMemory=*/false, &spirvReason))
       return;
 
-    SetVector<Value> captures;
-    getUsedValuesDefinedAbove(body, captures);
     vx::TransferOp xfer =
         captureTheHostCannotRead(body, captures.getArrayRef());
     if (!xfer)
@@ -7398,7 +7484,7 @@ static void readCellsBeforeSpawns(ModuleOp module) {
     spawn.getBody().walk([&](Operation *op) {
       for (Value v : op->getOperands()) {
         auto cell = v.getDefiningOp<memref::AllocaOp>();
-        if (!cell || !isa<BaseMemRefType>(cell.getType().getElementType()) ||
+        if (!cell || !isBufferSlotType(cell.getType()) ||
             spawn->isAncestor(cell))
           continue;
         if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -7655,7 +7741,7 @@ static void promoteBufferCells(ModuleOp module) {
   module.walk([](func::FuncOp func) {
     SmallVector<PromotableAllocationOpInterface> cells;
     func.walk([&](memref::AllocaOp alloca) {
-      if (isa<BaseMemRefType>(alloca.getType().getElementType()))
+      if (isBufferSlotType(alloca.getType()))
         cells.push_back(cast<PromotableAllocationOpInterface>(*alloca));
     });
     if (cells.empty())
@@ -8380,10 +8466,84 @@ static constexpr int64_t kMallocAlign = 16;
 
 static Value callCFunction(OpBuilder &b, Location loc,
                            FailureOr<LLVM::LLVMFuncOp> fn, ValueRange args) {
-  assert(succeeded(fn) && "a C allocation function has one declaration of "
-                          "C's type, which the checker makes sure of (E3059)");
+  assert(succeeded(fn) && "a C function must have one matching declaration");
   auto call = LLVM::CallOp::create(b, loc, *fn, args);
   return call.getNumResults() ? call.getResult() : Value();
+}
+
+static bool isWasm32Host(ModuleOp module) {
+  auto triple = module->getAttrOfType<StringAttr>(
+      LLVM::LLVMDialect::getTargetTripleAttrName());
+  return triple &&
+         llvm::Triple(triple.getValue()).getArch() == llvm::Triple::wasm32;
+}
+
+// A program can define its own write or abort. Only call libc if the
+// symbol is free or already has a declaration of this type.
+static bool canCallLibc(ModuleOp module, StringRef name,
+                        LLVM::LLVMFunctionType type) {
+  Operation *symbol = module.lookupSymbol(name);
+  auto fn = dyn_cast_or_null<LLVM::LLVMFuncOp>(symbol);
+  return !symbol || (fn && fn.isExternal() && fn.getFunctionType() == type);
+}
+
+static void writeHostError(OpBuilder &b, Location loc, ModuleOp module,
+                           const llvm::Twine &name, StringRef message) {
+  Value text = LLVM::createGlobalString(loc, b, name.str(), message,
+                                        LLVM::Linkage::Internal);
+  Type ptr = text.getType(), i32 = b.getI32Type(), i64 = b.getI64Type();
+  // Use C's size directly when possible. The ABI pass adapts an existing
+  // declaration with Vx's 64-bit sizes on wasm32.
+  auto cType = LLVM::LLVMFunctionType::get(i32, {i32, ptr, i32});
+  bool use32 = isWasm32Host(module) && canCallLibc(module, "write", cType);
+  Type size = use32 ? i32 : i64;
+  if (use32 || canCallLibc(module, "write", vx::writeType(b.getContext()))) {
+    Value fd = LLVM::ConstantOp::create(b, loc, i32, 2);
+    Value len = LLVM::ConstantOp::create(b, loc, size, message.size());
+    auto fn =
+        LLVM::lookupOrCreateFn(b, module, "write", {i32, ptr, size}, size);
+    callCFunction(b, loc, fn, {fd, text, len});
+  } else {
+    Value len = LLVM::ConstantOp::create(b, loc, i64, message.size());
+    auto fn =
+        LLVM::lookupOrCreateFn(b, module, "vx_stderr_write", {ptr, i64}, i64);
+    callCFunction(b, loc, fn, {text, len});
+  }
+}
+
+static void stopHost(OpBuilder &b, Location loc, ModuleOp module) {
+  Type none = LLVM::LLVMVoidType::get(b.getContext());
+  if (canCallLibc(module, "abort", LLVM::LLVMFunctionType::get(none, {}))) {
+    callCFunction(b, loc, LLVM::lookupOrCreateFn(b, module, "abort", {}, none),
+                  {});
+  } else {
+    LLVM::Trap::create(b, loc);
+  }
+  LLVM::UnreachableOp::create(b, loc);
+}
+
+// Keep the same alignment rule for a new block and a resize. A known
+// alignment needs only one of the two allocation paths.
+using AllocateBlock = llvm::function_ref<Value(OpBuilder &, Location)>;
+static Value chooseByAlignment(OpBuilder &b, Location loc, Value align,
+                               AllocateBlock smallAlign,
+                               AllocateBlock largeAlign) {
+  APInt known;
+  if (matchPattern(align, m_ConstantInt(&known)))
+    return known.ule(kMallocAlign) ? smallAlign(b, loc) : largeAlign(b, loc);
+  Value limit =
+      b.create<arith::ConstantIntOp>(loc, b.getI64Type(), kMallocAlign);
+  Value small =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, align, limit);
+  auto choice = b.create<scf::IfOp>(
+      loc, small,
+      [&](OpBuilder &b, Location loc) {
+        b.create<scf::YieldOp>(loc, smallAlign(b, loc));
+      },
+      [&](OpBuilder &b, Location loc) {
+        b.create<scf::YieldOp>(loc, largeAlign(b, loc));
+      });
+  return choice.getResult(0);
 }
 
 // A host block of `bytes` at `align`. C11's `aligned_alloc` wants a size that
@@ -8399,29 +8559,28 @@ static Value allocateHostBlock(OpBuilder &b, Location loc, ModuleOp module,
     Value one = b.create<arith::ConstantIntOp>(loc, i64, 1);
     Value allOnes = b.create<arith::ConstantIntOp>(loc, i64, -1);
     Value mask = b.create<arith::SubIOp>(loc, align, one);
-    Value rounded =
-        b.create<arith::AndIOp>(loc, b.create<arith::AddIOp>(loc, bytes, mask),
-                                b.create<arith::XOrIOp>(loc, mask, allOnes));
-    return callCFunction(b, loc,
-                         LLVM::lookupOrCreateAlignedAllocFn(b, module, i64),
-                         {align, rounded});
+    // ~mask is the largest aligned size. Reject larger requests before
+    // rounding can wrap them to zero.
+    Value limit = b.create<arith::XOrIOp>(loc, mask, allOnes);
+    Value fits =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, bytes, limit);
+    auto choice = b.create<scf::IfOp>(
+        loc, fits,
+        [&](OpBuilder &b, Location loc) {
+          Value sum = b.create<arith::AddIOp>(loc, bytes, mask);
+          Value rounded = b.create<arith::AndIOp>(loc, sum, limit);
+          auto fn = LLVM::lookupOrCreateAlignedAllocFn(b, module, i64);
+          b.create<scf::YieldOp>(loc,
+                                 callCFunction(b, loc, fn, {align, rounded}));
+        },
+        [&](OpBuilder &b, Location loc) {
+          Type ptr = LLVM::LLVMPointerType::get(b.getContext());
+          Value null = LLVM::ZeroOp::create(b, loc, ptr);
+          b.create<scf::YieldOp>(loc, null);
+        });
+    return choice.getResult(0);
   };
-  APInt known;
-  if (matchPattern(align, m_ConstantInt(&known)))
-    return known.getSExtValue() <= kMallocAlign ? withMalloc(b, loc)
-                                                : withAlignedAlloc(b, loc);
-  Value limit = b.create<arith::ConstantIntOp>(loc, i64, kMallocAlign);
-  Value small =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, align, limit);
-  auto choice = b.create<scf::IfOp>(
-      loc, small,
-      [&](OpBuilder &b, Location loc) {
-        b.create<scf::YieldOp>(loc, withMalloc(b, loc));
-      },
-      [&](OpBuilder &b, Location loc) {
-        b.create<scf::YieldOp>(loc, withAlignedAlloc(b, loc));
-      });
-  return choice.getResult(0);
+  return chooseByAlignment(b, loc, align, withMalloc, withAlignedAlloc);
 }
 
 // Lowers `vx.heap_alloc`, `vx.heap_grow` and `vx.heap_free`: the one place
@@ -8472,26 +8631,8 @@ static LogicalResult lowerHeapOps(ModuleOp module) {
         });
         return fresh;
       };
-      APInt known;
-      Value result;
-      if (matchPattern(grow.getAlign(), m_ConstantInt(&known))) {
-        result = known.getSExtValue() <= kMallocAlign ? withRealloc(b, loc)
-                                                      : withCopy(b, loc);
-      } else {
-        Value limit = b.create<arith::ConstantIntOp>(loc, i64, kMallocAlign);
-        Value small = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule,
-                                              grow.getAlign(), limit);
-        result = b.create<scf::IfOp>(
-                      loc, small,
-                      [&](OpBuilder &b, Location loc) {
-                        b.create<scf::YieldOp>(loc, withRealloc(b, loc));
-                      },
-                      [&](OpBuilder &b, Location loc) {
-                        b.create<scf::YieldOp>(loc, withCopy(b, loc));
-                      })
-                     .getResult(0);
-      }
-      grow.replaceAllUsesWith(result);
+      grow.replaceAllUsesWith(
+          chooseByAlignment(b, loc, grow.getAlign(), withRealloc, withCopy));
     } else {
       auto heapFree = cast<vx::HeapFreeOp>(op);
       callCFunction(b, loc, LLVM::lookupOrCreateFreeFn(b, module),
@@ -9335,13 +9476,12 @@ struct ConvertVxToStandardPass
         }
       }
       // Say so, or a program meant for the GPU runs on the CPU in silence. A
-      // `linalg` op is the matmul that the plugin sends to cuBLAS, on purpose.
+      // kernel with the matmul label is one that the plugin sends to cuBLAS.
       // A kernel with `across` loops asked for a launch of its own, so it gets
       // no such route: the checker refuses a whole matmul there (E6032), and
       // this stops what the checker does not see.
       bool across = k->hasAttr("vx.across");
-      if (!across && blocker->getDialect() &&
-          blocker->getDialect()->getNamespace() == "linalg")
+      if (!across && k->hasAttr("vx.kernel_kind"))
         return;
       std::string what =
           "the op '" + blocker->getName().getStringRef().str() + "'";
@@ -10156,8 +10296,7 @@ struct ConvertVxToStandardPass
 
     // Before anything is rewritten, so the diagnostic describes the program as
     // written rather than a partially converted version of it.
-    if (::mlir::failed(diagnoseUnrunnableSpawns(getOperation())) ||
-        ::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
+    if (::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
       signalPassFailure();
       return;
     }
@@ -10177,6 +10316,13 @@ struct ConvertVxToStandardPass
     // After the cells are promoted, so that a value the region reads from a
     // cell is a plain value.
     forwardCapturedSpawnResults(getOperation());
+    // After cell promotion and result forwarding, so `kernelKindOf` sees the
+    // promoted region. Before the next step, which would let a region that
+    // computes a number pass this check.
+    if (failed(diagnoseUnrunnableSpawns(getOperation()))) {
+      signalPassFailure();
+      return;
+    }
     returnSpawnNumbersThroughDeviceMemory(getOperation());
     // After the cells are promoted, so that most buffers a drop names are
     // plain values again.
@@ -10387,11 +10533,10 @@ struct TransferToPluginLowering : public OpRewritePattern<vx::TransferOp> {
     // `vx_plugin_transfer_peer` is the entry point for this. It exists in every
     // backend and is wired to the routing, and had no caller in generated code
     // -- the same shape of gap the way home had (#347, #348).
-    int32_t targetTopology = 0;
-    if (auto a = op->getAttrOfType<IntegerAttr>("target_topology"))
-      targetTopology = static_cast<int32_t>(a.getInt());
-    const bool peerHandoff =
-        goingOut && srcTopology != 0 && srcTopology != targetTopology;
+    //
+    // A copy within one device memory takes this path too. The host cannot read
+    // its source either.
+    const bool peerHandoff = goingOut && srcTopology != 0;
     if (!goingOut && !comingHome)
       return failure();
 
@@ -15021,8 +15166,6 @@ struct ConvertVxToLLVMPass
               changed = true;
           }
       }
-      MLIRContext *ctx = &getContext();
-      auto ptrTy = LLVM::LLVMPointerType::get(ctx);
       for (Operation *op : gpuOnly) {
         auto f = cast<func::FuncOp>(op);
         f.getBody().dropAllReferences();
@@ -15040,45 +15183,8 @@ struct ConvertVxToLLVMPass
                   " runs only on a GPU, but no GPU ran its kernel, so the CPU "
                   "did\n")
                      .str();
-        Value message = LLVM::createGlobalString(
-            loc, b, ("__vx_gpu_only_" + f.getSymName()).str(), text,
-            LLVM::Linkage::Internal);
-        auto i32 = IntegerType::get(ctx, 32);
-        auto i64 = IntegerType::get(ctx, 64);
-        auto none = LLVM::LLVMVoidType::get(ctx);
-        // Whether the module has no `name`, or only libc's declaration of it.
-        // A program can define its own `write` or `abort`, and a second
-        // declaration of the name would clash with it.
-        auto libc = [&](StringRef name, LLVM::LLVMFunctionType ty) {
-          auto declared =
-              dyn_cast_or_null<LLVM::LLVMFuncOp>(module.lookupSymbol(name));
-          return !module.lookupSymbol(name) ||
-                 (declared && declared.isExternal() &&
-                  declared.getFunctionType() == ty);
-        };
-        Value size = b.create<LLVM::ConstantOp>(loc, i64, text.size());
-        if (libc("write",
-                 LLVM::LLVMFunctionType::get(i64, {i32, ptrTy, i64}))) {
-          auto write = LLVM::lookupOrCreateFn(b, module, "write",
-                                              {i32, ptrTy, i64}, i64);
-          assert(succeeded(write) && "libc's write has one declaration");
-          Value fd = b.create<LLVM::ConstantOp>(loc, i32, 2);
-          b.create<LLVM::CallOp>(loc, *write, ValueRange{fd, message, size});
-        } else {
-          auto write = LLVM::lookupOrCreateFn(b, module, "vx_stderr_write",
-                                              {ptrTy, i64}, i64);
-          assert(succeeded(write) &&
-                 "the runtime function has one declaration");
-          b.create<LLVM::CallOp>(loc, *write, ValueRange{message, size});
-        }
-        if (libc("abort", LLVM::LLVMFunctionType::get(none, {}))) {
-          auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-          assert(succeeded(abortFn) && "libc's abort has one declaration");
-          b.create<LLVM::CallOp>(loc, *abortFn, ValueRange{});
-        } else {
-          b.create<LLVM::Trap>(loc);
-        }
-        b.create<LLVM::UnreachableOp>(loc);
+        writeHostError(b, loc, module, "__vx_gpu_only_" + f.getSymName(), text);
+        stopHost(b, loc, module);
       }
     }
 
@@ -16121,6 +16227,14 @@ struct LinalgToAffineLoopsPass
 // the call was, inside the caller's loop. Such an alloca moves with a copy of
 // its constant count, when it sits in a block of the function's own body.
 //
+// A slot that is already in the entry block can still sit after a call. At
+// -O2, LLVM inlines the call and copies the code after it to each exit. The
+// copies include the slot, and LLVM merges the copies with a phi value (a
+// value selected by the path the program took). `llvm.lifetime.end` then
+// names the phi value rather than an alloca, and the LLVM verifier rejects
+// the module. Moving the slot before the call keeps the later code from
+// copying it.
+//
 // This runs late, after device regions have been outlined into `gpu.module`, so
 // a kernel's own scratch is never lifted out into the host frame.
 struct NormalizeStackBuffersPass
@@ -16159,7 +16273,7 @@ struct NormalizeStackBuffersPass
       // and means it.
       if (alloca.getAlignment().value_or(0) < kMallocAlignment)
         alloca.setAlignment(kMallocAlignment);
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       if (!alloca->getOperands().empty())
         return; // a run-time extent: its operand may not reach the entry block
@@ -16171,7 +16285,7 @@ struct NormalizeStackBuffersPass
 
     llvm::SmallVector<LLVM::AllocaOp, 8> llvmToHoist;
     func.walk([&](LLVM::AllocaOp alloca) {
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       // Only from a block of the function's own body: a slot inside a region
       // op, such as a parallel loop, needs one copy per thread.
@@ -16692,7 +16806,8 @@ struct CheckTensorIndicesPass
 
   static void checkRow(memref::ReinterpretCastOp row) {
     auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
-    if (!sourceTy || row.getType().getRank() > sourceTy.getRank())
+    if (!sourceTy || row.getType().getRank() > sourceTy.getRank() ||
+        rowThatLoopKeeps(row))
       return;
     OpBuilder b(row);
     Location loc = row.getLoc();
@@ -16725,6 +16840,177 @@ struct CheckTensorIndicesPass
         loc, sizesOk, b.create<arith::OrIOp>(loc, rowEmpty, inside));
     b.create<cf::AssertOp>(loc, ok, kMessage)
         ->setAttr(boundsCheckAttr, b.getUnitAttr());
+  }
+
+  // Follows `v` back through integer casts to the value that they convert,
+  // and sets `narrowest` to the smallest width on the way, 64 for `index`.
+  // With `signedOnly`, a cast that extends without the sign stops the walk.
+  static Value throughCasts(Value v, unsigned &narrowest, bool signedOnly) {
+    auto width = [](Value x) {
+      auto ty = dyn_cast<IntegerType>(x.getType());
+      return ty ? ty.getWidth() : 64u;
+    };
+    narrowest = width(v);
+    while (Operation *def = v.getDefiningOp()) {
+      bool cast = isa<arith::IndexCastOp, arith::ExtSIOp, arith::TruncIOp>(def);
+      if (!signedOnly)
+        cast = cast || isa<arith::IndexCastUIOp, arith::ExtUIOp>(def);
+      if (!cast)
+        break;
+      v = def->getOperand(0);
+      narrowest = std::min(narrowest, width(v));
+    }
+    return v;
+  }
+
+  // The values that a loop gives an index: from `lo`, which is 0 or more,
+  // up to below `hi`, or up to below dimension `dim` of `memref`.
+  struct LoopRange {
+    int64_t lo;
+    std::optional<int64_t> hi;
+    Value memref;
+    int64_t dim;
+  };
+
+  // The range of `index` when it is the variable of an `affine.for`, or of an
+  // `scf.for` with a positive step, seen through casts that keep each value
+  // of the loop. The end of the loop is a number, or `memref.dim` seen
+  // through casts that cut it or extend its sign. Such an end is negative,
+  // and the loop does not run, or it is at most the size of the dimension.
+  static std::optional<LoopRange> loopRange(Value index) {
+    unsigned narrowest;
+    auto arg = dyn_cast<BlockArgument>(
+        throughCasts(index, narrowest, /*signedOnly=*/false));
+    if (!arg)
+      return std::nullopt;
+    Operation *owner = arg.getOwner()->getParentOp();
+    LoopRange range{0, std::nullopt, Value(), 0};
+    Value end;
+    if (auto loop = dyn_cast_or_null<affine::AffineForOp>(owner)) {
+      if (loop.getInductionVar() != arg || !loop.hasConstantLowerBound())
+        return std::nullopt;
+      range.lo = loop.getConstantLowerBound();
+      if (loop.hasConstantUpperBound()) {
+        range.hi = loop.getConstantUpperBound();
+      } else {
+        AffineMap map = loop.getUpperBoundMap();
+        if (map.getNumResults() != 1 ||
+            loop.getUpperBoundOperands().size() != 1 ||
+            !(isa<AffineSymbolExpr>(map.getResult(0)) ||
+              isa<AffineDimExpr>(map.getResult(0))))
+          return std::nullopt;
+        end = loop.getUpperBoundOperands().front();
+      }
+    } else if (auto loop = dyn_cast_or_null<scf::ForOp>(owner)) {
+      std::optional<int64_t> step = getConstantIntValue(loop.getStep());
+      std::optional<int64_t> lo = getConstantIntValue(loop.getLowerBound());
+      if (loop.getInductionVar() != arg || !step || *step <= 0 || !lo)
+        return std::nullopt;
+      range.lo = *lo;
+      range.hi = getConstantIntValue(loop.getUpperBound());
+      if (!range.hi)
+        end = loop.getUpperBound();
+    } else {
+      return std::nullopt;
+    }
+    if (range.lo < 0)
+      return std::nullopt;
+    if (range.hi) {
+      if (*range.hi > range.lo && narrowest < 64 &&
+          *range.hi - 1 > (int64_t(1) << (narrowest - 1)) - 1)
+        return std::nullopt;
+      return range;
+    }
+    // The end fits in `endWidth` bits, so each value of the loop fits the
+    // casts of the index when they are at least as wide.
+    unsigned endWidth;
+    Value size = throughCasts(end, endWidth, /*signedOnly=*/true);
+    auto dim = size.getDefiningOp<memref::DimOp>();
+    std::optional<int64_t> k = dim ? dim.getConstantIndex() : std::nullopt;
+    if (!k || endWidth > narrowest)
+      return std::nullopt;
+    range.memref = dim.getSource();
+    range.dim = *k;
+    return range;
+  }
+
+  // Whether the loop around `index` keeps it inside dimension `k` of
+  // `memref`.
+  static bool loopKeepsInside(Value index, Value memref, unsigned k) {
+    std::optional<LoopRange> range = loopRange(index);
+    if (!range)
+      return false;
+    if (range->hi) {
+      auto ty = cast<MemRefType>(memref.getType());
+      return *range->hi <= range->lo ||
+             (!ty.isDynamicDim(k) && *range->hi <= ty.getDimSize(k));
+    }
+    return range->memref == memref && range->dim == k;
+  }
+
+  // Whether the loop around `index` keeps it below `bound`.
+  static bool loopKeepsBelow(Value index, int64_t bound) {
+    std::optional<LoopRange> range = loopRange(index);
+    return range && range->hi &&
+           (*range->hi <= range->lo || *range->hi <= bound);
+  }
+
+  // Whether `row` is the row `t[i]` of a tensor `t` that has a fixed shape
+  // and no offset, at the offset `i` times the size of a row, and the loop
+  // around `i` keeps it inside the rows of `t`.
+  static bool rowThatLoopKeeps(memref::ReinterpretCastOp row) {
+    auto sourceTy = dyn_cast<MemRefType>(row.getSource().getType());
+    if (!sourceTy || sourceTy.getRank() < 1 || !sourceTy.hasStaticShape() ||
+        !sourceTy.getLayout().isIdentity())
+      return false;
+    ArrayRef<int64_t> rest = sourceTy.getShape().drop_front();
+    if (row.getType().getShape() != rest)
+      return false;
+    SmallVector<int64_t> strides(rest.size());
+    int64_t rowSize = 1;
+    for (int64_t d = static_cast<int64_t>(rest.size()) - 1; d >= 0; --d) {
+      strides[d] = rowSize;
+      rowSize *= rest[d];
+    }
+    if (row.getStaticStrides() != ArrayRef<int64_t>(strides))
+      return false;
+    auto offset = dyn_cast<Value>(row.getMixedOffsets().front());
+    auto mul = offset ? offset.getDefiningOp<arith::MulIOp>() : nullptr;
+    if (!mul)
+      return false;
+    auto keeps = [&](Value i, Value size) {
+      std::optional<int64_t> c = getConstantIntValue(size);
+      return c && *c == rowSize && loopKeepsInside(i, row.getSource(), 0);
+    };
+    return keeps(mul.getLhs(), mul.getRhs()) ||
+           keeps(mul.getRhs(), mul.getLhs());
+  }
+
+  // Removes each index check `cf.assert (i < size)`, from the code generator
+  // or from this pass, when the loop around `i` keeps it below the size. The
+  // size is `memref.dim`, or a number when a fold made it one. A check in a
+  // loop stops MLIR from fusing the loop.
+  static void removeChecksThatLoopsKeep(ModuleOp module) {
+    SmallVector<cf::AssertOp> kept;
+    module.walk([&](cf::AssertOp check) {
+      if (!check->hasAttr(boundsCheckAttr))
+        return;
+      auto cmp = check.getArg().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ult)
+        return;
+      bool inside = false;
+      if (auto dim = cmp.getRhs().getDefiningOp<memref::DimOp>()) {
+        std::optional<int64_t> k = dim.getConstantIndex();
+        inside = k && loopKeepsInside(cmp.getLhs(), dim.getSource(), *k);
+      } else if (std::optional<int64_t> size =
+                     getConstantIntValue(cmp.getRhs())) {
+        inside = loopKeepsBelow(cmp.getLhs(), *size);
+      }
+      if (inside)
+        kept.push_back(check);
+    });
+    for (cf::AssertOp check : kept)
+      check.erase();
   }
 
   static void checkElement(Operation *op, Value memref, ValueRange indices) {
@@ -16763,6 +17049,7 @@ struct CheckTensorIndicesPass
       else
         checkRow(cast<memref::ReinterpretCastOp>(op));
     }
+    removeChecksThatLoopsKeep(getOperation());
   }
 };
 
@@ -16813,233 +17100,154 @@ struct CheckTensorAllocsPass
     llvm_unreachable("unsupported tensor element type");
   }
 
-  static void emitFalseAssert(OpBuilder &b, Location loc, const char *message) {
-    Value f = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 0);
-    b.create<cf::AssertOp>(loc, f, message);
+  using CmpIPredicate = arith::CmpIPredicate;
+  static void emitAssert(ImplicitLocOpBuilder &b, Value ok,
+                         const char *message) {
+    b.create<cf::AssertOp>(ok, message)
+        ->setAttr(allocCheckAttr, b.getUnitAttr());
   }
 
-  static std::optional<Dim> checkDynamicExtent(OpBuilder &b, Location loc,
-                                               Value d, Value &zero64Val) {
-    Type i64Ty = b.getI64Type();
-    auto zero64 = [&]() -> Value {
-      if (!zero64Val)
-        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
-      return zero64Val;
-    };
-    auto checkUnsignedConstant = [&](const APInt &c) -> std::optional<Dim> {
-      if (c.ugt(kMaxBytes)) {
-        emitFalseAssert(b, loc, kOverflowMessage);
-        return std::nullopt;
-      }
-      return Dim{c.getZExtValue(), Value()};
-    };
-    auto checkSignedConstant = [&](const APInt &c) -> std::optional<Dim> {
-      if (c.isNegative()) {
-        emitFalseAssert(b, loc, kNegativeMessage);
-        return std::nullopt;
-      }
-      return checkUnsignedConstant(c);
-    };
-
-    Value v64;
-    if (auto castUI = d.getDefiningOp<arith::IndexCastUIOp>()) {
-      Value in = castUI.getIn();
-      APInt c;
-      if (matchPattern(in, m_ConstantInt(&c)))
-        return checkUnsignedConstant(c);
-      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
-        if (inTy.getWidth() >= 64) {
-          Value maxVal = b.create<arith::ConstantOp>(
-              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
-          Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, in,
-                                             maxVal);
-          b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
-        }
-        v64 = in;
-        if (inTy.getWidth() < 64)
-          v64 = b.create<arith::ExtUIOp>(loc, i64Ty, in);
-        else if (inTy.getWidth() > 64)
-          v64 = b.create<arith::TruncIOp>(loc, i64Ty, in);
-        return Dim{std::nullopt, v64};
-      }
-    } else if (auto castSI = d.getDefiningOp<arith::IndexCastOp>()) {
-      Value in = castSI.getIn();
-      APInt c;
-      if (matchPattern(in, m_ConstantInt(&c)))
-        return checkSignedConstant(c);
-      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
-        if (inTy.getWidth() > 64) {
-          Value zero = b.create<arith::ConstantOp>(
-              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
-          Value nonNeg =
-              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
-          b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
-          Value maxVal = b.create<arith::ConstantOp>(
-              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
-          Value fits = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
-                                               in, maxVal);
-          b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
-          return Dim{std::nullopt, b.create<arith::TruncIOp>(loc, i64Ty, in)};
-        }
-        v64 = inTy.getWidth() < 64
-                  ? b.create<arith::ExtSIOp>(loc, i64Ty, in).getResult()
-                  : in;
-      }
-    } else if (std::optional<int64_t> c = getConstantIntValue(d)) {
-      return checkSignedConstant(APInt(64, static_cast<uint64_t>(*c)));
-    }
-
-    if (!v64)
-      v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
-    Value nonNeg =
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, v64, zero64());
-    b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
-    return Dim{std::nullopt, v64};
+  static void emitFalseAssert(ImplicitLocOpBuilder &b, const char *message) {
+    Value f = b.create<arith::ConstantIntOp>(b.getI1Type(), 0);
+    emitAssert(b, f, message);
   }
 
-  static void checkAlloc(Operation *op) {
-    MemRefType ty;
-    ValueRange dynSizes;
-    uint64_t align = 0;
-    if (auto alloc = dyn_cast<memref::AllocOp>(op)) {
-      ty = alloc.getType();
-      dynSizes = alloc.getDynamicSizes();
-      if (auto rawAlign = alloc.getAlignment(); rawAlign && *rawAlign > 0)
-        align = static_cast<uint64_t>(*rawAlign);
-    } else {
-      auto vxAlloc = cast<vx::AllocOp>(op);
-      ty = cast<MemRefType>(vxAlloc.getType());
-      dynSizes = vxAlloc.getDynamicSizes();
+  // Check the source of the cast before a wide extent can lose bits.
+  static std::optional<Dim> checkDynamicExtent(ImplicitLocOpBuilder &b,
+                                               Value d) {
+    auto ui = d.getDefiningOp<arith::IndexCastUIOp>();
+    auto si = d.getDefiningOp<arith::IndexCastOp>();
+    Value n = ui ? ui.getIn() : si ? si.getIn() : d;
+    APInt c;
+    if (matchPattern(n, m_ConstantInt(&c))) {
+      if (!ui && c.isNegative())
+        emitFalseAssert(b, kNegativeMessage);
+      else if (c.ugt(kMaxBytes))
+        emitFalseAssert(b, kOverflowMessage);
+      else
+        return Dim{c.getZExtValue(), {}};
+      return std::nullopt;
     }
-    assert(align <= kMaxBytes && "alignment fits in signed 64-bit integer");
 
-    OpBuilder b(op);
-    Location loc = op->getLoc();
-    Type i64Ty = b.getI64Type();
-    Value zero64Val;
-    auto zero64 = [&]() -> Value {
-      if (!zero64Val)
-        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
-      return zero64Val;
-    };
-    auto constI64 = [&](uint64_t v) -> Value {
-      return b.create<arith::ConstantIntOp>(loc, i64Ty,
-                                            static_cast<int64_t>(v));
-    };
+    Type i64 = b.getI64Type();
+    if (n.getType().isIndex())
+      n = b.create<arith::IndexCastOp>(i64, n);
+    unsigned width = n.getType().getIntOrFloatBitWidth();
+    if (width < 64)
+      n = ui ? b.create<arith::ExtUIOp>(i64, n).getResult()
+             : b.create<arith::ExtSIOp>(i64, n).getResult();
+    if (!ui) {
+      Value zero = b.create<arith::ConstantIntOp>(n.getType(), 0);
+      Value ok = b.create<arith::CmpIOp>(CmpIPredicate::sge, n, zero);
+      emitAssert(b, ok, kNegativeMessage);
+    }
+    if (width > 64 || (ui && width == 64)) {
+      Value max = b.create<arith::ConstantIntOp>(n.getType(), kMaxBytes);
+      Value fits = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
+      emitAssert(b, fits, kOverflowMessage);
+    }
+    if (width > 64)
+      n = b.create<arith::TruncIOp>(i64, n);
+    return Dim{std::nullopt, n};
+  }
 
-    SmallVector<Dim> dims;
-    dims.reserve(ty.getRank());
-    size_t dynIdx = 0;
-    for (int64_t k = 0; k < ty.getRank(); ++k) {
-      if (!ty.isDynamicDim(k)) {
-        int64_t s = ty.getDimSize(k);
-        assert(s >= 0 && "MemRefType static dimension cannot be negative");
-        dims.push_back(Dim{static_cast<uint64_t>(s), Value()});
+  // Check each stride from right to left, even beside a zero outer extent.
+  // Only the final element count has to fit the allocation's byte budget.
+  static void checkProduct(ImplicitLocOpBuilder &b, ArrayRef<Dim> dims,
+                           uint64_t limit, const char *message, bool wasm32) {
+    auto number = [&](uint64_t n) -> Value {
+      return b.create<arith::ConstantIntOp>(b.getI64Type(), n);
+    };
+    auto check = [&](Value n, Value max) {
+      Value ok = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
+      emitAssert(b, ok, message);
+    };
+    Dim product{1, {}};
+    for (Dim factor : llvm::reverse(dims)) {
+      if (product.constant == 0 || factor.constant == 1)
+        continue;
+      if (product.constant == 1 || factor.constant == 0) {
+        product = factor;
         continue;
       }
-      auto dim = checkDynamicExtent(b, loc, dynSizes[dynIdx++], zero64Val);
+      // Put a known factor on the right so both orders use the same check.
+      if (product.constant && !factor.constant)
+        std::swap(product, factor);
+      if (factor.constant) {
+        uint64_t max = kMaxBytes / *factor.constant;
+        if (product.constant) {
+          if (*product.constant > max)
+            return emitFalseAssert(b, message);
+          *product.constant *= *factor.constant;
+        } else {
+          check(product.runtime, number(max));
+          product.runtime = b.create<arith::MulIOp>(product.runtime,
+                                                    number(*factor.constant));
+        }
+      } else if (wasm32) {
+        // A 128-bit multiply on wasm32 needs compiler-rt's __multi3, so divide.
+        Value divisor = b.create<arith::MaxUIOp>(factor.runtime, number(1));
+        check(product.runtime,
+              b.create<arith::DivUIOp>(number(kMaxBytes), divisor));
+        product.runtime =
+            b.create<arith::MulIOp>(product.runtime, factor.runtime);
+      } else {
+        auto mul =
+            b.create<arith::MulUIExtendedOp>(product.runtime, factor.runtime);
+        Value zero = number(0);
+        Value hiZero =
+            b.create<arith::CmpIOp>(CmpIPredicate::eq, mul.getHigh(), zero);
+        Value loNonNeg =
+            b.create<arith::CmpIOp>(CmpIPredicate::sge, mul.getLow(), zero);
+        emitAssert(b, b.create<arith::AndIOp>(hiZero, loNonNeg), message);
+        product.runtime = mul.getLow();
+      }
+    }
+    if (product.constant) {
+      if (*product.constant > limit)
+        emitFalseAssert(b, message);
+    } else if (limit < kMaxBytes) {
+      check(product.runtime, number(limit));
+    }
+  }
+
+  static void checkAlloc(Operation *op, bool wasm32) {
+    auto ty = cast<MemRefType>(op->getResult(0).getType());
+    auto alloc = dyn_cast<memref::AllocOp>(op);
+    auto sizes = alloc ? alloc.getDynamicSizes()
+                       : cast<vx::AllocOp>(op).getDynamicSizes();
+    uint64_t align = alloc ? alloc.getAlignment().value_or(0) : 0;
+    assert(align <= kMaxBytes && "alignment fits in signed 64-bit integer");
+    ImplicitLocOpBuilder b(op->getLoc(), op);
+    SmallVector<Dim> dims;
+    size_t next = 0;
+    for (int64_t size : ty.getShape()) {
+      if (!ShapedType::isDynamic(size)) {
+        dims.push_back({static_cast<uint64_t>(size), {}});
+        continue;
+      }
+      auto dim = checkDynamicExtent(b, sizes[next++]);
       if (!dim)
         return;
       dims.push_back(*dim);
     }
-
-    uint64_t elemBytes = elementByteSize(op, ty.getElementType());
-    std::optional<uint64_t> prodConst = 1;
-    Value prodDyn;
-
-    auto mulConst = [&](uint64_t factor, bool needValue) -> bool {
-      if (factor == 1)
-        return true;
-      if (factor == 0) {
-        prodConst = 0;
-        prodDyn = Value();
-        return true;
-      }
-      uint64_t limit = kMaxBytes / factor;
-      if (prodConst) {
-        if (*prodConst > limit) {
-          emitFalseAssert(b, loc, kOverflowMessage);
-          return false;
-        }
-        *prodConst *= factor;
-        return true;
-      }
-      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
-                                         prodDyn, constI64(limit));
-      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
-      if (needValue)
-        prodDyn = b.create<arith::MulIOp>(loc, prodDyn, constI64(factor));
-      return true;
-    };
-
-    auto mulDyn = [&](Value factorDyn, bool needValue) {
-      if (prodConst) {
-        if (*prodConst == 0)
-          return;
-        if (*prodConst == 1) {
-          prodConst = std::nullopt;
-          prodDyn = factorDyn;
-          return;
-        }
-        uint64_t limit = kMaxBytes / *prodConst;
-        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
-                                           factorDyn, constI64(limit));
-        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
-        if (needValue)
-          prodDyn =
-              b.create<arith::MulIOp>(loc, factorDyn, constI64(*prodConst));
-        prodConst = std::nullopt;
-        return;
-      }
-      auto mul = b.create<arith::MulUIExtendedOp>(loc, prodDyn, factorDyn);
-      Value hiZero = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                             mul.getHigh(), zero64());
-      Value loNonNeg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
-                                               mul.getLow(), zero64());
-      Value ok = b.create<arith::AndIOp>(loc, hiZero, loNonNeg);
-      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
-      prodDyn = mul.getLow();
-    };
-
-    // Multiply right to left to match memref stride computation, so a stride
-    // overflow beside a zero outer dimension still traps.
-    for (int64_t k = static_cast<int64_t>(dims.size()) - 1; k >= 0; --k) {
-      bool needValue = (k > 0) || (elemBytes != 1) || (align > 0);
-      if (dims[k].constant) {
-        if (!mulConst(*dims[k].constant, needValue))
-          return;
-      } else {
-        mulDyn(dims[k].runtime, needValue);
-      }
-    }
-
-    if (!mulConst(elemBytes, align > 0))
-      return;
-
-    if (align > 0) {
-      uint64_t maxBeforeAlign = kMaxBytes - align;
-      if (prodConst) {
-        if (*prodConst > maxBeforeAlign) {
-          emitFalseAssert(b, loc, kOverflowMessage);
-          return;
-        }
-      } else {
-        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
-                                           prodDyn, constI64(maxBeforeAlign));
-        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
-      }
-    }
+    uint64_t bytes = elementByteSize(op, ty.getElementType());
+    uint64_t limit = bytes ? (kMaxBytes - align) / bytes : kMaxBytes;
+    checkProduct(b, dims, limit, kOverflowMessage, wasm32);
   }
 
   void runOnOperation() override {
-    SmallVector<Operation *> ops;
+    bool wasm32 = isWasm32Host(getOperation());
     getOperation().walk([&](Operation *op) {
-      if (isa<memref::AllocOp, vx::AllocOp>(op) &&
-          op->getParentOp()->getDialect()->getNamespace() != "linalg")
-        ops.push_back(op);
+      if (!isa<memref::AllocOp, vx::AllocOp>(op) ||
+          op->getParentOp()->getDialect()->getNamespace() == "linalg")
+        return;
+      auto spawn = op->getParentOfType<vx::SpawnOp>();
+      bool onDevice =
+          op->getParentOfType<gpu::GPUModuleOp>() ||
+          (spawn && pipelineOfKernel(spawn) != DevicePipeline::None);
+      checkAlloc(op, wasm32 && !onDevice);
     });
-    for (Operation *op : ops)
-      checkAlloc(op);
   }
 };
 
@@ -17069,9 +17277,54 @@ struct CheckHeapAllocsPass
   static constexpr const char *kMessage =
       "tensor allocation failed: out of memory";
 
+  // finalize-memref-to-llvm computes byte sizes with a GEP from null. On
+  // wasm32 that GEP wraps at 4 GiB before malloc sees the 64-bit Vx size.
+  // Check the element count before lowering, using LLVM's actual padded
+  // element size (including vector, struct and descriptor layout).
+  static LogicalResult checkWasmSize(memref::AllocOp alloc,
+                                     LLVMTypeConverter &converter,
+                                     LLVM::TypeToLLVMIRTranslator &types,
+                                     const llvm::DataLayout &layout) {
+    MemRefType ty = alloc.getType();
+    if (llvm::is_contained(ty.getShape(), 0))
+      return success();
+    Type elem = converter.convertType(ty.getElementType());
+    llvm::Type *lowered = elem ? types.translateType(elem) : nullptr;
+    if (!lowered || !lowered->isSized())
+      return alloc.emitOpError(
+          "cannot determine the allocation's element size");
+    llvm::TypeSize size = layout.getTypeAllocSize(lowered);
+    if (size.isScalable())
+      return alloc.emitOpError(
+          "cannot allocate scalable vector elements on wasm32");
+    if (!size.getFixedValue())
+      return success();
+    // MLIR adds one element for non-scalars without explicit alignment.
+    uint64_t padding = alloc.getAlignment().value_or(
+        ty.getElementType().isSignlessIntOrIndexOrFloat()
+            ? 0
+            : size.getFixedValue());
+    uint64_t limit = padding > UINT32_MAX
+                         ? 0
+                         : (UINT32_MAX - padding) / size.getFixedValue();
+    for (int64_t dim : ty.getShape())
+      if (!ShapedType::isDynamic(dim))
+        limit /= dim;
+    ImplicitLocOpBuilder b(alloc.getLoc(), alloc);
+    SmallVector<CheckTensorAllocsPass::Dim> dims;
+    for (Value dim : alloc.getDynamicSizes())
+      dims.push_back(
+          {std::nullopt, b.create<arith::IndexCastUIOp>(b.getI64Type(), dim)});
+    CheckTensorAllocsPass::checkProduct(b, dims, limit,
+                                        "tensor allocation failed: the size is "
+                                        "more than 2^32 - 1 bytes on wasm32",
+                                        true);
+    return success();
+  }
+
   static void check(memref::AllocOp alloc) {
     MemRefType ty = alloc.getType();
-    if (ty.hasStaticShape() && ty.getNumElements() == 0)
+    if (llvm::is_contained(ty.getShape(), 0))
       return;
     OpBuilder b(alloc->getContext());
     b.setInsertionPointAfter(alloc);
@@ -17094,6 +17347,21 @@ struct CheckHeapAllocsPass
       if (op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
         allocs.push_back(op);
     });
+    if (!allocs.empty() && isWasm32Host(getOperation())) {
+      auto attr = getOperation()->getAttrOfType<StringAttr>("llvm.data_layout");
+      if (!attr) {
+        getOperation().emitError(
+            "the wasm32 allocation check requires the target's data layout");
+        return signalPassFailure();
+      }
+      llvm::DataLayout layout(attr.getValue());
+      llvm::LLVMContext ctx;
+      LLVM::TypeToLLVMIRTranslator types(ctx);
+      LLVMTypeConverter converter(&getContext());
+      for (auto alloc : allocs)
+        if (failed(checkWasmSize(alloc, converter, types, layout)))
+          return signalPassFailure();
+    }
     for (memref::AllocOp alloc : allocs)
       check(alloc);
   }
@@ -17347,8 +17615,7 @@ struct LibcExternsToLLVMPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Turns a program's declarations of malloc, free and aligned_alloc "
-           "into the llvm.func that the lowerings call";
+    return "Shares C allocator declarations between Vx code and the lowerings";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -17358,18 +17625,9 @@ struct LibcExternsToLLVMPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
-    Type ptr = LLVM::LLVMPointerType::get(ctx);
-    Type i64 = IntegerType::get(ctx, 64);
     Type none = LLVM::LLVMVoidType::get(ctx);
-    // The types that `LLVM::lookupOrCreateMallocFn` and its siblings use.
-    const std::pair<llvm::StringRef, LLVM::LLVMFunctionType> wanted[] = {
-        {"malloc", LLVM::LLVMFunctionType::get(ptr, {i64})},
-        {"free", LLVM::LLVMFunctionType::get(none, {ptr})},
-        {"realloc", LLVM::LLVMFunctionType::get(ptr, {ptr, i64})},
-        {"aligned_alloc", LLVM::LLVMFunctionType::get(ptr, {i64, i64})},
-    };
     bool changed = false;
-    for (auto [name, type] : wanted) {
+    for (auto [name, type] : vx::allocatorTypes(ctx)) {
       auto decl = module.lookupSymbol<func::FuncOp>(name);
       if (!decl || !decl.isExternal())
         continue;
@@ -17379,27 +17637,32 @@ struct LibcExternsToLLVMPass
       Type result = declType.getNumResults() ? declType.getResult(0) : none;
       if (LLVM::LLVMFunctionType::get(result, declType.getInputs()) != type)
         continue;
-      std::optional<SymbolTable::UseRange> uses = decl.getSymbolUses(module);
-      if (!uses)
-        continue;
-      SmallVector<func::CallOp> calls;
-      bool onlyCalls = true;
-      for (const SymbolTable::SymbolUse &use : *uses) {
-        if (auto call = dyn_cast<func::CallOp>(use.getUser()))
-          calls.push_back(call);
-        else
-          onlyCalls = false;
-      }
-      if (!onlyCalls)
+      auto uses = decl.getSymbolUses(module);
+      if (!uses || llvm::any_of(*uses, [](const SymbolTable::SymbolUse &use) {
+            return !isa<func::CallOp, func::ConstantOp, LLVM::AddressOfOp>(
+                use.getUser());
+          }))
         continue;
       OpBuilder b(decl);
       auto fn = LLVM::LLVMFuncOp::create(b, decl.getLoc(), name, type);
-      for (func::CallOp call : calls) {
-        b.setInsertionPoint(call);
-        auto replacement =
-            LLVM::CallOp::create(b, call.getLoc(), fn, call.getOperands());
-        call.replaceAllUsesWith(replacement->getResults());
-        call.erase();
+      for (const auto &use : *uses) {
+        Operation *op = use.getUser();
+        b.setInsertionPoint(op);
+        if (auto call = dyn_cast<func::CallOp>(op)) {
+          auto replacement =
+              LLVM::CallOp::create(b, op->getLoc(), fn, call.getOperands());
+          call.replaceAllUsesWith(replacement->getResults());
+        } else if (auto address = dyn_cast<func::ConstantOp>(op)) {
+          Value ptr = LLVM::AddressOfOp::create(b, op->getLoc(), fn);
+          auto cast = UnrealizedConversionCastOp::create(
+              b, op->getLoc(), address.getType(), ptr);
+          address.replaceAllUsesWith(cast.getResult(0));
+        } else {
+          // An llvm.mlir.addressof names the symbol, so it finds the new
+          // function once the old declaration is gone.
+          continue;
+        }
+        op->erase();
       }
       decl.erase();
       changed = true;
@@ -17462,32 +17725,6 @@ struct LowerHostAssertsPass
     Type ptr = LLVM::LLVMPointerType::get(ctx);
     Type i32 = IntegerType::get(ctx, 32);
     Type i64 = IntegerType::get(ctx, 64);
-    Type none = LLVM::LLVMVoidType::get(ctx);
-    // A program can define its own `write`. Then the message goes through the
-    // runtime's `vx_stderr_write`.
-    Operation *named = module.lookupSymbol("write");
-    auto declared = dyn_cast_or_null<LLVM::LLVMFuncOp>(named);
-    const bool libc =
-        !named || (declared && declared.isExternal() &&
-                   declared.getFunctionType() ==
-                       LLVM::LLVMFunctionType::get(i64, {i32, ptr, i64}));
-    // A program can define its own `abort` too. Then a failed assert traps.
-    Operation *namedAbort = module.lookupSymbol("abort");
-    auto declaredAbort = dyn_cast_or_null<LLVM::LLVMFuncOp>(namedAbort);
-    const bool libcAbort =
-        !namedAbort || (declaredAbort && declaredAbort.isExternal() &&
-                        declaredAbort.getFunctionType() ==
-                            LLVM::LLVMFunctionType::get(none, {}));
-    auto stop = [&](OpBuilder &b, Location loc) {
-      if (libcAbort) {
-        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-        assert(succeeded(abortFn) && "C's abort has one declaration");
-        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
-      } else {
-        LLVM::Trap::create(b, loc);
-      }
-      LLVM::UnreachableOp::create(b, loc);
-    };
     unsigned count = 0;
     const bool ownDprintf = module.lookupSymbol("dprintf") != nullptr;
     for (vx::CheckSameSizeOp op : sizeChecks) {
@@ -17517,7 +17754,7 @@ struct LowerHostAssertsPass
       Value second = arith::IndexCastOp::create(b, loc, i64, op.getSecond());
       LLVM::CallOp::create(b, loc, *print,
                            ValueRange{stderrFd, text, first, second});
-      stop(b, loc);
+      stopHost(b, loc, module);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, ok, after, fail);
       op.erase();
@@ -17528,31 +17765,11 @@ struct LowerHostAssertsPass
       Block *after = before->splitBlock(op->getNextNode());
       OpBuilder b(ctx);
       Block *fail = b.createBlock(after);
-      std::string message = op.getMsg().str();
-      if (!message.empty()) {
-        message += "\n";
-        Value text = LLVM::createGlobalString(
-            loc, b, ("__vx_assert_msg_" + llvm::Twine(count++)).str(), message,
-            LLVM::Linkage::Internal);
-        Value size = LLVM::ConstantOp::create(
-            b, loc, i64, b.getI64IntegerAttr(message.size()));
-        if (libc) {
-          auto write =
-              LLVM::lookupOrCreateFn(b, module, "write", {i32, ptr, i64}, i64);
-          assert(succeeded(write) && "libc's write has one declaration");
-          Value stderrFd =
-              LLVM::ConstantOp::create(b, loc, i32, b.getI32IntegerAttr(2));
-          LLVM::CallOp::create(b, loc, *write,
-                               ValueRange{stderrFd, text, size});
-        } else {
-          auto write = LLVM::lookupOrCreateFn(b, module, "vx_stderr_write",
-                                              {ptr, i64}, i64);
-          assert(succeeded(write) &&
-                 "the runtime function has one declaration");
-          LLVM::CallOp::create(b, loc, *write, ValueRange{text, size});
-        }
-      }
-      stop(b, loc);
+      if (!op.getMsg().empty())
+        writeHostError(b, loc, module,
+                       "__vx_assert_msg_" + llvm::Twine(count++),
+                       (op.getMsg() + "\n").str());
+      stopHost(b, loc, module);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, op.getArg(), after, fail);
       op.erase();
@@ -17621,6 +17838,10 @@ struct HideProgramSymbolsPass
         func.setLinkage(LLVM::Linkage::Internal);
         return;
       }
+      // LLVM requires default visibility for locally linked definitions.
+      if (func.getLinkage() == LLVM::Linkage::Internal ||
+          func.getLinkage() == LLVM::Linkage::Private)
+        return;
       func.setVisibility_(LLVM::Visibility::Hidden);
       func.setDsoLocal(true);
     });
@@ -17665,6 +17886,71 @@ struct ProbeStackPass
       if (ArrayAttr passthrough = func.getPassthroughAttr())
         attrs.append(passthrough.begin(), passthrough.end());
       attrs.push_back(probe);
+      func.setPassthroughAttr(ArrayAttr::get(ctx, attrs));
+    }
+  }
+};
+
+// Each function the program defines tells LLVM the width in bits of the widest
+// vector that it takes, returns or uses, as clang does. Without this attribute,
+// the X86 backend assumes that a function may need 512-bit vectors. It then
+// uses 512-bit registers even on a CPU that prefers 256-bit vectors, and the
+// SLP vectorizer made slower code for `keccak_f1600` on a Xeon.
+struct MinLegalVectorWidthPass
+    : public PassWrapper<MinLegalVectorWidthPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MinLegalVectorWidthPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-min-legal-vector-width";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Gives each function the width of its widest vector";
+  }
+
+  // The bits of the widest vector in `type`, inside structs and arrays too. A
+  // lane that is not a number counts as 64 bits, so the width is never too
+  // small. A lane narrower than a byte counts as a byte: x86 passes a mask of
+  // 64 lanes as 64 bytes, and a caller and its callee must agree on that.
+  static uint64_t vectorBits(Type type) {
+    if (auto vector = dyn_cast<VectorType>(type)) {
+      Type lane = vector.getElementType();
+      uint64_t laneBits =
+          lane.isIntOrFloat() ? lane.getIntOrFloatBitWidth() : 64;
+      return std::max<uint64_t>(laneBits, 8) * vector.getNumElements();
+    }
+    if (auto array = dyn_cast<LLVM::LLVMArrayType>(type))
+      return vectorBits(array.getElementType());
+    uint64_t widest = 0;
+    if (auto structType = dyn_cast<LLVM::LLVMStructType>(type))
+      for (Type field : structType.getBody())
+        widest = std::max(widest, vectorBits(field));
+    return widest;
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    MLIRContext *ctx = module.getContext();
+    for (auto func : module.getOps<LLVM::LLVMFuncOp>()) {
+      if (func.isExternal())
+        continue;
+      LLVM::LLVMFunctionType type = func.getFunctionType();
+      uint64_t widest = vectorBits(type.getReturnType());
+      for (Type param : type.getParams())
+        widest = std::max(widest, vectorBits(param));
+      // Each vector that the body makes is an operand of a later operation.
+      // A call is one too: the caller passes its vector arguments in registers
+      // of the same width as the function that it calls.
+      func.walk([&](Operation *op) {
+        for (Type t : op->getOperandTypes())
+          widest = std::max(widest, vectorBits(t));
+      });
+      llvm::SmallVector<Attribute> attrs;
+      if (ArrayAttr passthrough = func.getPassthroughAttr())
+        attrs.append(passthrough.begin(), passthrough.end());
+      attrs.push_back(
+          ArrayAttr::get(ctx, {StringAttr::get(ctx, "min-legal-vector-width"),
+                               StringAttr::get(ctx, std::to_string(widest))}));
       func.setPassthroughAttr(ArrayAttr::get(ctx, attrs));
     }
   }
@@ -18098,6 +18384,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ProbeStackPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<MinLegalVectorWidthPass>();
   });
   mlir::registerPass(createLifetimeMarkersOnAllocasPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {

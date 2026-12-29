@@ -7,16 +7,20 @@
 //===----------------------------------------------------------------------===//
 // Each operation of `Shared<T>` from lean_trusted/shared.vx. A `Noisy` value prints a line when
 // it is dropped, so the output shows when each value is freed. The cases are:
+// - a block made and freed before `start_counting_cells` is not counted,
 // - `clone_ref` and drop, with a count above 0,
 // - `take_unique` with one owner, a change in place, and `from_unique`. The value stays at the
-//   same address. This check cannot see a block that is freed and then allocated again at the
-//   same address. An allocation counter can.
+//   same address, and no new block is allocated. The count of blocks catches a block that is
+//   freed and allocated again at the same address, which the address alone cannot show.
 // - `take_unique` and `try_unique` with two owners,
 // - a value that is never freed (count 0),
 // - four tasks that each clone and drop the value 1000 times, and a last drop in another task.
 //   The count ends right. This does not show that the operations are atomic: plain operations
 //   rarely lose an update in so short a run, so they would most likely pass too.
 // - `Unique::into_value`, and a `Shared` inside a `Shared`.
+// - `take_or_clone` and `fill_or_new`. With one owner, the new value goes in the old block, and
+//   no block is allocated. With two owners, the value is cloned, and a new block is allocated. A
+//   dropped `EmptyCell` frees its block and drops no value. At the end, every block is freed.
 import core::option;
 import core::ptr;
 import core::result;
@@ -54,13 +58,15 @@ fn reuse_with_one_owner() -> void {
     id : 2
   });
   let before = a.get() as *const Noisy;
+  let blocks_before = allocation_count();
   match a.take_unique() {
     Option<Unique<Noisy>>::Some(u) => {
       let mut u = u;
       set_id(&mut u, 20);
       let b = Shared<Noisy>::from_unique(u);
       let same = eq(before, b.get() as *const Noisy);
-      println!("reused: {} {}, same address: {}", b.count(), b.get().id, same);
+      let new_blocks = allocation_count() - blocks_before;
+      println!("reused: {} {}, same address: {}, new blocks: {}", b.count(), b.get().id, same, new_blocks);
     }
     Option<Unique<Noisy>>::None => {
       println!("not unique");
@@ -164,21 +170,91 @@ fn into_value_and_nesting() -> void {
   println!("end of into_value_and_nesting");
 }
 
+struct Pair {
+  id : i64,
+  other : i64,
+}
+
+impl Clone for Pair {
+  fn clone(self : &Pair) -> Pair {
+    println!("clone {}", self.id);
+    return Pair {
+      id : self.id, other : self.other
+    };
+  }
+}
+
+impl Drop for Pair {
+  fn drop(self : &mut Pair) -> void {
+    println!("drop pair {}", self.id);
+  }
+}
+
+fn take_and_fill() -> void {
+  let live_before = live_cell_count();
+  let a = Shared<Pair>::new(Pair {
+    id : 8, other : 80
+  });
+  let address = a.get() as *const Pair;
+  let blocks_before = allocation_count();
+  let taken = a.take_or_clone();
+  let old : Pair = taken.contents;
+  let b = fill_or_new(taken.cell, Pair {
+    id : 9, other : old.other
+  });
+  let same = eq(address, b.get() as *const Pair);
+  println!("one owner: {} {}, same address: {}, new blocks: {}", b.get().id, b.count(), same, allocation_count() - blocks_before);
+  drop(old);
+
+  let c = b.clone_ref();
+  let shared_before = allocation_count();
+  let taken_shared = c.take_or_clone();
+  let copy : Pair = taken_shared.contents;
+  let d = fill_or_new(taken_shared.cell, Pair {
+    id : 10, other : copy.other
+  });
+  println!("two owners: {} {} {}, new blocks: {}", b.get().id, b.count(), d.get().id, allocation_count() - shared_before);
+  drop(copy);
+  drop(d);
+
+  let e = Shared<Pair>::new(Pair {
+    id : 11, other : 0
+  });
+  drop(b);
+  let taken_last = e.take_or_clone();
+  let last : Pair = taken_last.contents;
+  drop(taken_last.cell);
+  println!("empty cell dropped, value {}", last.id);
+  drop(last);
+  println!("cells not freed: {}", live_cell_count() - live_before);
+  println!("end of take_and_fill");
+}
+
+fn not_counted_before_the_start() -> void {
+  let a = Shared<i64>::new(4);
+  drop(a);
+  println!("before the start: {} {}", allocation_count(), live_cell_count());
+}
+
 fn main() -> i32 {
+  not_counted_before_the_start();
+  start_counting_cells();
   clone_and_drop();
   reuse_with_one_owner();
   no_reuse_with_two_owners();
   never_freed();
   counts_across_tasks();
   into_value_and_nesting();
+  take_and_fill();
   return 0;
 }
 
+// EXPECT: before the start: 0 0
 // EXPECT: clone: 2 1
 // EXPECT: after drop: 1
 // EXPECT: drop 1
 // EXPECT: end of clone_and_drop
-// EXPECT: reused: 1 20, same address: true
+// EXPECT: reused: 1 20, same address: true, new blocks: 0
 // EXPECT: drop 20
 // EXPECT: end of reuse_with_one_owner
 // EXPECT: take_unique: not unique, count 1
@@ -197,3 +273,14 @@ fn main() -> i32 {
 // EXPECT: inner count: 1
 // EXPECT: drop 7
 // EXPECT: end of into_value_and_nesting
+// EXPECT: one owner: 9 1, same address: true, new blocks: 0
+// EXPECT: drop pair 8
+// EXPECT: clone 9
+// EXPECT: two owners: 9 1 10, new blocks: 1
+// EXPECT: drop pair 9
+// EXPECT: drop pair 10
+// EXPECT: drop pair 9
+// EXPECT: empty cell dropped, value 11
+// EXPECT: drop pair 11
+// EXPECT: cells not freed: 0
+// EXPECT: end of take_and_fill

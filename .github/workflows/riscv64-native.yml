@@ -1,0 +1,71 @@
+name: RISC-V board
+
+# Runs the Rust core tests of stdlib/rust_core on a RISC-V board of the RISE project
+# (https://riseproject.dev), with no qemu. ci.yml runs them under qemu-user on x86-64 for each
+# pull request. A board also runs the guard-page test that wedges under qemu. Its memory order is
+# weaker than that of x86-64, so a missing fence in the scheduler can show there.
+#
+# The RISE project has few boards, and other repositories of vx-lang use them too. So the job runs
+# once a night, and by hand. It does not start while an earlier run still waits for a board or
+# runs on one.
+on:
+  schedule:
+    # Each night at 02:00 UTC.
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  earlier-run:
+    name: Look for an earlier run
+    runs-on: ubuntu-latest
+    outputs:
+      busy: ${{ steps.look.outputs.busy }}
+    steps:
+      - name: Look for an earlier run that is not done
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          earlier=$(gh api "repos/${{ github.repository }}/actions/workflows/riscv64-native.yml/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.run_number < ${{ github.run_number }} and .status != "completed")] | length')
+          echo "Earlier runs that are not done: $earlier"
+          if [ "$earlier" -gt 0 ]; then echo "busy=true" >> "$GITHUB_OUTPUT"; else echo "busy=false" >> "$GITHUB_OUTPUT"; fi
+
+  rust-core:
+    name: Rust core tests on a RISC-V board
+    needs: earlier-run
+    if: needs.earlier-run.outputs.busy == 'false'
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: stdlib/rust_core
+
+    steps:
+      # v4, as vx-lang/securl uses on these boards.
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: The board
+        run: |
+          uname -m
+          nproc
+          grep -m1 '^isa' /proc/cpuinfo || true
+
+      - name: Install Rust
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        run: cargo test --verbose
+
+      # ci.yml skips it on riscv64, because its fault wedges under qemu-riscv64.
+      - name: The guard-page test
+        timeout-minutes: 15
+        run: cargo test --verbose -- --ignored a_write_below_a_stack_faults_on_its_guard_page

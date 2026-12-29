@@ -48,12 +48,8 @@ fn one() -> Vec<i64> {
 fn a_struct_that_has_the_mut_reference_to_the_holder() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let w = Wrap {
-    h : &mut h
-  };
+  let mut h = Holder { r : &zero };
+  let w = Wrap { h : &mut h };
   let r = v.get_ref(0);
   keep_through(w, r);
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
@@ -65,12 +61,8 @@ fn a_struct_that_has_the_mut_reference_to_the_holder() -> i64 {
 fn a_reborrow_of_the_result_of_a_function() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
+  let mut h1 = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
   keep(&mut *first(&mut h1, &mut h2), v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
@@ -80,17 +72,9 @@ fn a_reborrow_of_the_result_of_a_function() -> i64 {
 fn a_holder_that_an_if_chooses(c : bool) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
-  keep(if c {
-    &mut h1
-  } else {
-    &mut h2
-  }, v.get_ref(0));
+  let mut h1 = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
+  keep(if c { &mut h1 } else { &mut h2 }, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
   return *h1.r;
@@ -99,12 +83,8 @@ fn a_holder_that_an_if_chooses(c : bool) -> i64 {
 fn a_holder_that_a_match_chooses(n : i64) -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h1 = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
+  let mut h1 = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
   keep(match n {
     0 => {
       &mut h1
@@ -121,9 +101,7 @@ fn a_holder_that_a_match_chooses(n : i64) -> i64 {
 fn a_holder_from_an_unsafe_block() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   keep(unsafe { &mut h }, v.get_ref(0));
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);

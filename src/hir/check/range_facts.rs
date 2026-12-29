@@ -15,6 +15,7 @@
 
 use super::super::*;
 use crate::hir::places::{End, Interval, Term};
+use crate::hir::prover::Var;
 use std::collections::HashMap;
 
 /// `x - y <= c`, where each of `x` and `y` is a variable or the number 0.
@@ -26,11 +27,12 @@ struct Atom {
 }
 
 /// A side of a comparison: a variable plus a number, or a number.
-type Linear<'e> = (Option<&'e str>, i128);
+type Linear<'e> = (Option<&'e IdentifierExpr>, i128);
 
-/// The facts `x - y <= c` that hold at one point of the program. Node 0 is the number 0.
+/// The facts `x - y <= c` that hold at one point of the program. Node 0 is the number 0. Each
+/// variable has a node of its own, also one that a variable of its name hides.
 struct DifferenceFacts {
-    nodes: HashMap<String, usize>,
+    nodes: HashMap<Var, usize>,
     types: Vec<Option<ElementType>>,
     atoms: Vec<Atom>,
 }
@@ -59,10 +61,10 @@ fn number(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The name of a variable.
-fn var(e: &Expr) -> Option<&str> {
+/// A variable.
+fn var(e: &Expr) -> Option<&IdentifierExpr> {
     match e {
-        Expr::Identifier(id) => Some(id.name.as_ref()),
+        Expr::Identifier(id) => Some(id),
         _ => None,
     }
 }
@@ -109,14 +111,14 @@ impl DifferenceFacts {
         }
     }
 
-    /// The node of the variable `name`, of the integer type `ty`. A new node gets the bounds of
+    /// The node of the variable `var`, of the integer type `ty`. A new node gets the bounds of
     /// its type as facts.
-    fn node(&mut self, name: &str, ty: ElementType) -> usize {
-        if let Some(&n) = self.nodes.get(name) {
+    fn node(&mut self, var: Var, ty: ElementType) -> usize {
+        if let Some(&n) = self.nodes.get(&var) {
             return n;
         }
         let n = self.types.len();
-        self.nodes.insert(name.to_string(), n);
+        self.nodes.insert(var, n);
         let bounds = int_bounds(&ty);
         self.types.push(Some(ty));
         if let Some((lo, hi)) = bounds {
@@ -181,8 +183,8 @@ impl DifferenceFacts {
 }
 
 impl TypeChecker<'_> {
-    /// With `-fbounds-checks`, the program stops at `q[a..b]` unless `0 <= a <= b <= rows`. So
-    /// the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
+    /// With the index checks, the default, the program stops at `q[a..b]` unless
+    /// `0 <= a <= b <= rows`. So the code after it can use these facts. A GPU kernel has no checks, so only CPU code gets
     /// them. `base` is the type of `q`.
     pub(crate) fn add_facts_of_a_range_check(&mut self, base: &Type, index: &Expr) {
         let checked = self.worker.global.bounds_checks
@@ -204,8 +206,8 @@ impl TypeChecker<'_> {
         let mut types = [a.0, b.0]
             .into_iter()
             .flatten()
-            .map(|name| match self.lookup(name) {
-                Some((Type::Scalar(e), _)) => Some(e.clone()),
+            .map(|id| match self.type_of_local(id) {
+                Some(Type::Scalar(e)) => Some(e.clone()),
                 _ => None,
             });
         let Some(Some(ty)) = types.next() else {
@@ -240,10 +242,10 @@ impl TypeChecker<'_> {
             })
         };
         let (a, b) = ((*range.start).clone(), (*range.end).clone());
-        self.consteval.add_fact(at_least(a.clone(), number(0)));
-        self.consteval.add_fact(at_least(b.clone(), a));
+        self.add_fact(at_least(a.clone(), number(0)));
+        self.add_fact(at_least(b.clone(), a));
         if let Some(rows) = rows {
-            self.consteval.add_fact(at_least(number(rows), b));
+            self.add_fact(at_least(number(rows), b));
         }
     }
 
@@ -275,13 +277,13 @@ impl TypeChecker<'_> {
         crate::hir::places::paths_may_alias_with(new, held, &disjoint)
     }
 
-    /// The integer type of the variable `name` that the facts name: a variable in scope, or a
-    /// value that a change or the end of a scope renamed.
-    fn integer_type_in_facts(&self, name: &str) -> Option<ElementType> {
-        let ty = match self.lookup(name) {
-            Some((Type::Scalar(e), _)) => e,
+    /// The integer type of the variable `var` that the facts name: a variable in scope, also a
+    /// hidden one, or a value that a change or the end of a scope renamed.
+    fn integer_type_in_facts(&self, var: &Var) -> Option<ElementType> {
+        let ty = match self.type_of_local(&var.as_use()) {
+            Some(Type::Scalar(e)) => e,
             Some(_) => return None,
-            None => self.old_values.type_of(name)?,
+            None => self.old_values.type_of(&var.name)?,
         };
         int_bounds(ty).map(|_| ty.clone())
     }
@@ -290,8 +292,9 @@ impl TypeChecker<'_> {
     fn difference_facts(&self, terms: &[Term<'_>]) -> DifferenceFacts {
         let mut facts = DifferenceFacts::new();
         for t in terms {
-            if let Some(ty) = self.integer_type_in_facts(t.name) {
-                facts.node(t.name, ty);
+            let var = term_var(t);
+            if let Some(ty) = self.integer_type_in_facts(&var) {
+                facts.node(var, ty);
             }
         }
         // A fact about `x + c` with `c` not 0 is about the value that the program computed. It
@@ -341,11 +344,13 @@ impl TypeChecker<'_> {
                 let (Some(lhs), Some(rhs)) = (linear(&r.lhs), linear(&r.rhs)) else {
                     return;
                 };
-                let mut side = |(name, offset): Linear<'_>| -> Option<(usize, i128)> {
-                    match name {
-                        None => Some((0, offset)),
-                        Some(n) => Some((facts.node(n, self.integer_type_in_facts(n)?), offset)),
-                    }
+                let mut side = |(id, offset): Linear<'_>| -> Option<(usize, i128)> {
+                    let Some(id) = id else {
+                        return Some((0, offset));
+                    };
+                    let var = Var::of(id);
+                    let ty = self.integer_type_in_facts(&var)?;
+                    Some((facts.node(var, ty), offset))
                 };
                 let (Some((x, a)), Some((y, b))) = (side(lhs), side(rhs)) else {
                     return;
@@ -400,13 +405,22 @@ impl TypeChecker<'_> {
     }
 
     /// The term `t` as a node and a number, or `None` when the facts cannot speak about it. The
-    /// term must name a variable that cannot change, and must be the variable in scope now.
-    /// Otherwise the facts here are about another value. A sum must not wrap.
+    /// term must name a variable that cannot change. Otherwise the facts here are about another
+    /// value. A sum must not wrap.
     fn term_value(&self, facts: &DifferenceFacts, t: Term<'_>) -> Option<(usize, i128)> {
-        let same_variable =
-            self.local_of(t.name) == Some(LocalId(t.local)) && !self.is_mutable(t.name);
-        let &x = facts.nodes.get(t.name).filter(|_| same_variable)?;
+        if self.is_mutable_local(LocalId(t.local)) {
+            return None;
+        }
+        let &x = facts.nodes.get(&term_var(&t))?;
         facts.exact(x, t.offset).then_some((x, t.offset))
+    }
+}
+
+/// The variable of the term `t`.
+fn term_var(t: &Term<'_>) -> Var {
+    Var {
+        name: t.name.into(),
+        local: Some(LocalId(t.local)),
     }
 }
 
@@ -424,11 +438,19 @@ mod tests {
         assert_eq!(int_bounds(&ElementType::I256), None);
     }
 
+    /// The variable `name` with the local `local`.
+    fn named(name: &str, local: u32) -> Var {
+        Var {
+            name: name.into(),
+            local: Some(LocalId(local)),
+        }
+    }
+
     #[test]
     fn a_chain_of_facts_gives_a_bound() {
         let mut facts = DifferenceFacts::new();
-        let j = facts.node("j", ElementType::I32);
-        let k = facts.node("k", ElementType::I32);
+        let j = facts.node(named("j", 0), ElementType::I32);
+        let k = facts.node(named("k", 1), ElementType::I32);
         // j >= k and k >= 4.
         facts.atoms.push(Atom { x: k, y: j, c: 0 });
         facts.atoms.push(Atom { x: 0, y: k, c: -4 });
@@ -442,7 +464,7 @@ mod tests {
     #[test]
     fn facts_that_contradict_each_other_show_nothing() {
         let mut facts = DifferenceFacts::new();
-        let j = facts.node("j", ElementType::I32);
+        let j = facts.node(named("j", 0), ElementType::I32);
         // j <= 1 and j >= 2.
         facts.atoms.push(Atom { x: j, y: 0, c: 1 });
         facts.atoms.push(Atom { x: 0, y: j, c: -2 });
@@ -469,19 +491,19 @@ mod tests {
             Box::new(n("3")),
             Span::default(),
         ));
-        assert_eq!(linear(&j()), Some((Some("j"), 0)));
+        // The side with the name of its variable.
+        let linear = |e: &Expr| {
+            let (id, c) = linear(e)?;
+            Some((id.map(|id| id.name.to_string()), c))
+        };
+        let j_name = || Some("j".to_string());
+        assert_eq!(linear(&j()), Some((j_name(), 0)));
         assert_eq!(linear(&minus_three), Some((None, -3)));
-        assert_eq!(
-            linear(&op(j(), BinaryOp::Add, n("2"))),
-            Some((Some("j"), 2))
-        );
-        assert_eq!(
-            linear(&op(n("2"), BinaryOp::Add, j())),
-            Some((Some("j"), 2))
-        );
+        assert_eq!(linear(&op(j(), BinaryOp::Add, n("2"))), Some((j_name(), 2)));
+        assert_eq!(linear(&op(n("2"), BinaryOp::Add, j())), Some((j_name(), 2)));
         assert_eq!(
             linear(&op(j(), BinaryOp::Sub, n("2"))),
-            Some((Some("j"), -2))
+            Some((j_name(), -2))
         );
         assert_eq!(linear(&op(j(), BinaryOp::Mul, n("2"))), None);
         assert_eq!(linear(&op(j(), BinaryOp::Add, j())), None);
@@ -491,7 +513,7 @@ mod tests {
     #[test]
     fn a_usize_sum_is_exact() {
         let mut facts = DifferenceFacts::new();
-        let n = facts.node("n", ElementType::USize);
+        let n = facts.node(named("n", 0), ElementType::USize);
         assert!(facts.exact(n, 1));
         assert!(facts.shows(0, n, 0), "n >= 0");
     }

@@ -1,0 +1,66 @@
+//===- matmul_in_memory_the_host_cannot_read.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The host cannot read `Memory::HBM` of this machine. So a matmul on tensors there compiles only
+// if the runtime can call a matmul library in place of the whole `spawn` region. Each region here
+// is only a matmul, so it must compile and get the label `kind=matmul`. The text for the runtime
+// holds the label, and then the name of the function that holds the region.
+// `tests/backend/fail/matmul_and_other_work_in_memory_the_host_cannot_read.vx` checks the error
+// for a region with other work.
+//
+// RUN: vxc %s --host default --machine fleet/a100-40.vx --emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-40.vx --emit-llvm 2>&1 | FileCheck %s
+// CHECK-DAG: \00kind=matmul\00{{.*}}\00function=only_a_matmul\00
+// CHECK-DAG: \00kind=matmul\00{{.*}}\00function=ends_in_c\00
+// CHECK-DAG: \00kind=matmul\00{{.*}}\00function=ends_in_k\00
+// CHECK-DAG: \00kind=matmul\00{{.*}}\00function=new_tensor\00
+
+fn only_a_matmul(t : &Tensor<f32, [2, 2]>) -> void {
+  let a = transfer(t, Memory::HBM);
+  let b = transfer(t, Memory::HBM);
+  let mut c = transfer(t, Memory::HBM);
+  spawn on(Topology::Device) {
+    matmul_into(&mut c, &a, &b);
+  }
+}
+
+// The next two regions end in `c` and in `k`, which come from the code around the region. The
+// host already has them, so the region does no work to give them back.
+fn ends_in_c(t : &Tensor<f32, [2, 2]>) -> void {
+  let a = transfer(t, Memory::HBM);
+  let b = transfer(t, Memory::HBM);
+  let mut c = transfer(t, Memory::HBM);
+  let r = spawn on(Topology::Device) {
+    matmul_into(&mut c, &a, &b);
+    c
+  };
+  let h = transfer(r, Memory::CPU_DRAM);
+  println!("{}", h[0][0]);
+}
+
+fn ends_in_k(t : &Tensor<f32, [2, 2]>, k : i32) -> void {
+  let a = transfer(t, Memory::HBM);
+  let b = transfer(t, Memory::HBM);
+  let mut c = transfer(t, Memory::HBM);
+  let r = spawn on(Topology::Device) {
+    matmul_into(&mut c, &a, &b);
+    k
+  };
+  println!("{}", r);
+}
+
+// The region makes a new tensor for the product, and `c` gets it.
+fn new_tensor(t : &Tensor<f32, [2, 2]>) -> Tensor<f32, [2, 2], Memory::HBM> {
+  let a = transfer(t, Memory::HBM);
+  let b = transfer(t, Memory::HBM);
+  let mut c = transfer(t, Memory::HBM);
+  spawn on(Topology::Device) {
+    let p = a @ b;
+    c = p;
+  }
+  return c;
+}

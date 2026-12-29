@@ -113,6 +113,11 @@ version of <a href="https://github.com/vx-lang/Vx/pull/3975">#3975</a> put argum
 <code>root.args</code>.</td></tr>
 <tr><td>25 November</td><td><code>fn main(root : Root, args : Vec&lt;String&gt;) -&gt; i32</code></td><td>Command-line
 arguments became a second parameter.</td></tr>
+<tr><td>28 December</td><td><code>main()</code>, <code>main(root)</code> or
+<code>main(root, args)</code>, and no other</td><td>A <code>main</code> without a <code>Root</code>
+can no longer take parameters. The checker had also accepted
+<code>fn main(args : Vec&lt;String&gt;)</code>, which crashed
+(<a href="https://github.com/vx-lang/Vx/pull/6050">#6050</a>).</td></tr>
 </tbody>
 </table>
 </div>

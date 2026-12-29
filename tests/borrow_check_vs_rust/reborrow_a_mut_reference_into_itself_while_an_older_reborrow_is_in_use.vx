@@ -1,0 +1,14 @@
+// `r2` is a `&mut` reborrow of what `m` points at. The program writes `m = &mut *m`, which takes a
+// second `&mut` reborrow of the same place while `r2` is still in use.
+//
+// RUST: E0499
+// VX: E4004
+fn main() -> i32 {
+  let mut x = 1i64;
+  let mut m = &mut x;
+  let r2 = &mut *m;
+  m = &mut *m;
+  *r2 = 2i64;
+  *m = 3i64;
+  return 0;
+}

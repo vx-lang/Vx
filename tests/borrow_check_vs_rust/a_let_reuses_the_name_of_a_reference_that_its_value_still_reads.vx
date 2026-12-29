@@ -1,0 +1,16 @@
+// The value of the new `let r` reads `*r` after `bump(&mut x)`. That `r` is still the first one,
+// which borrows `x`, so `&mut x` is an error while that borrow is in use.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(x : &mut i64) -> i64 {
+  *x = *x + 1i64;
+  return *x;
+}
+
+fn main() -> i32 {
+  let mut x = 1i64;
+  let r = &x;
+  let r = bump(&mut x) + *r;
+  return r as i32;
+}
