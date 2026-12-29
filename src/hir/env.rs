@@ -2363,15 +2363,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the variable of `name` in scope was declared `mut`. A name with no variable here
-    /// is not this check's business, so it answers yes.
-    pub(crate) fn is_mutable(&self, name: &str) -> bool {
-        match self.local_of(name) {
-            Some(local) => self.borrow.mutable_vars.contains(&local),
-            None => true,
-        }
-    }
-
     /// Whether the program declares the variable of the use `id` with `mut`. This finds the
     /// variable by its ID.
     pub(crate) fn is_mutable_use(&self, id: &IdentifierExpr) -> bool {
