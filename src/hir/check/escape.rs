@@ -74,8 +74,9 @@ impl<'a> TypeChecker<'a> {
                 let retargeted = self.retarget_on_assign(lhs, rhs);
                 let held = self.check_store_escape(lhs, rhs, &span);
                 if let Expr::Identifier(id) = lhs {
-                    let depth = self.scope_depth_of(&id.name);
-                    self.set_store_target_var(&id.name, rhs, depth, false);
+                    let depth = self.scope_depth_of_use(id);
+                    let reference = self.holder_of_use(id);
+                    self.set_store_target_var(&reference, rhs, depth, false);
                 }
                 if let Some(root) = held.or(retargeted) {
                     self.check_writes_against_holds(Some(&root), &span);
@@ -669,46 +670,53 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Record the variable that `name`, declared at `depth`, now points at, when `value` is
-    /// `&mut` of a variable, or a reference that points at one (`rb` or `&mut *rb`).
+    /// Record the variable that the local `reference`, declared at `depth`, now points at, when
+    /// `value` is `&mut` of a variable, or a reference that points at one (`rb` or `&mut *rb`).
     pub(crate) fn set_store_target_var(
         &mut self,
-        name: &crate::symbol::Symbol,
+        reference: &crate::hir::env::Holder,
         value: &Expr,
         depth: usize,
         new_binding: bool,
     ) {
-        let through = |r: &crate::symbol::Symbol| {
-            let var = self.store_target_var_of_name(r)?;
+        let Some(key) = reference.local else {
+            return;
+        };
+        let through = |r: &IdentifierExpr| {
+            let var = self.store_target_var_of_use(r)?;
             let holders = self.known_field_holders(r).map(|holders| {
                 let mut holders = holders.to_vec();
-                holders.push(r.clone());
+                holders.push(self.holder_of_use(r));
                 holders
             });
             Some((var, holders))
         };
         let target = match value {
             Expr::Borrow(b) if b.is_mut => match &*b.expr {
-                Expr::Identifier(v) => Some((
-                    v.name.clone(),
-                    (!self.is_reference_variable(&v.name)).then(|| vec![v.name.clone()]),
-                )),
+                Expr::Identifier(v) => {
+                    let var = self.holder_of_use(v);
+                    let is_a_reference = matches!(
+                        self.lookup_local(v).map(|(t, _)| t),
+                        Some(Type::Ref(..) | Type::Borrow { .. } | Type::Pointer(..))
+                    );
+                    Some((var.clone(), (!is_a_reference).then(|| vec![var])))
+                }
                 Expr::Dereference(d) => match &*d.expr {
-                    Expr::Identifier(r) => through(&r.name),
+                    Expr::Identifier(r) => through(r),
                     _ => None,
                 },
                 _ => None,
             },
-            Expr::Identifier(r) => through(&r.name),
+            Expr::Identifier(r) => through(r),
             _ => None,
         };
         match target {
-            Some((variable, mut field_holders)) if variable != *name => {
+            Some((variable, mut field_holders)) if variable.local != Some(key) => {
                 if !new_binding {
                     let old = self
                         .borrow
                         .store_target_vars
-                        .get(name)
+                        .get(&key)
                         .filter(|old| old.depth == depth);
                     field_holders = field_holders.and_then(|mut holders| {
                         for alias in old?.field_holders.as_ref()? {
@@ -720,7 +728,7 @@ impl<'a> TypeChecker<'a> {
                     });
                 }
                 self.borrow.store_target_vars.insert(
-                    name.clone(),
+                    key,
                     crate::hir::borrow_cx::LocalStoreTarget {
                         variable,
                         depth,
@@ -729,13 +737,14 @@ impl<'a> TypeChecker<'a> {
                 );
             }
             _ => {
-                self.borrow.store_target_vars.remove(name);
+                self.borrow.store_target_vars.remove(&key);
             }
         }
     }
 
     /// The variable that `lhs` writes, when `lhs` is `*r` and `r` is a local bound to
-    /// `&mut` of that variable.
+    /// `&mut` of that variable. The checks that take its name get it only while a later `let`
+    /// does not hide that name.
     pub(crate) fn store_target_var_of(&self, lhs: &Expr) -> Option<crate::symbol::Symbol> {
         let Expr::Dereference(d) = lhs else {
             return None;
@@ -743,20 +752,20 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(id) = &*d.expr else {
             return None;
         };
-        self.store_target_var_of_name(&id.name)
+        let var = self.store_target_var_of_use(id)?;
+        (self.local_of(&var.name) == var.local).then(|| var.name.as_str().into())
     }
 
-    /// The variable that the local `r` points at, when it is bound to `&mut` of one.
-    fn store_target_var_of_name(&self, r: &crate::symbol::Symbol) -> Option<crate::symbol::Symbol> {
-        // An entry made in a block that has ended is about another variable of that name.
-        let target = self.borrow.store_target_vars.get(r)?;
-        (target.depth == self.scope_depth_of(r)).then(|| target.variable.clone())
+    /// The variable that the local of the use `r` points at, when it is bound to `&mut` of one.
+    fn store_target_var_of_use(&self, r: &IdentifierExpr) -> Option<crate::hir::env::Holder> {
+        let target = self.borrow.store_target_vars.get(&self.local_of_use(r)?)?;
+        (target.depth == self.scope_depth_of_use(r)).then(|| target.variable.clone())
     }
 
-    fn known_field_holders(&self, r: &crate::symbol::Symbol) -> Option<&[crate::symbol::Symbol]> {
-        let target = self.borrow.store_target_vars.get(r)?;
-        if target.depth != self.scope_depth_of(r)
-            || (self.is_mutable(r) && target.depth != self.current_scope_depth())
+    fn known_field_holders(&self, r: &IdentifierExpr) -> Option<&[crate::hir::env::Holder]> {
+        let target = self.borrow.store_target_vars.get(&self.local_of_use(r)?)?;
+        if target.depth != self.scope_depth_of_use(r)
+            || (self.is_mutable_use(r) && target.depth != self.current_scope_depth())
         {
             return None;
         }
@@ -1227,10 +1236,14 @@ impl<'a> TypeChecker<'a> {
             ) {
                 let holders = self.holders_through_mut_reference(root);
                 if let Expr::Identifier(id) = base {
-                    if let Some(locals) = self.known_field_holders(&id.name) {
+                    if let Some(locals) = self.known_field_holders(id) {
                         return holders
                             .into_iter()
-                            .filter(|h| locals.contains(&h.name))
+                            .filter(|h| {
+                                locals
+                                    .iter()
+                                    .any(|l| l.local == h.local && l.name == h.name.as_ref())
+                            })
                             .map(|h| StoreHolder {
                                 for_caller: false,
                                 ..h

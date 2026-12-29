@@ -2513,7 +2513,9 @@ impl<'a> TypeChecker<'a> {
                 if *is_mut && !self.speculating {
                     self.index_through_index_mut(inner);
                     if let Expr::Identifier(v) = &**inner {
-                        if let Some(target) = self.borrow.store_target_vars.get_mut(&v.name) {
+                        let key = self.local_of_use(v);
+                        let target = key.and_then(|k| self.borrow.store_target_vars.get_mut(&k));
+                        if let Some(target) = target {
                             target.field_holders = None;
                         }
                     }

@@ -1311,11 +1311,11 @@ impl<'a> TypeChecker<'a> {
             self.set_store_target_of(declared, store_target);
         }
         self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
-        // A `&mut` bound before this line points at the earlier variable of this name.
-        self.borrow
-            .store_target_vars
-            .retain(|_, target| target.variable != *name);
-        self.set_store_target_var(name, expr, self.current_scope_depth(), true);
+        let reference = crate::hir::env::Holder {
+            name: name.to_string(),
+            local: Some(declared),
+        };
+        self.set_store_target_var(&reference, expr, self.current_scope_depth(), true);
         self.reach_borrows_of(&holder, expr, self.scopes.len());
 
         // A variable that this one hides keeps its pointer facts. A fact about this local can stay
