@@ -1268,7 +1268,7 @@ impl<'a> TypeChecker<'a> {
             self.check_type_element_types_in_active_region(&binding_ty, &context, span, span);
         }
 
-        self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
+        self.bind_view(name.as_ref(), declared, *_is_mut, expr, prepared_view, span);
         if self.view_of_local(new_local).is_none() {
             self.check_spawn_capture_moved(expr);
         }
@@ -1310,7 +1310,12 @@ impl<'a> TypeChecker<'a> {
             self.set_ref_provenance_of(declared, provenance);
             self.set_store_target_of(declared, store_target);
         }
-        self.note_reference_to_a_broadcast(name.as_ref(), expr, &binding_ty);
+        let declared_use = IdentifierExpr {
+            local: Some(declared),
+            name: name.clone(),
+            span: *span,
+        };
+        self.note_reference_to_a_broadcast(&declared_use, expr, &binding_ty);
         let reference = crate::hir::env::Holder {
             name: name.to_string(),
             local: Some(declared),
@@ -3766,7 +3771,7 @@ impl<'a> TypeChecker<'a> {
                 self.drops_note_assign(id, owner_before, id.span.line, in_place);
                 self.unconsume(id);
                 self.remove_view_of_use(id);
-                self.note_reference_to_a_broadcast(id.name.as_ref(), rhs, &lhs_ty);
+                self.note_reference_to_a_broadcast(id, rhs, &lhs_ty);
                 let target = self.holder_of_use(id);
                 if !self.speculating {
                     // After the value is checked, so `m = &mut *m` still conflicts with an
@@ -7566,6 +7571,11 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let outer = checker.scopes.len() - 1;
         let outer_n = checker.new_local("n", crate::syntax::LocalKind::Let);
+        let use_of = |local| IdentifierExpr {
+            local: Some(local),
+            name: "n".into(),
+            span: Span::default(),
+        };
         Rc::make_mut(&mut checker.scopes[outer]).insert(
             "n".into(),
             crate::hir::env::ScopeVar {
@@ -7578,7 +7588,7 @@ fn main() -> i32 { return f(9); }";
             .consteval
             .scope_values_mut(outer)
             .insert(outer_n, Value::Int(5));
-        assert_eq!(checker.const_value_of("n"), Some(5));
+        assert_eq!(checker.const_value_of(&use_of(outer_n)), Some(5));
 
         // `let n = v`: the name is in the scope, with no compile-time value.
         checker.push_scope();
@@ -7602,18 +7612,14 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(checker.eval_with_known_values(&n), None);
         assert!(!checker.consteval_snapshot().contains_key("n"));
         assert!(!checker.consteval_scopes().contains_key("n"));
-        let use_of = |local| IdentifierExpr {
-            local: Some(local),
-            name: "n".into(),
-            span: Span::default(),
-        };
         assert_eq!(checker.consteval_scope_of(&use_of(inner_n)), None);
         assert_eq!(
             checker.consteval_scope_of(&use_of(outer_n)),
             Some((outer, outer_n)),
             "the hidden `n` keeps its value"
         );
-        assert_eq!(checker.const_value_of("n"), None);
+        assert_eq!(checker.const_value_of(&use_of(inner_n)), None);
+        assert_eq!(checker.const_value_of(&use_of(outer_n)), Some(5));
         // A `&mut` of the hidden `n` ends its value. A lookup by name would find the inner one.
         checker.consteval_forget(&use_of(outer_n));
         assert_eq!(checker.consteval_scope_of(&use_of(outer_n)), None);
@@ -7852,7 +7858,14 @@ fn main() -> i32 { return f(9); }";
             Some(&i32_ty)
         );
         assert_eq!(checker.current_param_use(&use_of("p", Some(later))), None);
-        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(
+            checker.binding_ref_provenance_of_use(&use_of("p", Some(later))),
+            None
+        );
+        assert_eq!(
+            checker.binding_ref_provenance_of_use(&use_of("p", Some(param))),
+            Some(RefProvenance::External)
+        );
         assert_eq!(
             checker.binding_store_target_of_use(&use_of("p", Some(later))),
             None
@@ -7861,7 +7874,8 @@ fn main() -> i32 { return f(9); }";
             checker.binding_store_target_of_use(&use_of("p", Some(param))),
             Some(RefProvenance::External)
         );
-        assert!(!checker.is_foreign_view_var("p"));
+        assert!(!checker.is_foreign_view_use(&use_of("p", Some(later))));
+        assert!(checker.is_foreign_view_use(&use_of("p", Some(param))));
         let b = &checker.borrow;
         assert!(b.current_params.contains_key(&param));
         assert!(b.ref_provenance.contains_key(&param));
@@ -7869,14 +7883,17 @@ fn main() -> i32 { return f(9); }";
         assert!(b.foreign_views.contains_key(&param));
         // A second check of a binder, as in a loop body, starts its variable with no entries.
         set_all(&mut checker, later);
-        assert!(checker.is_foreign_view_var("p"));
+        assert!(checker.is_foreign_view_use(&use_of("p", Some(later))));
         checker.insert_local("p".into(), i32_ty, later);
-        assert_eq!(checker.binding_ref_provenance("p"), None);
+        assert_eq!(
+            checker.binding_ref_provenance_of_use(&use_of("p", Some(later))),
+            None
+        );
         assert_eq!(
             checker.binding_store_target_of_use(&use_of("p", Some(later))),
             None
         );
-        assert!(!checker.is_foreign_view_var("p"));
+        assert!(!checker.is_foreign_view_use(&use_of("p", Some(later))));
     }
 
     /// A use of `n` that holds the local of `m` names a local that no scope declares as `n`.
@@ -7930,7 +7947,6 @@ fn main() -> i32 { return f(9); }";
             name: "n".into(),
             span: Span::default(),
         };
-        assert_eq!(checker.known_value("n"), Some(&Value::Int(6)));
         assert_eq!(
             checker.known_value_of(&use_of(Some(second))),
             Some(&Value::Int(6))

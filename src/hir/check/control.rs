@@ -2705,7 +2705,10 @@ impl<'a> TypeChecker<'a> {
                     name: name.clone(),
                     span: closure_span,
                 };
-                self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
+                let capture_uses_at: Vec<(IdentifierExpr, Type)> = (captured_vars.iter())
+                    .map(|(name, ty)| (capture_at(name), ty.clone()))
+                    .collect();
+                self.check_captures_not_broadcasts(&capture_uses_at, &capture_uses, &b, &e.span);
                 // The captures that the body changes. A variable that the body declares is
                 // another local, also when it has the name of a capture.
                 let changed_captures: std::collections::HashSet<crate::symbol::Symbol> =
