@@ -1,0 +1,336 @@
+//===- poly1305.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The message authentication code Poly1305 of RFC 8439, section 2.5. It makes a 16-byte tag from
+// a 32-byte one-time key and a message. A key must sign one message only.
+// Sources: RFC 8439 sections 2.5 and A.3.
+// Design follows: golang.org/x/crypto 9fdfd382df7f (BSD-3-Clause), internal/poly1305: the loop
+// "h = (h + block) * r mod 2^130 - 5", the buffer for a partial block, and the last reduction
+// with a select. The limbs differ: Go uses 64-bit limbs, and this file uses 5 limbs of 26 bits.
+//
+// A number modulo 2^130 - 5 is 5 limbs. Limb i counts 2^(26 i). Because 2^130 = 5 modulo
+// 2^130 - 5, a limb above limb 4 folds into a lower limb times 5.
+//
+// Size of the limbs, which keeps every i64 value far below 2^63:
+// - Each limb of r is below 2^26, and each limb of 5 r is below 5 * 2^26.
+// - Each limb of h is below 2^27 when a block starts: a limb below 2^26 after the carry, plus the
+//   carry into limb 1 and the carry of limb 4 times 5 into limb 0.
+// - A limb of h plus a limb of the block is below 2^27 + 2^26 < 2^28.
+// - Each product is below 2^28 * 5 * 2^26 < 2^57, and the sum of 5 products is below 2^60.
+//
+// The key and the accumulator are secret, so the code cannot branch on them or index with them.
+// The message and its length are public. The last reduction picks with `Choice::select`.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// The bytes of a Poly1305 key: 16 bytes of r and 16 bytes of s.
+pub const POLY1305_KEY_BYTES : i32 = 32;
+/// The bytes of a Poly1305 tag.
+pub const TAG_BYTES : i32 = 16;
+
+const BLOCK_BYTES : i32 = 16;
+const LIMB_MASK : i64 = 0x3FFFFFFi64;
+
+/// What can go wrong with a Poly1305 key or a Poly1305 state.
+pub enum Poly1305Error {
+  // The key does not have 32 bytes.
+  BadKeyLength,
+  // `finish` already ran, and the state cannot take more bytes.
+  Finished,
+}
+
+/// A Poly1305 computation that takes the message in parts. The state holds secrets, and the
+/// `Drop` of a state sets them to 0.
+pub struct Poly1305 {
+  // The accumulator h, 5 limbs of 26 bits.
+  h : Vec<Secret<i64>>,
+  // The clamped part r of the key, 5 limbs of 26 bits.
+  r : Vec<Secret<i64>>,
+  // The part s of the key, 4 words of 32 bits.
+  s : Vec<Secret<i64>>,
+  // The bytes of a block that is not full yet. They belong to the message, so they are public.
+  buffer : Vec<u8>,
+  used : i32,
+  finished : bool,
+}
+
+impl Drop for Poly1305 {
+  fn drop(self : &mut Poly1305) -> void {
+    self.h.wipe();
+    self.r.wipe();
+    self.s.wipe();
+  }
+}
+
+// The 4 bytes from `at`, lowest byte first, as a secret number below 2^32.
+fn load_secret(key : &Slice<Secret<u8>>, at : i32) -> Secret<i64> {
+  let b0 = key[at].to_i64();
+  let b1 = key[at + 1].to_i64().shift_left(8u32);
+  let b2 = key[at + 2].to_i64().shift_left(16u32);
+  let b3 = key[at + 3].to_i64().shift_left(24u32);
+  return b0 | b1 | b2 | b3;
+}
+
+// The 4 bytes of `b` from `at`, lowest byte first, as a number below 2^32.
+fn load_public(b : &Slice<u8>, at : i32) -> i64 {
+  return i64::from(b[at]) | (i64::from(b[at + 1]) << 8i64) | (i64::from(b[at + 2]) << 16i64) | (i64::from(b[at + 3]) << 24i64);
+}
+
+// The numbers of `Poly1305::new` come from `key`: r with the 22 bits cleared that RFC 8439
+// section 2.5.1 clears, in 5 limbs, and s in 4 words.
+fn new_state(key : &Slice<Secret<u8>>) -> Poly1305 {
+  let mut r : Vec<Secret<i64>> = Vec::with_capacity(5);
+  r.push(load_secret(key, 0) & secret(0x3FFFFFFi64));
+  r.push(load_secret(key, 3).shift_right(2u32) & secret(0x3FFFF03i64));
+  r.push(load_secret(key, 6).shift_right(4u32) & secret(0x3FFC0FFi64));
+  r.push(load_secret(key, 9).shift_right(6u32) & secret(0x3F03FFFi64));
+  r.push(load_secret(key, 12).shift_right(8u32) & secret(0x00FFFFFi64));
+  let mut s : Vec<Secret<i64>> = Vec::with_capacity(4);
+  for i in 0..4 {
+    s.push(load_secret(key, 16 + 4 * i));
+  }
+  let mut h : Vec<Secret<i64>> = Vec::with_capacity(5);
+  for _i in 0..5 {
+    h.push(secret(0i64));
+  }
+  let mut buffer : Vec<u8> = Vec::with_capacity(BLOCK_BYTES);
+  for _i in 0..BLOCK_BYTES {
+    buffer.push(0u8);
+  }
+  return Poly1305 {
+    h : h,
+    r : r,
+    s : s,
+    buffer : buffer,
+    used : 0,
+    finished : false
+  };
+}
+
+// The product of the 5 limbs `a` and the number r, as 5 limbs, with the carries done. A limb
+// above limb 4 is folded in with the factor 5, which is why `s1` to `s4` are 5 times the limbs
+// of r.
+fn multiply(a : &Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> Vec<Secret<i64>> {
+  let five = secret(5i64);
+  let r0 = r[0];
+  let r1 = r[1];
+  let r2 = r[2];
+  let r3 = r[3];
+  let r4 = r[4];
+  let s1 = five * r1;
+  let s2 = five * r2;
+  let s3 = five * r3;
+  let s4 = five * r4;
+  let h0 = a[0];
+  let h1 = a[1];
+  let h2 = a[2];
+  let h3 = a[3];
+  let h4 = a[4];
+  let mask = secret(LIMB_MASK);
+  let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+  let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+  let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+  let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+  let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+  // Each d is below 2^60, so a carry is below 2^34, and the limbs below are below 2^27 after the
+  // last step.
+  let c0 = d0.shift_right(26u32);
+  let o0 = d0 & mask;
+  let e1 = d1 + c0;
+  let c1 = e1.shift_right(26u32);
+  let o1 = e1 & mask;
+  let e2 = d2 + c1;
+  let c2 = e2.shift_right(26u32);
+  let o2 = e2 & mask;
+  let e3 = d3 + c2;
+  let c3 = e3.shift_right(26u32);
+  let o3 = e3 & mask;
+  let e4 = d4 + c3;
+  let c4 = e4.shift_right(26u32);
+  let o4 = e4 & mask;
+  // The carry of limb 4 is 2^130 times c4, which is 5 times c4 in limb 0.
+  let f0 = o0 + five * c4;
+  let c5 = f0.shift_right(26u32);
+  let mut out : Vec<Secret<i64>> = Vec::with_capacity(5);
+  out.push(f0 & mask);
+  out.push(o1 + c5);
+  out.push(o2);
+  out.push(o3);
+  out.push(o4);
+  return out;
+}
+
+impl Poly1305 {
+  /// A new state for the 32-byte one-time `key`.
+  pub fn new(key : &Slice<Secret<u8>>) -> Result<Poly1305, Poly1305Error> {
+    if key.len() != POLY1305_KEY_BYTES {
+      return Result<Poly1305, Poly1305Error>::Err(Poly1305Error::BadKeyLength);
+    }
+    return Result<Poly1305, Poly1305Error>::Ok(new_state(key));
+  }
+
+  // Adds the 16 bytes of `block` from `at` to h, and multiplies h by r. `high` is the bit that
+  // follows the message in the number of a block. It is 2^128 for a full block, and 0 for the
+  // last block when the program has put the byte 1 into the block.
+  fn absorb(self : &mut Poly1305, block : &Slice<u8>, at : i32, high : i64) -> void {
+    let m0 = load_public(block, at) & LIMB_MASK;
+    let m1 = (load_public(block, at + 3) >> 2i64) & LIMB_MASK;
+    let m2 = (load_public(block, at + 6) >> 4i64) & LIMB_MASK;
+    let m3 = (load_public(block, at + 9) >> 6i64) & LIMB_MASK;
+    let m4 = (load_public(block, at + 12) >> 8i64) | high;
+    let mut sum : Vec<Secret<i64>> = Vec::with_capacity(5);
+    sum.push(self.h[0] + secret(m0));
+    sum.push(self.h[1] + secret(m1));
+    sum.push(self.h[2] + secret(m2));
+    sum.push(self.h[3] + secret(m3));
+    sum.push(self.h[4] + secret(m4));
+    let product = multiply(&sum, &self.r);
+    for i in 0..5 {
+      self.h[i] = product[i];
+    }
+    sum.wipe();
+  }
+
+  /// Adds `msg` to the message. It gives `Finished` after `finish`.
+  pub fn update(self : &mut Poly1305, msg : &Slice<u8>) -> Result<void, Poly1305Error> {
+    if self.finished {
+      return Result<void, Poly1305Error>::Err(Poly1305Error::Finished);
+    }
+    let n = msg.len();
+    let mut at = 0;
+    // First fill a block that earlier calls started.
+    if self.used > 0 {
+      while at < n && self.used < BLOCK_BYTES {
+        self.buffer[self.used] = msg[at];
+        self.used = self.used + 1;
+        at = at + 1;
+      }
+      if self.used < BLOCK_BYTES {
+        return Result<void, Poly1305Error>::Ok();
+      }
+      let block = self.buffer.slice(0, BLOCK_BYTES);
+      self.absorb(&block, 0, 1i64 << 24i64);
+      self.used = 0;
+    }
+    while at + BLOCK_BYTES <= n {
+      self.absorb(msg, at, 1i64 << 24i64);
+      at = at + BLOCK_BYTES;
+    }
+    while at < n {
+      self.buffer[self.used] = msg[at];
+      self.used = self.used + 1;
+      at = at + 1;
+    }
+    return Result<void, Poly1305Error>::Ok();
+  }
+
+  /// The tag of the message so far. A second `finish` or an `update` after it gives `Finished`.
+  pub fn finish(self : &mut Poly1305) -> Result<SecretBytes, Poly1305Error> {
+    if self.finished {
+      return Result<SecretBytes, Poly1305Error>::Err(Poly1305Error::Finished);
+    }
+    self.finished = true;
+    if self.used > 0 {
+      // The last block gets the byte 1 after the message, and then zeros. It has no high bit.
+      self.buffer[self.used] = 1u8;
+      for i in (self.used + 1)..BLOCK_BYTES {
+        self.buffer[i] = 0u8;
+      }
+      let block = self.buffer.slice(0, BLOCK_BYTES);
+      self.absorb(&block, 0, 0i64);
+      self.used = 0;
+    }
+    let mask = secret(LIMB_MASK);
+    // Carry all the limbs, twice around. The first pass leaves a value below 2^130 + 5. The second
+    // pass leaves a value below 2^130 or a value below 10, so each limb is below 2^26.
+    let mut h0 = self.h[0];
+    let mut h1 = self.h[1];
+    let mut h2 = self.h[2];
+    let mut h3 = self.h[3];
+    let mut h4 = self.h[4];
+    for _round in 0..2 {
+      h1 = h1 + h0.shift_right(26u32);
+      h0 = h0 & mask;
+      h2 = h2 + h1.shift_right(26u32);
+      h1 = h1 & mask;
+      h3 = h3 + h2.shift_right(26u32);
+      h2 = h2 & mask;
+      h4 = h4 + h3.shift_right(26u32);
+      h3 = h3 & mask;
+      h0 = h0 + secret(5i64) * h4.shift_right(26u32);
+      h4 = h4 & mask;
+    }
+    // g is h + 5 - 2^130. It is not below 0 exactly when h is at least 2^130 - 5.
+    let g0 = h0 + secret(5i64);
+    let g1 = h1 + g0.shift_right(26u32);
+    let g2 = h2 + g1.shift_right(26u32);
+    let g3 = h3 + g2.shift_right(26u32);
+    let g4 = h4 + g3.shift_right(26u32) - secret(1i64 << 26i64);
+    // g4 is in -2^26 to 2^26. Adding 2^40 makes bit 40 the answer: 1 when g4 is not below 0.
+    let not_below = ((g4 + secret(1i64 << 40i64)).shift_right(40u32) & secret(1i64)).ct_eq(secret(1i64));
+    let w0 = not_below.select(g0 & mask, h0);
+    let w1 = not_below.select(g1 & mask, h1);
+    let w2 = not_below.select(g2 & mask, h2);
+    let w3 = not_below.select(g3 & mask, h3);
+    let w4 = not_below.select(g4 & mask, h4);
+    // The 128 low bits of h, in 4 words of 32 bits. The top bits of limb 4 drop out: the tag is
+    // taken modulo 2^128.
+    let word_mask = secret(0xFFFFFFFFi64);
+    let t0 = (w0 | w1.shift_left(26u32)) & word_mask;
+    let t1 = (w1.shift_right(6u32) | w2.shift_left(20u32)) & word_mask;
+    let t2 = (w2.shift_right(12u32) | w3.shift_left(14u32)) & word_mask;
+    let t3 = (w3.shift_right(18u32) | w4.shift_left(8u32)) & word_mask;
+    // tag = h + s modulo 2^128, a word at a time with its carry.
+    let f0 = t0 + self.s[0];
+    let f1 = t1 + self.s[1] + f0.shift_right(32u32);
+    let f2 = t2 + self.s[2] + f1.shift_right(32u32);
+    let f3 = t3 + self.s[3] + f2.shift_right(32u32);
+    let mut words : Vec<Secret<i64>> = Vec::with_capacity(4);
+    words.push(f0);
+    words.push(f1);
+    words.push(f2);
+    words.push(f3);
+    let mut out : Vec<Secret<u8>> = Vec::with_capacity(TAG_BYTES);
+    for i in 0..4 {
+      let f = words[i];
+      out.push(f.to_u8());
+      out.push(f.shift_right(8u32).to_u8());
+      out.push(f.shift_right(16u32).to_u8());
+      out.push(f.shift_right(24u32).to_u8());
+    }
+    words.wipe();
+    self.h.wipe();
+    return Result<SecretBytes, Poly1305Error>::Ok(SecretBytes::from_vec(out));
+  }
+}
+
+/// The Poly1305 tag of `msg` for the one-time `key`.
+pub fn poly1305(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Poly1305Error> {
+  let mut state = Poly1305::new(key)?;
+  state.update(msg)?;
+  return state.finish();
+}
+
+/// A `Choice` that is true when `tag` is the Poly1305 tag of `msg`. The comparison takes the same
+/// time for each tag of 16 bytes. A `tag` of another length is never right, and the length is
+/// public.
+pub fn poly1305_verify(key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Result<Choice, Poly1305Error> {
+  let expected = poly1305(key, msg)?;
+  if tag.len() != TAG_BYTES {
+    return Result<Choice, Poly1305Error>::Ok(Choice::from_bool(false));
+  }
+  // Each bit of `diff` is 1 when that bit differs in some byte.
+  let mut diff = secret(0u8);
+  for i in 0..TAG_BYTES {
+    diff = diff | (expected[i] ^ secret(tag[i]));
+  }
+  return Result<Choice, Poly1305Error>::Ok(diff.ct_eq(secret(0u8)));
+}

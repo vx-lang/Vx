@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Writes the test vectors of Poly1305 as the text records that
+tests/frontend/pass/packages/vx_crypto_poly1305.vx reads.
+
+Usage: poly1305.py <go-crypto folder> > poly1305.txt
+
+The folder is golang.org/x/crypto at commit 9fdfd382df7f. The script reads
+internal/poly1305/vectors_test.go in it.
+
+The records start with the vectors of RFC 8439: section 2.5.2 and some of Appendix A.3. The vectors
+of the Go package follow. Each record is one line, and bytes are hex, lowest byte first:
+
+  V <source> <number> <key> <message> <tag> <state>
+  B <rounds> <tag>
+
+A B record is the burn-in test of Go with fewer rounds. Go runs 10^10 rounds only with its -stress
+flag, and its tag is 5e3b866aea0b636d240c83c428f84bfa. Each round sets the key and the message
+from the tag of the round before. The script runs the rounds with the plain Poly1305.
+
+The source is R for RFC 8439, G for Go and X for a vector that this project added. The number counts the vectors of a source from 1.
+A message of 0 bytes is "-". The state is "-", or the start value of the accumulator h in hex
+for the 4 vectors of Go that set it. A program that has no way to set h skips those.
+
+The script computes each tag again with the plain Poly1305 below, which uses Python integers. A
+mistake in a vector stops it. A vector with a state is checked with that start value.
+"""
+import re
+import sys
+
+P = 2**130 - 5
+
+RFC_8439 = [
+    # Section 2.5.2.
+    ("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
+     b"Cryptographic Forum Research Group".hex(),
+     "a8061dc1305136c6c22b8baf0c0127a9"),
+    # Appendix A.3, test vector 1: a zero key and a zero message.
+    ("00" * 32, "00" * 64, "00" * 16),
+    # Test vector 2: r is 0, so the tag is s.
+    ("00" * 16 + "36e5f6b5c5e06070f0efca96227a863e",
+     b"Any submission to the IETF intended by the Contributor for publication as all or part of an "
+     b"IETF Internet-Draft or RFC and any statement made within the context of an IETF activity is "
+     b"considered an \"IETF Contribution\". Such statements include oral statements in IETF "
+     b"sessions, as well as written and electronic communications made at any time or place, which "
+     b"are addressed to".hex(),
+     "36e5f6b5c5e06070f0efca96227a863e"),
+    # Test vector 3: s is 0.
+    ("36e5f6b5c5e06070f0efca96227a863e" + "00" * 16,
+     b"Any submission to the IETF intended by the Contributor for publication as all or part of an "
+     b"IETF Internet-Draft or RFC and any statement made within the context of an IETF activity is "
+     b"considered an \"IETF Contribution\". Such statements include oral statements in IETF "
+     b"sessions, as well as written and electronic communications made at any time or place, which "
+     b"are addressed to".hex(),
+     "f3477e7cd95417af89a6b8794c310cf0"),
+    # Test vector 4.
+    ("1c9240a5eb55d38af333888604f6b5f0473917c1402b80099dca5cbc207075c0",
+     b"'Twas brillig, and the slithy toves\nDid gyre and gimble in the wabe:\n"
+     b"All mimsy were the borogoves,\nAnd the mome raths outgrabe.".hex(),
+     "4541669a7eaaee61e708dc7cbcc5eb62"),
+    # Test vector 5: the sum h + m is 2^130 - 1 after the first block.
+    ("02" + "00" * 15 + "00" * 16, "ff" * 16, "03" + "00" * 15),
+    # Test vector 6.
+    ("02" + "00" * 15 + "ff" * 16, "02" + "00" * 15, "03" + "00" * 15),
+    # Test vector 7.
+    ("01" + "00" * 31, "ff" * 16 + "f0" + "ff" * 15 + "11" + "00" * 15, "05" + "00" * 15),
+    # Test vector 8.
+    ("01" + "00" * 31, "ff" * 16 + "fb" + "fe" * 15 + "01" * 16, "00" * 16),
+    # Test vector 9.
+    ("02" + "00" * 31, "fd" + "ff" * 15, "fa" + "ff" * 15),
+]
+
+
+def poly1305(key, msg, h=0):
+    """Poly1305 of section 2.5.1 of RFC 8439, with Python integers."""
+    r = int.from_bytes(key[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(key[16:], "little")
+    for i in range(0, len(msg), 16):
+        block = msg[i:i + 16]
+        n = int.from_bytes(block + b"\x01", "little")
+        h = (h + n) * r % P
+    return ((h % P + s) % 2**128).to_bytes(16, "little")
+
+
+def record(source, number, key, msg, tag, state=None):
+    assert len(key) == 64 and len(tag) == 32, (source, number)
+    h = 0
+    if state is not None:
+        # The Go test writes the state as 3 words of 64 bits, most significant word first.
+        h = int(state, 16)
+    got = poly1305(bytes.fromhex(key), bytes.fromhex(msg), h)
+    assert got.hex() == tag, (source, number, got.hex())
+    return "V %s %d %s %s %s %s" % (source, number, key, msg or "-", tag, state or "-")
+
+
+# Vectors that this project added. Each makes a limb of h reach 2^26 in the code of poly1305.vx,
+# so the carry of that limb matters. The tags come from the Python Poly1305 above.
+EXTRA = [
+    ("04" + "00" * 31, "ff" * 16),
+]
+
+BURN_IN_ROUNDS = 10000
+
+
+def burn_in(rounds):
+    """The loop of TestBurnin in Go: a key of 1s, a message of 25 bytes of 2, and `rounds` rounds."""
+    key = bytes([1] * 32)
+    msg = bytes([2] * 25)
+    for _ in range(rounds):
+        out = poly1305(key, msg)
+        key = out + out
+        msg = out + out[:9]
+    return out.hex()
+
+
+def go_vectors(text):
+    text = re.sub(r"//[^\n]*", "", text)
+    text = text[text.index("var testData"):]
+    out = []
+    for chunk in re.split(r"\n\t\{", text)[1:]:
+        fields = {}
+        for name, value in re.findall(r'(key|tag|in|state):\s*((?:"[0-9a-f]*"\s*\+?\s*)+)', chunk):
+            fields[name] = "".join(re.findall(r'"([0-9a-f]*)"', value))
+        out.append(fields)
+    return out
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    text = open(sys.argv[1] + "/internal/poly1305/vectors_test.go").read()
+    for number, (key, msg, tag) in enumerate(RFC_8439, 1):
+        print(record("R", number, key, msg, tag))
+    vectors = go_vectors(text)
+    assert len(vectors) == 72, len(vectors)
+    for number, v in enumerate(vectors, 1):
+        print(record("G", number, v["key"], v.get("in", ""), v["tag"], v.get("state")))
+    for number, (key, msg) in enumerate(EXTRA, 1):
+        print(record("X", number, key, msg, poly1305(bytes.fromhex(key), bytes.fromhex(msg)).hex()))
+    print("B %d %s" % (BURN_IN_ROUNDS, burn_in(BURN_IN_ROUNDS)))
+
+
+if __name__ == "__main__":
+    main()

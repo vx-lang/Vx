@@ -1,0 +1,434 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto %s --run < packages/vx_crypto/tests/vectors/poly1305.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Sources: RFC 8439 sections 2.5.2 and A.3, and golang.org/x/crypto 9fdfd382df7f (BSD-3-Clause),
+// internal/poly1305/poly1305_test.go and vectors_test.go.
+//
+// `vx_crypto::poly1305` against the vectors of RFC 8439 and of golang.org/x/crypto, which the
+// program reads from standard input. packages/vx_crypto/tests/vectors/poly1305.py made
+// poly1305.txt, and says where each vector comes from. For each vector the program makes the tag
+// in one call, and in parts: in two parts split at a third of the message, and in parts of 1, 15,
+// 16 and 17 bytes. It also checks that a changed message, key or tag does not verify.
+//
+// Four vectors of Go set the start value of the accumulator. `Poly1305` has no way to set it, so
+// the program skips them. The burn-in test of Go runs 10^10 rounds and only with its -stress
+// flag. The program runs 10000 rounds, with a tag from a Python program.
+//
+// parity: go:poly1305/testData
+// parity: go:poly1305/TestSum
+// parity: go:poly1305/TestSumGeneric
+// parity: go:poly1305/TestSumUnaligned
+// parity: go:poly1305/TestSumGenericUnaligned
+// parity: go:poly1305/TestWrite
+// parity: go:poly1305/TestWriteGeneric
+// parity: go:poly1305/TestWriteUnaligned
+// parity: go:poly1305/TestWriteGenericUnaligned
+// parity: go:poly1305/TestBurnin
+// parity: rfc8439:2.5.2
+// parity: rfc8439:A.3
+//
+// Go has an "unaligned" copy of each test, which moves the message to an address that is not a
+// multiple of 4. A Vx slice has no such difference for this code: it reads single bytes. The
+// program checks parts of 1 and 15 bytes, which start at other offsets.
+//
+// CHECK: RFC 8439: 10 vectors gave the right tag, and 0 did not.
+// CHECK: Go: 72 vectors, 4 skipped, 68 gave the right tag, and 0 did not.
+// CHECK: Extra: 1 vectors gave the right tag, and 0 did not.
+// CHECK: parts: 0 tags were wrong.
+// CHECK: changed input, key and tag: 0 of them verified.
+// CHECK: burn-in: 10000 rounds gave the right tag
+// CHECK: PASS: a key of 31 bytes and a key of 33 bytes give an error
+// CHECK: PASS: finish and update after finish give an error
+// CHECK: PASS: a tag of 15 bytes and a tag of 17 bytes do not verify
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::poly1305;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+const DASH : u8 = 45u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word.
+  fn letter(self : &mut Records) -> u8 {
+    let (start, _end) = self.word();
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex. The word "-" has no bytes.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    if end - start == 1 && self.text[start] == DASH {
+      return out;
+    }
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  // True when the next word is "-".
+  fn is_dash(self : &mut Records) -> bool {
+    let (start, end) = self.word();
+    return end - start == 1 && self.text[start] == DASH;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// The bytes as secrets, as a program holds a key.
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+// The bytes of a tag, for the test to compare. A program sends a tag, so it declassifies it.
+fn public_bytes(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The tag of `msg` from the one-call function.
+fn tag_in_one_call(key : &Vec<u8>, msg : &Vec<u8>) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  return public_bytes(&poly1305(&k_all, &all(msg)).unwrap());
+}
+
+// The tag of `msg` when the program gives it in parts of `step` bytes. The last part may be
+// shorter.
+fn tag_in_steps(key : &Vec<u8>, msg : &Vec<u8>, step : i32) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Poly1305::new(&k_all).unwrap();
+  let mut at = 0;
+  while at < msg.len() {
+    let mut end = at + step;
+    if end > msg.len() {
+      end = msg.len();
+    }
+    state.update(&msg.slice(at, end)).unwrap();
+    at = end;
+  }
+  return public_bytes(&state.finish().unwrap());
+}
+
+// The tag of `msg` when the program gives it in 2 parts, split at a third of the message.
+fn tag_in_two_parts(key : &Vec<u8>, msg : &Vec<u8>) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Poly1305::new(&k_all).unwrap();
+  let cut = msg.len() / 3;
+  state.update(&msg.slice(0, cut)).unwrap();
+  state.update(&msg.slice(cut, msg.len())).unwrap();
+  return public_bytes(&state.finish().unwrap());
+}
+
+// Whether `tag` is the tag of `msg` for `key`, as `poly1305_verify` says.
+fn verifies(key : &Vec<u8>, msg : &Vec<u8>, tag : &Vec<u8>) -> bool {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  return poly1305_verify(&k_all, &all(msg), &all(tag)).unwrap().declassify();
+}
+
+fn has_nonzero(v : &Vec<u8>, from : i32, to : i32) -> bool {
+  for i in from..to {
+    if v[i] != 0u8 {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut failed = 0;
+  // Index 0 counts RFC 8439, index 1 counts Go, and index 2 counts the vectors of this project.
+  let mut right = Vec<i64>::new();
+  let mut wrong = Vec<i64>::new();
+  let mut total = Vec<i64>::new();
+  for _ in 0..3 {
+    right.push(0);
+    wrong.push(0);
+    total.push(0);
+  }
+  let mut skipped = 0;
+  let mut wrong_parts = 0;
+  let mut verified_when_changed = 0;
+  let mut burn_in_right = 0;
+  let mut burn_in_rounds : i64 = 0;
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == 35u8 {
+      // A line of comment.
+      r.next_line();
+    } else if kind == 66u8 {
+      // The burn-in record.
+      burn_in_rounds = r.number();
+      let expected = r.bytes();
+      r.next_line();
+      let mut key = Vec<u8>::new();
+      let mut msg = Vec<u8>::new();
+      for _i in 0..32 {
+        key.push(1u8);
+      }
+      for _i in 0..25 {
+        msg.push(2u8);
+      }
+      let mut out = Vec<u8>::new();
+      for _round in 0..burn_in_rounds {
+        out = tag_in_one_call(&key, &msg);
+        let mut next_key = Vec<u8>::new();
+        let mut next_msg = Vec<u8>::new();
+        for i in 0..32 {
+          next_key.push(out[i % 16]);
+        }
+        for i in 0..25 {
+          next_msg.push(out[i % 16]);
+        }
+        key = next_key;
+        msg = next_msg;
+      }
+      if same(&out, &expected) {
+        burn_in_right = 1;
+      } else {
+        println!("FAIL: the burn-in test gave the wrong tag");
+        failed = failed + 1;
+      }
+    } else {
+      let source = r.letter();
+      let number = r.number();
+      let key = r.bytes();
+      let msg = r.bytes();
+      let tag = r.bytes();
+      let has_state = !r.is_dash();
+      r.next_line();
+      let mut which = 0;
+      if source == 71u8 {
+        which = 1;
+      }
+      if source == 88u8 {
+        which = 2;
+      }
+      total[which] = total[which] + 1;
+      if has_state {
+        skipped = skipped + 1;
+      } else {
+        let got = tag_in_one_call(&key, &msg);
+        if same(&got, &tag) {
+          right[which] = right[which] + 1;
+        } else {
+          wrong[which] = wrong[which] + 1;
+          println!("FAIL: vector {} of source {} gave a wrong tag", number, which);
+          failed = failed + 1;
+        }
+        // The same message in parts must give the same tag.
+        if !same(&tag_in_two_parts(&key, &msg), &tag) {
+          wrong_parts = wrong_parts + 1;
+        }
+        if !same(&tag_in_steps(&key, &msg, 1), &tag) {
+          wrong_parts = wrong_parts + 1;
+        }
+        if !same(&tag_in_steps(&key, &msg, 15), &tag) {
+          wrong_parts = wrong_parts + 1;
+        }
+        if !same(&tag_in_steps(&key, &msg, 16), &tag) {
+          wrong_parts = wrong_parts + 1;
+        }
+        if !same(&tag_in_steps(&key, &msg, 17), &tag) {
+          wrong_parts = wrong_parts + 1;
+        }
+        if !verifies(&key, &msg, &tag) {
+          println!("FAIL: the tag of vector {} of source {} did not verify", number, which);
+          failed = failed + 1;
+        }
+        // A change to the message matters only when r is not 0. A change to the key matters
+        // only when the message has bytes.
+        let mut changed_tag = Vec<u8>::new();
+        for i in 0..16 {
+          changed_tag.push(tag[i]);
+        }
+        changed_tag[0] = changed_tag[0] ^ 255u8;
+        if verifies(&key, &msg, &changed_tag) {
+          verified_when_changed = verified_when_changed + 1;
+        }
+        if msg.len() > 0 {
+          let mut changed_key = Vec<u8>::new();
+          for i in 0..32 {
+            changed_key.push(key[i]);
+          }
+          changed_key[0] = changed_key[0] ^ 255u8;
+          if verifies(&changed_key, &msg, &tag) {
+            verified_when_changed = verified_when_changed + 1;
+          }
+          if has_nonzero(&key, 0, 16) {
+            let mut changed_msg = Vec<u8>::new();
+            for i in 0..msg.len() {
+              changed_msg.push(msg[i]);
+            }
+            changed_msg[0] = changed_msg[0] ^ 255u8;
+            if verifies(&key, &changed_msg, &tag) {
+              verified_when_changed = verified_when_changed + 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  println!("RFC 8439: {} vectors gave the right tag, and {} did not.", right[0], wrong[0]);
+  println!("Go: {} vectors, {} skipped, {} gave the right tag, and {} did not.", total[1], skipped, right[1], wrong[1]);
+  println!("Extra: {} vectors gave the right tag, and {} did not.", right[2], wrong[2]);
+  println!("parts: {} tags were wrong.", wrong_parts);
+  println!("changed input, key and tag: {} of them verified.", verified_when_changed);
+  println!("burn-in: {} rounds gave the right tag", burn_in_rounds);
+  failed = failed + wrong_parts + verified_when_changed;
+  if burn_in_right == 0 {
+    failed = failed + 1;
+  }
+  if total[0] != right[0] || total[2] != right[2] {
+    failed = failed + 1;
+  }
+
+  // An error for a key of the wrong length.
+  let mut key31 = Vec<u8>::new();
+  let mut key33 = Vec<u8>::new();
+  for _i in 0..31 {
+    key31.push(7u8);
+  }
+  for _i in 0..33 {
+    key33.push(7u8);
+  }
+  let k31 = secret_bytes(&key31);
+  let k33 = secret_bytes(&key33);
+  let k31_all = k31.slice(0, k31.len());
+  let k33_all = k33.slice(0, k33.len());
+  let empty = Vec<u8>::new();
+  if Poly1305::new(&k31_all).is_err() && Poly1305::new(&k33_all).is_err() && poly1305(&k31_all, &all(&empty)).is_err() && poly1305_verify(&k33_all, &all(&empty), &all(&empty)).is_err() {
+    println!("PASS: a key of 31 bytes and a key of 33 bytes give an error");
+  } else {
+    println!("FAIL: a key of 31 bytes and a key of 33 bytes give an error");
+    failed = failed + 1;
+  }
+
+  // The state takes no byte after `finish`.
+  let mut key = Vec<u8>::new();
+  for i in 0..32 {
+    key.push((i + 1) as u8);
+  }
+  let k = secret_bytes(&key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Poly1305::new(&k_all).unwrap();
+  let message = Vec<u8>::new();
+  let first = state.finish();
+  let second = state.finish();
+  let late = state.update(&all(&message));
+  if first.is_ok() && second.is_err() && late.is_err() {
+    println!("PASS: finish and update after finish give an error");
+  } else {
+    println!("FAIL: finish and update after finish give an error");
+    failed = failed + 1;
+  }
+
+  // The length of a tag is public. A tag of another length never verifies.
+  let tag = tag_in_one_call(&key, &message);
+  let mut short = Vec<u8>::new();
+  let mut long = Vec<u8>::new();
+  for i in 0..15 {
+    short.push(tag[i]);
+  }
+  for i in 0..16 {
+    long.push(tag[i]);
+  }
+  long.push(0u8);
+  if verifies(&key, &message, &tag) && !verifies(&key, &message, &short) && !verifies(&key, &message, &long) {
+    println!("PASS: a tag of 15 bytes and a tag of 17 bytes do not verify");
+  } else {
+    println!("FAIL: a tag of 15 bytes and a tag of 17 bytes do not verify");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}
