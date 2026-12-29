@@ -16,7 +16,7 @@
 // RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LLVM
 // CHECK: {{^}}6{{$}}
 // LLVM-LABEL: llvm.func internal @fill
-// LLVM: %[[BUF:.*]] = llvm.alloca %{{.*}} x !llvm.struct<"Vec_i8", (ptr, i32, i32)> : (i32) -> !llvm.ptr
+// LLVM: llvm.alloca %{{.*}} x !llvm.struct<"Vec_i8", (ptr, i32, i32)> : (i32) -> !llvm.ptr
 // LLVM: llvm.call @make_buf
 
 import std::vec;
