@@ -241,25 +241,24 @@ impl Poly1305 {
       self.used = 0;
     }
     let mask = secret(LIMB_MASK);
-    // Carry all the limbs, twice around. The first pass leaves a value below 2^130 + 5. The second
-    // pass leaves a value below 2^130 or a value below 10, so each limb is below 2^26.
+    // Carry all the limbs once. After `multiply`, only limb 1 can be 2^26 or more, and by a small
+    // amount. A carry out of limb 4 would need a value near 2^130 + 2^52, which `multiply` cannot
+    // give. So one pass leaves each limb below 2^26.
     let mut h0 = self.h[0];
     let mut h1 = self.h[1];
     let mut h2 = self.h[2];
     let mut h3 = self.h[3];
     let mut h4 = self.h[4];
-    for _round in 0..2 {
-      h1 = h1 + h0.shift_right(26u32);
-      h0 = h0 & mask;
-      h2 = h2 + h1.shift_right(26u32);
-      h1 = h1 & mask;
-      h3 = h3 + h2.shift_right(26u32);
-      h2 = h2 & mask;
-      h4 = h4 + h3.shift_right(26u32);
-      h3 = h3 & mask;
-      h0 = h0 + secret(5i64) * h4.shift_right(26u32);
-      h4 = h4 & mask;
-    }
+    h1 = h1 + h0.shift_right(26u32);
+    h0 = h0 & mask;
+    h2 = h2 + h1.shift_right(26u32);
+    h1 = h1 & mask;
+    h3 = h3 + h2.shift_right(26u32);
+    h2 = h2 & mask;
+    h4 = h4 + h3.shift_right(26u32);
+    h3 = h3 & mask;
+    h0 = h0 + secret(5i64) * h4.shift_right(26u32);
+    h4 = h4 & mask;
     // g is h + 5 - 2^130. It is not below 0 exactly when h is at least 2^130 - 5.
     let g0 = h0 + secret(5i64);
     let g1 = h1 + g0.shift_right(26u32);
