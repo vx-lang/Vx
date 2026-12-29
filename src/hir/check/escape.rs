@@ -741,10 +741,12 @@ impl<'a> TypeChecker<'a> {
     /// `&mut` of that variable. The checks that take its name get it only while a later `let`
     /// does not hide that name.
     pub(crate) fn store_target_var_of(&self, lhs: &Expr) -> Option<crate::symbol::Symbol> {
-        self.store_target_use_of(lhs).map(|var| var.name)
+        let var = self.store_target_use_of(lhs)?;
+        (self.local_of(&var.name) == var.local).then_some(var.name)
     }
 
-    /// [`Self::store_target_var_of`] as a use of that variable, with its ID.
+    /// The variable that `lhs` writes, as [`Self::store_target_var_of`] finds it, as a use with
+    /// its ID. A later `let` can hide its name.
     fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
         let Expr::Dereference(d) = lhs else {
             return None;
@@ -753,7 +755,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let var = self.store_target_var_of_use(id)?;
-        (self.local_of(&var.name) == var.local).then(|| IdentifierExpr {
+        Some(IdentifierExpr {
             name: var.name.as_str().into(),
             span: id.span,
             local: var.local,

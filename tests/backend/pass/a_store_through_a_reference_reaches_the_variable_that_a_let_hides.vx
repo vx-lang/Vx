@@ -1,0 +1,29 @@
+//===- a_store_through_a_reference_reaches_the_variable_that_a_let_hides.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// After `let r = &mut x;`, the store `*r = &y` gives `x` the reference `&y`. Here a later
+// `let x` hides the first `x`. The store still lands in the first `x`, and `y` lives as long
+// as that `x`, so the store is allowed.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}32{{$}}
+
+fn store_after_a_let_hides_the_target(n : i64) -> i64 {
+  let a = 1i64;
+  let mut x = &a;
+  let r = &mut x;
+  let x = n;
+  let y = 2i64;
+  *r = &y;
+  return x * 10 + **r;
+}
+
+fn main() -> i32 {
+  println!("{}", store_after_a_let_hides_the_target(3i64));
+  return 0;
+}
