@@ -13,8 +13,8 @@
 // fields. So code in this file uses each invariant as a fact, and the prover proves each `ensures`
 // below. `type_invariant_facts_in_another_file_that_do_not_hold.vx` has the proofs that it must
 // refuse.
-import std::string;
 import std::vec;
+import tests::modules::a_right_with_invariant_true;
 import tests::modules::interval_with_an_invariant;
 
 struct Holder {
@@ -22,7 +22,7 @@ struct Holder {
 }
 
 struct Named {
-  name : String,
+  right : Right,
   items : Vec<i64>,
 }
 
@@ -70,9 +70,9 @@ ensures return >= 0i32 {
   return v.len();
 }
 
-// `String` has only `invariant true`, which gives no fact. It does not take away the facts of the
+// `Right` has only `invariant true`, which gives no fact. It does not take away the facts of the
 // `Vec` beside it after a loop.
-fn _len_beside_a_string_after_a_loop(n : &mut Named) -> i32
+fn _len_beside_a_right_after_a_loop(n : &mut Named) -> i32
 ensures return >= 0i32 {
   for i in 0..3 {
     _add_one(n);

@@ -3,8 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-field-sensitivity.rs.
 //
 // RUST: E0382
-// VX: accepts
-// DIFFERS: bug #5176: Vx does not track the move of a field whose type has no destructor.
+// VX: E4001
 struct B {
   r : &mut i64,
 }
@@ -20,11 +19,7 @@ fn take(b : B) -> &mut i64 {
 
 fn main() -> i32 {
   let mut y = 1i64;
-  let x = A {
-    a : 1i64, b : B {
-      r : &mut y
-    }
-  };
+  let x = A { a : 1i64, b : B { r : &mut y } };
   let m = take(x.b);
   let p = &x.b;
   *m = 5i64;

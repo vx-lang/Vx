@@ -1,0 +1,22 @@
+// The payload of `o3` is an `i64` that the program reads through `id(&x2)`. The program then
+// borrows `x2` as `&mut` while `o3` is in use. `o3` does not hold `&x2`.
+//
+// RUST: accepts
+// VX: accepts
+import core::option;
+
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 6i64;
+  let mut o3 = Option<i64>::Some(*id(&x2));
+  let mut m5 = &mut x2;
+  *m5 = 1i64;
+  match o3 {
+    Option::Some(v) => println!("{}", v),
+    Option::None => println!("none"),
+  }
+  return 0;
+}

@@ -584,6 +584,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Pattern::Literal(Box::new(Expr::Identifier(
                     IdentifierExpr {
+                        local: None,
                         name: s.into(),
                         span: Span {
                             line: token.line,
@@ -658,7 +659,7 @@ impl<'a> Parser<'a> {
                         .to_string(),
                         None => enum_name,
                     };
-                    Ok(Pattern::Identifier(name.into()))
+                    Ok(Pattern::Identifier(name.into(), None))
                 }
             }
             _ => Err(self.error(&format!("Unexpected token in pattern: {:?}", token.kind))),
@@ -852,6 +853,7 @@ impl<'a> Parser<'a> {
             Ok(Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args,
                 name: call_name.into(),
+                local: None,
                 type_args: parsed_type_args,
                 args,
                 span,
@@ -910,6 +912,7 @@ impl<'a> Parser<'a> {
             } else {
                 Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: call_name.into(),
                     span,
                 }))
@@ -919,6 +922,7 @@ impl<'a> Parser<'a> {
         } else {
             Self::apply_type_args(&mut call_name, parsed_type_args);
             Ok(Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: call_name.into(),
                 span,
             }))
@@ -958,6 +962,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: format!("{head}::{ctor}").into(),
+            local: None,
             type_args: Some(vec![ty]),
             args,
             span,
@@ -1265,6 +1270,7 @@ impl<'a> Parser<'a> {
                     shared: false,
                     read_only_source: false,
                     source_borrowed_for_call: false,
+                    route_index: None,
                     span: Span {
                         line: peeked_token.line,
                         column: peeked_token.column,
@@ -1309,6 +1315,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: "Verified".to_string().into(),
+                    local: None,
                     type_args: None,
                     args: vec![inner],
                     span: Span::default(),
@@ -1347,6 +1354,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: format!("{claim}::check").into(),
+                    local: None,
                     type_args: None,
                     args,
                     span: Span {
@@ -1371,6 +1379,7 @@ impl<'a> Parser<'a> {
                 Expr::FunctionCall(FunctionCallExpr {
                     owner_type_args: None,
                     name: name.to_string().into(),
+                    local: None,
                     type_args: None,
                     args: vec![inner],
                     span: Span {
@@ -1688,6 +1697,7 @@ impl<'a> Parser<'a> {
                             Box::new(self.parse_expr()?)
                         };
                         Expr::Closure(ClosureExpr {
+                            param_locals: Vec::new(),
                             params,
                             body,
                             ret_ty,
@@ -2203,7 +2213,12 @@ mod tests {
         {
             assert_eq!(name.as_ref(), "Option::Some");
             assert_eq!(args.len(), 1);
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &args[0] {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = &args[0]
+            {
                 assert_eq!(name.as_ref(), "x");
             } else {
                 panic!("Expected Identifier payload");
@@ -2400,7 +2415,7 @@ mod tests {
         assert_eq!(args[0].to_string(), "Pair<i64, i64>");
         assert_eq!(args[1], Type::Scalar(ElementType::I32));
         assert_eq!(variant_name.as_ref(), "Ok");
-        assert_eq!(payload, Some(vec![Pattern::Identifier("p".into())]));
+        assert_eq!(payload, Some(vec![Pattern::Identifier("p".into(), None)]));
     }
 
     #[test]
@@ -2456,7 +2471,12 @@ mod tests {
             type_args: _,
         }) = expr
         {
-            if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &*base {
+            if let Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) = &*base
+            {
                 assert_eq!(name.as_ref(), "vec");
             } else {
                 panic!("Expected Identifier base");
@@ -2497,7 +2517,12 @@ mod tests {
             {
                 assert_eq!(inner_method_name.as_ref(), "iter");
                 assert_eq!(inner_args.len(), 0);
-                if let Expr::Identifier(IdentifierExpr { name, span: _ }) = &**inner_base {
+                if let Expr::Identifier(IdentifierExpr {
+                    local: _,
+                    name,
+                    span: _,
+                }) = &**inner_base
+                {
                     assert_eq!(name.as_ref(), "vec");
                 } else {
                     panic!("Expected Identifier inner_base");
@@ -3086,7 +3111,7 @@ mod tests {
                 &arms[0].pattern,
                 Pattern::Literal(lit) if matches!(**lit, Expr::Number(_))
             ));
-            assert!(matches!(&arms[1].pattern, Pattern::Identifier(_)));
+            assert!(matches!(&arms[1].pattern, Pattern::Identifier(_, _)));
         } else {
             panic!("Expected Match, got {:?}", expr);
         }

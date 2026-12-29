@@ -27,12 +27,8 @@ struct Pair {
 // only borrows `v` for `h` and `v.push` works while `old.r` is still read later.
 fn read_then_push(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut old = Holder {
-    r : &zero
-  };
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut old = Holder { r : &zero };
+  let mut h = Holder { r : &zero };
   let mut dest = &mut old;
   dest = &mut h;
   dest.r = v.get_ref(0);
@@ -45,12 +41,8 @@ fn read_then_push(v : &mut Vec<i64>) -> void {
 // `other` holder referenced by `pair.other`, so `v.push` works while `other.r` is read later.
 fn write_one_field(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
-  let mut other = Holder {
-    r : &zero
-  };
-  let mut pair = Pair {
-    r : &zero, other : &mut other
-  };
+  let mut other = Holder { r : &zero };
+  let mut pair = Pair { r : &zero, other : &mut other };
   let dest = &mut pair;
   dest.r = v.get_ref(0);
   let first = *pair.r;

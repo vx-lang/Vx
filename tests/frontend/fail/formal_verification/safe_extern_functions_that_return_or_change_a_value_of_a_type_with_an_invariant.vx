@@ -10,8 +10,10 @@
 // `Token` has an invariant, and C code does not keep the invariant. So a `safe` extern function
 // cannot return a `Token`, or a value that holds a `Token`, such as an `Option<Token>`. A `safe`
 // extern function also cannot take a `&mut Token` or a `*mut Token`, because C code could change
-// the `Token`. Without `safe`, each call needs an `unsafe` block. A `&Token` parameter and a
-// `*mut Token` result are not errors.
+// the `Token`. Without `safe`, each call needs an `unsafe` block. A function type counts too: C
+// code makes the result of a function that it returns, and the argument of a function that it
+// takes and calls. A `&Token` parameter and a `*mut Token` result are not errors. Nor is a function
+// that gets a `Token` from the program, or a function that the program passes and that returns one.
 import core::option;
 import tests::modules::a_token_with_an_invariant;
 
@@ -22,6 +24,10 @@ extern "C" {
   safe fn bump_through_a_pointer(t : *mut Token) -> void;
   safe fn number(t : &Token) -> i64;
   safe fn place() -> *mut Token;
+  safe fn mint_later() -> fn() -> Token;
+  safe fn call_me(f : fn(Token) -> i32) -> i32;
+  safe fn reader() -> fn(&Token) -> i64;
+  safe fn call_maker(f : fn() -> Token) -> i64;
   fn mint_unchecked() -> Token;
 }
 
@@ -29,7 +35,9 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:19:3: the `safe` extern function `mint` returns a value of `Token`, and `Token` has an invariant. C code does not keep the invariant. Remove `safe`, so that each call is in an `unsafe` block
-// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:20:3: the `safe` extern function `mint_option` returns a value of `Option<Token>`, and `Token` has an invariant.
-// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:21:3: the `safe` extern function `bump` takes `t : &mut Token`, so C code can change a value of `Token`, and `Token` has an invariant.
-// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:22:3: the `safe` extern function `bump_through_a_pointer` takes `t : *mut Token`, so C code can change a value of `Token`, and `Token` has an invariant.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:21:3: the `safe` extern function `mint` returns a value of `Token`, and `Token` has an invariant. C code does not keep the invariant. Remove `safe`, so that each call is in an `unsafe` block
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:22:3: the `safe` extern function `mint_option` returns a value of `Option<Token>`, and `Token` has an invariant.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:23:3: the `safe` extern function `bump` takes `t : &mut Token`, so C code can set a value of `Token`, and `Token` has an invariant.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:24:3: the `safe` extern function `bump_through_a_pointer` takes `t : *mut Token`, so C code can set a value of `Token`, and `Token` has an invariant.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:27:3: the `safe` extern function `mint_later` returns a value of `fn() -> Token`, and `Token` has an invariant.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_of_a_type_with_an_invariant.vx:28:3: the `safe` extern function `call_me` takes `f : fn(Token) -> i32`, so C code can set a value of `Token`, and `Token` has an invariant.

@@ -199,9 +199,9 @@ macro_rules! instantiate_string_ffi {
 
         /// The string's bytes, for reading only.
         #[no_mangle]
-        pub extern "C" fn vx_string_bytes(ptr: *mut std::ffi::c_void) -> *const u8 {
+        pub extern "C" fn vx_string_bytes(ptr: *const std::ffi::c_void) -> *const u8 {
             assert!(!ptr.is_null(), "vx_string_bytes: null string");
-            unsafe { (*(ptr as *mut String)).as_ptr() }
+            unsafe { (*(ptr as *const String)).as_ptr() }
         }
 
         #[no_mangle]
@@ -313,13 +313,13 @@ macro_rules! instantiate_string_ffi {
         #[no_mangle]
         pub extern "C" fn vx_string_push_str(
             ptr: *mut std::ffi::c_void,
-            other: *mut std::ffi::c_void,
+            other: *const std::ffi::c_void,
         ) {
             assert!(
                 !ptr.is_null() && !other.is_null(),
                 "vx_string_push_str: null string"
             );
-            if ptr == other {
+            if std::ptr::eq(ptr, other) {
                 let s = unsafe { &mut *(ptr as *mut String) };
                 let copy = s.clone();
                 s.push_str(&copy);
@@ -331,22 +331,25 @@ macro_rules! instantiate_string_ffi {
         }
 
         #[no_mangle]
-        pub extern "C" fn vx_string_len(ptr: *mut std::ffi::c_void) -> usize {
+        pub extern "C" fn vx_string_len(ptr: *const std::ffi::c_void) -> usize {
             if ptr.is_null() {
                 return 0;
             }
-            let s = unsafe { &*(ptr as *mut String) };
+            let s = unsafe { &*(ptr as *const String) };
             s.len()
         }
 
         /// 1 when the two strings hold the same bytes, else 0. A null string is empty.
         #[no_mangle]
-        pub extern "C" fn vx_string_eq(a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> i32 {
-            let bytes = |p: *mut std::ffi::c_void| {
+        pub extern "C" fn vx_string_eq(
+            a: *const std::ffi::c_void,
+            b: *const std::ffi::c_void,
+        ) -> i32 {
+            let bytes = |p: *const std::ffi::c_void| {
                 if p.is_null() {
                     ""
                 } else {
-                    unsafe { (*(p as *mut String)).as_str() }
+                    unsafe { (*(p as *const String)).as_str() }
                 }
             };
             (bytes(a) == bytes(b)) as i32
@@ -354,7 +357,7 @@ macro_rules! instantiate_string_ffi {
 
         #[no_mangle]
         pub extern "C" fn vx_string_as_c_str(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
         ) -> *const std::ffi::c_char {
             if ptr.is_null() {
                 return std::ptr::null();
@@ -370,7 +373,7 @@ macro_rules! instantiate_string_ffi {
         /// ends at its first NUL. A panic here would stop the whole process.
         #[no_mangle]
         pub extern "C" fn vx_string_try_as_c_str(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
         ) -> *const std::ffi::c_char {
             if ptr.is_null() {
                 return std::ptr::null();
@@ -1259,7 +1262,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The local address of the socket, as `getsockname` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_local_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
@@ -1272,7 +1275,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The address of the peer of the socket, as `getpeername` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_peer_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
@@ -1361,7 +1364,7 @@ macro_rules! instantiate_tcp_stream_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_tcp_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_tcp_stream_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::TcpStream) })
         }
@@ -1469,7 +1472,7 @@ macro_rules! instantiate_udp_socket_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_udp_socket_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_udp_socket_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::UdpSocket) })
         }
@@ -1534,7 +1537,7 @@ macro_rules! instantiate_tcp_listener_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_tcp_listener_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_tcp_listener_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::TcpListener) })
         }

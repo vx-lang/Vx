@@ -36,12 +36,8 @@ fn value_of(h : Option<Holder>) -> i64 {
 fn move_between_vecs(x : &i64) -> void {
   let mut a : Vec<Holder> = Vec::new();
   let mut b : Vec<Holder> = Vec::new();
-  a.push(Holder {
-    r: x
-  });
-  a.push(Holder {
-    r: x
-  });
+  a.push(Holder { r: x });
+  a.push(Holder { r: x });
   while a.len() > 0 {
     match a.pop() {
       Option<Holder>::Some(h) => {
@@ -55,15 +51,9 @@ fn move_between_vecs(x : &i64) -> void {
 
 fn take_from_both_ends(x : &i64) -> void {
   let mut a : Vec<Holder> = Vec::new();
-  a.push(Holder {
-    r: x
-  });
-  a.push(Holder {
-    r: x
-  });
-  a.push(Holder {
-    r: x
-  });
+  a.push(Holder { r: x });
+  a.push(Holder { r: x });
+  a.push(Holder { r: x });
   let mut it = a.into_iter();
   let first = it.next();
   let last = it.next_back();
@@ -73,17 +63,11 @@ fn take_from_both_ends(x : &i64) -> void {
 
 fn remove_from_a_map(x : &i64) -> void {
   let mut m : HashMap<i64, Holder> = HashMap::new();
-  m.insert(1i64, Holder {
-    r: x
-  });
-  m.insert(2i64, Holder {
-    r: x
-  });
+  m.insert(1i64, Holder { r: x });
+  m.insert(2i64, Holder { r: x });
   let first = m.remove(&1i64);
   let second = m.remove(&2i64);
-  m.insert(3i64, Holder {
-    r: x
-  });
+  m.insert(3i64, Holder { r: x });
   println!("removed={}; size={};", value_of(first) + value_of(second), m.len());
 }
 

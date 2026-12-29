@@ -2,10 +2,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs.
 //
 // RUST: E0502
-// VX: accepts
-// DIFFERS: bug #5173: Vx lets an argument change the receiver of the same call. With a vector
-//   element as the receiver, the program can read freed memory: see
-//   call_a_method_on_a_vector_element_while_the_argument_pushes_to_the_vector.
+// VX: E4003
 import std::vec;
 
 fn main() -> i32 {

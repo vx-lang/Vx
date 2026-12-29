@@ -1,0 +1,153 @@
+//===- facts_about_a_variable_made_from_the_one_it_hides.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 4 4 4 5 4 3 2 4 10 10 4 2
+//
+// In `let x = x + 1`, `for i in 0..i` and the arm `n` of `match n`, the value names the variable
+// that the new one hides. Each fact names the variable that it is about, so the compiler proves
+// each call and each invariant below. A parameter keeps the range of its type where a `let` hides
+// it. `facts_about_a_variable_made_from_the_one_it_hides_that_do_not_hold.vx` has the proofs that
+// it must refuse.
+
+fn need_positive(n : i32) -> i32
+requires n > 0 {
+  return n;
+}
+
+fn need_below_1000(n : i32) -> i32
+requires n < 1000 {
+  return n;
+}
+
+fn need_not_negative(n : u32) -> u32
+requires n >= 0u32 {
+  return n;
+}
+
+fn let_of_itself(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let x = v;
+  let x = x + 1;
+  return need_positive(x);
+}
+
+fn let_of_itself_in_a_block(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let x = v;
+  if v > 1 {
+    let x = x + 1;
+    return need_positive(x);
+  }
+  return 1;
+}
+
+fn let_of_a_parameter(x : i32) -> i32
+requires x > 0 && x < 1000 {
+  let x = x + 1;
+  return need_positive(x);
+}
+
+fn let_mut_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let mut x = x + 2;
+  x = x - 1;
+  return need_positive(x);
+}
+
+struct Counter {
+  n : i32,
+}
+
+fn struct_literal_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter { n : v };
+  let c = Counter { n : c.n + 1 };
+  return need_positive(c.n);
+}
+
+fn struct_copy_of_itself(v : i32) -> i32
+requires v > 0 && v < 1000 {
+  let c = Counter { n : v };
+  if v > 1 {
+    let c = c;
+    return need_positive(c.n);
+  }
+  return 1;
+}
+
+fn loop_to_a_variable_of_its_name(i : i32) -> i32
+requires i > 0 && i < 1000 {
+  let mut s = 0;
+  for i in 0..i {
+    s = need_below_1000(i);
+  }
+  return s;
+}
+
+fn loop_from_a_variable_of_its_name(i : i32) -> i32
+requires i > 0 && i < 5 {
+  let mut s = 0;
+  for i in i..5 {
+    s = need_positive(i);
+  }
+  return s;
+}
+
+fn loop_body_block_that_hides_its_variable() -> i32 {
+  let mut s = 0;
+  for i in 0..10
+  invariant s == i {
+    s = s + 1;
+    if s > 30 {
+      let i = 7;
+      s = s + i - 7;
+    }
+  }
+  return s;
+}
+
+fn loop_body_that_hides_its_variable() -> i32 {
+  let mut s = 0;
+  for i in 0..10
+  invariant s == i {
+    let i = 7;
+    s = s + i - 6;
+  }
+  return s;
+}
+
+fn match_arm_name_of_its_variable(n : i32) -> i32
+requires n >= 0 && n < 1000 {
+  return match n {
+    0 => {
+      1
+    }
+    n => {
+      need_positive(n)
+    }
+  };
+}
+
+fn a_parameter_that_a_block_hides(x : u32, b : bool) -> u32 {
+  if b {
+    let x = 5u32;
+    need_not_negative(x);
+  }
+  return need_not_negative(x);
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {} {} {} {} {} {} {} {} {}", let_of_itself(3), let_of_itself_in_a_block(3),
+    let_of_a_parameter(3), let_mut_of_itself(4), struct_literal_of_itself(3), struct_copy_of_itself(3),
+    loop_to_a_variable_of_its_name(3), loop_from_a_variable_of_its_name(2),
+    loop_body_block_that_hides_its_variable(), loop_body_that_hides_its_variable(),
+    match_arm_name_of_its_variable(4),
+    a_parameter_that_a_block_hides(2u32, true));
+  return 0;
+}

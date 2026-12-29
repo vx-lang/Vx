@@ -36,11 +36,7 @@ fn nested_if(c : bool, d : bool, u : u8) -> u8 {
 
 fn suffixed_product(c : bool, u : u8) -> u8 {
   // CHECK: Error[E3007] at {{.*}}.vx:[[@LINE+1]]:11: If expression branches have incompatible types: u8 and i32{{$}}
-  let r = if c {
-    u
-  } else {
-    2i32 * 3
-  };
+  let r = if c { u } else { 2i32 * 3 };
   return r;
 }
 

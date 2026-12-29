@@ -35,9 +35,7 @@ impl Drop for Noisy {
 }
 
 fn id_of(x : i32) on Topology::Any -> f32 {
-  let v = Noisy {
-    n : x
-  }.n;
+  let v = Noisy { n : x }.n;
   return v as f32;
 }
 

@@ -9,8 +9,8 @@
 //
 // The compiler proves the invariant clauses that its prover can reason about, such as
 // `len <= cap`. It does not prove a pointer clause, such as `valid(data, cap as i64)`, so
-// `vxc --audit` lists that clause. `invariant true`, as a capability type such as `Token` has,
-// holds with no proof, so the audit does not list it.
+// `vxc --audit` lists that clause. `invariant true`, as `Token` has, holds with no proof, so the
+// audit does not list it.
 
 struct Buffer {
   data : *mut i32,

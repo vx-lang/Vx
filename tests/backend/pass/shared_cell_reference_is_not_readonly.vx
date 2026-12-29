@@ -12,8 +12,8 @@
 // RUN: vxc %s --emit-mlir 2>&1 | FileCheck %s # flat-codegen
 // EXPECT: 43
 
-// CHECK-DAG: func.func @read(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32 {
-// CHECK-DAG: func.func @add_one(%arg0: !llvm.ptr) {
+// CHECK-DAG: func.func @read(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32 attributes {vx.private} {
+// CHECK-DAG: func.func @add_one(%arg0: !llvm.ptr) attributes {vx.private} {
 
 import core::cell;
 

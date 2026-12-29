@@ -1,0 +1,65 @@
+//===- a_write_to_a_range_at_an_unaligned_address.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `v[1..5] = v[1..5] + w` adds four `f32` values at once, with one vector. `v[1..5]` starts 4
+// bytes after the start of `v`, so its address is not a multiple of 16. Each function below
+// writes a vector at such an address in a different way. If the compiler tells LLVM that the
+// address is a multiple of 16, the program stops with SIGSEGV on x86-64, and the lines after it
+// are missing. The tensors are large, so that LLVM keeps the vector writes at -O2.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s -O2 2>&1 | FileCheck %s
+
+// The range starts 1 element into `v`.
+fn range_of_a_tensor(mut v : Tensor<f32, [1025]>, w : &Tensor<f32, [4]>) -> Tensor<f32, [1025]> {
+  v[1..5] = v[1..5] + w;
+  return v;
+}
+
+// `a[0..4]` starts where `a` starts, 4 bytes into `v`.
+fn range_of_a_range(w : &Tensor<f32, [4]>) -> f32 {
+  let mut v = Tensor<f32, [1025]>::fill(1.0);
+  let mut a = v[1..5];
+  a[0..4] = a[0..4] + w;
+  return v[1] + v[5];
+}
+
+// Each row of `q` is 20 bytes, so row 1 starts 20 bytes into `q`.
+fn range_of_a_row(mut q : Tensor<f32, [300, 5]>, w : &Tensor<f32, [4]>) -> Tensor<f32, [300, 5]> {
+  q[1][0..4] = q[1][0..4] + w;
+  return q;
+}
+
+// The caller passes a range, so `v` starts 4 bytes into the caller's tensor.
+fn whole_parameter(v : &mut Tensor<f32, [4]>, w : &Tensor<f32, [4]>) -> void {
+  v[0..4] = v[0..4] + w;
+}
+
+fn main() -> i32 {
+  let w = Tensor<f32, [4]>::fill(2.0);
+
+  let v = range_of_a_tensor(Tensor<f32, [1025]>::fill(1.0), &w);
+  // CHECK: range of a tensor: 1 3 3 1
+  println!("range of a tensor: {} {} {} {}", v[0], v[1], v[4], v[5]);
+
+  // CHECK-NEXT: range of a range: 4
+  println!("range of a range: {}", range_of_a_range(&w));
+
+  let q = range_of_a_row(Tensor<f32, [300, 5]>::fill(1.0), &w);
+  // CHECK-NEXT: range of a row: 1 3 3 1 1
+  println!("range of a row: {} {} {} {} {}", q[0][4], q[1][0], q[1][3], q[1][4], q[2][0]);
+
+  let mut t = Tensor<f32, [1025]>::fill(1.0);
+  let mut r = t[1..5];
+  whole_parameter(&mut r, &w);
+  // CHECK-NEXT: whole parameter: 1 3 3 1
+  println!("whole parameter: {} {} {} {}", t[0], t[1], t[4], t[5]);
+  return 0;
+}

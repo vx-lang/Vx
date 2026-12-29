@@ -1,0 +1,66 @@
+//===- a_match_on_a_field_that_binds_no_name_reads_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// REQUIRES: flat-codegen
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+//
+// A field that holds a `&mut` moves out of its struct. But a `match` on the field that binds no
+// name only reads it, so two such matches are valid, also on a field of `self`. The legacy code
+// generator cannot compile a `&mut i64` in an enum yet.
+import core::option;
+
+struct O {
+  o : Option<&mut i64>,
+}
+
+impl O {
+  fn has(self : &Self) -> bool {
+    return match self.o {
+      Option<&mut i64>::Some(_) => {
+        true
+      },
+      Option<&mut i64>::None() => {
+        false
+      }
+    };
+  }
+}
+
+fn count(x : &O) -> i64 {
+  return match x.o {
+    Option<&mut i64>::Some(_) => {
+      1
+    },
+    Option<&mut i64>::None() => {
+      0
+    }
+  };
+}
+
+// CHECK: {{^}}1 1 1 true{{$}}
+fn main() -> i32 {
+  let mut z = 1i64;
+  let x = O { o : Option<&mut i64>::Some(&mut z) };
+  let m = match x.o {
+    Option<&mut i64>::Some(_) => {
+      1
+    },
+    Option<&mut i64>::None() => {
+      0
+    }
+  };
+  let n = match x.o {
+    Option<&mut i64>::Some(_) => {
+      1
+    },
+    Option<&mut i64>::None() => {
+      0
+    }
+  };
+  println!("{} {} {} {}", m, n, count(&x), x.has());
+  return 0;
+}

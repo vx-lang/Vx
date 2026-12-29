@@ -1,0 +1,87 @@
+//===- a_later_variable_of_the_same_name_does_not_keep_a_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A borrow ends after the last use of the reference that holds it. A later loop variable,
+// `match` pattern name, closure parameter or `let` with the same name is another variable, so it
+// does not keep the borrow. Here `r` points into `v` and is not used after `let a = *r`, so
+// `v.push` is correct. In the last function, the second `a` hides the first, so `&x` is correct.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}4 5 3 6 12{{$}}
+
+import std::vec;
+
+fn a_loop_variable() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  v.push(2i64);
+  let mut s = 0i64;
+  for r in 0i64..3i64 {
+    s = s + r;
+  }
+  return a + s;
+}
+
+fn a_match_pattern_name(o : Option<i64>) -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  v.push(2i64);
+  let b = match o {
+    Option::Some(r) => {
+      r
+    },
+    Option::None => {
+      0i64
+    },
+  };
+  return a + b;
+}
+
+fn a_closure_parameter() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  v.push(2i64);
+  let add = |r : i64| r + 1i64;
+  return a + add(1i64);
+}
+
+fn a_let_in_an_inner_block() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  v.push(2i64);
+  let mut s = 0i64;
+  if a > 0i64 {
+    let r = 5i64;
+    s = r;
+  }
+  return a + s;
+}
+
+fn a_let_in_the_same_block() -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let a = &mut x;
+  *a = 5;
+  let a = &mut y;
+  let p = &x;
+  *a = *a + *p;
+  return x + y;
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {} {}", a_loop_variable(), a_match_pattern_name(Option<i64>::Some(4i64)), a_closure_parameter(), a_let_in_an_inner_block(), a_let_in_the_same_block());
+  return 0;
+}

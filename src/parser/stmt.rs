@@ -144,11 +144,13 @@ impl<'a> Parser<'a> {
                     let value = std::mem::replace(
                         value,
                         Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: temp.clone().into(),
                             span: value.span(),
                         }),
                     );
                     self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: temp.into(),
                         is_mut: false,
                         ty_ann: None,
@@ -160,6 +162,7 @@ impl<'a> Parser<'a> {
                     self.string_literal_names.insert(name.clone().into());
                 }
                 Ok(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     // The `let` keyword's own token: a diagnostic about the binding (a type
                     // mismatch, an unused variable) points at the declaration, not at 0:0.
                     name: name.into(),
@@ -352,6 +355,7 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
                 Ok(Statement::ForLoop(ForLoopStmt {
+                    local: None,
                     iter,
                     iterable: Box::new(iterable),
                     invariants,
@@ -547,6 +551,7 @@ impl<'a> Parser<'a> {
         match pattern {
             TuplePattern::Ignore => {}
             TuplePattern::Bind(name, is_mut) => out.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
                 name: name.into(),
                 is_mut,
                 ty_ann,
@@ -575,6 +580,7 @@ impl<'a> Parser<'a> {
                 let temp = format!("$tuple{}", self.tuple_lets);
                 self.tuple_lets += 1;
                 out.push(Statement::LetDecl(LetDeclStmt {
+                    local: None,
                     name: temp.clone().into(),
                     is_mut: false,
                     ty_ann,
@@ -582,11 +588,13 @@ impl<'a> Parser<'a> {
                     span,
                 }));
                 let temp_expr = Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: temp.clone().into(),
                     span,
                 });
                 if literal_size.is_none() {
                     out.push(Statement::LetDecl(LetDeclStmt {
+                        local: None,
                         name: format!("_{temp}_size").into(),
                         is_mut: false,
                         ty_ann: None,
@@ -597,6 +605,7 @@ impl<'a> Parser<'a> {
                 for (i, elem) in elems.into_iter().enumerate() {
                     let element = Expr::MemberAccess(MemberAccessExpr {
                         base: Box::new(Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: temp.clone().into(),
                             span,
                         })),
@@ -647,6 +656,7 @@ impl<'a> Parser<'a> {
         let temp = format!("$tuple{}", self.tuple_lets);
         self.tuple_lets += 1;
         out.push(Statement::LetDecl(LetDeclStmt {
+            local: None,
             name: temp.clone().into(),
             is_mut: false,
             ty_ann: None,
@@ -659,6 +669,7 @@ impl<'a> Parser<'a> {
             }
             let element = Expr::MemberAccess(MemberAccessExpr {
                 base: Box::new(Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: temp.clone().into(),
                     span,
                 })),

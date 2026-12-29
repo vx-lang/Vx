@@ -39,5 +39,5 @@ fn main() -> i32 {
 
 // CHECK-DAG: func.func private @c_takes(i8 {llvm.zeroext}, i16 {llvm.zeroext}, i1 {llvm.zeroext}, i8 {llvm.signext}, i16 {llvm.signext}, i32) -> (i8 {llvm.zeroext})
 // CHECK-DAG: func.func private @c_gives_i16() -> (i16 {llvm.signext})
-// CHECK-DAG: func.func @vx_takes(%arg0: i8 {llvm.zeroext}, %arg1: i16 {llvm.zeroext}, %arg2: i1 {llvm.zeroext}, %arg3: i8 {llvm.signext}, %arg4: i16 {llvm.signext}, %arg5: i32) -> (i8 {llvm.signext}) attributes {vx.pub}
-// CHECK-DAG: func.func @add_one(%arg0: i8) -> i8 {
+// CHECK-DAG: func.func @vx_takes(%arg0: i8 {llvm.zeroext}, %arg1: i16 {llvm.zeroext}, %arg2: i1 {llvm.zeroext}, %arg3: i8 {llvm.signext}, %arg4: i16 {llvm.signext}, %arg5: i32) -> (i8 {llvm.signext}) attributes {vx.c_abi, vx.pub}
+// CHECK-DAG: func.func @add_one(%arg0: i8) -> i8 attributes {vx.private} {

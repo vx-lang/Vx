@@ -1,0 +1,174 @@
+//===- facts_about_a_variable_made_from_the_one_it_hides_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A new variable can read the variable that it hides, as in `let x = x + 1`. A fact about the old
+// variable is not a fact about the new one, so the compiler must refuse each proof below.
+// `facts_about_a_variable_made_from_the_one_it_hides.vx` has the proofs that it makes.
+
+fn need_positive(n : i32) -> i32
+requires n > 0 {
+  return n;
+}
+
+fn need_below_1000(n : i32) -> i32
+requires n < 1000 {
+  return n;
+}
+
+fn need_below_300(n : i32) -> i32
+requires n < 300 {
+  return n;
+}
+
+// In each `let` below, `x - 1` is `v`, which can be 0.
+fn let_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let x = x + 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x - 1);
+}
+
+fn let_of_itself_in_a_block(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  if v < 5 {
+    let x = x + 1;
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition
+    return need_positive(x - 1);
+  }
+  return 1;
+}
+
+fn let_of_a_parameter(x : i32) -> i32
+requires x >= 0 && x < 1000 {
+  let x = x + 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x - 1);
+}
+
+fn let_mut_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let x = v;
+  let mut x = x + 1;
+  x = x - 1;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(x);
+}
+
+struct Counter {
+  n : i32,
+}
+
+fn struct_literal_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter { n : v };
+  let c = Counter { n : c.n + 1 };
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_positive' may not meet its precondition
+  return need_positive(c.n - 1);
+}
+
+// The copy has the `n` of the old `c`, which can be 0.
+fn struct_copy_of_itself(v : i32) -> i32
+requires v >= 0 && v < 1000 {
+  let c = Counter { n : v };
+  if v < 5 {
+    let c = c;
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:12: this call to 'need_positive' may not meet its precondition
+    return need_positive(c.n);
+  }
+  return 1;
+}
+
+// The outer `i` can be 1500, and so can the loop variable.
+fn loop_to_a_variable_of_its_name(i : i32) -> i32
+requires i > 0 && i < 2000 {
+  let mut s = 0;
+  for i in 0..i {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:9: this call to 'need_below_1000' may not meet its precondition
+    s = need_below_1000(i);
+  }
+  return s;
+}
+
+// The outer `i` can be 0, and so can the loop variable.
+fn loop_from_a_variable_of_its_name(i : i32) -> i32
+requires i >= 0 && i < 5 {
+  let mut s = 0;
+  for i in i..10 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:9: this call to 'need_positive' may not meet its precondition
+    s = need_positive(i);
+  }
+  return s;
+}
+
+// In each loop below, the `i` of the body is 2, so a pass can add 2 to `s`.
+fn loop_body_that_hides_its_variable() -> i32 {
+  let mut s = 0;
+  for i in 0..10
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+1]]:15: this loop invariant `s == i` may not hold for the next `i` after a pass through the loop body
+  invariant s == i {
+    let i = 2;
+    s = s + i;
+  }
+  return s;
+}
+
+fn loop_body_block_that_hides_its_variable() -> i32 {
+  let mut s = 0;
+  for i in 0..10
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+1]]:15: this loop invariant `s == i` may not hold for the next `i` after a pass through the loop body
+  invariant s == i {
+    if s >= 0 {
+      let i = 2;
+      s = s + i;
+    }
+  }
+  return s;
+}
+
+fn loop_body_block_that_hides_its_variable_and_continues() -> i32 {
+  let mut s = 0;
+  for i in 0..10
+  // CHECK: Error[E8009] at {{.*}}.vx:[[@LINE+1]]:15: this loop invariant `s == i` may not hold for the next `i` after the `continue` at line [[@LINE+5]]
+  invariant s == i {
+    if s >= 0 {
+      let i = 2;
+      s = s + i;
+      continue;
+    }
+    s = s + 1;
+  }
+  return s;
+}
+
+// The `n` of the arm is the `n` of the function, which can be 1.
+fn match_arm_name_of_its_variable(n : i32) -> i32
+requires n >= 0 && n < 1000 {
+  return match n {
+    0 => {
+      1
+    }
+    n => {
+      // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:7: this call to 'need_positive' may not meet its precondition
+      need_positive(n - 1)
+    }
+  };
+}
+
+// The new `x` has the value of `v`, not the range of the `u8` parameter.
+fn a_let_that_hides_a_small_parameter(x : u8, v : i32) -> i32 {
+  let x = v;
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_below_300' may not meet its precondition
+  return need_below_300(x);
+}
+
+fn main() -> i32 {
+  return 0;
+}

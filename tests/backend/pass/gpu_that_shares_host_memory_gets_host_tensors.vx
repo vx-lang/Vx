@@ -21,7 +21,7 @@
 // CHECK: %[[OUT:[0-9]+]] = llvm.alloca %{{[0-9]+}} x f32
 // CHECK: %[[X:[0-9]+]] = llvm.alloca %{{[0-9]+}} x f32
 // CHECK: llvm.call @double(%[[OUT]], %[[OUT]], {{.*}}, %[[X]], %[[X]],
-// CHECK-LABEL: llvm.func hidden @double(
+// CHECK-LABEL: llvm.func internal @double(
 // CHECK: llvm.call @vx_plugin_dispatch_async(
 
 Memory CPU_DRAM {

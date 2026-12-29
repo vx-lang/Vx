@@ -38,7 +38,7 @@ use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod emit;
 
@@ -158,7 +158,7 @@ fn float_bits(e: &ElementType) -> Option<u32> {
 /// The `arith` conversion op for a scalar `as` cast (#214), or `Some("")` when the cast is a no-op
 /// (same MLIR type — e.g. `i32 as u32`, which only reinterprets signedness). `None` declines an
 /// unsupported pair. Signedness of the *integer* side selects the sign-aware op.
-fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
+pub(crate) fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
     if mlir_scalar(src)? == mlir_scalar(tgt)? {
         return Some(""); // same underlying type -> reinterpret, no op
     }
@@ -1185,6 +1185,8 @@ pub struct EmitCtx {
     /// Record the Vx name and type of each parameter of a function that holds a `spawn`, for
     /// `--emit-ptx` to describe the parameters of a GPU kernel.
     pub describe_params: bool,
+    /// `-fbounds-checks`: check the index of a row or a range before its offset is computed.
+    pub bounds_checks: bool,
     pub callees: CalleeMap,
     pub aggs: AggMap,
     /// Layout GID → the alias `!vx_fields<k>` that a field access writes in place of the whole
@@ -1620,6 +1622,7 @@ impl EmitCtx {
                 .collect(),
             shared_cell_types: std::collections::HashSet::new(),
             describe_params: false,
+            bounds_checks: false,
             struct_aliases: HashMap::new(),
             struct_alias_tys: Vec::new(),
             mlir_wrapper_prefix: mlir_wrapper_prefix(
@@ -1797,10 +1800,43 @@ pub fn parse_emitted_module<'c>(
             return Err(why);
         }
     }
+    // A function that the generator declines is named in a `declined` line. Name this one too,
+    // so that a user can find the cause without reading the MLIR.
+    let part = match errors
+        .first()
+        .and_then(|(location, _)| function_at(text, location))
+    {
+        Some(function) => format!("function `{function}`"),
+        None => "the program".to_string(),
+    };
+    eprintln!(
+        "[flat-codegen] the MLIR of {part} does not parse, so the program uses the AST path. \
+         This is a bug in the flat code generator."
+    );
     for (_, message) in errors.iter() {
         eprintln!("{message}");
     }
     Ok(None)
+}
+
+/// The name of the function whose MLIR holds the error at `location`, such as `loc("-":4:5)`
+/// in `text`.
+fn function_at<'t>(text: &'t str, location: &str) -> Option<&'t str> {
+    let mut parts = location.trim_end_matches(')').rsplit(':');
+    let _column = parts.next()?;
+    let error_line: usize = parts.next()?.parse().ok()?;
+    let lines: Vec<&'t str> = text.lines().take(error_line).collect();
+    lines.into_iter().rev().find_map(|l| {
+        let l = l.trim_start();
+        let after = ["func.func ", "gpu.func ", "llvm.func "]
+            .iter()
+            .find_map(|start| l.strip_prefix(start))?;
+        let name = after.split_once('@')?.1;
+        let end = name
+            .find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(name.len());
+        Some(&name[..end])
+    })
 }
 
 /// The error for an MLIR error at `location`, such as `loc("-":4:5)` in `text`, when it is in
@@ -1931,10 +1967,12 @@ pub fn emit_module_mlir(
     local_devices: &[(i32, i32)],
     sched: crate::config::Schedule,
     describe_params: bool,
+    bounds_checks: bool,
 ) -> Result<String, ModuleEmitError> {
     let setup = std::time::Instant::now();
     let mut ctx = EmitCtx::from_registry(registry, sched);
     ctx.describe_params = describe_params;
+    ctx.bounds_checks = bounds_checks;
     for (func, ..) in funcs {
         for (_, ty) in &func.params {
             if let Type::Borrow { inner, .. } = ty {
@@ -2203,11 +2241,12 @@ pub fn emit_module_mlir(
             (Some(ret), None) => format!(" -> {ret}"),
             (None, _) => String::new(),
         };
-        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        // `vx.c_abi`: `vx-c-abi` passes the arguments and results of an `extern` as the C ABI of
+        // the target says.
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
-        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
+        let c_abi = c_sig.is_some();
         let mark = match (device, c_abi) {
             (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
             (true, false) => " attributes {vx.gets_device_pointer}",
@@ -2342,13 +2381,15 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
 /// `ld.global.b32` -- measured as the per-SM issue bound the vector path exists to fix (Vx#378 R1;
 /// with the attribute the same row is four-element `v4` transactions).
 ///
-/// The claim is sound for whole rows: every slice this emitter loads or stores is row `i` of an
-/// allocation, at byte offset `i * rowbytes`. The base is 16-byte aligned everywhere rows come
-/// from (`malloc` guarantees 16 on the host paths, `cudaMalloc` 256 on the device), so the row is
-/// 16-byte aligned exactly when `rowbytes` is a multiple of 16 -- which is what this checks, from
-/// the vector type's own width and element.
-fn vector_align_attr(vecty: &VectorTy) -> &'static str {
+/// Each access starts at element 0 of a tensor. `off_grid` is the mark of that tensor in
+/// `FnEmit::off_grid`: a range such as `v[1..5]` starts 4 bytes into `v`, and an aligned
+/// claim there makes x86 stop the program. Without the mark, the tensor starts at a multiple of
+/// 16 (`malloc` gives 16 on the host, `cudaMalloc` 256 on the device).
+fn vector_align_attr(vecty: &VectorTy, off_grid: bool) -> &'static str {
     use ElementType::*;
+    if off_grid {
+        return "";
+    }
     let esize = match vecty.elem() {
         F32 | I32 | U32 => 4,
         F64 | I64 | U64 | USize => 8,
@@ -2374,6 +2415,7 @@ fn coerce_vector(
     want: &VectorTy,
     names: &[String],
     mem_of: &[Option<MemrefTy>],
+    off_grid: &[bool],
     vec_of: &[Option<VectorTy>],
     etypes: &[Option<ElementType>],
 ) -> Lowered<String> {
@@ -2417,6 +2459,7 @@ fn coerce_vector(
         .ok_or(crate::emitter_gap!())?
         .clone()
     {
+        let off = off_grid.get(op_reg as usize).copied().unwrap_or(true);
         let c0 = format!("%vc{tag}");
         let v = format!("%vl{tag}");
         body.push_str(&format!("  {c0} = arith.constant 0 : index\n"));
@@ -2426,7 +2469,7 @@ fn coerce_vector(
         // terms (64 halves are 128 bytes -- v8 packs).
         if widens(&row_elem)? {
             let nvec = want.with_elem(&row_elem).ok_or(crate::emitter_gap!())?;
-            let nal = vector_align_attr(&nvec);
+            let nal = vector_align_attr(&nvec, off);
             let nv = format!("%vn{tag}");
             body.push_str(&format!(
                 "  {nv} = vector.load {name}[{c0}]{nal} : {m}, {nvec}\n"
@@ -2434,7 +2477,7 @@ fn coerce_vector(
             body.push_str(&format!("  {v} = arith.extf {nv} : {nvec} to {want}\n"));
             return Ok(v);
         }
-        let al = vector_align_attr(want);
+        let al = vector_align_attr(want, off);
         body.push_str(&format!(
             "  {v} = vector.load {name}[{c0}]{al} : {m}, {want}\n"
         ));
@@ -2612,6 +2655,13 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type string for each register that holds a tensor (from `TensorAlloc`), so a
     /// `TensorIndex`/`TensorStore` on it prints the right `memref<...>`.
     pub(crate) mem_of: Vec<Option<MemrefTy>>,
+    /// Whether the tensor in each register can start at an address that is not a multiple of 16.
+    /// A new tensor starts at a multiple of 16. A range, a view from a pointer and a `&` tensor
+    /// parameter can start anywhere. A row starts at a multiple of 16 when its tensor does and the
+    /// rows are a multiple of 16 bytes apart. A tensor local keeps the mark on its slot register.
+    pub(crate) off_grid: Vec<bool>,
+    /// The tensor slots that a load read while their mark in `off_grid` was clear.
+    pub(crate) slots_read_on_grid: HashSet<usize>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
     /// name, an `index`-typed index SSA name, and the base memref type — everything the following
     /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
@@ -3039,11 +3089,8 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
-    // The type of each parameter, for the C ABI check below.
-    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
-        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -3064,7 +3111,6 @@ pub fn emit_function_mlir(
             attrs = format!(" {{{mark}}}");
         }
         params.push(format!("%arg{n}: {pty}{attrs}"));
-        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -3173,6 +3219,8 @@ pub fn emit_function_mlir(
         agg_of: vec![None; hir.len()],
         agg_val_of: vec![None; hir.len()],
         mem_of: vec![None; hir.len()],
+        off_grid: vec![false; hir.len()],
+        slots_read_on_grid: HashSet::new(),
         place_of: vec![None; hir.len()],
         pptr_elem: vec![None; hir.len()],
         vec_of: vec![None; hir.len()],
@@ -3244,20 +3292,18 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
+    // That pass gives a function with `vx.private` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
-        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-        let header = FunctionTy {
-            params: param_tys,
-            ret: ret_mlir.clone(),
-        };
-        if header.has_struct() {
-            attrs.push("vx.c_abi".to_string());
-        }
+        // `vx-c-abi` takes the parameters and result as a C caller passes them.
+        attrs.push("vx.c_abi".to_string());
+    }
+    if crate::codegen::generator::is_file_private(func) {
+        attrs.push("vx.private".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3311,6 +3357,25 @@ mod tests {
         let mut named: Vec<usize> = string_globals_named_in(text).into_iter().collect();
         named.sort();
         assert_eq!(named, vec![3, 12]);
+    }
+
+    /// An MLIR error is reported for the function that holds the line of the error, not for a
+    /// function before or after it.
+    #[test]
+    fn function_at_names_the_function_that_holds_the_error() {
+        let text = "module {
+  func.func @add_one(%a: i32) -> i32 {
+    return %a : i32
+  }
+  func.func private @first(%v: !llvm.ptr) -> i8 {
+    %c = memref.cast %t : memref<?xf32> to memref<?xi8>
+  }
+  llvm.func @puts(!llvm.ptr) -> i32
+}";
+        assert_eq!(function_at(text, "loc(\"-\":3:5)"), Some("add_one"));
+        assert_eq!(function_at(text, "loc(\"-\":6:10)"), Some("first"));
+        assert_eq!(function_at(text, "loc(\"-\":1:1)"), None);
+        assert_eq!(function_at(text, "loc(unknown)"), None);
     }
 
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
@@ -3458,7 +3523,9 @@ mod tests {
         let tokens = lexer.tokenize();
         let mut parser = crate::parser::Parser::new(&tokens, src);
         let prog = parser.parse().expect("parse failed");
-        prog.functions.into_iter().next().expect("expected one fn")
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        f
     }
 
     /// Lower a function to flat HIR, emit MLIR, and check it parses + verifies in a real MLIR
@@ -3687,6 +3754,7 @@ mod tests {
             &[],
             &[],
             crate::config::Schedule::Parallel,
+            false,
             false,
         )
     }
@@ -4011,7 +4079,9 @@ mod tests {
     #[case::store("fn write(fields: &mut Fields) -> void { fields.second = Second {}; }")]
     #[case::address("fn address(fields: &Fields) -> &Second { return &fields.second; }")]
     fn second_empty_field_keeps_its_identity(#[case] function: &str) {
-        let source = format!("struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}");
+        let source = format!(
+            "struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}"
+        );
         let mlir = emit_module_with_layouts_and_verify(&source, |_| {});
         let accesses: Vec<_> = mlir
             .lines()
@@ -4791,7 +4861,7 @@ mod tests {
             "struct Buf { data: *mut i32, len: i32 }\n\
              fn make(p: *mut i32) -> Buf { return Buf { data: p, len: 0 }; }\n\
              fn getlen(b: &Buf) -> i32 { return b.len; }\n\
-             fn getdata(b: &Buf) -> *mut i32 { return b.data; }",
+             fn getdata(b: &Buf) -> *const i32 { return b.data; }",
         );
         assert!(mlir.contains("!llvm.struct<(!llvm.ptr, i32)>"), "{mlir}");
         assert!(mlir.contains("llvm.store %arg0"), "{mlir}"); // the pointer field initializer

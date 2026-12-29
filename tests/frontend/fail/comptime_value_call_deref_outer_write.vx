@@ -12,7 +12,7 @@ fn touch(value : &mut i32) -> i32 {
   return 1i32;
 }
 
-fn main(deref_outer : &mut i32) -> i32 {
+fn run(deref_outer : &mut i32) -> i32 {
   let _callback = touch;
   // CHECK: Error[E3033]{{.*}}writes to 'deref_outer'
   let value = comptime {
@@ -20,4 +20,8 @@ fn main(deref_outer : &mut i32) -> i32 {
     7i32
   };
   return value;
+}
+
+fn main() -> i32 {
+  return 0;
 }

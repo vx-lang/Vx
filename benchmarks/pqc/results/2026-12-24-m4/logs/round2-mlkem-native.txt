@@ -1,0 +1,13 @@
+mlkem-native ML-KEM-512 check 221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b
+mlkem-native ML-KEM-512 keygen 166800 500024000
+mlkem-native ML-KEM-512 encaps 146650 500102000
+mlkem-native ML-KEM-512 decaps 111800 500222000
+mlkem-native ML-KEM-768 check fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a
+mlkem-native ML-KEM-768 keygen 98350 500245000
+mlkem-native ML-KEM-768 encaps 92000 500230000
+mlkem-native ML-KEM-768 decaps 71900 500070000
+mlkem-native ML-KEM-1024 check 36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221
+mlkem-native ML-KEM-1024 keygen 66400 500112000
+mlkem-native ML-KEM-1024 encaps 60850 500314000
+mlkem-native ML-KEM-1024 decaps 49400 500313000
+mlkem-native sink 173

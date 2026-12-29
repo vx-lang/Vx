@@ -30,24 +30,24 @@
 // CHECK: llvm.call @sum_of_four(%[[G]],
 // CHECK: llvm.call @free
 // CHECK-NOT: llvm.call @free
-// CHECK-LABEL: llvm.func {{(hidden )?}}@total(
+// CHECK-LABEL: llvm.func internal @total(
 // CHECK: llvm.call @free(%arg0)
-// CHECK-LABEL: llvm.func {{(hidden )?}}@sum_of_four(
+// CHECK-LABEL: llvm.func internal @sum_of_four(
 // CHECK: llvm.call @free(%arg0)
 // `passed` copies its parameter into its caller's buffer, then frees it.
-// CHECK-LABEL: llvm.func {{(hidden )?}}@passed(
+// CHECK-LABEL: llvm.func internal @passed(
 // CHECK: llvm.call @free(%arg5)
 // `ones` returns its tensor, so it frees nothing.
-// CHECK-LABEL: llvm.func {{(hidden )?}}@ones(
+// CHECK-LABEL: llvm.func internal @ones(
 // CHECK-NOT: llvm.call @free
 // `t` is freed only when it was not given to `total`: after a branch on `give`, a second
 // branch on the flag that records the move.
-// CHECK-LABEL: llvm.func {{(hidden )?}}@maybe_moved(
+// CHECK-LABEL: llvm.func internal @maybe_moved(
 // CHECK: llvm.cond_br %arg1
 // CHECK: llvm.cond_br
 // CHECK: llvm.call @free
 // `first_two` only borrows.
-// CHECK-LABEL: llvm.func {{(hidden )?}}@first_two(
+// CHECK-LABEL: llvm.func internal @first_two(
 // CHECK-NOT: llvm.call @free
 //
 // The legacy code generator frees the same tensors. It writes the functions in source order,
@@ -67,21 +67,21 @@
 // LEGACY: llvm.call @sum_of_four(%[[G]],
 // LEGACY: llvm.call @free
 // LEGACY-NOT: llvm.call @free
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@total(
+// LEGACY-LABEL: llvm.func internal @total(
 // LEGACY: llvm.call @free(%arg0)
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@sum_of_four(
+// LEGACY-LABEL: llvm.func internal @sum_of_four(
 // LEGACY: llvm.call @free(%arg0)
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@passed(
+// LEGACY-LABEL: llvm.func internal @passed(
 // LEGACY: llvm.call @free(%arg5)
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@ones(
+// LEGACY-LABEL: llvm.func internal @ones(
 // LEGACY-NOT: llvm.call @free
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@maybe_moved(
+// LEGACY-LABEL: llvm.func internal @maybe_moved(
 // LEGACY: llvm.cond_br %arg1
 // LEGACY: llvm.cond_br
 // LEGACY: llvm.call @free
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@four(
+// LEGACY-LABEL: llvm.func internal @four(
 // LEGACY: llvm.call @free
-// LEGACY-LABEL: llvm.func {{(hidden )?}}@first_two(
+// LEGACY-LABEL: llvm.func internal @first_two(
 // LEGACY-NOT: llvm.call @free
 
 fn total(v : Tensor<f32, [?]>) -> f32 {

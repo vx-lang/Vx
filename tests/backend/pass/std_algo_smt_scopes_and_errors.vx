@@ -79,7 +79,7 @@ fn main() -> i32 {
   // In the `let`, `a` is 0x07, and `c` is the `a` outside it.
   // CHECK-NEXT: {{^}}sat{{$}}
   // CHECK-NEXT: {{^}}((a #x04)){{$}}
-  // CHECK-NEXT: {{^}}(error "line 17: get-value supports declared names only"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 17: get-value supports declared names and applications of functions only"){{$}}
 
   run(&mut s, "(push 2)
 (declare-const |two words| Bool)

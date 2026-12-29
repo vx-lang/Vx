@@ -15,7 +15,9 @@
 
 use super::super::*;
 use crate::gid::Visibility;
+use crate::hir::borrow_cx::BorrowedVar;
 use crate::hir::check_state::ComptimeCheckProblemKind;
+use crate::hir::env::Holder;
 use crate::hir::expr::{expected_numeric_elem, int_dim_expr};
 use std::collections::HashMap;
 
@@ -42,28 +44,60 @@ struct ReborrowPlan {
     /// Same, for an imported callee read from the registry inline code (`None` = use `return_prov`).
     imported_prov: Option<u8>,
     /// (arg index, base, path, param-is-mut, arg-is-a-`&x`-literal) for each reference argument.
-    ref_args: Vec<(usize, String, Vec<String>, bool, bool)>,
+    ref_args: Vec<(usize, BorrowedVar, Vec<String>, bool, bool)>,
     /// Pre-call borrow list of each distinct reference-argument base, for the selective revert.
-    base_snapshots: HashMap<String, Option<Vec<BorrowRecord>>>,
+    base_snapshots: Snapshots,
     /// The bases that the variable the call's value goes to, `s` in `let s = f(&a)`, borrowed
     /// before the call.
-    borrowed_before: std::collections::HashSet<String>,
+    borrowed_before: std::collections::HashSet<BorrowedVar>,
     /// (arg index, variable) for each by-value argument that can hold a reference, `s` after
     /// `let s = View { r : &x }`.
-    held_args: Vec<(usize, String)>,
+    held_args: Vec<(usize, Holder)>,
     /// (arg index, base) for each raw pointer passed by value. It borrows nothing; the result
     /// holds what it holds.
-    ptr_args: Vec<(usize, String)>,
+    ptr_args: Vec<(usize, Holder)>,
     /// (arg index, base) for each argument whose parameter type names a type parameter that the
     /// result type names too: `t` of `fn vid<T>(t : T) -> T`. When the argument can hold a
     /// reference, the result can be it.
-    generic_args: Vec<(usize, String)>,
+    generic_args: Vec<(usize, Holder)>,
     /// The callee is an `extern`, whose body the checker cannot see.
     is_extern: bool,
     /// The whole borrow table before the arguments, when the result cannot hold a reference.
     /// The per-argument snapshots key on a base, and a reference argument that is itself a call
     /// (`BigInt::clone(c.get_ref(0))`) has none. This lets the call release every base it added.
-    borrows_before: Option<HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>>,
+    borrows_before: Option<crate::hir::borrow_cx::BorrowTable>,
+    /// (arg index, borrows) for each argument that names no place, such as a call: the borrows
+    /// that it gave the variable the call's value goes to. When the result derives from the
+    /// argument, the revert of another argument's base keeps them: in
+    /// `let r = first(first(&x, &y), &x)`, `r` holds the `&x` of the inner call.
+    kept_by_arguments: Vec<(usize, Vec<(BorrowedVar, BorrowRecord)>)>,
+}
+
+/// The borrows of each variable that an argument borrows, from before the arguments were checked.
+type Snapshots = HashMap<BorrowedVar, Option<Vec<BorrowRecord>>>;
+
+/// A place that an argument borrows: its variable, its field path, and whether it is `&mut`.
+type BorrowedPlace = (BorrowedVar, Vec<String>, bool);
+
+/// The variable `var` as a holder of borrows.
+fn as_holder(var: &BorrowedVar) -> Holder {
+    Holder {
+        name: var.name.to_string(),
+        local: var.local,
+    }
+}
+
+impl ReborrowPlan {
+    /// Whether the result of the call can point where argument `i` points. For an imported
+    /// callee the summary comes from the registry's inline code (#265 step 7); for an
+    /// in-compilation callee, from the AST `return_provenances` summary.
+    fn result_derives_from(&self, i: usize) -> bool {
+        self.ret_is_ref
+            && match self.imported_prov {
+                Some(code) => crate::hir::provenance::inline_prov_includes(code, i),
+                None => self.return_prov.includes(i),
+            }
+    }
 }
 
 /// How an impl block is named in a diagnostic: the trait with its arguments, so two impls of
@@ -209,6 +243,7 @@ impl<'a> TypeChecker<'a> {
                     *expr = Expr::FunctionCall(FunctionCallExpr {
                         owner_type_args: None,
                         name: call_name.into(),
+                        local: None,
                         type_args: None,
                         args: new_args,
                         span: Span::default(),
@@ -354,19 +389,21 @@ impl<'a> TypeChecker<'a> {
             .map(|(name, _)| name.clone())
     }
 
-    /// A call of the closure in the variable `closure` borrows it: as mutable when the call can
+    /// A call of the closure in the variable `callee` borrows it: as mutable when the call can
     /// write `writes`, a value that the closure captures, and as immutable when not. That borrow
     /// must not overlap a live one unless both are immutable.
     fn check_closure_call_conflicts(
         &mut self,
-        closure: &str,
+        callee: &IdentifierExpr,
         writes: Option<&crate::symbol::Symbol>,
         span: &crate::syntax::Span,
     ) {
         if self.borrow.skip_borrow_check || self.speculating {
             return;
         }
-        for b in &self.borrow.live_borrows(closure).to_vec() {
+        let closure = &callee.name;
+        let base = self.borrowed_var_of_use(callee);
+        for b in &self.borrow.live_borrows(&base).to_vec() {
             let (code, message) = match writes {
                 _ if b.is_mut => (
                     crate::diagnostic::DiagnosticCode::E4004,
@@ -382,7 +419,7 @@ impl<'a> TypeChecker<'a> {
                 ),
                 None => continue,
             };
-            let note = self.held_by_note(b, closure);
+            let note = self.held_by_note(b, &base);
             self.errors.error_with_code(
                 code,
                 format!("{message}{note}"),
@@ -501,6 +538,62 @@ impl<'a> TypeChecker<'a> {
         Some(closure_ty)
     }
 
+    /// Where the result of the call `fc` may point, by argument. A call through a closure or
+    /// through a variable that hides a function gives `AnyParam`. Such a call holds the local
+    /// that it calls, so this needs no scope of it, and a walk can ask after its scope ends.
+    pub(crate) fn call_summary(
+        &self,
+        fc: &FunctionCallExpr,
+    ) -> crate::hir::provenance::ReturnProvenance {
+        use crate::hir::provenance::ReturnProvenance;
+        let name = fc.name.as_ref();
+        if fc.local.is_some() || Self::is_closure_body(name) {
+            return ReturnProvenance::AnyParam;
+        }
+        if let Some(&prov) = self.mono.return_provenances.get(&fc.name) {
+            if prov != ReturnProvenance::AnyParam {
+                return prov;
+            }
+        }
+        // A generic function is summarized under its own name: `first` for `first<i64>`.
+        let base = match name.find('<') {
+            Some(i) if name.ends_with('>') => &name[..i],
+            _ => name,
+        };
+        if let Some(&prov) = self.env.return_provenances.get(base) {
+            return prov;
+        }
+        self.worker
+            .global
+            .registry
+            .fn_sigs
+            .get(&crate::symbol::Symbol::from(base))
+            .map_or(ReturnProvenance::AnyParam, |sig| {
+                ReturnProvenance::from_inline_code(sig.ret_prov)
+            })
+    }
+
+    /// Whether `not_kept` says the call never stores argument `slot`.
+    pub(crate) fn param_not_kept(not_kept: u32, slot: usize) -> bool {
+        slot < 32 && (not_kept & (1u32 << slot)) != 0
+    }
+
+    /// What a call's result can keep of argument `slot`, combining its return summary with its
+    /// `!keeps` bits. An argument that the summary omits can still reach the result when the
+    /// call stores it into another argument that it returns.
+    pub(crate) fn call_arg_flow(
+        summary: crate::hir::provenance::ReturnProvenance,
+        not_kept: u32,
+        slot: usize,
+    ) -> crate::hir::provenance::ArgFlow {
+        use crate::hir::provenance::ArgFlow;
+        match summary.flow_of(slot) {
+            ArgFlow::NotInResult if Self::param_not_kept(not_kept, slot) => ArgFlow::NotInResult,
+            ArgFlow::NotInResult => ArgFlow::Into,
+            other => other,
+        }
+    }
+
     /// Compute, *before* the argument loop, everything the post-call reborrow revert needs (#243):
     /// the callee signature, whether it returns a (mutable) reference, the parameter slots the
     /// return derives from (in-compilation summary + imported inline code), and — per reference
@@ -508,9 +601,10 @@ impl<'a> TypeChecker<'a> {
     /// `commit_reference_arg_reborrows`. Split out of `check_functioncall_expr` (R4, #279).
     fn prepare_reference_arg_reborrows(
         &mut self,
-        resolved_name: crate::symbol::Symbol,
+        callee: &IdentifierExpr,
         args: &[Expr],
     ) -> ReborrowPlan {
+        let resolved_name = callee.name.clone();
         // Reborrow tracking (#243). Passing a reference to a reference parameter reborrows
         // the underlying storage; whether that reborrow *persists past the call* is decided
         // per argument by the callee's return-provenance summary — only an argument the
@@ -522,7 +616,7 @@ impl<'a> TypeChecker<'a> {
         let callee_sig = if self.speculating {
             None
         } else {
-            self.resolve_callee_ref_signature(&resolved_name)
+            self.resolve_callee_ref_signature(callee)
         };
         // A generic function is summarized under its own name: `first` for `first<i32>(..)`.
         let resolved_name: crate::symbol::Symbol = match resolved_name.find('<') {
@@ -610,8 +704,8 @@ impl<'a> TypeChecker<'a> {
             .unwrap_or(false);
         // (index, base, path, param-is-mut, arg-is-a-`&x`-literal) for each reference arg,
         // plus a snapshot of each distinct base's pre-call borrow list.
-        let mut ref_args: Vec<(usize, String, Vec<String>, bool, bool)> = Vec::new();
-        let mut base_snapshots: HashMap<String, Option<Vec<BorrowRecord>>> = HashMap::new();
+        let mut ref_args: Vec<(usize, BorrowedVar, Vec<String>, bool, bool)> = Vec::new();
+        let mut base_snapshots: Snapshots = HashMap::new();
         let mut borrowed_before = std::collections::HashSet::new();
         let mut held_args = Vec::new();
         let mut ptr_args = Vec::new();
@@ -643,17 +737,17 @@ impl<'a> TypeChecker<'a> {
                         // Only a borrow written at the call, `(&mut b) as *mut u8`, borrows a
                         // place.
                         if matches!(pty, Type::Pointer(..)) && !matches!(arg, Expr::Borrow(_)) {
-                            if let Some((base, _)) = Self::arg_reborrow_base(arg) {
-                                ptr_args.push((i, base));
+                            if let Some((base, _)) = self.arg_reborrow_var(arg) {
+                                ptr_args.push((i, as_holder(&base)));
                             }
                             continue;
                         }
-                        match Self::arg_reborrow_base(arg) {
+                        match self.arg_reborrow_var(arg) {
                             Some((base, path)) => {
                                 base_snapshots
                                     .entry(base.clone())
-                                    .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
-                                if let Some(target) = self.current_assignment_target.borrower() {
+                                    .or_insert_with(|| self.borrow.snapshot_base(&base));
+                                if let Some(target) = self.current_assignment_target.holder() {
                                     if self.borrow.has_borrowed(&base, &target) {
                                         borrowed_before.insert(base.clone());
                                     }
@@ -672,12 +766,12 @@ impl<'a> TypeChecker<'a> {
                     }
                     Some(pty) if self.result_can_hold_reference(pty) => {
                         if let Expr::Identifier(id) = arg {
-                            held_args.push((i, id.name.to_string()));
+                            held_args.push((i, self.holder_of_use(id)));
                         }
                     }
                     Some(pty) if pty.generic_params().iter().any(|p| ret_params.contains(p)) => {
-                        if let Some((base, _)) = Self::arg_reborrow_base(arg) {
-                            generic_args.push((i, base));
+                        if let Some((base, _)) = self.arg_reborrow_var(arg) {
+                            generic_args.push((i, as_holder(&base)));
                         }
                     }
                     _ => {}
@@ -704,6 +798,7 @@ impl<'a> TypeChecker<'a> {
             generic_args,
             is_extern,
             borrows_before,
+            kept_by_arguments: Vec::new(),
         }
     }
 
@@ -725,7 +820,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(i, ..)| matches!(param_types.get(*i), Some(Type::Borrow { .. })))
             .map(|(_, base, path, is_mut, _)| (base.clone(), path.clone(), *is_mut))
             .collect::<Vec<_>>();
-        let held: Vec<String> = plan.held_args.iter().map(|(_, v)| v.clone()).collect();
+        let held: Vec<Holder> = plan.held_args.iter().map(|(_, v)| v.clone()).collect();
         Self::add_held_borrows(&mut borrows, &held, &plan.base_snapshots);
         self.check_overlapping_borrows(
             &borrows,
@@ -736,20 +831,84 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// `q.set(q.p)`, with `p : &T` and `q` not a reference, copies the reference in `q.p` before
+    /// the call borrows `q`, as in Rust. So the argument reaches what `q.p` points at, not `q`.
+    fn copies_out_of_the_receiver(
+        &self,
+        receiver: &Expr,
+        args: &[Expr],
+        params: &[(crate::symbol::Symbol, Type)],
+        checked_arg_types: &[Type],
+        snapshots: &Snapshots,
+        borrows: &mut Vec<BorrowedPlace>,
+    ) {
+        if !matches!(params.first(), Some((_, Type::Borrow { .. }))) {
+            return;
+        }
+        let Some((root, root_path)) = self.arg_reborrow_var(receiver) else {
+            return;
+        };
+        if self.is_reference_variable(&root.name) {
+            return;
+        }
+        for (arg, ty) in args.iter().zip(checked_arg_types) {
+            // A `&mut` field is reborrowed, not copied.
+            if !matches!(ty, Type::Borrow { is_mut: false, .. }) {
+                continue;
+            }
+            let (Some((_, path)), Some(id)) = (
+                Self::extract_base_and_path(arg),
+                crate::hir::places::root_use(arg),
+            ) else {
+                continue;
+            };
+            let base = self.borrowed_var_of_use(id);
+            if base != root || !path.starts_with(&root_path) {
+                continue;
+            }
+            let field = (base, path, false);
+            if let Some(at) = borrows.iter().position(|b| *b == field) {
+                borrows.remove(at);
+                borrows.extend(Self::places_held_by(&as_holder(&root), snapshots));
+            }
+        }
+    }
+
+    /// Each place that `holder` holds a borrow of in `snapshots`, as a shared borrow.
+    fn places_held_by(holder: &Holder, snapshots: &Snapshots) -> Vec<BorrowedPlace> {
+        let mut places = Vec::new();
+        for (borrowed, records) in snapshots {
+            for record in records.iter().flatten() {
+                if record.is_held_by(holder) {
+                    places.push((borrowed.clone(), record.path.clone(), false));
+                }
+            }
+        }
+        // The same order in each run, so the same error comes first.
+        places.sort();
+        places
+    }
+
     /// A by-value argument that holds a borrow takes part in the overlap check too, as mutable
     /// as the borrow it holds: `f(&mut x, s)`, where `s` holds `&x`, gives the callee `x` twice.
     /// The other argument's snapshot of `x`, taken before the arguments were checked, still has
     /// `s`'s borrow, which may have ended at this call since.
     pub(crate) fn add_held_borrows(
-        borrows: &mut Vec<(String, Vec<String>, bool)>,
-        held: &[String],
-        snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+        borrows: &mut Vec<BorrowedPlace>,
+        held: &[Holder],
+        snapshots: &Snapshots,
     ) {
         for var in held {
-            let is_mut = snapshots.values().flatten().flatten().any(|record| {
-                record.borrower_name.as_deref() == Some(var.as_str()) && record.is_mut
-            });
-            borrows.push((var.clone(), Vec::new(), is_mut));
+            let is_mut = snapshots
+                .values()
+                .flatten()
+                .flatten()
+                .any(|record| record.is_held_by(var) && record.is_mut);
+            let borrowed = BorrowedVar {
+                name: var.name.as_str().into(),
+                local: var.local,
+            };
+            borrows.push((borrowed, Vec::new(), is_mut));
         }
     }
 
@@ -760,8 +919,8 @@ impl<'a> TypeChecker<'a> {
     /// the message.
     pub(crate) fn check_overlapping_borrows(
         &mut self,
-        borrows: &[(String, Vec<String>, bool)],
-        snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+        borrows: &[BorrowedPlace],
+        snapshots: &Snapshots,
         errors_before_args: usize,
         span: &Span,
         what: &str,
@@ -776,17 +935,16 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x`: the call's other arguments must not borrow `x` either. It
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
-                let mut places = vec![(base.clone(), path.clone(), *is_mut)];
+                let mut direct_path = path.clone();
+                if self.is_broadcast_root_use(&base.as_use()) {
+                    crate::hir::places::collapse_indices(&mut direct_path);
+                }
+                let mut places = vec![(base.clone(), direct_path, *is_mut)];
+                let holder = as_holder(base);
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
-                        if record.borrower_name.as_deref() == Some(base.as_str()) {
-                            let mut through = record.path.clone();
-                            for element in path {
-                                crate::hir::places::push_path_element(
-                                    &mut through,
-                                    element.clone(),
-                                );
-                            }
+                        if record.is_held_by(&holder) {
+                            let through = crate::hir::places::join_paths(&record.path, path);
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
                         }
                     }
@@ -797,14 +955,14 @@ impl<'a> TypeChecker<'a> {
         for (i, places) in borrows.iter().enumerate() {
             for other_places in &borrows[i + 1..] {
                 // Of the places both arguments reach, the one where the most is mutable.
+                let checker = &*self;
                 let shared = places
                     .iter()
                     .flat_map(|(base, path, is_mut)| {
                         other_places.iter().filter_map(
                             move |(other_base, other_path, other_is_mut)| {
-                                (base == other_base
-                                    && crate::hir::places::paths_may_alias(path, other_path))
-                                .then_some((base, *is_mut as u8 + *other_is_mut as u8))
+                                (base == other_base && checker.places_may_alias(path, other_path))
+                                    .then_some((base, *is_mut as u8 + *other_is_mut as u8))
                             },
                         )
                     })
@@ -861,30 +1019,29 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         params: &[(crate::symbol::Symbol, Type)],
         summary: &crate::hir::provenance::ReturnProvenance,
-        snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
+        snapshots: &Snapshots,
+        kept_by_arguments: &[(usize, Vec<(BorrowedVar, BorrowRecord)>)],
         result: (bool, bool),
         span: &Span,
     ) {
         let (result_is_mut, result_holds_ref) = result;
-        let target = self.current_assignment_target.borrower();
-        let mut deriving: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let target = self.current_assignment_target.holder();
+        let mut deriving = std::collections::HashSet::new();
         if summary.includes(0) {
-            if let Some((base, _)) = Self::arg_reborrow_base(receiver) {
+            if let Some((base, _)) = self.arg_reborrow_var(receiver) {
                 deriving.insert(base);
             }
         }
         for (i, arg) in args.iter().enumerate() {
             let slot = i + 1;
-            let Some((base, path)) = Self::arg_reborrow_base(arg) else {
+            let Some((base, path)) = self.arg_reborrow_var(arg) else {
                 continue;
             };
             let param = params.get(slot).map(|(_, ty)| ty);
             if summary.includes(slot) {
                 deriving.insert(base.clone());
                 if let Some(pty @ Type::Borrow { .. }) = param {
-                    if !matches!(arg, Expr::Borrow(_))
-                        && self.is_reference_variable(&base.as_str().into())
-                    {
+                    if !matches!(arg, Expr::Borrow(_)) && self.is_reference_variable(&base.name) {
                         let is_mut = Self::is_mut_ref(pty);
                         self.track_reference_arg_borrow(
                             &base,
@@ -898,31 +1055,96 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if summary.holds(slot) {
-                self.copy_borrows_to_call_result(&base);
+                self.copy_borrows_to_call_result(&as_holder(&base));
             }
         }
         for arg in args {
-            let Some((base, _)) = Self::arg_reborrow_base(arg) else {
+            let Some((base, _)) = self.arg_reborrow_var(arg) else {
                 continue;
             };
-            if deriving.contains(&base) {
+            let Some(snap) = snapshots.get(&base) else {
                 continue;
-            }
-            if let Some(snap) = snapshots.get(&base) {
-                let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+            };
+            // As for a function call, keep what an argument the result derives from gave it.
+            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+            let derives = |i: usize| summary.includes(i + 1);
+            prev.extend(Self::kept_for(kept_by_arguments, derives, &base));
+            if deriving.contains(&base) {
                 self.borrow
-                    .retain_present(base.as_str(), prev, target.as_deref());
+                    .coarsen_new_borrows(&base, &prev, target.as_ref());
+            } else {
+                self.borrow.retain_present(&base, &prev, target.as_ref());
             }
         }
     }
 
-    fn copy_borrows_to_call_result(&mut self, from: &str) {
+    /// Before an argument that names no place, such as a call: the borrows that the variable
+    /// the call's value goes to holds now. `None` for any other argument.
+    fn borrows_of_the_result_before(
+        &self,
+        arg: &Expr,
+    ) -> Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>> {
+        if self.speculating || Self::arg_reborrow_base(arg).is_some() {
+            return None;
+        }
+        let target = self.current_assignment_target.holder()?;
+        Some(self.borrow.records_held_by(&target))
+    }
+
+    /// After the argument: what it gave the variable the call's value goes to, as
+    /// [`ReborrowPlan::kept_by_arguments`] keeps it. `before` comes from
+    /// [`Self::borrows_of_the_result_before`].
+    fn borrows_the_argument_gave_the_result(
+        &self,
+        before: Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>>,
+    ) -> Option<Vec<(crate::hir::borrow_cx::BorrowedVar, BorrowRecord)>> {
+        let mut before = before?;
+        let target = self.current_assignment_target.holder()?;
+        // Count the copies: `&x` in an earlier argument can give the result the same record.
+        let gave: Vec<_> = self
+            .borrow
+            .records_held_by(&target)
+            .into_iter()
+            .filter(|held| match before.iter().position(|b| b == held) {
+                Some(at) => {
+                    before.swap_remove(at);
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        (!gave.is_empty()).then_some(gave)
+    }
+
+    /// The borrows of `base` that an argument gave the result, among the arguments for which
+    /// `derives` holds.
+    fn kept_for<'k>(
+        kept: &'k [(usize, Vec<(BorrowedVar, BorrowRecord)>)],
+        derives: impl Fn(usize) -> bool + 'k,
+        base: &'k BorrowedVar,
+    ) -> impl Iterator<Item = BorrowRecord> + 'k {
+        kept.iter()
+            .filter(move |(i, _)| derives(*i))
+            .flat_map(|(_, records)| records.iter())
+            .filter(move |(b, _)| b == base)
+            .map(|(_, r)| r.clone())
+    }
+
+    /// The variable at the root of the place that the argument `arg` reborrows, as the borrow
+    /// table keys it, and the path to the place. [`Self::arg_reborrow_base`] gives its name.
+    pub(crate) fn arg_reborrow_var(&self, arg: &Expr) -> Option<(BorrowedVar, Vec<String>)> {
+        let (_, path) = Self::arg_reborrow_base(arg)?;
+        let root = crate::hir::places::reborrow_base_use(arg)?;
+        Some((self.borrowed_var_of_use(root), path))
+    }
+
+    fn copy_borrows_to_call_result(&mut self, source: &Holder) {
         if !self.current_assignment_target.collects_borrows() {
             return;
         }
-        let target = self.current_assignment_target.borrower();
-        let depth = self.target_borrow_depth(target.as_deref());
-        self.copy_borrows_through_to_tracked(from, target.as_deref(), depth);
+        let target = self.current_assignment_target.holder();
+        let depth = self.target_borrow_depth(target.as_ref());
+        self.copy_borrows_through_to_coarsened_tracked(source, target.as_ref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -942,16 +1164,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // An argument's reborrow outlives the call iff the callee returns a reference
-        // and its result derives from that argument's parameter slot. For an imported
-        // callee the summary comes from the registry's inline code (#265 step 7); for an
-        // in-compilation callee, from the AST `return_provenances` summary.
-        let persists = |i: usize| {
-            plan.ret_is_ref
-                && match plan.imported_prov {
-                    Some(code) => crate::hir::provenance::inline_prov_includes(code, i),
-                    None => plan.return_prov.includes(i),
-                }
-        };
+        // and its result derives from that argument's parameter slot.
+        let persists = |i: usize| plan.result_derives_from(i);
         // The result may point where a reference that the argument holds points, so it holds
         // each borrow that the argument holds. An imported callee's code has no held set.
         let holds = |i: usize| {
@@ -990,7 +1204,7 @@ impl<'a> TypeChecker<'a> {
             // `m` holds, as it would after `let r = m`. After `keep(&x)`, it holds what `x`
             // holds.
             if holds(*i) {
-                self.copy_borrows_to_call_result(base);
+                self.copy_borrows_to_call_result(&as_holder(base));
             }
         }
         // A raw pointer argument borrows nothing, but the result holds what the pointer holds.
@@ -1022,29 +1236,37 @@ impl<'a> TypeChecker<'a> {
         //     of its argument positions is one the return derives from. Non-deriving
         //     bases are restored to their pre-call state (call-duration borrow only).
         //     This is what releases the `&x` literals `check_borrow_expr` over-recorded.
-        let deriving: std::collections::HashSet<&str> = plan
+        let deriving: std::collections::HashSet<&BorrowedVar> = plan
             .ref_args
             .iter()
             .filter(|(i, _, _, _, _)| persists(*i))
-            .map(|(_, base, _, _, _)| base.as_str())
+            .map(|(_, base, _, _, _)| base)
             .collect();
         for (base, snap) in &plan.base_snapshots {
-            if deriving.contains(base.as_str()) {
+            // Keep what was present pre-call and what an argument the result derives from gave
+            // the result.
+            let mut prev: Vec<BorrowRecord> = snap.clone().unwrap_or_default();
+            prev.extend(Self::kept_for(&plan.kept_by_arguments, persists, base));
+            if deriving.contains(base) {
+                self.borrow.coarsen_new_borrows(
+                    base,
+                    &prev,
+                    self.current_assignment_target.holder().as_ref(),
+                );
                 continue;
             }
             // Drop only the borrows *this call* added; keep exactly the records that
             // were present pre-call and still are. Restoring the raw snapshot instead
             // would resurrect borrows the arg loop legitimately NLL-released, firing
             // spurious conflicts later.
-            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
             self.borrow.retain_present(
-                base.as_str(),
-                prev,
-                self.current_assignment_target.borrower().as_deref(),
+                base,
+                &prev,
+                self.current_assignment_target.holder().as_ref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
-                if let Some(target) = self.current_assignment_target.borrower() {
+                if let Some(target) = self.current_assignment_target.holder() {
                     self.borrow.forget_borrower(base, &target);
                 }
             }
@@ -1053,15 +1275,33 @@ impl<'a> TypeChecker<'a> {
         //     made through a call, as in `BigInt::clone(c.get_ref(0))`. Such an argument has
         //     no base, so (b) does not see it. Release every base this call added.
         if let Some(before) = &plan.borrows_before {
-            let bases: Vec<crate::symbol::Symbol> = self.borrow.snapshot().into_keys().collect();
+            let bases: Vec<crate::hir::borrow_cx::BorrowedVar> =
+                self.borrow.snapshot().into_keys().collect();
             for base in bases {
                 let prev: &[BorrowRecord] = before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
                 self.borrow.retain_present(
-                    base.as_ref(),
+                    &base,
                     prev,
-                    self.current_assignment_target.borrower().as_deref(),
+                    self.current_assignment_target.holder().as_ref(),
                 );
             }
+        }
+    }
+
+    /// The place that the argument `e` of a call gives to a reference parameter: `x` for `&x`,
+    /// and `r` for the reborrow `&*r` of a reference `r`. A raw pointer `p` keeps `*p`, because
+    /// `p[i]` is an element of memory at `p` and not an element of `*p`.
+    pub(crate) fn argument_place<'e>(&self, e: &'e Expr) -> &'e Expr {
+        match (e, crate::hir::prover::without_borrow(e)) {
+            (Expr::Borrow(_), Expr::Dereference(d)) => match d.expr.as_ref() {
+                Expr::Identifier(id)
+                    if matches!(self.lookup_local(id), Some((Type::Borrow { .. }, _))) =>
+                {
+                    &d.expr
+                }
+                _ => crate::hir::prover::without_borrow(e),
+            },
+            (_, place) => place,
         }
     }
 
@@ -1098,6 +1338,7 @@ impl<'a> TypeChecker<'a> {
         // about an extent that the caller does not know.
         let extents = self.callee_extent_values(&callee_params, args, &mut |name| {
             Expr::Identifier(IdentifierExpr {
+                local: None,
                 name: format!("$extent_{}_{}_{name}", span.line, span.column).into(),
                 span: *span,
             })
@@ -1109,15 +1350,26 @@ impl<'a> TypeChecker<'a> {
         let params: Vec<_> = callee_params.iter().map(|(p, _)| p.clone()).collect();
         let requires = callee_requires
             .iter()
-            .map(|req| self.typed_callee_contract(req, &callee_params, &callee_return))
+            .map(|req| {
+                self.typed_callee_contract(
+                    req,
+                    &callee_params,
+                    &callee_return,
+                    crate::hir::check::range_quantifiers::ClauseUse::Goal,
+                )
+            })
             .collect::<Vec<_>>();
         let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
-            let arg = crate::hir::prover::without_borrow(arg);
+            let arg = self.argument_place(arg);
+            // After `let r = &x;`, the argument `*r` is `x`.
+            let read = self.read_through_references_in(arg);
+            let arg = read.as_ref().unwrap_or(arg);
             let value = if crate::hir::prover::is_modelled(arg) {
                 arg.clone()
             } else {
                 Expr::Identifier(IdentifierExpr {
+                    local: None,
                     name: format!("$arg_{}_{}_{i}", span.line, span.column).into(),
                     span: *span,
                 })
@@ -1129,7 +1381,10 @@ impl<'a> TypeChecker<'a> {
             .zip(&callee_requires)
             .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            let at_call = crate::hir::prover::substitute_names(req, &names);
+            let req = crate::hir::check::reference_places::read_through_borrowed_arguments(
+                req, &params, args,
+            );
+            let at_call = crate::hir::prover::substitute_names(&req, &names);
             if !self.prove_expr(&at_call) {
                 // As the program wrote it, with the name of each `const`.
                 let condition = crate::hir::prover::to_source(written)
@@ -1158,14 +1413,14 @@ impl<'a> TypeChecker<'a> {
         };
         let ty = self.check_named_call_expr(expr);
         if let Some(closure) = runs_once {
-            self.consume(&closure);
+            self.consume_use(&closure);
         }
         ty
     }
 
     /// `f` in `Closure_1_call(&mut f)`, when the closure `f` holds a value that its body moves.
     /// Its struct has a drop just then, and the call takes the value.
-    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<String> {
+    fn closure_that_runs_once(&mut self, fc: &FunctionCallExpr) -> Option<IdentifierExpr> {
         let struct_name = fc.name.as_ref().strip_suffix("_call")?;
         if !struct_name.starts_with("Closure_") {
             return None;
@@ -1177,7 +1432,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let ty = Type::Struct(struct_name.into(), None);
-        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.name.to_string())
+        (b.is_mut && !self.drops_glue(&ty).is_empty()).then(|| id.clone())
     }
 
     fn check_named_call_expr(&mut self, expr: &mut Expr) -> Type {
@@ -1278,6 +1533,7 @@ impl<'a> TypeChecker<'a> {
                     if !ty.has_generic_params() {
                         let answer = !self.drops_glue(ty).is_empty();
                         *expr = Expr::Identifier(IdentifierExpr {
+                            local: None,
                             name: if answer { "true" } else { "false" }.into(),
                             span: fc.span,
                         });
@@ -1290,6 +1546,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: _,
                 name,
+                local,
                 type_args,
                 args,
                 span,
@@ -1308,9 +1565,16 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let resolved_name = name.clone();
+                // The local that the call calls, when it calls one. The numbering pass gave it.
+                let callee_var = IdentifierExpr {
+                    local: *local,
+                    name: resolved_name.clone(),
+                    span: *span,
+                };
                 // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
-                if self.lookup(&resolved_name).is_some() {
-                    self.used_vars.insert(resolved_name.clone());
+                if self.lookup_local(&callee_var).is_some() {
+                    let found = local.expect("a call of a local holds the local");
+                    self.used_vars.insert(found);
                 } else if resolved_name.as_ref() == "main" {
                     self.refuse_a_use_of_main(span);
                     return Type::Unknown;
@@ -1318,13 +1582,10 @@ impl<'a> TypeChecker<'a> {
                     self.refuse_a_call_of_a_private_function(resolved_name.as_ref(), span);
                 }
                 // `f(x)` with `f : &F` calls the closure or the function that `f` points at.
-                if let Some((Type::Borrow { inner, .. }, _)) = self.lookup(&resolved_name) {
+                if let Some((Type::Borrow { inner, .. }, _)) = self.lookup_local(&callee_var) {
                     if is_callable(inner) {
                         let callee = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
-                            expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                resolved_name.clone(),
-                                *span,
-                            ))),
+                            expr: Box::new(Expr::Identifier(callee_var.clone())),
                             ty: Some((**inner).clone()),
                             span: *span,
                         });
@@ -1378,19 +1639,19 @@ impl<'a> TypeChecker<'a> {
                 // Reference-argument reborrow bookkeeping (#243): snapshot each base before the
                 // args are checked so the post-call revert can tell a call-duration borrow from
                 // one the return keeps alive.
-                let reborrow_plan =
-                    self.prepare_reference_arg_reborrows(resolved_name.clone(), args.as_slice());
+                let mut reborrow_plan =
+                    self.prepare_reference_arg_reborrows(&callee_var, args.as_slice());
                 // A lane reduction gives a number, so the borrows of its tensors end with the
                 // call. It has no signature for the plan to read. The token of a lane copy keeps
                 // its borrows until its wait.
-                let lane_bases: Vec<(String, Option<Vec<BorrowRecord>>)> =
+                let lane_bases: Vec<(BorrowedVar, Option<Vec<BorrowRecord>>)> =
                     if resolved_name.as_ref().starts_with("lanes::")
                         && resolved_name.as_ref() != "lanes::copy_async"
                         && resolved_name.as_ref() != crate::hir::check::lanes::COPY_ROWS_ASYNC
                         && !self.speculating
                     {
                         args.iter()
-                            .filter_map(Self::arg_reborrow_base)
+                            .filter_map(|arg| self.arg_reborrow_var(arg))
                             .map(|(base, _)| {
                                 let snap = self.borrow.snapshot_base(&base);
                                 (base, snap)
@@ -1399,7 +1660,7 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Vec::new()
                     };
-                if let Some((params, _)) = self.resolve_callee_ref_signature(&resolved_name) {
+                if let Some((params, _)) = self.resolve_callee_ref_signature(&callee_var) {
                     self.fill_caller_arg(&params, args, span);
                 }
                 if resolved_name == "panic".into() {
@@ -1438,12 +1699,15 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     self.holders_in_each(args)
                 };
-                let mut held_names = std::iter::once(resolved_name.to_string()).collect();
+                let mut held_names =
+                    std::iter::once(crate::hir::env::Use::of(&callee_var)).collect();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(std::collections::HashSet::new());
                 let builtin_splat = resolved_name.as_ref() == "splat"
                     && !declared
-                    && !self.lookup("splat").is_some_and(|(ty, _)| is_callable(ty));
+                    && !self
+                        .lookup_local(&callee_var)
+                        .is_some_and(|(ty, _)| is_callable(ty));
                 // The argument of `splat` expects the lane type, so `splat(1.0)` in a `let` of
                 // `<2 x f64>` fills the lanes with an `f64`.
                 let splat_lane = if builtin_splat {
@@ -1458,16 +1722,32 @@ impl<'a> TypeChecker<'a> {
                     None
                 };
                 let atomic_params = self.atomic_params_of(resolved_name.as_ref());
+                let pointer_arguments_before = self.borrow.pointer_arguments.len();
+                let operand_borrows = args.len() > 1 && self.start_operand_borrows();
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    // `&mut x` given to a raw-pointer parameter: the later arguments may borrow
+                    // `x` again, as `check_overlapping_reference_args` allows.
+                    let to_a_pointer = !self.speculating
+                        && Self::is_written_borrow(arg)
+                        && reborrow_plan
+                            .callee_sig
+                            .as_ref()
+                            .and_then(|(params, _)| params.get(i))
+                            .is_some_and(|t| matches!(t, Type::Pointer(..)));
+                    let before_pointer = to_a_pointer.then(|| self.borrow.snapshot());
                     // A tensor that the function's `atomic` clause names is used in an atomic
                     // operation.
                     let atomic_operand = atomic_params.contains(&i)
                         && crate::hir::check::atomic_contracts::passed_tensor(arg).is_some();
                     let outer_operand =
                         std::mem::replace(&mut self.tasks.atomic_operand, atomic_operand);
+                    let result_before = reborrow_plan
+                        .result_derives_from(i)
+                        .then(|| self.borrows_of_the_result_before(arg))
+                        .flatten();
                     self.next_operand(
                         operands,
                         Self::used_after_operand(&held_names, &arg_names, i),
@@ -1479,19 +1759,32 @@ impl<'a> TypeChecker<'a> {
                         .and_then(|(params, _)| params.get(i))
                         .filter(|t| matches!(t, Type::Simd(..)) && is_bare_splat(arg))
                         .cloned();
-                    let ty = if let Some(t) = splat_ty {
-                        self.check_expr_expecting(arg, Some(t), arg_consume)
-                    } else if let Some(lane) = &splat_lane {
-                        self.check_expr_expecting(arg, Some(lane.clone()), arg_consume)
-                    } else if declared {
-                        self.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
-                    } else {
-                        self.check_expr_type_flag(arg, arg_consume)
-                    };
+                    let ty = self.check_operand(operand_borrows, arg, |c, arg| {
+                        if let Some(t) = splat_ty {
+                            c.check_expr_expecting(arg, Some(t), arg_consume)
+                        } else if let Some(lane) = &splat_lane {
+                            c.check_expr_expecting(arg, Some(lane.clone()), arg_consume)
+                        } else if declared {
+                            c.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
+                        } else {
+                            c.check_expr_type_flag(arg, arg_consume)
+                        }
+                    });
                     self.tasks.atomic_operand = outer_operand;
-                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    if let Some(before) = before_pointer {
+                        let made = self.borrow.added_since(&before);
+                        self.borrow.pointer_arguments.extend(made);
+                    }
+                    self.hold_the_value(arg, &ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
+                    if let Some(gave) = self.borrows_the_argument_gave_the_result(result_before) {
+                        reborrow_plan.kept_by_arguments.push((i, gave));
+                    }
                 }
+                self.borrow
+                    .pointer_arguments
+                    .truncate(pointer_arguments_before);
+                self.end_operand_borrows(operand_borrows);
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
                 if resolved_name == "Tensor".into() {
@@ -1533,7 +1826,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.retain_present(
                         base,
                         snap.as_deref().unwrap_or(&[]),
-                        self.current_assignment_target.borrower().as_deref(),
+                        self.current_assignment_target.holder().as_ref(),
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
@@ -1574,9 +1867,9 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // A call through a variable reads the variable, so a task takes it.
-                self.note_task_use(&resolved_name, span);
+                self.note_task_use(&callee_var, span);
                 if let Some((Type::Function(param_types, ret_ty, callee_unsafe), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     // The contract rides on the type, so a call through a name honours it just
                     // as a call through the declaration does.
@@ -1612,7 +1905,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     *ret_ty
                 } else if let Some((Type::Closure(param_types, ret_ty), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     if args.len() != param_types.len() && !self.speculating {
                         self.errors.push(format!(
@@ -1635,15 +1928,15 @@ impl<'a> TypeChecker<'a> {
                     }
                     *ret_ty
                 } else if let Some((Type::Struct(struct_name, _), _)) =
-                    self.lookup(&resolved_name).cloned()
+                    self.lookup_local(&callee_var).cloned()
                 {
                     if struct_name.starts_with("Closure_") {
                         let writes = self.capture_that_a_closure_call_can_write(&struct_name);
-                        self.check_closure_call_conflicts(&resolved_name, writes.as_ref(), span);
+                        self.check_closure_call_conflicts(&callee_var, writes.as_ref(), span);
                         // A call uses up a closure that runs once.
                         let once = self.mono.closures_that_run_once.get(&struct_name).cloned();
                         if let (Some(moved), false) = (once, self.speculating) {
-                            if self.is_moved(&resolved_name) {
+                            if self.is_moved_use(&callee_var) {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4001,
                                     format!(
@@ -1653,7 +1946,7 @@ impl<'a> TypeChecker<'a> {
                                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                                 );
                             } else {
-                                self.consume(&resolved_name);
+                                self.consume_use(&callee_var);
                             }
                         }
                         let call_name = format!("{}_call", struct_name);
@@ -1705,10 +1998,10 @@ impl<'a> TypeChecker<'a> {
                             );
 
                             let mut new_args = vec![Expr::Borrow(BorrowExpr {
-                                expr: Box::new(Expr::Identifier(IdentifierExpr::new(
-                                    resolved_name.clone(),
-                                    Span::default(),
-                                ))),
+                                expr: Box::new(Expr::Identifier(IdentifierExpr {
+                                    local: callee_var.local,
+                                    ..IdentifierExpr::new(resolved_name.clone(), Span::default())
+                                })),
                                 is_mut: true,
                                 span: Span::default(),
                             })];
@@ -1717,6 +2010,7 @@ impl<'a> TypeChecker<'a> {
                             *expr = Expr::FunctionCall(FunctionCallExpr {
                                 owner_type_args: None,
                                 name: call_name.into(),
+                                local: None,
                                 type_args: None,
                                 args: new_args,
                                 span: Span::default(),
@@ -2483,7 +2777,11 @@ impl<'a> TypeChecker<'a> {
                 if let (Type::Pointer(p_inner, p_place, _), Type::Pointer(a_inner, a_place, _)) =
                     (param_ty, &arg_ty)
                 {
-                    if p_place != a_place && self.is_assignable(p_inner, a_inner) {
+                    if !self
+                        .transfer_cost_graph
+                        .is_same_pointer_place(p_place, a_place)
+                        && self.is_assignable(p_inner, a_inner)
+                    {
                         let memory = |place: &Option<crate::syntax::Placement>| match place {
                             Some(p) => p.as_written(),
                             None => "host memory".to_string(),
@@ -3403,7 +3701,10 @@ impl<'a> TypeChecker<'a> {
         } else {
             for (i, param) in generic_func.generics.iter().enumerate() {
                 if i < explicit_generic_args.len() {
-                    mapping.insert(param.name().into(), explicit_generic_args[i].clone());
+                    let written = self
+                        .transfer_cost_graph
+                        .with_complete_placements(&explicit_generic_args[i]);
+                    mapping.insert(param.name().into(), written.into_owned());
                 }
             }
             // Which argument first bound each generic name, so a later conflict can say where
@@ -3441,7 +3742,7 @@ impl<'a> TypeChecker<'a> {
                                 name,
                                 param_ty,
                                 arg_ty,
-                                Self::const_extent_note(param_ty, &arg_ty),
+                                self.const_extent_note(param_ty, &arg_ty),
                                 Self::dim_conflict_note(param_ty, &arg_ty, &mapping, &bound_by, i + 1)
                             ),
                             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
@@ -3507,16 +3808,18 @@ impl<'a> TypeChecker<'a> {
                         if !self.bound_holds(&bound, &concrete_ty) {
                             if !self.speculating {
                                 // For `Send` and `Sync`, say which field is the reason.
-                                let why =
-                                    super::thread_safety::ThreadTrait::from_name(&bound.trait_name)
-                                        .and_then(|which| {
-                                            self.why_not_thread_trait(&concrete_ty, which)
-                                        })
-                                        .map(|why| format!(": {why}"))
-                                        .unwrap_or_default();
+                                let why = self
+                                    .env
+                                    .thread_trait(&bound.trait_name)
+                                    .and_then(|which| {
+                                        self.why_not_thread_trait(&concrete_ty, which)
+                                    })
+                                    .map(|why| format!(": {why}"))
+                                    .unwrap_or_default();
+                                let bound_shown = self.env.display_bound(&bound);
                                 self.errors.push(format!(
                                     "Type '{}' does not implement trait '{}' required by parameter '{}'{}",
-                                    concrete_ty, bound, g_name, why
+                                    concrete_ty, bound_shown, g_name, why
                                 ));
                             }
                             success = false;
@@ -4647,7 +4950,7 @@ impl<'a> TypeChecker<'a> {
                 if !obj_is_ref {
                     // Through a shared reference, a `mut` variable would not help.
                     let read_only = (!through_shared)
-                        .then(|| self.read_only_root(obj))
+                        .then(|| self.read_only_root(obj).cloned())
                         .flatten();
                     if let Some(root) = read_only {
                         let what = format!("`{method}`, which takes `&mut self`, cannot change it");
@@ -4714,6 +5017,7 @@ impl<'a> TypeChecker<'a> {
         let mut func_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+            local: None,
             type_args: None,
             args: call_args,
             span,
@@ -4751,6 +5055,31 @@ impl<'a> TypeChecker<'a> {
 
     /// `r.f()` for a method `f` that takes `self` by value passes `*r`. A reference cannot give
     /// away a value that is not `Copy` (E4008).
+    /// Whether `place` is an index, `a[i]`, or reaches one through fields, `a[i].f`.
+    fn indexes_into(place: &Expr) -> bool {
+        match place {
+            Expr::IndexAccess(_) => true,
+            Expr::MemberAccess(m) => Self::indexes_into(&m.base),
+            _ => false,
+        }
+    }
+
+    /// Whether `method`, called on `receiver`, takes `&mut self`. It looks at the receiver's type
+    /// without checking the receiver, so the checker can still change how the receiver is read.
+    fn method_takes_mut_self(&mut self, receiver: &Expr, method: &crate::symbol::Symbol) -> bool {
+        let ty = match self.operand_type_without_diagnostics(receiver) {
+            Type::Borrow { inner, .. } => *inner,
+            ty => ty,
+        };
+        let prev = std::mem::replace(&mut self.speculating, true);
+        let found = self.resolve_method_in_impls(&ty, method, &mut HashMap::new());
+        self.speculating = prev;
+        matches!(
+            found.as_ref().and_then(|(m, _)| m.params.first()),
+            Some((_, Type::Borrow { is_mut: true, .. }))
+        )
+    }
+
     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
         match base_ty {
             Type::Borrow { inner, .. } if inner.is_linear() && !self.is_copy(inner) => {
@@ -4794,12 +5123,17 @@ impl<'a> TypeChecker<'a> {
                 }
                 // Found before the check rewrites `v[i]` into a call: the variable that
                 // changes if the method changes its receiver.
-                let receiver_root = self.changed_root(obj);
+                let receiver_root = self.changed_root(obj).cloned();
                 // A call that gives the receiver runs as in a `let`, so it moves what it takes:
                 // `r.unwrap().len()` moves `r`.
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
                 // Found before the check too: the place that the call uses after its arguments.
                 let receiver_place = Self::place_used_after_arguments(obj);
+                // `v[i].grow(..)`, where `grow` takes `&mut self`, changes the element. So the
+                // receiver goes through `index_mut`, as `&mut v[i]` does.
+                if Self::indexes_into(obj) && self.method_takes_mut_self(obj, _method) {
+                    self.index_through_index_mut(obj);
+                }
                 let before_operands = if args.is_empty() && !receiver_is_a_call {
                     None
                 } else {
@@ -4866,10 +5200,10 @@ impl<'a> TypeChecker<'a> {
                 // generic deduction would see it moved and yield `Unknown` — reuse these instead.
                 let mut borrowed_snapshots = HashMap::new();
                 for operand in std::iter::once(&**obj).chain(args.iter()) {
-                    if let Some((base, _)) = Self::arg_reborrow_base(operand) {
+                    if let Some((base, _)) = self.arg_reborrow_var(operand) {
                         borrowed_snapshots
                             .entry(base.clone())
-                            .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                            .or_insert_with(|| self.borrow.snapshot_base(&base));
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
@@ -4880,16 +5214,26 @@ impl<'a> TypeChecker<'a> {
                 };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+                let mut kept_by_arguments = Vec::new();
                 let held = !args.is_empty()
                     && self.hold_for_the_arguments(
                         receiver_place.as_ref(),
                         false,
                         before_operands.as_ref(),
                     );
+                let operand_borrows = !args.is_empty() && self.start_operand_borrows();
+                // `v[0].add(grow(&mut v))` must not compile: `grow` could free the element.
+                let receiver_hold = !args.is_empty()
+                    && self.borrow_the_receiver_for_the_arguments(
+                        receiver_place.as_ref(),
+                        &base_ty,
+                        _method.as_ref(),
+                    );
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    let result_before = self.borrows_of_the_result_before(arg);
                     self.next_operand(
                         operands,
                         Self::used_after_operand(&held_names, &arg_names, i),
@@ -4899,32 +5243,38 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let before_arg = (self.current_assignment_target.borrower().is_some()
+                    let before_arg = (self.current_assignment_target.holder().is_some()
                         && !self.speculating)
                         .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
-                    let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
+                    let expected = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty);
+                    let ty = self.check_operand(operand_borrows, arg, |c, arg| match expected {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
-                            self.check_whole_value(arg, |c, e| c.check_expr_type(e))
+                            c.check_whole_value(arg, |c, e| c.check_expr_type(e))
                         }
-                        None => self.check_expr_type(arg),
+                        None => c.check_expr_type(arg),
                         Some(init_ty) => {
-                            let prev = self.expected_type.replace(init_ty);
-                            let ty = self.check_expr_type(arg);
-                            self.expected_type = prev;
+                            let prev = c.expected_type.replace(init_ty);
+                            let ty = c.check_expr_type(arg);
+                            c.expected_type = prev;
                             ty
                         }
-                    };
+                    });
                     if let (Some((before, mark)), Some(target)) =
-                        (&before_arg, self.current_assignment_target.borrower())
+                        (&before_arg, self.current_assignment_target.holder())
                     {
                         if !self.type_can_hold_reference(&ty) {
                             self.forget_new_borrows_of_tracked(&target, before, mark);
                         }
                     }
-                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    self.hold_the_value(arg, &ty, arg_names.get(i), &mut held_names);
+                    if let Some(gave) = self.borrows_the_argument_gave_the_result(result_before) {
+                        kept_by_arguments.push((i, gave));
+                    }
                     checked_arg_types.push(ty);
                 }
+                self.end_the_receiver_borrow(receiver_hold);
+                self.end_operand_borrows(operand_borrows);
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
                 self.refuse_a_move_of_the_receiver(
@@ -4942,6 +5292,7 @@ impl<'a> TypeChecker<'a> {
                         let func_call = Expr::FunctionCall(FunctionCallExpr {
                             owner_type_args: None,
                             name: crate::symbol::Symbol::from(mangled_name.as_str()),
+                            local: None,
                             type_args: None,
                             args: args.clone(),
                             span: Span::default(),
@@ -5123,7 +5474,8 @@ impl<'a> TypeChecker<'a> {
                         .chain(args.iter())
                         .zip(generic_method.params.iter())
                         .filter_map(|(operand, (_, param_ty))| match param_ty {
-                            Type::Borrow { is_mut, .. } => Self::arg_reborrow_base(operand)
+                            Type::Borrow { is_mut, .. } => self
+                                .arg_reborrow_var(operand)
                                 .map(|(base, path)| (base, path, *is_mut)),
                             _ => None,
                         })
@@ -5136,11 +5488,19 @@ impl<'a> TypeChecker<'a> {
                                 if !Self::is_ref_type(param_ty)
                                     && self.result_can_hold_reference(param_ty) =>
                             {
-                                Some(id.name.to_string())
+                                Some(self.holder_of_use(id))
                             }
                             _ => None,
                         })
                         .collect::<Vec<_>>();
+                    self.copies_out_of_the_receiver(
+                        obj,
+                        args,
+                        &generic_method.params,
+                        &checked_arg_types,
+                        &borrowed_snapshots,
+                        &mut borrows,
+                    );
                     Self::add_held_borrows(&mut borrows, &held, &borrowed_snapshots);
                     self.check_overlapping_borrows(
                         &borrows,
@@ -5159,7 +5519,8 @@ impl<'a> TypeChecker<'a> {
                             if !matches!(base_ty, Type::Pointer(..))
                                 && !matches!(**obj, Expr::Borrow(_)) =>
                         {
-                            Self::arg_reborrow_base(obj).map(|(base, path)| (base, path, *is_mut))
+                            self.arg_reborrow_var(obj)
+                                .map(|(base, path)| (base, path, *is_mut))
                         }
                         _ => None,
                     };
@@ -5173,7 +5534,9 @@ impl<'a> TypeChecker<'a> {
                     );
                     if takes_mut_self && !matches!(base_ty, Type::Borrow { .. } | Type::Pointer(..))
                     {
-                        self.changed_vars.extend(receiver_root.clone());
+                        if let Some(root) = &receiver_root {
+                            self.note_changed(root);
+                        }
                     }
                     if takes_mut_self {
                         self.note_a_change_to(obj);
@@ -5216,9 +5579,9 @@ impl<'a> TypeChecker<'a> {
                     {
                         match &**obj {
                             Expr::Identifier(id)
-                                if !self.refuse_move_behind_ref(&id.name, &id.name, &id.span) =>
+                                if !self.refuse_move_behind_ref(id, &id.name, &id.span) =>
                             {
-                                self.consume(&id.name);
+                                self.consume_use(id);
                             }
                             // `p.a.take()` moves `p.a` out of `p`, as `take(p.a)` does.
                             Expr::MemberAccess(_) => self.move_field_out(obj, &base_ty),
@@ -5250,15 +5613,15 @@ impl<'a> TypeChecker<'a> {
                             && !self.type_can_hold_reference(&ret_ty);
                     if holds_no_reference && !self.speculating {
                         if let Some(before) = &before_operands {
-                            let bases: Vec<crate::symbol::Symbol> =
+                            let bases: Vec<crate::hir::borrow_cx::BorrowedVar> =
                                 self.borrow.snapshot().into_keys().collect();
                             for base in bases {
                                 let prev: &[BorrowRecord] =
                                     before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
                                 self.borrow.retain_present(
-                                    base.as_ref(),
+                                    &base,
                                     prev,
-                                    self.current_assignment_target.borrower().as_deref(),
+                                    self.current_assignment_target.holder().as_ref(),
                                 );
                             }
                         }
@@ -5298,8 +5661,8 @@ impl<'a> TypeChecker<'a> {
                     // holds. After `let r = m.get_mut()` with `m : &mut S`, `r` holds every
                     // borrow `m` holds.
                     if returns_ref && summary.holds(0) && !self.speculating {
-                        if let Some((receiver, _)) = Self::arg_reborrow_base(obj) {
-                            self.copy_borrows_to_call_result(&receiver);
+                        if let Some((receiver, _)) = self.arg_reborrow_var(obj) {
+                            self.copy_borrows_to_call_result(&as_holder(&receiver));
                         }
                     }
                     if returns_ref && !self.speculating {
@@ -5309,6 +5672,7 @@ impl<'a> TypeChecker<'a> {
                             &method_params,
                             &summary,
                             &borrowed_snapshots,
+                            &kept_by_arguments,
                             (Self::is_mut_ref(&ret_ty), holds_ref),
                             &method_span,
                         );
@@ -5359,6 +5723,7 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
+                        route_index: None,
                         span: method_span,
                     });
                     // Mark it so the per-seam obligation in `check_transfer_expr` sends
@@ -5378,6 +5743,7 @@ impl<'a> TypeChecker<'a> {
                         shared: false,
                         read_only_source: false,
                         source_borrowed_for_call: false,
+                        route_index: None,
                         span: Span::default(),
                     });
                 } else if _method.as_ref() == "as_ptr" || **_method == *"as_mut_ptr" {
@@ -5395,7 +5761,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Tensor(el, _, place) => {
                             // The tensor can be written through the pointer, so it changes.
                             if is_mut {
-                                self.changed_vars.extend(receiver_root.clone());
+                                if let Some(root) = &receiver_root {
+                                    self.note_changed(root);
+                                }
                                 self.note_a_change_to(obj);
                             }
                             base_ty = element_pointer(is_mut, el, place);
@@ -5461,7 +5829,9 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     // A method that is not found might have changed its receiver; assume so,
                     // so the error does not also bring a warning that its `mut` is not needed.
-                    self.changed_vars.extend(receiver_root.clone());
+                    if let Some(root) = &receiver_root {
+                        self.note_changed(root);
+                    }
                     if _method.as_ref() == "is_standard_error" {
                         // `print_s!` and `println_s!` call it on their first argument.
                         if !self.speculating {
@@ -5510,10 +5880,11 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn resolve_callee_ref_signature(
         &self,
-        resolved_name: &str,
+        callee: &IdentifierExpr,
     ) -> Option<(Vec<Type>, Type)> {
+        let resolved_name = callee.name.as_ref();
         if let Some((Type::Function(params, ret, _) | Type::Closure(params, ret), _)) =
-            self.lookup(resolved_name)
+            self.lookup_local(callee)
         {
             return Some((params.clone(), (**ret).clone()));
         }
@@ -5522,7 +5893,7 @@ impl<'a> TypeChecker<'a> {
         // line up with the call's arguments. Without this, a reborrow through a closure (`let r =
         // f(m); insert(m, ..)`) was tracked by nothing — the escape rule caught the unsound case only
         // incidentally, and over-rejected the sound one (#269).
-        let closure_call: Option<String> = match self.lookup(resolved_name) {
+        let closure_call: Option<String> = match self.lookup_local(callee) {
             Some((Type::Struct(sname, _), _)) if sname.starts_with("Closure_") => {
                 Some(format!("{}_call", sname))
             }
@@ -5942,7 +6313,7 @@ impl<'a> TypeChecker<'a> {
     /// variable that holds a function is refused: the code generators call `f` by its name.
     fn check_map_function(&mut self, arg: &mut Expr, el: &ElementType) -> ElementType {
         let named = match &*arg {
-            Expr::Identifier(id) if self.lookup(&id.name).is_none() => Some(id.name.clone()),
+            Expr::Identifier(id) if self.lookup_local(id).is_none() => Some(id.name.clone()),
             _ => None,
         };
         let arg_ty = self.check_expr_type(arg);

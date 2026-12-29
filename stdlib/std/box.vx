@@ -16,8 +16,6 @@ import std::alloc;
 /// Dropping it drops the value, then frees the allocation.
 pub struct Box<T> {
   pub get ptr : *mut T,
-
-  invariant true,
 }
 
 // A `Box<T>` owns its `T`s, so it crosses tasks as a `T` does.
@@ -39,9 +37,7 @@ Box<T> {
       box_out_of_memory();
     }
     unsafe { *p = val; }
-    return Box<T> {
-      ptr : p
-    };
+    return Box<T> { ptr : p };
   }
 
   /// A reference to the value. It keeps the box borrowed while it is in use.
@@ -74,9 +70,7 @@ Box<T> {
   /// The box of `p`, a pointer that `into_raw` gave. The box owns the value again, so it drops
   /// the value. Give each pointer from `into_raw` to `from_raw` once.
   pub unsafe fn from_raw(p : *mut T) -> Box<T> {
-    return Box<T> {
-      ptr : p
-    };
+    return Box<T> { ptr : p };
   }
 }
 

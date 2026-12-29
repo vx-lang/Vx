@@ -9,7 +9,7 @@
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
 // RUN: FileCheck %s --check-prefixes=CHECK,AST --input-file=%t.ast.metal
 
-// The blocks, the lanes, and `j` of 0..8 are `for` loops.
+// The blocks, the multi-pass lanes (`0..64 across lanes(32)`), and `j` of 0..8 are `for` loops.
 // CHECK-LABEL: kernel void sums(
 // CHECK: for (int [[B:v[0-9]+]] = {{v[0-9]+}}; [[B]] < {{v[0-9]+}}; [[B]] = (int)((uint)[[B]] + (uint){{v[0-9]+}})) {
 // CHECK: for (int [[L:v[0-9]+]] = {{v[0-9]+}}; [[L]] < {{v[0-9]+}}; [[L]] = (int)((uint)[[L]] + (uint){{v[0-9]+}})) {
@@ -23,7 +23,7 @@
 pub fn sums(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>, n : i32, m : u32) -> void {
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
-      for l in 0..32 across lanes {
+      for l in 0..64 across lanes(32) {
         let mut s : f32 = 0.0;
         for j in 0..8 {
           s = s + x[l * 8 + j];

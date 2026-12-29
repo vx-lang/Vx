@@ -97,6 +97,6 @@ fn main() -> i32 {
 
 // --emit-llvm stops at the LLVM dialect, where the same function is an llvm.func. The
 // buffers are too large for the stack, so they are heap allocations.
-// LLVM-LABEL: llvm.func {{(hidden )?}}@test_f32() -> i32
+// LLVM-LABEL: llvm.func internal @test_f32() -> i32
 // LLVM: llvm.call @malloc
-// LLVM-LABEL: llvm.func {{(hidden )?}}@test_bf16() -> i32
+// LLVM-LABEL: llvm.func internal @test_bf16() -> i32

@@ -1,0 +1,63 @@
+//===- a_loop_that_declares_its_own_variable_keeps_the_outer_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop body declares its own `n` and changes it. That `n` is another variable, so in the
+// body and after the loop the outer `n` still has its value, and a `comptime` block can read it.
+// The compiler used to drop the value of each variable of the name that a loop body writes, and
+// gave E3033.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: for 15, while 6, block 7
+
+fn in_a_for_loop(v : i32) -> i32 {
+  let n = 5;
+  let mut total = 0;
+  for k in 0..2 {
+    total = total + comptime {
+      n
+    };
+    let mut n = v;
+    n = n + k;
+    let _r = n;
+  }
+  return total + comptime {
+    n
+  };
+}
+
+fn in_a_while_loop(v : i32) -> i32 {
+  let n = 6;
+  let mut k = 0;
+  while k < 2 {
+    let mut n = v;
+    n = n + 1;
+    let _r = n;
+    k = k + 1;
+  }
+  return comptime {
+    n
+  };
+}
+
+fn in_a_block_of_the_body(v : i32) -> i32 {
+  let n = 7;
+  for _k in 0..2 {
+    if v > 0 {
+      let mut n = v;
+      n = n * 2;
+      let _r = n;
+    }
+  }
+  return comptime {
+    n
+  };
+}
+
+fn main() -> i32 {
+  println!("for {}, while {}, block {}", in_a_for_loop(1), in_a_while_loop(1), in_a_block_of_the_body(1));
+  return 0;
+}

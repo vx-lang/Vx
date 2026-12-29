@@ -457,7 +457,15 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek_n(n).kind,
             TokenType::Struct | TokenType::Enum | TokenType::Trait
-        ) || self.at_const_item_at(n)
+        ) || self.at_sealed_trait(n)
+            || self.at_const_item_at(n)
+    }
+
+    /// Whether `sealed trait` starts `n` tokens ahead. `sealed` is a keyword only before `trait`,
+    /// so a variable can still be named `sealed`.
+    fn at_sealed_trait(&self, n: usize) -> bool {
+        self.peek_n(n).kind == TokenType::Identifier("sealed")
+            && self.peek_n(n + 1).kind == TokenType::Trait
     }
 
     /// Whether `pub`, `pkg` or `ws` starts a struct, an enum, a trait or a constant here.
@@ -659,6 +667,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Function {
+            locals: Vec::new(),
             is_unsafe,
             visibility: crate::gid::Visibility::Private,
             exported: false,
@@ -896,15 +905,16 @@ impl<'a> Parser<'a> {
                             )))
                         }
                     };
+                    // A part after a `-` can be a number, as in `x86-64-v3`.
                     while self.match_token(&TokenType::Minus) {
                         match &self.advance().kind {
-                            TokenType::Identifier(s) => {
+                            TokenType::Identifier(s) | TokenType::Number(s) => {
                                 name.push('-');
                                 name.push_str(s);
                             }
                             other => {
                                 return Err(self.error(&format!(
-                                    "`isa:` expects a name after '-', got {:?}",
+                                    "`isa:` expects a name or a number after '-', got {:?}",
                                     other
                                 )))
                             }
@@ -2037,6 +2047,7 @@ impl<'a> Parser<'a> {
             methods,
             assoc_types,
             visibility: Visibility::Private,
+            sealed: false,
         })
     }
 
@@ -2188,11 +2199,17 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut method = self.parse_function()?;
-            method.visibility = self.level_in_block(
-                visibility,
-                block.as_ref().map(|(level, _)| *level),
-                &pub_token,
-            )?;
+            // The checker gives a method of a trait impl the level of its trait and its impl.
+            // `Public` here keeps it out of internal linkage, because other files call it.
+            method.visibility = if trait_name.is_some() {
+                Visibility::Public
+            } else {
+                self.level_in_block(
+                    visibility,
+                    block.as_ref().map(|(level, _)| *level),
+                    &pub_token,
+                )?
+            };
             method.doc_comment = doc_comment;
             // A method of a generic impl block has the block's parameters in scope, so the
             // method is generic too even when it declares none of its own. Saying so here is
@@ -2515,11 +2532,31 @@ impl<'a> Parser<'a> {
                     }
                 }
                 externs.extend(block);
-            } else if self.check(&TokenType::Trait) {
+            } else if self.peek().kind == TokenType::Identifier("sealed")
+                && matches!(
+                    self.peek_n(1).kind,
+                    TokenType::Pub | TokenType::Identifier("pkg") | TokenType::Identifier("ws")
+                )
+                && self.peek_n(2).kind == TokenType::Trait
+            {
+                return Err(self.error("write `pub sealed trait`: the level comes first"));
+            } else if self.check(&TokenType::Trait) || self.at_sealed_trait(0) {
                 let start = self.peek().clone();
+                let sealed = self.at_sealed_trait(0);
+                if sealed {
+                    self.advance();
+                }
                 let mut t = self.parse_trait_decl()?;
                 self.declare_type(&mut type_defined_at, &t.name, &start)?;
+                if sealed && type_level != Visibility::Public {
+                    return Err(self.error_at(
+                        &start,
+                        "`sealed` needs `pub`: a file that cannot name the trait cannot implement \
+                         it either. Write `pub sealed trait`, or remove `sealed`",
+                    ));
+                }
                 t.visibility = type_level;
+                t.sealed = sealed;
                 traits.push(t);
             } else if self.check(&TokenType::Unsafe)
                 && matches!(self.peek_n(1).kind, TokenType::Impl)
@@ -2604,6 +2641,16 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let mut f = self.parse_function()?;
+                // C calls `main` with `argc` and `argv`, whatever types its parameters name. Only
+                // the `main` that `give_main_its_root` writes takes them, so a program never
+                // reads them as other types.
+                if takes_parameters_without_a_root(&f) && !self.recording() {
+                    return Err(self.error_at(
+                        &start,
+                        "A `main` without a `Root` cannot take parameters. To read the command \
+                         line, write `fn main(root : Root, args : Vec<String>) -> i32`",
+                    ));
+                }
                 // A generic function becomes one copy per type, each with its own name, so
                 // there is no single name to export.
                 if exported && !f.generics.is_empty() && !self.recording() {
@@ -2911,6 +2958,11 @@ fn takes_a_root_and_more(params: &[(crate::symbol::Symbol, Type)]) -> bool {
     }
 }
 
+/// Whether `f` is a `main` with parameters and no `Root` first.
+fn takes_parameters_without_a_root(f: &Function) -> bool {
+    f.name.as_ref() == "main" && f.params.first().is_some_and(|(_, t)| !is_a_root(t))
+}
+
 /// Whether `f` is the `main` that `give_main_its_root` writes, which makes the `Root` of the
 /// program.
 pub(crate) fn makes_the_root(f: &Function) -> bool {
@@ -2955,6 +3007,26 @@ mod tests {
         false
     )]
     fn main_takes_a_root_and_only_the_command_line(#[case] input: &str, #[case] parses: bool) {
+        let tokens = Lexer::new(input).tokenize();
+        assert_eq!(
+            Parser::new(&tokens, input).parse().is_ok(),
+            parses,
+            "{input}"
+        );
+    }
+
+    /// A `main` without a `Root` takes no parameters. A method named `main` can take any.
+    #[rstest]
+    #[case("fn main() -> i32 { return 0; }", true)]
+    #[case("fn main(argc : i32) -> i32 { return 0; }", false)]
+    #[case("fn main(argc : i32, argv : *mut *mut i8) -> i32 { return 0; }", false)]
+    #[case("fn main(args : Vec<String>) -> i32 { return 0; }", false)]
+    #[case("pub fn main(n : i32) -> i32 { return n; }", false)]
+    #[case(
+        "struct S {} impl S { fn main(self : &S, n : i32) -> i32 { return n; } }",
+        true
+    )]
+    fn main_without_a_root_takes_no_parameters(#[case] input: &str, #[case] parses: bool) {
         let tokens = Lexer::new(input).tokenize();
         assert_eq!(
             Parser::new(&tokens, input).parse().is_ok(),
@@ -3164,6 +3236,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     arrivals: _,
                     max_registers: _,
                     split: _,
+                    region_index: _,
                 })),
             span: _,
         }) = &func.body[0]
@@ -3194,6 +3267,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let program = parser.parse().unwrap();
         let func = &program.functions[0];
         if let Statement::LetDecl(LetDeclStmt {
+            local: _,
             name,
             is_mut,
             ty_ann: ty,
@@ -3353,6 +3427,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         let mut parser = Parser::new(&tokens, input);
         let program = parser.parse().unwrap();
         if let Statement::ForLoop(ForLoopStmt {
+            local: _,
             iter,
             iterable,
             body,
@@ -3550,6 +3625,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     arrivals: _,
                     max_registers: _,
                     split: _,
+                    region_index: _,
                 })),
             span: _,
         }) = &func.body[0]
@@ -3748,6 +3824,52 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
         assert_eq!(s.fields[0].0.as_ref(), name, "{input}");
         let level = crate::syntax::decl::FieldLevel { read, write };
         assert_eq!(s.field_levels, vec![level], "{input}");
+    }
+
+    /// `sealed` before `trait`. It needs `pub`, and it can still name a variable. `Err` holds a
+    /// part of the error for a program that the parser refuses.
+    #[rstest]
+    #[case("pub sealed trait T { fn f(self : &Self) -> i64; }", Ok(true))]
+    #[case("pub { sealed trait T { fn f(self : &Self) -> i64; } }", Ok(true))]
+    #[case("pub trait T { fn f(self : &Self) -> i64; }", Ok(false))]
+    #[case(
+        "pub trait T { fn f(self : &Self) -> i64; } fn g() -> i64 { let sealed = 1; return sealed; }",
+        Ok(false)
+    )]
+    #[case(
+        "pkg sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed trait T { fn f(self : &Self) -> i64; }",
+        Err("`sealed` needs `pub`")
+    )]
+    #[case(
+        "sealed pub trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed pkg trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    #[case(
+        "sealed ws trait T { fn f(self : &Self) -> i64; }",
+        Err("write `pub sealed trait`")
+    )]
+    fn a_sealed_trait_is_pub(#[case] input: &str, #[case] expected: Result<bool, &str>) {
+        let tokens = Lexer::new(input).tokenize();
+        let parsed = Parser::new(&tokens, input).parse();
+        match expected {
+            Ok(sealed) => {
+                let program = parsed.unwrap_or_else(|e| panic!("{input}: {e:?}"));
+                assert_eq!(program.traits[0].sealed, sealed, "{input}");
+                assert_eq!(program.traits[0].visibility, Visibility::Public, "{input}");
+            }
+            Err(part) => {
+                let error = format!("{:?}", parsed.expect_err(input));
+                assert!(error.contains(part), "{input}: {error}");
+            }
+        }
     }
 
     /// The level of the impl in each `head` that the parser takes, or a part of its error.

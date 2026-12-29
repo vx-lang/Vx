@@ -11,7 +11,8 @@
 // The SECTION check: the object asks the linker to keep its code at a multiple of 64. The ASM
 // checks: the jump back to the top of the loop in `steps_to_one` goes to a multiple of 64, an
 // address whose last two hex digits are 00, 40, 80 or c0. The OUT check: the program still prints
-// the right count.
+// the right count. `steps_to_one` is `pub`, so that LLVM keeps it as a function of its own for
+// the checks to read.
 //
 // REQUIRES: x86_64
 // Only because the ASM checks name x86-64 instructions.
@@ -36,7 +37,7 @@ import std::vec;
 
 // The steps from `n` down to 1 in the 3n + 1 problem: halve an even number, and take 3n + 1 of
 // an odd one.
-fn steps_to_one(n: i64) -> i64 {
+pub fn steps_to_one(n: i64) -> i64 {
   let mut x = n;
   let mut steps : i64 = 0;
   while x != 1 {

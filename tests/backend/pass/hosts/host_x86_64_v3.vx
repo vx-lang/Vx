@@ -1,0 +1,6 @@
+Topology Host {
+  arch: x86_64,
+  isa: x86-64-v3,
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM]
+}

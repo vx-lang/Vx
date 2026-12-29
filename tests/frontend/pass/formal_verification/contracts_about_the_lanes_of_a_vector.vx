@@ -1,0 +1,120 @@
+//===- contracts_about_the_lanes_of_a_vector.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 149 7 -50 9 1 40 44 30 396 5
+//
+// The prover knows each lane `v[k]` of a vector as a number. A vector value gives a fact about
+// each lane: after `let c = a + b`, it knows `c[k] == a[k] + b[k]`. Each function proves its
+// `ensures` from such facts:
+// - `add_lanes`: an operation on two vectors, in a `return`.
+// - `from_a_splat`: `splat(x)`, which has `x` in each lane.
+// - `negate`: `-a`, which negates each lane.
+// - `a_lane_write`: a write of one lane keeps the facts about the other lanes.
+// - `widen_and_halve`: a cast of each lane, and a shift of each lane by a `splat`.
+// - `narrow`: a cast to `i8` wraps each lane, so 300 becomes 44.
+// - `an_assignment`: `v = a - b`, as in a `let`.
+// - `through_a_call`: the `ensures` of `add_lanes` about each lane of its result.
+// - `from_a_tensor`: lanes read from a tensor, as a SIMD kernel does.
+
+import core::iter;
+import core::simd;
+
+fn add_lanes(a : <4 x i16>, b : <4 x i16>) -> <4 x i16>
+requires range(0, 4).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 100i16)
+requires range(0, 4).all(| k : i64 | 0i16 <= b[k as usize] && b[k as usize] < 100i16)
+ensures range(0, 4).all(| k : i64 | 0i16 <= return[k as usize] && return[k as usize] < 200i16) {
+  return a + b;
+}
+
+fn from_a_splat(x : i32) -> i32
+ensures return == x {
+  let v : <8 x i32> = splat(x);
+  return v[3];
+}
+
+fn negate(a : <4 x i16>) -> <4 x i16>
+requires range(0, 4).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 100i16)
+ensures range(0, 4).all(| k : i64 | -100i16 < return[k as usize] && return[k as usize] <= 0i16) {
+  return -a;
+}
+
+fn a_lane_write(v : <4 x i32>) -> <4 x i32>
+requires v[0] == 1i32
+ensures return[0] == 1i32 && return[1] == 9i32 {
+  let mut r = v;
+  r[1] = 9i32;
+  return r;
+}
+
+// Lane k is `a[k] * 2`, shifted right by 1 bit.
+fn widen_and_halve(a : <8 x i16>) -> <8 x i32>
+requires range(0, 8).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 1000i16)
+ensures range(0, 8).all(| k : i64 | 0i32 <= return[k as usize] && return[k as usize] < 1000i32) {
+  let w = (a as i32) * splat(2i32);
+  return w >> splat(1i32);
+}
+
+fn narrow(a : <4 x i32>) -> <4 x i8>
+requires a[0] == 300i32
+ensures return[0] == 44i8 {
+  return a as i8;
+}
+
+fn an_assignment(a : <4 x i32>, b : <4 x i32>) -> i32
+requires a[2] == 50i32 && b[2] == 20i32
+ensures return == 30i32 {
+  let mut v = a;
+  v = a - b;
+  return v[2];
+}
+
+fn through_a_call(a : <4 x i16>) -> i16
+requires range(0, 4).all(| k : i64 | 0i16 <= a[k as usize] && a[k as usize] < 100i16)
+ensures return < 400i16 {
+  let c = add_lanes(a, a);
+  return c[0] + c[3];
+}
+
+// The sum of lanes 0 and 3, after 1 is added to each of the first 4 elements of `f`.
+fn from_a_tensor(f : &Tensor<i16, [8]>) -> i16
+requires range(0, 8).all(| i : i64 | 0i16 <= f[i as usize] && f[i as usize] < 100i16)
+ensures 0i16 <= return && return < 202i16 {
+  let mut v : <4 x i16> = splat(0i16);
+  v[0] = f[0];
+  v[1] = f[1];
+  v[2] = f[2];
+  v[3] = f[3];
+  let w = v + splat(1i16);
+  return w[0] + w[3];
+}
+
+fn main() -> i32 {
+  let a : <4 x i16> = splat(50i16);
+  let b : <4 x i16> = splat(99i16);
+  let sum = add_lanes(a, b);
+  let mut one : <4 x i32> = splat(1i32);
+  one[1] = 2i32;
+  let written = a_lane_write(one);
+  let h : <8 x i16> = splat(40i16);
+  let halved = widen_and_halve(h);
+  let fifty : <4 x i32> = splat(50i32);
+  let three_hundred : <4 x i32> = splat(300i32);
+  let narrowed = narrow(three_hundred);
+  let twenty : <4 x i32> = splat(20i32);
+  let mut f : Tensor<i16, [8]> = Tensor<i16, [8]>::new();
+  for i in 0..8
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 100i16) {
+    f[i] = i as i16;
+  }
+  let negated = negate(a);
+  println!("{} {} {} {} {} {} {} {} {} {}", sum[0], from_a_splat(7i32), negated[2], written[1],
+           written[0], halved[5], narrowed[0], an_assignment(fifty, twenty), through_a_call(b),
+           from_a_tensor(&f));
+  return 0;
+}

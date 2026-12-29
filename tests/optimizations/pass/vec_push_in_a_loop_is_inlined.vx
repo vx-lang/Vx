@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // At -O2, `Vec::push` is inlined into a loop that calls it. The stop for a `Vec` of the largest
 // length stays a call to `vec_full`. When that stop was inside `push`, `push` was too large for
-// LLVM to inline.
+// LLVM to inline. `fill` is `pub`, so that LLVM keeps it as a function of its own for the checks to
+// read.
 //
 // RUN: vxc %s -O2 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s
 // RUN: vxc %s -O2 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s --check-prefix=FULL
@@ -16,12 +17,12 @@
 // CHECK-NOT: call {{.*}}Vec$i32$push
 // CHECK: {{^}}}
 // FULL-LABEL: define {{.*}} @fill(
-// FULL: call void @vec_full(
+// FULL: call {{.*}}void @vec_full(
 // FULL: {{^}}}
 // OUT: {{^}}4950{{$}}
 import std::vec;
 
-fn fill(v : &mut Vec<i32>, n : i32) -> i32 {
+pub fn fill(v : &mut Vec<i32>, n : i32) -> i32 {
   for i in 0..n {
     v.push(i);
   }

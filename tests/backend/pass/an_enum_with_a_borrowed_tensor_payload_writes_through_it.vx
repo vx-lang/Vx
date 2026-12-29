@@ -21,8 +21,9 @@ enum Slot {
 }
 
 fn fill(out: &mut Tensor<i32, [64]>) -> void {
-  let s = Slot::Has(out);
   for i in 0..64 {
+    // The match moves `s`, as it moves the `&mut` out of it, so each pass makes a new one.
+    let s = Slot::Has(out);
     match s {
       Slot::Has(t) => {
         t[1] = i;

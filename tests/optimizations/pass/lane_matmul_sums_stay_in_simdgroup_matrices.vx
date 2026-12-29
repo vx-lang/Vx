@@ -104,8 +104,10 @@ pub fn read_by_the_lanes(c : &mut Tensor<f32, [2, 16, 32], Memory::HBM>, a : &Te
 // CHECK: threadgroup float {{vx_npu_kernel_[0-9]+_smem_[0-9]+}}[32];
 // CHECK: simdgroup_float8x8 vx_sums0[8];
 // CHECK: const int [[ROW:r[0-9]+]] = (int)(vx_lane / 16) * 4 + (int)(vx_lane / 2) % 4;
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int i = 0; i < 2; i++) {
 // CHECK-NEXT: const float s = {{vx_npu_kernel_[0-9]+_smem_[0-9]+}}[{{o[0-9]+}} + (i * 8 + [[ROW]]) * 1];
+// CHECK-NEXT: #pragma clang loop unroll(full)
 // CHECK-NEXT: for (int j = 0; j < 4; j++) {
 // CHECK-NEXT: thread auto &e = vx_sums0[i * 4 + j].thread_elements();
 // CHECK-NEXT: e[0] *= s;

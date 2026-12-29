@@ -113,6 +113,7 @@ impl AstPrinter {
         Self::print_list(stmts, |stmt, prefix, is_last| {
             match stmt {
                 Statement::LetDecl(LetDeclStmt {
+                    local: _,
                     name,
                     is_mut,
                     ty_ann: ty,
@@ -138,12 +139,14 @@ impl AstPrinter {
                 }
                 Statement::Drop(DropStmt {
                     name,
+                    local: _,
                     path,
                     call,
                     limit: _,
                     placement: _,
                     expr,
                     flag,
+                    flag_local: _,
                     after_value,
                     ends_lifetime,
                     span: _,
@@ -203,7 +206,11 @@ impl AstPrinter {
     ) -> std::io::Result<()> {
         let prefix = if is_last { "└─ " } else { "├─ " };
         match expr {
-            Expr::Identifier(IdentifierExpr { name, span: _ }) => {
+            Expr::Identifier(IdentifierExpr {
+                local: _,
+                name,
+                span: _,
+            }) => {
                 indent.print(w)?;
                 writeln!(w, "{}Identifier({})", prefix, name)?;
             }

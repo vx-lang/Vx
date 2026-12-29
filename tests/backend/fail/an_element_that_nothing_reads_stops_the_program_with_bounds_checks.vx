@@ -1,0 +1,32 @@
+//===- an_element_that_nothing_reads_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `unused(&q, i)` reads `q[i][0]` into a variable that nothing reads. The first call reads row 5,
+// the last row. The second call reads row 6, past the last row.
+//
+// With `-fbounds-checks`, the second read stops the program with an error, on both code
+// generators and at -O2, as a read that the program uses does.
+//
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}row 5: 1{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: row 6
+
+fn unused(q : &Tensor<i32, [6, 2]>, i : i64) -> i32 {
+  let _x = q[i][0];
+  return 1;
+}
+
+fn main() -> i32 {
+  let q = Tensor<i32, [6, 2]>::fill(5);
+  println!("row 5: {}", unused(&q, 5));
+  println!("row 6: {}", unused(&q, 6));
+  return 0;
+}

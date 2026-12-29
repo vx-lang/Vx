@@ -35,7 +35,7 @@ ensures atomic(counts)
   return;
 }
 
-// CHECK-DAG: func.func @count_one(%arg0: memref<?xi32>, %arg1: i32) {
+// CHECK-DAG: func.func @count_one(%arg0: memref<?xi32>, %arg1: i32) attributes {vx.private} {
 fn count_one(counts : &Tensor<u32, [?]>, bin : i32) -> void
 ensures atomic(counts)
 {
@@ -44,7 +44,7 @@ ensures atomic(counts)
 }
 
 // It calls a function that changes `counts`, so it changes `counts` too.
-// CHECK-DAG: func.func @count_two(%arg0: memref<?xi32>) {
+// CHECK-DAG: func.func @count_two(%arg0: memref<?xi32>) attributes {vx.private} {
 fn count_two(counts : &Tensor<u32, [?]>) -> void
 ensures atomic(counts)
 {
@@ -54,7 +54,7 @@ ensures atomic(counts)
 }
 
 // It only reads `counts`, so it keeps the mark.
-// CHECK-DAG: func.func @first(%arg0: memref<?xi32> {llvm.readonly}) -> i32 {
+// CHECK-DAG: func.func @first(%arg0: memref<?xi32> {llvm.readonly}) -> i32 attributes {vx.private} {
 fn first(counts : &Tensor<u32, [?]>) -> u32 {
   return counts[0];
 }

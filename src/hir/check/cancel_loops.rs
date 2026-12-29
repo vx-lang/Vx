@@ -135,7 +135,7 @@ fn assigns(stmts: &[Statement], vars: &[String]) -> bool {
 fn takes_cancelled(p: &Pattern) -> bool {
     let ignored = |p: &Pattern| match p {
         Pattern::Wildcard => true,
-        Pattern::Identifier(n) => n.starts_with('_'),
+        Pattern::Identifier(n, _) => n.starts_with('_'),
         _ => false,
     };
     match p {

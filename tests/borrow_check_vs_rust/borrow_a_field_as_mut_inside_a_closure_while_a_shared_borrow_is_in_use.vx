@@ -9,9 +9,7 @@ struct Foo {
 }
 
 fn main() -> i32 {
-  let mut foo = Foo {
-    x : 1i64
-  };
+  let mut foo = Foo { x : 1i64 };
   let this = &mut foo;
   let r = || -> void {
     let p = &this.x;

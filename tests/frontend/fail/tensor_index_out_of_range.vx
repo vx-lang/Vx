@@ -49,6 +49,12 @@ fn in_range(n : i32) -> f32 {
     let j = j / 4;
     t[1][j] = 2.0;
   }
+  for j in 0..12 {
+    if n > 0 {
+      let j = j / 4;
+      t[0][j] = 2.0;
+    }
+  }
   let k = 3;
   for j in 0..9 {
     if j < k {

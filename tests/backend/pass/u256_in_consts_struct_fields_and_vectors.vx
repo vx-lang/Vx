@@ -28,9 +28,7 @@ fn main() -> i32 {
   println!("{} {} {}", sizeof<u256>(), sizeof<i128>(), sizeof<Account>());
   // CHECK-NEXT: {{^}}170141183460469231731687303715884105729 -57896044618658097711785492504343953926634992332820282019728792003956564819968{{$}}
   println!("{} {}", TOP_BIT_AND_ONE, SMALLEST);
-  let account = Account {
-    flags : 1u8, balance : ALL_ONES
-  };
+  let account = Account { flags : 1u8, balance : ALL_ONES };
   // CHECK-NEXT: {{^}}1 115792089237316195423570985008687907853269984665640564039457584007913129639935{{$}}
   println!("{} {}", account.flags, account.balance);
   let mut balances = Vec<u256>::new();

@@ -44,14 +44,19 @@ fn advance(b : &mut Body, dt : f64) -> void {
 
 fn main() -> i32 {
   let mut b = Body {
-    pos : splat(2.0f64), vel : splat(1.0f64), mass : 3.0
+    pos : splat(2.0f64),
+    vel : splat(1.0f64),
+    mass : 3.0
   };
   b.pos = b.pos + b.pos;
   println!("field {} {}", b.pos[1], b.mass);
   let mut s = System {
     sun : Body {
-      pos : splat(5.0f64), vel : splat(1.0f64), mass : 9.0
-    }, count : 1
+      pos : splat(5.0f64),
+      vel : splat(1.0f64),
+      mass : 9.0
+    },
+    count : 1
   };
   advance(&mut s.sun, 1.0);
   s.sun.vel = s.sun.vel + s.sun.vel;

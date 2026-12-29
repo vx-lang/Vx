@@ -510,6 +510,9 @@ pub(crate) struct Poller {
     wake_read: RawFd,
     /// A byte on this pipe makes the poller read the list again.
     wake_write: RawFd,
+    /// The number of sockets of the last poll that waits. A test waits on this word.
+    #[cfg(test)]
+    sockets_of_last_wait: AtomicI64,
 }
 
 static POLLER: OnceLock<&'static Poller> = OnceLock::new();
@@ -533,6 +536,8 @@ impl Poller {
             polling: AtomicBool::new(own_thread),
             wake_read: pipe[0],
             wake_write: pipe[1],
+            #[cfg(test)]
+            sockets_of_last_wait: AtomicI64::new(-1),
         }))
     }
 
@@ -626,6 +631,12 @@ impl Poller {
                 revents: 0,
             });
             words.push(word);
+        }
+        #[cfg(test)]
+        if timeout != 0 {
+            self.sockets_of_last_wait
+                .store(words.len() as i64, Ordering::SeqCst);
+            sched::note_a_change();
         }
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } <= 0 {
             return Vec::new();
@@ -848,9 +859,99 @@ pub unsafe extern "C" fn vx_unix_stream_write(
 /// # Safety
 /// `ptr` must be a stream that is not dropped.
 #[no_mangle]
-pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *const std::ffi::c_void) -> i32 {
     assert!(!ptr.is_null());
     std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::os::unix::net::UnixStream) })
+}
+
+/// The credentials of the process at the other end of the stream, as the kernel recorded them:
+/// its user ID in `*uid`, its group ID in `*gid`, and its process ID in `*pid`, or -1 where the
+/// system does not give one. 0, or a status of `net_status`.
+///
+/// # Safety
+/// `ptr` must be a stream that is not dropped, and `uid`, `gid` and `pid` must point at numbers.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_peer_credentials(
+    ptr: *const std::ffi::c_void,
+    uid: *mut u32,
+    gid: *mut u32,
+    pid: *mut i32,
+) -> i32 {
+    assert!(!ptr.is_null() && !uid.is_null() && !gid.is_null() && !pid.is_null());
+    match peer_credentials(unsafe { vx_unix_stream_fd(ptr) }) {
+        Ok((u, g, p)) => {
+            unsafe {
+                *uid = u;
+                *gid = g;
+                *pid = p.unwrap_or(-1);
+            }
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// The user ID, group ID and process ID of the peer of the socket `fd`, from `SO_PEERCRED`. A
+/// peer in a PID namespace that this process cannot see has the process ID 0.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let out = (&mut cred as *mut libc::ucred).cast();
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, out, &mut len) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((cred.uid, cred.gid, (cred.pid > 0).then_some(cred.pid)))
+}
+
+/// The user ID and group ID of the peer of the socket `fd`, from `getpeereid`. Only macOS and iOS
+/// also give the process ID, from `LOCAL_PEERPID`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn peer_credentials(fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let pid = {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let out = (&mut pid as *mut libc::pid_t).cast();
+        let r =
+            unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, out, &mut len) };
+        (r == 0 && pid > 0).then_some(pid)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let pid = None;
+    Ok((uid, gid, pid))
+}
+
+/// This system has no call here that gives the peer of a socket, so the call fails with `ENOSYS`.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn peer_credentials(_fd: RawFd) -> std::io::Result<(u32, u32, Option<i32>)> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// Close the stream and release it.
@@ -2363,13 +2464,48 @@ mod tests {
         std::io::Read::read_exact(&mut s, &mut byte).unwrap();
     }
 
-    /// Waits until `what` is true, for at most 5 seconds. Gives what it saw last.
+    /// Waits until `what` is true, for at most 5 seconds. Gives true if a call of `what` gave true.
     fn eventually(what: impl Fn() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(5);
-        while !what() && Instant::now() < end {
+        while !what() {
+            if Instant::now() > end {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        what()
+        true
+    }
+
+    /// Waits until `word` is `want`, for at most 5 seconds. Gives whether it was.
+    fn wait_until(word: &AtomicI64, want: i64) -> bool {
+        let deadline = crate::ffi::wait::vx_clock_ns() + 5_000_000_000;
+        loop {
+            let seen = word.load(Ordering::SeqCst);
+            if seen == want {
+                return true;
+            }
+            if crate::ffi::wait::vx_clock_ns() >= deadline {
+                return false;
+            }
+            unsafe { crate::ffi::wait::vx_wait_while_until(word.as_ptr(), seen, deadline, 0) };
+        }
+    }
+
+    /// Waits until `what` is true, for at most 5 seconds. Gives whether it was. It reads `what`
+    /// again each time a poll waits or a worker goes to sleep.
+    fn until_a_change_makes(what: impl Fn() -> bool) -> bool {
+        let deadline = crate::ffi::wait::vx_clock_ns() + 5_000_000_000;
+        loop {
+            let seen = crate::ffi::sched::CHANGES.load(Ordering::SeqCst);
+            if what() {
+                return true;
+            }
+            if crate::ffi::wait::vx_clock_ns() >= deadline {
+                return false;
+            }
+            let word = crate::ffi::sched::CHANGES.as_ptr();
+            unsafe { crate::ffi::wait::vx_wait_while_until(word, seen, deadline, 0) };
+        }
     }
 
     /// Whether a worker of `sched` polls now, and `entries` sockets are on its list.
@@ -2509,19 +2645,25 @@ mod tests {
             socket: soon,
             woke: AtomicI64::new(0),
         };
+        let poller = sched.poller().unwrap();
         let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
-            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            // The other worker must sleep, so that the push of the second task wakes it, and does
+            // not interrupt the poll.
+            let polling = until_a_change_makes(|| {
+                poller.sockets_of_last_wait.load(Ordering::SeqCst) == 1 && sched.sleepers() == 1
+            });
             vx_task_start(group, wait_for_a_byte, env_with(&second as *const Waiter));
-            assert!(
-                eventually(|| polls(sched, 2)),
-                "the second socket is not on the list"
-            );
+            // `wait_ready` puts the socket on the list and does not read it first. So the byte
+            // can come now: the task sees it only through a poll that has its socket.
             send_byte(&soon_peer);
-            let woke = eventually(|| second.woke.load(Ordering::SeqCst) == 1);
+            let woke = wait_until(&second.woke, 1);
             send_byte(&late_peer);
             vx_tasks_end(group);
+            // A failed assert while a task waits drops its socket, and the task then aborts
+            // the process. So the asserts come after the end of the tasks.
+            assert!(polling, "no worker polls");
             assert!(woke, "the poll did not see the second socket");
         }
     }
@@ -2618,11 +2760,14 @@ mod tests {
         let group = tasks_begin(Some(sched));
         unsafe {
             vx_task_start(group, wait_for_a_byte, env_with(&first as *const Waiter));
-            assert!(eventually(|| polls(sched, 1)), "no worker polls");
+            let polling = eventually(|| polls(sched, 1));
             vx_task_start(group, watch_then_close, env_with(&c as *const Closer));
             let closed = sees_the_close(&peer);
             send_byte(&late_peer);
             vx_tasks_end(group);
+            // A failed assert while a task waits drops its socket, and the task then aborts the
+            // process. So the asserts come after the end of the tasks.
+            assert!(polling, "no worker polls");
             assert!(closed, "the peer did not see the close within 1 s");
         }
     }
@@ -2825,23 +2970,25 @@ mod tests {
             pipe,
         };
         let group = tasks_begin(Some(sched));
-        unsafe {
+        let (waits, stopped) = unsafe {
             vx_task_start(
                 group,
                 wait_then_write_the_pipe,
                 env_with(&s as *const Stuck),
             );
-            assert!(eventually(|| polls(sched, 1)), "the task does not wait");
+            let waits = eventually(|| polls(sched, 1));
             vx_task_start(group, read_the_pipe, env_with(&s as *const Stuck));
-            assert!(
-                eventually(|| sched.poller_if_made().is_some_and(|p| !p.is_polling())),
-                "the worker did not stop its poll"
-            );
+            let stopped = eventually(|| sched.poller_if_made().is_some_and(|p| !p.is_polling()));
             send_byte(&peer);
             vx_tasks_end(group);
             libc::close(pipe[0]);
             libc::close(pipe[1]);
-        }
+            (waits, stopped)
+        };
+        // A failed assert while a task waits drops its socket, and the task then aborts the
+        // process. So the asserts come after the end of the tasks.
+        assert!(waits, "the task does not wait");
+        assert!(stopped, "the worker did not stop its poll");
         assert_eq!(s.waiter.woke.load(Ordering::SeqCst), 1);
     }
 

@@ -8,6 +8,7 @@
 import core::result;
 import std::sync::select;
 import std::vec;
+import core::marker;
 
 extern {
   /// The Rust core behind `stdout_write`.
@@ -53,35 +54,44 @@ pub unsafe fn stdin_read(buffer : *mut u8, len : u64)
 /// The right to read standard input. A program gets it in its `Root`, and only `std` can make
 /// one.
 pub struct Stdin {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Stdin`.
+  private : PhantomData<Stdin>,
 }
 
 /// The right to write to standard output. A program gets it in its `Root`, and only `std` can
 /// make one.
 pub struct Stdout {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Stdout`.
+  private : PhantomData<Stdout>,
 }
 
 /// The right to write to standard error. A program gets it in its `Root`, and only `std` can
 /// make one.
 pub struct Stderr {
-  invariant true,
+  // No other file can set this field, so no other file can make a `Stderr`.
+  private : PhantomData<Stderr>,
 }
 
 /// The standard input right of the program, for `std::root`. Only `std` can call it, because a
 /// second `Stdin` gives the right to code that did not get it.
 pkg unsafe fn stdin_of_the_program() -> Stdin {
-  return Stdin {};
+  return Stdin {
+    private : PhantomData<Stdin> {}
+  };
 }
 
 /// The standard output right of the program, for `std::root`.
 pkg unsafe fn stdout_of_the_program() -> Stdout {
-  return Stdout {};
+  return Stdout {
+    private : PhantomData<Stdout> {}
+  };
 }
 
 /// The standard error right of the program, for `std::root`.
 pkg unsafe fn stderr_of_the_program() -> Stderr {
-  return Stderr {};
+  return Stderr {
+    private : PhantomData<Stderr> {}
+  };
 }
 
 /// Why a read of standard input or a write to standard output or error did not work.
@@ -202,7 +212,7 @@ impl Stdout {
   /// Write all of `bytes` and give their number. It keeps its order with `print!`.
   pub fn write_all(self : &mut Stdout, bytes : &Vec<u8>) -> Result<u64, StdioError> {
     let status = unsafe {
-      vx_stdio_write_all(0, bytes.as_mut_ptr() as *const u8, bytes.len() as u64)
+      vx_stdio_write_all(0, bytes.as_ptr(), bytes.len() as u64)
     };
     if status != 0 {
       return Result<u64, StdioError>::Err(stdio_error(status));
@@ -220,7 +230,7 @@ impl Stderr {
   /// Write all of `bytes` and give their number.
   pub fn write_all(self : &mut Stderr, bytes : &Vec<u8>) -> Result<u64, StdioError> {
     let status = unsafe {
-      vx_stdio_write_all(1, bytes.as_mut_ptr() as *const u8, bytes.len() as u64)
+      vx_stdio_write_all(1, bytes.as_ptr(), bytes.len() as u64)
     };
     if status != 0 {
       return Result<u64, StdioError>::Err(stdio_error(status));

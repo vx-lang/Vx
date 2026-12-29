@@ -29,7 +29,7 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
 //
-// IR-LABEL: llvm.func hidden @one_after_the_other(
+// IR-LABEL: llvm.func internal @one_after_the_other(
 // IR: llvm.intr.lifetime.start %[[FIRST:[0-9]+]] : !llvm.ptr
 // IR: llvm.intr.lifetime.end %[[FIRST]] : !llvm.ptr
 // IR: llvm.intr.lifetime.start %[[SECOND:[0-9]+]] : !llvm.ptr

@@ -13,7 +13,7 @@
 // the trip is `hi - lo` when `hi > lo` as unsigned numbers, else 0, widened with zeros.
 //
 // CHECK: @vx_npu_kernel_0_str("vx_npu_kernel_0\00{{.*}}launch=$0\00
-// CHECK-LABEL: llvm.func hidden @fill(%arg0: i8, %arg1: i8)
+// CHECK-LABEL: llvm.func internal @fill(%arg0: i8, %arg1: i8)
 // CHECK: %[[DIFF:[0-9]+]] = llvm.sub %arg1, %arg0 : i8
 // CHECK: %[[AFTER:[0-9]+]] = llvm.icmp "ugt" %arg1, %arg0 : i8
 // CHECK: %[[TRIP:[0-9]+]] = llvm.select %[[AFTER]], %[[DIFF]], %{{[0-9]+}} : i1, i8

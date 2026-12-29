@@ -19,16 +19,20 @@ fn slice_index(q : Tensor<f32, [2, 4]>) -> f32 {
 }
 
 // CHECK: module attributes {vx.drops} {
-// CHECK:   func.func @slice_index(%arg0: memref<2x4xf32> {vx.owned}) -> f32 {
+// CHECK:   func.func @slice_index(%arg0: memref<2x4xf32> {vx.owned}) -> f32 attributes {vx.private} {
 // CHECK:     %c1_i32 = arith.constant 1 : i32
 // CHECK:     %0 = arith.index_cast %c1_i32 : i32 to index
+// CHECK:     %c0 = arith.constant 0 : index
+// CHECK:     %dim = memref.dim %arg0, %c0 : memref<2x4xf32>
+// CHECK:     %1 = arith.cmpi ult, %0, %dim : index
+// CHECK:     cf.assert %1, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
 // CHECK:     %c4 = arith.constant 4 : index
-// CHECK:     %1 = arith.muli %0, %c4 : index
-// CHECK:     %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [%1], sizes: [4], strides: [1] : memref<2x4xf32> to memref<4xf32, strided<[1], offset: ?>>
+// CHECK:     %2 = arith.muli %0, %c4 : index
+// CHECK:     %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [%2], sizes: [4], strides: [1] : memref<2x4xf32> to memref<4xf32, strided<[1], offset: ?>>
 // CHECK:     %c2_i32 = arith.constant 2 : i32
-// CHECK:     %2 = arith.index_cast %c2_i32 : i32 to index
-// CHECK:     %3 = memref.load %reinterpret_cast[%2] : memref<4xf32, strided<[1], offset: ?>>
+// CHECK:     %3 = arith.index_cast %c2_i32 : i32 to index
+// CHECK:     %4 = memref.load %reinterpret_cast[%3] : memref<4xf32, strided<[1], offset: ?>>
 // CHECK:     vx.drop %arg0 : memref<2x4xf32>
-// CHECK:     return %3 : f32
+// CHECK:     return %4 : f32
 // CHECK:   }
 // CHECK: }

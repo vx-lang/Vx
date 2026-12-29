@@ -13,10 +13,10 @@
 // E3004), and a call or a field move that takes the value from behind it (E4008).
 
 // CHECK-DAG: Error[E3002] at {{.*}}.vx:68:7: Type mismatch on return. Expected Noisy, got &Noisy
-// CHECK-DAG: Error[E3002] at {{.*}}.vx:81:7: Type mismatch on return. Expected Noisy, got &Noisy
-// CHECK-DAG: Error[E4008] at {{.*}}.vx:94:16: `into_id` takes `self` by value, so this call moves a value of type `Noisy` out from behind a reference
-// CHECK-DAG: Error[E4008] at {{.*}}.vx:105:16: `p.left` cannot be moved out: `p` is a reference and does not own it
-// CHECK-DAG: Error[E3004] at {{.*}}.vx:124:11: Type mismatch in assignment: cannot assign &Noisy to Noisy
+// CHECK-DAG: Error[E3002] at {{.*}}.vx:79:7: Type mismatch on return. Expected Noisy, got &Noisy
+// CHECK-DAG: Error[E4008] at {{.*}}.vx:90:16: `into_id` takes `self` by value, so this call moves a value of type `Noisy` out from behind a reference
+// CHECK-DAG: Error[E4008] at {{.*}}.vx:101:16: `p.left` cannot be moved out: `p` is a reference and does not own it
+// CHECK-DAG: Error[E3004] at {{.*}}.vx:116:11: Type mismatch in assignment: cannot assign &Noisy to Noisy
 // CHECK: 5 error(s) emitted
 
 import core::ops;
@@ -68,9 +68,7 @@ fn return_the_payload(h : &Holder) -> Noisy {
       return n;
     }
     Holder::Empty => {
-      return Noisy {
-        id : 0
-      };
+      return Noisy { id : 0 };
     }
   }
 }
@@ -81,9 +79,7 @@ fn return_the_payload_of_a_generic_enum(h : &Maybe<Noisy>) -> Noisy {
       return n;
     }
     Maybe<Noisy>::Nothing => {
-      return Noisy {
-        id : 0
-      };
+      return Noisy { id : 0 };
     }
   }
 }
@@ -105,18 +101,14 @@ fn return_a_field_of_the_payload(t : &Two) -> Noisy {
       return p.left;
     }
     Two::Neither => {
-      return Noisy {
-        id : 0
-      };
+      return Noisy { id : 0 };
     }
   }
 }
 
 // `h` is part of the value behind `o`, so the names of a `match` on `h` are too.
 fn move_out_of_a_match_on_a_payload(o : &Outer) -> Noisy {
-  let mut out = Noisy {
-    id : 0
-  };
+  let mut out = Noisy { id : 0 };
   match o {
     Outer::Has(h) => {
       match h {

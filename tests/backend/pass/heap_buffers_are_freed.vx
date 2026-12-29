@@ -33,11 +33,11 @@
 
 // FREE-LABEL: llvm.func {{(hidden )?}}@main(
 // FREE: llvm.call @free
-// FREE-LABEL: llvm.func {{(hidden )?}}@pick(
+// FREE-LABEL: llvm.func internal @pick(
 // FREE: llvm.call @free
-// FREE-LABEL: llvm.func {{(hidden )?}}@make(
+// FREE-LABEL: llvm.func internal @make(
 // FREE-NOT: llvm.call @free
-// FREE-LABEL: llvm.func {{(hidden )?}}@fill_and_read(
+// FREE-LABEL: llvm.func internal @fill_and_read(
 // FREE: llvm.call @free
 
 // Every read happens before its tensor is freed, so every answer is the value that was written:

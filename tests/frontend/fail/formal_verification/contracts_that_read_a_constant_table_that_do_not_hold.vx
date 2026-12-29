@@ -1,0 +1,54 @@
+//===- contracts_that_read_a_constant_table_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Calls whose `requires` reads a module `const` table, and that the prover must refuse.
+// `contracts_that_read_a_constant_table.vx` has the ones that it proves.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8006] at {{.*}}.vx:47:11: this call to 'needs_7'
+// CHECK: Error[E8006] at {{.*}}.vx:48:11: this call to 'needs_each_below_5'
+// CHECK: Error[E8006] at {{.*}}.vx:49:11: this call to 'needs_the_second_round'
+// CHECK: Error[E8006] at {{.*}}.vx:51:11: this call to 'third_is_7'
+
+import core::iter;
+
+const SMALL : Tensor<i32, [4]> = [1i32, 5i32, 2i32, 7i32];
+
+const ROUNDS : Tensor<u32, [2]> = [0x428a2f98u32, 0xc67178f2u32];
+
+fn needs_7(x : i32) -> i32
+requires x == SMALL[3] {
+  return x;
+}
+
+// `SMALL[3]` is 7.
+fn needs_each_below_5() -> i32
+requires range(0, 4).all(| i : i64 | SMALL[i as usize] < 5i32) {
+  return 0i32;
+}
+
+fn needs_the_second_round(x : u32) -> u32
+requires x == ROUNDS[1] {
+  return x;
+}
+
+// The parameter `SMALL` hides the table, so its element 3 can be any number.
+fn third_is_7(SMALL : &Tensor<i32, [4]>) -> i32
+requires SMALL[3] == 7i32 {
+  return SMALL[3];
+}
+
+fn main() -> i32 {
+  let a = needs_7(5i32);
+  let b = needs_each_below_5();
+  let c = needs_the_second_round(0x428a2f98u32);
+  let t : Tensor<i32, [4]> = Tensor<i32, [4]>::new();
+  let d = third_is_7(&t);
+  println!("{} {} {} {}", a, b, c, d);
+  return 0;
+}

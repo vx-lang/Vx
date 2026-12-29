@@ -10,6 +10,7 @@
 // RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=RISCV64
 // RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=RISCV64-LL
 // RUN: vxc %s --host tests/backend/pass/hosts/host_x86_64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=X86
+// RUN: vxc %s --host tests/backend/pass/hosts/host_x86_64_v3.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=X86V3
 // RUN: vxc %s --host tests/backend/pass/hosts/host_aarch64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=AARCH64
 // RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=WASM32
 // RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=WASM32-LL
@@ -31,6 +32,11 @@
 // X86: llvm.target_triple = "x86_64-unknown-linux-gnu"
 // X86-NOT: vx.cpu = "native"
 // X86-NOT: llvm.x86.ssse3.pshuf.b.128
+// A CPU name can have a number after a `-`. The functions get the CPU, and the lowering uses
+// its features: x86-64-v3 has SSSE3, so a lookup is a `pshufb`.
+// X86V3: llvm.target_triple = "x86_64-unknown-linux-gnu"
+// X86V3: target_cpu = "x86-64-v3"
+// X86V3: llvm.call_intrinsic "llvm.x86.ssse3.pshuf.b.128"
 // AARCH64: llvm.data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
 // AARCH64: llvm.target_triple = "aarch64-unknown-linux-gnu"
 // WASM32: llvm.data_layout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"

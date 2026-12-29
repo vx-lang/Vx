@@ -1,0 +1,30 @@
+// A view that the program cannot write through keeps the facts about its tensor. A mutable view
+// of one tensor keeps the facts about the other tensors.
+// `contracts_about_a_tensor_after_a_write_through_a_view_that_do_not_hold.vx` has the proofs that
+// the prover must refuse.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+
+fn _a_view_for_reading(q : Tensor<i64, [4]>) -> i64
+requires q[0] == 3
+ensures return == 3 {
+  let part = q[0..2];
+  if part[1] > 0 {
+    return q[0];
+  }
+  return q[0];
+}
+
+fn _another_tensor(q : Tensor<i64, [4]>, s : Tensor<i64, [4]>) -> i64
+requires s[0] == 3
+ensures return == 3 {
+  let mut r = q;
+  let mut part = r[0..2];
+  part[0] = 7;
+  return s[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}
