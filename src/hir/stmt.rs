@@ -8263,4 +8263,30 @@ mod facts_of_two_variables_of_one_name {
             assert_eq!(copies, 1);
         });
     }
+
+    /// A write through the hidden `a` ends the facts about the memory behind that `a`. The name
+    /// `a` finds the other `a`, whose facts stay.
+    #[test]
+    fn a_change_behind_a_hidden_variable_ends_its_own_facts() {
+        let fact = |local| {
+            compare(
+                first_of_a(local),
+                RelationalOp::Eq,
+                number(5, ElementType::I32),
+            )
+        };
+        with_two("a", fact, |checker| {
+            let hidden = IdentifierExpr {
+                local: Some(LocalId(0)),
+                name: "a".into(),
+                span: Span::default(),
+            };
+            checker.note_a_change_behind(&hidden);
+            let kept = |local| {
+                (checker.consteval.constraints.iter()).any(|f| f.mentions_var(&var("a", local)))
+            };
+            assert!(!kept(0), "the facts behind the hidden `a` end");
+            assert!(kept(1), "the facts behind the other `a` stay");
+        });
+    }
 }

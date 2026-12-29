@@ -2423,7 +2423,7 @@ impl<'a> TypeChecker<'a> {
             },
         );
         // A write through the holder changes what `from` points at, as after `&mut *from`.
-        self.note_a_change_behind(from.name.to_string());
+        self.note_a_change_behind(from);
     }
 
     /// E4003 when the `&mut` in `from` goes to a place of type `to` while a shared borrow of

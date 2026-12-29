@@ -1885,14 +1885,6 @@ impl<'a> TypeChecker<'a> {
         (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
     }
 
-    /// The variable `name` here, for the prover.
-    pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
-        crate::hir::prover::Var {
-            name: name.clone(),
-            local: self.local_of(name),
-        }
-    }
-
     /// The variable of the use `id`, for the prover. This finds the variable by its ID.
     pub(crate) fn var_of_use(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
         crate::hir::prover::Var {

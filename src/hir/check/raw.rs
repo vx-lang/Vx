@@ -2178,10 +2178,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A write through the raw pointer that `root` finds here, such as `root[i] = v`, as
+    /// A write through the variable of the use `root`, such as `root[i] = v`, as
     /// `note_a_change_behind_var` notes it.
-    pub(crate) fn note_a_change_behind(&mut self, root: String) {
-        self.note_a_change_behind_var(self.var(&root.as_str().into()));
+    pub(crate) fn note_a_change_behind(&mut self, root: &crate::syntax::expr::IdentifierExpr) {
+        self.note_a_change_behind_var(self.var_of_use(root));
     }
 
     /// A write through the raw pointer `var`: the facts about the memory end, and the pointer
