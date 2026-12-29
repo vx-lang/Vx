@@ -74,8 +74,8 @@ three parts:
 | `<lang>_core` | Safe arithmetic helpers, strings, arrays, IO wrappers | `--package <lang>_core=... --no-trusted-code <lang>_core` |
 | Generated code | Your lowered user program | Zero `unsafe`, zero `assume`, checked by `vxc --audit` |
 
-In `vxlc`, `lean_trusted` stays under 200 lines. All arithmetic helpers, copy-on-write buffers, and
-generated user functions live in safe Vx.
+In `vxlc`, `lean_trusted` is two small files of about 400 lines. All arithmetic helpers,
+copy-on-write buffers, and generated user functions live in safe Vx.
 
 ### 3. Wrap `vxc` in a single compiler command
 
