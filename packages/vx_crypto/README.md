@@ -137,7 +137,7 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | --- | --- | --- |
 | `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1), `golang.org/x/crypto/chacha20` (82 vectors plus overlap, unaligned, step, counter, and overflow tests) | `vx_crypto_chacha20.vx` |
 | `poly1305.vx` | RFC 8439 (2.5.2, A.3), `golang.org/x/crypto/internal/poly1305` (72 vectors, split writes, and burn-in) | `vx_crypto_poly1305.vx` |
-| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases) | `vx_crypto_aead.vx` |
+| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
 
 Run each test from the repository root:
 

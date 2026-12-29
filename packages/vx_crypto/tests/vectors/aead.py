@@ -14,8 +14,9 @@ and wycheproof/ (C2SP/wycheproof at commit cb2308fa39a7).
 
 Record format (one record per line, lowercase hex bytes, "-" for empty):
 
-  K <id> <key> <nonce> <otk>
-    Poly1305 one-time key generation test (RFC 8439 section 2.6.2 and Appendix A.4).
+  K <id> <key> <nonce> <otk> <empty_tag>
+    Poly1305 one-time key generation test (RFC 8439 section 2.6.2 and Appendix A.4),
+    together with the expected empty-plaintext empty-AAD AEAD tag under that key and nonce.
 
   R <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     RFC 8439 (section 2.8.2, Appendix A.5) and draft-irtf-cfrg-xchacha-03 (Appendix A.3.1).
@@ -26,6 +27,10 @@ Record format (one record per line, lowercase hex bytes, "-" for empty):
   W <suite> <tcId> <V|I> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     Wycheproof AEAD test case. <suite> is C (chacha20_poly1305_test) or
     X (xchacha20_poly1305_test). <V|I> is V for valid or I for invalid.
+
+  E <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
+    Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors,
+    verified against OpenSSL (via Python cryptography).
 
 The script cross-checks every RFC vector and every valid vector with a plain Python
 implementation of RFC 8439 and draft-irtf-cfrg-xchacha-03.
@@ -237,6 +242,39 @@ RFC_AEAD_VECTORS = [
 ]
 
 
+# Poly1305 mod 2^130 - 5 final-carry and reduction boundary AEAD vectors.
+# Each vector was cross-checked against OpenSSL (Python cryptography ChaCha20Poly1305).
+POLY_BOUNDARY_AEAD_VECTORS = [
+    # Accumulator before final reduction equals 2^130 - 6 (no subtract of p).
+    (
+        "poly_edge:p_minus_1",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "000000000000000000000000",
+        "d5692aa2853150bdf7dc5ccb187af01a",
+        "",
+        "8435d86fbcde6accb2cc7d4cd8ea2492",
+    ),
+    # Accumulator before final reduction equals 2^130 - 5 (full carry g0..g4 and subtract p).
+    (
+        "poly_edge:exact_p",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "000000000000000002000000",
+        "ea6dd772260d30aaa207ccd38bc27d8a",
+        "",
+        "eb82facba5172800e3f08400e01872b0",
+    ),
+    # Accumulator before final reduction carries from limb 1 through limbs 2 and 3 into limb 4.
+    (
+        "poly_edge:carry_h3",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "000000000000000009000000",
+        "6924f526bf554ce7154b3c8674d8d503",
+        "",
+        "0d09a9555a79aec265b8dd2f5744a646",
+    ),
+]
+
+
 def fmt_hex(h):
     return h.lower() if h else "-"
 
@@ -313,12 +351,17 @@ def main():
         "# - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0):",
         "#   chacha20_poly1305_test.json (325 cases, 69 invalid) and",
         "#   xchacha20_poly1305_test.json (315 cases, 69 invalid).",
+        "# - Poly1305 mod 2^130 - 5 carry and reduction boundary vectors, verified against OpenSSL.",
     ]
 
     for vid, key, nonce, otk in RFC8439_OTK_VECTORS:
         got = _chacha20_block(bytes.fromhex(key), 0, bytes.fromhex(nonce))[:32].hex()
         assert got == otk, (vid, got, otk)
-        lines.append(f"K {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(otk)}")
+        empty_tag = _poly1305(bytes.fromhex(otk), b"\x00" * 16).hex()
+        assert empty_tag == _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), b"", b"").hex()
+        lines.append(
+            f"K {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(otk)} {fmt_hex(empty_tag)}"
+        )
 
     for vid, key, nonce, aad, pt, out in RFC_AEAD_VECTORS:
         got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
@@ -347,6 +390,11 @@ def main():
                 f"W {suite} {tc['tcId']} {flag} {fmt_hex(key)} {fmt_hex(nonce)} "
                 f"{fmt_hex(aad)} {fmt_hex(pt)} {fmt_hex(out)}"
             )
+
+    for vid, key, nonce, aad, pt, out in POLY_BOUNDARY_AEAD_VECTORS:
+        got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
+        assert got == out, (vid, got, out)
+        lines.append(f"E {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(aad)} {fmt_hex(pt)} {fmt_hex(out)}")
 
     print("\n".join(lines))
 
