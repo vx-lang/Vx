@@ -19,7 +19,6 @@
 // byte, and declassifies only the final comparison bit.
 //===----------------------------------------------------------------------===//
 
-import core::convert;
 import core::ct;
 import core::marker;
 import core::result;
@@ -296,7 +295,9 @@ pub fn seal(
   if nonce.len() != NONCE_BYTES && nonce.len() != XNONCE_BYTES {
     return Result<Vec<u8>, AeadError>::Err(AeadError::BadNonceLength);
   }
-  if i64::from(plaintext.len()) > MAX_PLAINTEXT_BYTES || plaintext.len() > MAX_VEC_PLAINTEXT_BYTES {
+  // `plaintext.len()` is an `i32`, which is already below `MAX_PLAINTEXT_BYTES`; bound it so
+  // `plaintext.len() + AEAD_TAG_BYTES` cannot wrap an `i32`.
+  if plaintext.len() > MAX_VEC_PLAINTEXT_BYTES {
     return Result<Vec<u8>, AeadError>::Err(AeadError::TooLong);
   }
   if nonce.len() == NONCE_BYTES {
