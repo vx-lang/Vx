@@ -52,9 +52,9 @@ import std::vec;
 import vx_crypto::hkdf;
 import vx_crypto::hmac;
 
-const SPACE : u8 = 32u8;
-const NEWLINE : u8 = 10u8;
-const DASH : u8 = 45u8;
+const HKDF_TEST_SPACE : u8 = 32u8;
+const HKDF_TEST_NEWLINE : u8 = 10u8;
+const HKDF_TEST_DASH : u8 = 45u8;
 
 struct Records {
   text : Vec<u8>,
@@ -71,11 +71,11 @@ fn hex_digit(c : u8) -> u8 {
 impl Records {
   fn word(self : &mut Records) -> (i32, i32) {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] == SPACE {
+    while self.at < n && self.text[self.at] == HKDF_TEST_SPACE {
       self.at = self.at + 1;
     }
     let start = self.at;
-    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != HKDF_TEST_SPACE && self.text[self.at] != HKDF_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     return (start, self.at);
@@ -98,7 +98,7 @@ impl Records {
   fn bytes(self : &mut Records) -> Vec<u8> {
     let (start, end) = self.word();
     let mut out = Vec<u8>::new();
-    if end - start == 1 && self.text[start] == DASH {
+    if end - start == 1 && self.text[start] == HKDF_TEST_DASH {
       return out;
     }
     let mut i = start;
@@ -111,7 +111,7 @@ impl Records {
 
   fn next_line(self : &mut Records) -> void {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != HKDF_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     if self.at < n {
@@ -601,7 +601,7 @@ fn main(root : Root) -> i32 {
   println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
   println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
 
-  if MAX_BLOCKS == 255 && max_output_bytes(HashKind::Sha224) == 7140 && max_output_bytes(HashKind::Sha256) == 8160 && max_output_bytes(HashKind::Sha384) == 12240 && max_output_bytes(HashKind::Sha512) == 16320 {
+  if HKDF_MAX_BLOCKS == 255 && max_output_bytes(HashKind::Sha224) == 7140 && max_output_bytes(HashKind::Sha256) == 8160 && max_output_bytes(HashKind::Sha384) == 12240 && max_output_bytes(HashKind::Sha512) == 16320 {
     println!("PASS: max_output_bytes of the four hashes");
   } else {
     println!("FAIL: max_output_bytes of the four hashes");

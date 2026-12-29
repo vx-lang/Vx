@@ -50,7 +50,7 @@ import sys
 HASHES = {224: "sha224", 256: "sha256", 384: "sha384", 512: "sha512"}
 BLOCK = {224: 64, 256: 64, 384: 128, 512: 128}
 PBKDF2_MAX_OUTPUT_BYTES = 4194304  # the constant in pbkdf2.vx
-MAX_SCRYPT_MEMORY_BYTES = 1 << 30  # the constant in scrypt.vx
+SCRYPT_MAX_MEMORY_BYTES = 1 << 30  # the constant in scrypt.vx
 
 HEADER = """# Test vectors for PBKDF2 and scrypt. packages/vx_crypto/tests/vectors/scrypt.py made this file.
 # Source R: RFC 7914 sections 8 to 12 (Salsa20/8, BlockMix, ROMix, PBKDF2-HMAC-SHA-256, scrypt).
@@ -435,14 +435,14 @@ def limit_records():
     # Initial PBKDF2-HMAC-SHA-256 produces 2^25 blocks, so block numbers go past 2^24
     # and exercise the top byte of INT(i).
     pw1, salt1 = b"limit-b", b"salt"
-    k1 = openssl_scrypt_oracle(pw1, salt1, 1, 1, 1 << 23, 32, 2 * MAX_SCRYPT_MEMORY_BYTES)
+    k1 = openssl_scrypt_oracle(pw1, salt1, 1, 1, 1 << 23, 32, 2 * SCRYPT_MAX_MEMORY_BYTES)
     assert scrypt_oracle(pw1, salt1, 1, 1, 1 << 23, 32) == k1
     lines.append("# log_n 1, r 1, p 2^23: block B is 1 GiB, and PBKDF2 block numbers go past 2^24.")
     lines.append("K X 1 %s %s 1 1 %d %s" % (hexs(pw1), hexs(salt1), 1 << 23, hexs(k1)))
     # 2: log_n = 1, r = 2^22, p = 1. The ROMix table is 128 * 2^22 * 2 = 1 GiB.
     # OpenSSL requires maxmem_bytes >= 128 * r * (N + p + 2), which is 2.5 GiB here.
     pw2, salt2 = b"limit-r", b"salt"
-    k2 = openssl_scrypt_oracle(pw2, salt2, 1, 1 << 22, 1, 32, 3 * MAX_SCRYPT_MEMORY_BYTES)
+    k2 = openssl_scrypt_oracle(pw2, salt2, 1, 1 << 22, 1, 32, 3 * SCRYPT_MAX_MEMORY_BYTES)
     lines.append("# log_n 1, r 2^22, p 1: the ROMix table is 1 GiB.")
     lines.append("K X 2 %s %s 1 %d 1 %s" % (hexs(pw2), hexs(salt2), 1 << 22, hexs(k2)))
     return lines

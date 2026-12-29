@@ -695,7 +695,7 @@ fn main(root : Root) -> i32 {
   println!("PBKDF2 parameters (extra): {} vectors, {} right and {} wrong.", total[14], right[14], total[14] - right[14]);
 
   // The limits. Each number is part of the interface, so a change shows here.
-  if MAX_SCRYPT_MEMORY_BYTES == 1073741824i64 && PBKDF2_MAX_OUTPUT_BYTES == 4194304 && SCRYPT_MIN_LOG_N == 1 && SCRYPT_MAX_LOG_N == 30 {
+  if SCRYPT_MAX_MEMORY_BYTES == 1073741824i64 && PBKDF2_MAX_OUTPUT_BYTES == 4194304 && SCRYPT_MIN_LOG_N == 1 && SCRYPT_MAX_LOG_N == 30 {
     println!("PASS: the limits");
   } else {
     println!("FAIL: the limits");

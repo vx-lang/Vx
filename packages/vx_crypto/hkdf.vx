@@ -28,7 +28,7 @@ import vx_crypto::hmac;
 
 /// Maximum number of HMAC output blocks that HKDF-Expand can produce (RFC 5869 section 2.3).
 /// The block counter is one byte from 1 to 255.
-pub const MAX_BLOCKS : i32 = 255;
+pub const HKDF_MAX_BLOCKS : i32 = 255;
 
 /// Errors returned by `hkdf_expand`, `hkdf` and `HkdfReader::read`.
 pub enum HkdfError {
@@ -40,7 +40,7 @@ impl Copy for HkdfError {}
 
 /// Maximum output length in bytes for `kind`: `255 * output_bytes(kind)` (RFC 5869 section 2.3).
 pub fn max_output_bytes(kind : HashKind) -> i32 {
-  return MAX_BLOCKS * output_bytes(kind);
+  return HKDF_MAX_BLOCKS * output_bytes(kind);
 }
 
 // Copies secret bytes into a plain buffer so `vx_crypto::hmac` can absorb them as a message.
@@ -81,7 +81,8 @@ pub struct HkdfReader {
   expander : Hmac,
   out_len : i32,
   info : Vec<u8>,
-  // Next block counter to compute, from 1 to MAX_BLOCKS. Equals MAX_BLOCKS + 1 after block 255.
+  // Next block counter to compute, from 1 to HKDF_MAX_BLOCKS. Equals HKDF_MAX_BLOCKS + 1 after
+  // block 255.
   counter : i32,
   // Last computed block T(counter - 1), or empty before block 1.
   prev : SecretBytes,
@@ -116,7 +117,7 @@ impl HkdfReader {
   /// Number of bytes that can still be read before the 255-block limit.
   pub fn remaining(self : &HkdfReader) -> i32 {
     let buffered = self.prev.len() - self.buf_pos;
-    let blocks_left = (MAX_BLOCKS + 1) - self.counter;
+    let blocks_left = (HKDF_MAX_BLOCKS + 1) - self.counter;
     return buffered + blocks_left * self.out_len;
   }
 

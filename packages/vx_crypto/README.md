@@ -1,7 +1,7 @@
 # vx_crypto
 
 CPU cryptography in Vx. The package gives ChaCha20, XChaCha20, HChaCha20, Poly1305,
-ChaCha20-Poly1305, and XChaCha20-Poly1305.
+ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, and scrypt.
 
 ## Modules
 
@@ -10,6 +10,10 @@ ChaCha20-Poly1305, and XChaCha20-Poly1305.
 | `chacha20.vx` | ChaCha20 and XChaCha20 stream ciphers, the ChaCha20 block function, and HChaCha20 | RFC 8439 sections 2.1 to 2.4, draft-irtf-cfrg-xchacha-03 sections 2.2 and 2.3 |
 | `poly1305.vx` | Poly1305 one-time message authentication code, one-shot and streaming | RFC 8439 section 2.5 |
 | `aead.vx` | ChaCha20-Poly1305 and XChaCha20-Poly1305 authenticated encryption with associated data | RFC 8439 sections 2.6 and 2.8, draft-irtf-cfrg-xchacha-03 section 2.3 |
+| `hmac.vx` | HMAC with SHA-224, SHA-256, SHA-384, and SHA-512, one-shot and streaming, plus constant-time byte compare | RFC 2104 section 2, FIPS 198-1 section 4 |
+| `hkdf.vx` | HKDF-Extract, HKDF-Expand, one-shot HKDF, and streaming `HkdfReader` | RFC 5869 sections 2.2 and 2.3 |
+| `pbkdf2.vx` | PBKDF2 with HMAC-SHA-2 | RFC 8018 section 5.2 |
+| `scrypt.vx` | scrypt memory-hard key derivation function, plus Salsa20/8, BlockMix, and ROMix helpers | RFC 7914 sections 2 to 6 |
 
 ## Public interface
 
@@ -69,6 +73,59 @@ words 0..3 and 12..15 of the ChaCha20 rounds, and a ChaCha20 block adds only pub
 same words. If one function accepted both lengths, one known plaintext block of a 12-byte-nonce
 message would reveal an XChaCha20 subkey, exposing the XChaCha20 keystream and letting an attacker
 forge 24-byte-nonce messages under the same key.
+
+### `vx_crypto::hmac`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `HMAC_MIN_TAG_BYTES` | `pub const HMAC_MIN_TAG_BYTES : i32 = 16` | Shortest tag length that `hmac_verify` accepts, in bytes |
+| `HashKind` | `pub enum HashKind { Sha224, Sha256, Sha384, Sha512 }` | SHA-2 hash function under HMAC, HKDF, and PBKDF2 |
+| `HmacError` | `pub enum HmacError { Finished }` | Error from `Hmac::update` or `Hmac::finish` after `finish` |
+| `output_bytes` | `pub fn output_bytes(kind : HashKind) -> i32` | Hash output length in bytes (28, 32, 48, or 64) |
+| `block_bytes` | `pub fn block_bytes(kind : HashKind) -> i32` | Hash block length in bytes (64 or 128) |
+| `Hmac::new` | `pub fn new(kind : HashKind, key : &Slice<Secret<u8>>) -> Hmac` | Streaming HMAC state for `kind` and `key` |
+| `Hmac::update` | `pub fn update(self : &mut Hmac, msg : &Slice<u8>) -> Result<void, HmacError>` | Absorbs message bytes into the streaming state |
+| `Hmac::finish` | `pub fn finish(self : &mut Hmac) -> Result<SecretBytes, HmacError>` | Returns the HMAC tag and marks the state finished |
+| `Hmac::reset` | `pub fn reset(self : &mut Hmac) -> void` | Resets the state to the same key and an empty message |
+| `hmac` | `pub fn hmac(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> SecretBytes` | Computes the HMAC tag of `msg` in one call |
+| `hmac_verify` | `pub fn hmac_verify(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Choice` | Verifies `tag` (16 bytes up to hash output length) in constant time |
+| `ct_equal` | `pub fn ct_equal(a : &Slice<u8>, b : &Slice<u8>) -> Choice` | Constant-time equality of two byte slices |
+
+### `vx_crypto::hkdf`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `HKDF_MAX_BLOCKS` | `pub const HKDF_MAX_BLOCKS : i32 = 255` | Maximum HMAC blocks that HKDF-Expand produces |
+| `HkdfError` | `pub enum HkdfError { TooLong }` | Error when requested output length is negative or exceeds the remaining 255-block limit |
+| `max_output_bytes` | `pub fn max_output_bytes(kind : HashKind) -> i32` | Maximum HKDF output length in bytes (`255 * output_bytes(kind)`) |
+| `hkdf_extract` | `pub fn hkdf_extract(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>) -> SecretBytes` | Computes `HKDF-Extract(salt, ikm) -> PRK` |
+| `hkdf_expand` | `pub fn hkdf_expand(kind : HashKind, prk : &Slice<Secret<u8>>, info : &Slice<u8>, length : i32) -> Result<SecretBytes, HkdfError>` | Computes `HKDF-Expand(prk, info, length) -> OKM` |
+| `hkdf` | `pub fn hkdf(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>, info : &Slice<u8>, length : i32) -> Result<SecretBytes, HkdfError>` | Runs `hkdf_extract` followed by `hkdf_expand` |
+| `HkdfReader::new` | `pub fn new(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>, info : &Slice<u8>) -> HkdfReader` | Streaming reader after `hkdf_extract` |
+| `HkdfReader::from_prk` | `pub fn from_prk(kind : HashKind, prk : &Slice<Secret<u8>>, info : &Slice<u8>) -> HkdfReader` | Streaming reader from an existing pseudorandom key |
+| `HkdfReader::remaining` | `pub fn remaining(self : &HkdfReader) -> i32` | Unread bytes left before the 255-block limit |
+| `HkdfReader::read` | `pub fn read(self : &mut HkdfReader, n : i32) -> Result<SecretBytes, HkdfError>` | Reads `n` bytes of derived keying material |
+
+### `vx_crypto::pbkdf2`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `PBKDF2_MAX_OUTPUT_BYTES` | `pub const PBKDF2_MAX_OUTPUT_BYTES : i32 = 4194304` | Maximum public output length (4 MiB) |
+| `KdfError` | `pub enum KdfError { BadParameters, TooMuchMemory }` | Errors from PBKDF2 and scrypt |
+| `pbkdf2` | `pub fn pbkdf2(kind : HashKind, password : &Slice<Secret<u8>>, salt : &Slice<u8>, iterations : i32, length : i32) -> Result<SecretBytes, KdfError>` | Derives `length` bytes from `password` and `salt` in `iterations` HMAC rounds |
+
+### `vx_crypto::scrypt`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `SCRYPT_MAX_MEMORY_BYTES` | `pub const SCRYPT_MAX_MEMORY_BYTES : i64 = 1073741824` | Memory limit (1 GiB) on the ROMix table (`128 * r * N`) and on block `B` (`128 * r * p`) |
+| `SCRYPT_MIN_LOG_N` | `pub const SCRYPT_MIN_LOG_N : i32 = 1` | Smallest allowed `log_n` (`N = 2^log_n`) |
+| `SCRYPT_MAX_LOG_N` | `pub const SCRYPT_MAX_LOG_N : i32 = 30` | Largest allowed `log_n` |
+| `check_scrypt_parameters` | `pub fn check_scrypt_parameters(log_n : i32, r : i32, p : i32, length : i32) -> Result<void, KdfError>` | Checks RFC 7914 section 2 parameter rules and `SCRYPT_MAX_MEMORY_BYTES` |
+| `scrypt` | `pub fn scrypt(password : &Slice<Secret<u8>>, salt : &Slice<u8>, log_n : i32, r : i32, p : i32, length : i32) -> Result<SecretBytes, KdfError>` | Derives `length` bytes from `password` and `salt` with `N = 2^log_n`, `r`, and `p` |
+| `salsa20_8` | `pub fn salsa20_8(block : &mut Vec<u32>) -> void` | RFC 7914 section 3 Salsa20/8 core on 16 words in place (public for test vectors) |
+| `block_mix` | `pub fn block_mix(b : &Vec<u32>, r : i32) -> Vec<u32>` | RFC 7914 section 4 BlockMix on `32 * r` words (public for test vectors) |
+| `ro_mix` | `pub fn ro_mix(b : &Vec<u32>, r : i32, log_n : i32) -> Vec<u32>` | RFC 7914 section 5 ROMix on `32 * r` words (public for test vectors) |
 
 ## Sealing and opening a message
 
@@ -138,15 +195,36 @@ ciphertext: 18 bytes, plaintext: 2 bytes
   - `aead.vx`: two calls, one in `seal_with_cipher` (used by `seal` and `xseal`) to append the 16
     public tag bytes to the ciphertext, and one in `open_with_cipher` (used by `open` and `xopen`)
     to turn the constant-time tag comparison `Choice` into a `Result`.
+  - `hmac.vx`: two calls (`make_key_block` and `padded_key`) to pass key bytes to `vx_pqc::sha2`,
+    which takes plain bytes and has no branch or index on its input.
+  - `hkdf.vx`: one call (`declassify_for_hmac`) to pass IKM and previous output blocks `T(i - 1)`
+    as plain HMAC messages, wiping each temporary buffer right after `Hmac` absorbs it.
+  - `pbkdf2.vx`: one call (`copy_plain_bytes`) to pass each `U_j` to `Hmac` as a plain message,
+    wiping the buffer after use.
+  - `scrypt.vx`: four calls in `load_secret_word` (one per byte of a 32-bit word) to declassify
+    block `B` for ROMix. ROMix indexes its lookup table by an address that depends on the data of
+    `B`, which is the design of scrypt, and `vxc` rejects an index on a `Secret`. ROMix then passes
+    its output `B'` to the final PBKDF2 call as a public salt. `B'` is as sensitive as the
+    password, and only the wipes of `blocks` and `new_salt` protect it.
+- **scrypt addressing and memory limit.** Because scrypt indexes memory by data-dependent
+  addresses, a co-located process on the same machine can mount a cache attack against it. The
+  password and salt only enter constant-time PBKDF2. `SCRYPT_MAX_MEMORY_BYTES` (1 GiB) bounds both
+  the ROMix table (`128 * r * N` bytes) and block `B` (`128 * r * p` bytes). Peak resident memory
+  is larger because block `B`, the ROMix table, and two `128 * r` byte work buffers can live
+  together. Measured peak RSS (`/usr/bin/time -v`): 2128.1 MiB (2,179,224 KiB) for
+  `log_n = 1, r = 1, p = 2^23` (1 GiB block `B`), and 2639.9 MiB (2,703,244 KiB) for
+  `log_n = 1, r = 2^22, p = 1` (1 GiB ROMix table plus `x`, `y`, and block `B`).
 - **Zeroing on drop.** `SecretBytes`, `ChaCha20`, and `Poly1305` wipe their heap buffers in `Drop`
   with `core::reset` (directly or through `Vec::wipe`), and `Poly1305::finish` wipes its
   accumulator. In `aead.vx`, both the block 0 keystream and the 32-byte Poly1305 one-time key stay
   in `SecretBytes` and are wiped on `Drop`. Three LLVM IR tests
   (`vx_crypto_chacha20_wipes_its_state.vx`, `vx_crypto_poly1305_wipes_its_state.vx`, and
-  `vx_crypto_aead_wipes_the_poly1305_key.vx`) check that the wipes stay in the emitted IR,
-  including the XChaCha20 subkey in `ChaCha20::new_x` and the Poly1305 key and keystream block in
-  `aead.vx`. Limits of `core::reset`: it wipes only the heap buffers. Copies in stack slots and
-  registers stay, and a panic runs no `Drop`.
+  `vx_crypto_aead_wipes_the_poly1305_key.vx`) check that the wipes stay in the emitted IR, including
+  the XChaCha20 subkey in `ChaCha20::new_x` and the Poly1305 key and keystream block in `aead.vx`.
+  Limits of `core::reset`: it wipes only the heap buffers. Copies in stack slots and registers stay,
+  and a panic runs no `Drop`. `Hmac` wipes its key block in `Drop`, `HkdfReader` drops its `Hmac`
+  and `SecretBytes`, and `pbkdf2.vx` and `scrypt.vx` wipe their temporary plain buffers and ROMix
+  buffers before return. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
 
 ## Sources and licenses
 
@@ -158,6 +236,15 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | `draft-irtf-cfrg-xchacha-03` | March 2020 | IETF Trust | HChaCha20, XChaCha20, and XChaCha20-Poly1305 specification and test vectors (sections 2.2, 2.3, Appendix A.2.2, and Appendix A.3.1) |
 | `golang.org/x/crypto` | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `chacha20`, `internal/poly1305`, and `chacha20poly1305` |
 | `C2SP/wycheproof` | `cb2308fa39a7` | Apache-2.0 | Test vectors in `chacha20_poly1305_test.json` (325 cases) and `xchacha20_poly1305_test.json` (315 cases) |
+| RFC 2104, *HMAC: Keyed-Hashing for Message Authentication* | February 1997 | IETF Trust | HMAC specification (section 2) |
+| FIPS 198-1, *The Keyed-Hash Message Authentication Code (HMAC)* | July 2008 | Public domain (NIST) | HMAC steps (section 4) |
+| RFC 4231, *Identifiers and Test Vectors for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512* | December 2005 | IETF Trust | HMAC-SHA-2 test vectors (sections 4.2 to 4.8) |
+| RFC 5869, *HMAC-based Extract-and-Expand Key Derivation Function (HKDF)* | May 2010 | IETF Trust | HKDF specification (sections 2.2 and 2.3) and test vectors (Appendix A.1 to A.3) |
+| RFC 8018, *PKCS #5: Password-Based Cryptography Specification Version 2.1* | January 2017 | IETF Trust | PBKDF2 specification (section 5.2) |
+| RFC 7914, *The scrypt Password-Based Key Derivation Function* | August 2016 | IETF Trust | scrypt specification (sections 2 to 6) and test vectors (sections 8 to 12) |
+| `golang/go` (`crypto/hmac`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `hmac` |
+| `golang.org/x/crypto` (`hkdf`, `pbkdf2`, `scrypt`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `hkdf`, `pbkdf2`, and `scrypt` |
+| `C2SP/wycheproof` (KDF suites) | `cb2308fa39a7` | Apache-2.0 | Test vectors in `hmac_sha256_test.json` (174 cases), `hmac_sha512_test.json` (174 cases), `hkdf_sha256_test.json` (86 cases), `hkdf_sha512_test.json` (83 cases), `pbkdf2_hmacsha256_test.json` (60 cases), and `pbkdf2_hmacsha512_test.json` (58 cases) |
 
 ## Tests
 
@@ -172,6 +259,10 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `poly1305.vx` | LLVM IR check that `Poly1305::drop` wipes `h`, `r`, and `s`, and `Poly1305::finish` wipes `h` | `vx_crypto_poly1305_wipes_its_state.vx` |
 | `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
 | `aead.vx` | LLVM IR check that `poly1305_key_from_cipher` calls `ChaCha20::keystream_block` and drops the block 0 `SecretBytes` with no `declassify` in its body, `ChaCha20::keystream_block` calls no `declassify`, `xor_key_stream`, `xor_in_place`, `xor_byte_public`, or `xor_word_public` in its body, `seal_with_cipher` and `open_with_cipher` drop the Poly1305 key and tag `SecretBytes` on every exit path, and `seal`, `open`, `xseal`, and `xopen` drop `ChaCha20` | `vx_crypto_aead_wipes_the_poly1305_key.vx` |
+| `hmac.vx` | RFC 4231 (4.2 to 4.8: 28 vectors), `golang/go` `crypto/hmac` (20 SHA-2 vectors and `TestEqual`), Wycheproof (174 HMAC-SHA-256 and 174 HMAC-SHA-512 cases), and 96 extra boundary vectors | `vx_crypto_hmac.vx` |
+| `hkdf.vx` | RFC 5869 (A.1 to A.3: 3 vectors), `golang.org/x/crypto/hkdf` (4 SHA-256 vectors, multi-read, and 255-block limit), Wycheproof (86 HKDF-SHA-256 and 83 HKDF-SHA-512 cases), and 28 extra vectors | `vx_crypto_hkdf.vx` |
+| `pbkdf2.vx`, `scrypt.vx` | RFC 7914 (sections 8 to 12, including `N = 2^20, r = 8`), `golang.org/x/crypto` (5 PBKDF2, 7 scrypt `good`, and 7 scrypt `bad` vectors), Wycheproof (60 PBKDF2-HMAC-SHA-256 and 58 PBKDF2-HMAC-SHA-512 cases), and 119 extra key and parameter vectors | `vx_crypto_scrypt.vx` |
+| `scrypt.vx` (1 GiB limits) | 2 OpenSSL-generated 1 GiB limit vectors (`log_n = 1, r = 1, p = 2^23` and `log_n = 1, r = 2^22, p = 1`) | `vx_crypto_scrypt_at_its_memory_limit.vx` |
 
 Run each vector test from the repository root:
 
@@ -184,6 +275,22 @@ env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto
 
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   tests/frontend/pass/packages/vx_crypto_aead.vx --run < packages/vx_crypto/tests/vectors/aead.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_hmac.vx --run < packages/vx_crypto/tests/vectors/hmac.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_hkdf.vx --run < packages/vx_crypto/tests/vectors/hkdf.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_scrypt.vx --run < packages/vx_crypto/tests/vectors/scrypt.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_scrypt_at_its_memory_limit.vx --run < packages/vx_crypto/tests/vectors/scrypt_limits.txt
 ```
 
 Run the three LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
@@ -231,4 +338,8 @@ To regenerate the vector files from local upstream checkouts without network acc
 python3 -I packages/vx_crypto/tests/vectors/chacha20.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/chacha20.txt
 python3 -I packages/vx_crypto/tests/vectors/poly1305.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/poly1305.txt
 python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
+python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/to/go-std /path/to/wycheproof > packages/vx_crypto/tests/vectors/hmac.txt
+python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
+python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
+python3 -I packages/vx_crypto/tests/vectors/scrypt.py --limits > packages/vx_crypto/tests/vectors/scrypt_limits.txt
 ```

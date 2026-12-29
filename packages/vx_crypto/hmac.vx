@@ -23,7 +23,6 @@
 // The sha2 states in this file hold bytes that come from the key, and `vx_pqc::sha2` has no way
 // to wipe them. The plain buffers that this file makes, and the key block, are wiped.
 //===----------------------------------------------------------------------===//
-import core::convert;
 import core::ct;
 import core::marker;
 import core::slice;
@@ -51,11 +50,11 @@ pub enum HmacError {
 /// of the hash output and at least 80 bits. The floor of 16 bytes is the choice of this package.
 /// It is not from a test suite: no case of Wycheproof (hmac_sha256_test, hmac_sha512_test) has a
 /// tag that is shorter than 16 bytes.
-pub const MIN_TAG_BYTES : i32 = 16;
+pub const HMAC_MIN_TAG_BYTES : i32 = 16;
 
 // The bytes of RFC 2104 section 2 that make the two keys of HMAC from K0.
-const IPAD_BYTE : u8 = 0x36u8;
-const OPAD_BYTE : u8 = 0x5Cu8;
+const HMAC_IPAD_BYTE : u8 = 0x36u8;
+const HMAC_OPAD_BYTE : u8 = 0x5Cu8;
 
 /// The bytes of the output of the hash: 28, 32, 48 or 64.
 pub fn output_bytes(kind : HashKind) -> i32 {
@@ -168,7 +167,7 @@ fn padded_key(block : &Vec<Secret<u8>>, pad : u8) -> Vec<u8> {
 // A hash that has taken the first part of the inner message: K0 xor ipad.
 fn start_inner(kind : HashKind, block : &Vec<Secret<u8>>) -> Digest {
   let mut digest = Digest::new(kind);
-  let mut pad = padded_key(block, IPAD_BYTE);
+  let mut pad = padded_key(block, HMAC_IPAD_BYTE);
   digest.absorb(&pad.slice(0, pad.len()));
   pad.wipe();
   return digest;
@@ -223,7 +222,7 @@ impl Hmac {
     self.finished = true;
     let mut inner_hash = self.inner.finish();
     let mut outer = Digest::new(self.kind);
-    let mut pad = padded_key(&self.key_block, OPAD_BYTE);
+    let mut pad = padded_key(&self.key_block, HMAC_OPAD_BYTE);
     outer.absorb(&pad.slice(0, pad.len()));
     outer.absorb(&inner_hash.slice(0, inner_hash.len()));
     pad.wipe();
@@ -254,10 +253,10 @@ pub fn hmac(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Secr
 
 /// A `Choice` that is true when `tag` is the start of the HMAC of `msg` for `key`. A tag may be
 /// cut short. The comparison covers the bytes that `tag` has, and it takes the same time for each
-/// tag of one length. A tag that is shorter than `MIN_TAG_BYTES` or longer than the output of the
-/// hash is never right. The length of a tag is public.
+/// tag of one length. A tag that is shorter than `HMAC_MIN_TAG_BYTES` or longer than the output of
+/// the hash is never right. The length of a tag is public.
 pub fn hmac_verify(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Choice {
-  if tag.len() < MIN_TAG_BYTES || tag.len() > output_bytes(kind) {
+  if tag.len() < HMAC_MIN_TAG_BYTES || tag.len() > output_bytes(kind) {
     return Choice::from_bool(false);
   }
   let expected = hmac(kind, key, msg);

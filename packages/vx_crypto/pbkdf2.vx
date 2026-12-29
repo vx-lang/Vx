@@ -20,8 +20,9 @@
 // The code gives each U_j to the next HMAC as plain bytes, so it calls `declassify` in one place:
 // `copy_plain_bytes`. Only a SHA-2 hash reads those bytes. SHA-2 has no branch and no index on its
 // input, so the hash takes the same time for each value. Nothing else reads them.
+//
+// Each PBKDF2 round recomputes the HMAC key state, and a saved key state waits on Vx #6087.
 //===----------------------------------------------------------------------===//
-import core::convert;
 import core::ct;
 import core::result;
 import core::slice;
@@ -33,7 +34,7 @@ import vx_crypto::hmac;
 pub enum KdfError {
   // A number is out of its range: for example, an iteration count below 1.
   BadParameters,
-  // The memory that scrypt needs is more than `MAX_SCRYPT_MEMORY_BYTES`.
+  // The memory that scrypt needs is more than `SCRYPT_MAX_MEMORY_BYTES`.
   TooMuchMemory,
 }
 
@@ -44,7 +45,7 @@ impl Copy for KdfError {}
 pub const PBKDF2_MAX_OUTPUT_BYTES : i32 = 4194304;
 
 // The most bytes that the package-internal helper `pbkdf2_derive` gives, 1 GiB. scrypt calls it
-// for block B of 128 * r * p bytes, up to `MAX_SCRYPT_MEMORY_BYTES`.
+// for block B of 128 * r * p bytes, up to `SCRYPT_MAX_MEMORY_BYTES`.
 const PBKDF2_MAX_INTERNAL_BYTES : i32 = 1073741824;
 
 // The length of INT(i) in RFC 8018 section 5.2, in bytes.

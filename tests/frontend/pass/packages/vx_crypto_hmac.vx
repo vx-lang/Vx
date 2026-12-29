@@ -59,9 +59,9 @@ import std::root;
 import std::vec;
 import vx_crypto::hmac;
 
-const SPACE : u8 = 32u8;
-const NEWLINE : u8 = 10u8;
-const DASH : u8 = 45u8;
+const HMAC_TEST_SPACE : u8 = 32u8;
+const HMAC_TEST_NEWLINE : u8 = 10u8;
+const HMAC_TEST_DASH : u8 = 45u8;
 
 // The records of the vectors, one on each line.
 struct Records {
@@ -80,11 +80,11 @@ impl Records {
   // Skips the spaces, and gives the start and the end of the next word of the line.
   fn word(self : &mut Records) -> (i32, i32) {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] == SPACE {
+    while self.at < n && self.text[self.at] == HMAC_TEST_SPACE {
       self.at = self.at + 1;
     }
     let start = self.at;
-    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != HMAC_TEST_SPACE && self.text[self.at] != HMAC_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     return (start, self.at);
@@ -109,7 +109,7 @@ impl Records {
   fn bytes(self : &mut Records) -> Vec<u8> {
     let (start, end) = self.word();
     let mut out = Vec<u8>::new();
-    if end - start == 1 && self.text[start] == DASH {
+    if end - start == 1 && self.text[start] == HMAC_TEST_DASH {
       return out;
     }
     let mut i = start;
@@ -122,7 +122,7 @@ impl Records {
 
   fn next_line(self : &mut Records) -> void {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != HMAC_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     if self.at < n {
@@ -509,8 +509,8 @@ fn main(root : Root) -> i32 {
   println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
   println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
 
-  // The sizes of the four hashes, from FIPS 180-4.
-  if output_bytes(HashKind::Sha224) == 28 && output_bytes(HashKind::Sha256) == 32 && output_bytes(HashKind::Sha384) == 48 && output_bytes(HashKind::Sha512) == 64 && block_bytes(HashKind::Sha224) == 64 && block_bytes(HashKind::Sha256) == 64 && block_bytes(HashKind::Sha384) == 128 && block_bytes(HashKind::Sha512) == 128 {
+  // The sizes of the four hashes, from FIPS 180-4, and the minimum tag size.
+  if HMAC_MIN_TAG_BYTES == 16 && output_bytes(HashKind::Sha224) == 28 && output_bytes(HashKind::Sha256) == 32 && output_bytes(HashKind::Sha384) == 48 && output_bytes(HashKind::Sha512) == 64 && block_bytes(HashKind::Sha224) == 64 && block_bytes(HashKind::Sha256) == 64 && block_bytes(HashKind::Sha384) == 128 && block_bytes(HashKind::Sha512) == 128 {
     println!("PASS: output_bytes and block_bytes of the four hashes");
   } else {
     println!("FAIL: output_bytes and block_bytes of the four hashes");
