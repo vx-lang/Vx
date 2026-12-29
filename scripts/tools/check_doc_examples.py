@@ -31,7 +31,8 @@ Most blocks are only parsed. A block marked
 is compiled and run instead, and what it prints must equal the ```text block that follows it
 (one short line, such as "It prints:", may come between them).
 
-An example in `packages/NAME/` can import the package NAME: vxc gets `--package NAME=packages/NAME`.
+An example in `packages/NAME/` can import every package in `packages/`: vxc gets
+`--package NAME=packages/NAME` for each of them, because one package can use another.
 
 The hand-written pages under `www/` are checked as well, through their `<pre><code>` blocks. The
 landing page carries the most-read Vx code on the site and was the only code on it that nothing
@@ -159,10 +160,11 @@ def classify(body, lang, skipped):
 
 
 def package_flags(path: Path) -> list[str]:
-    """The flag that lets an example in packages/NAME/ import the package NAME."""
+    """The flags that let an example in packages/NAME/ import every package in packages/."""
     parts = path.parts
     if len(parts) > 2 and parts[0] == "packages":
-        return ["--package", f"{parts[1]}=packages/{parts[1]}"]
+        names = sorted(p.name for p in Path("packages").iterdir() if p.is_dir())
+        return [flag for name in names for flag in ("--package", f"{name}=packages/{name}")]
     return []
 
 

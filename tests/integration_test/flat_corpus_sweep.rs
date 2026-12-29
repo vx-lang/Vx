@@ -290,10 +290,19 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx", // needs --package
         "frontend/pass/packages/vx_crypto_chacha20.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_curve25519_parts_stop_on_bad_input.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519.vx",     // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_edwards25519.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_edwards25519_stays_constant_time.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
         "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scalar25519.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scalar25519_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_scrypt.vx",      // needs --package
         "frontend/pass/packages/vx_crypto_scrypt_at_its_memory_limit.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
