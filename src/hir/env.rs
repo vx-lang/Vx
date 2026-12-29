@@ -1510,11 +1510,6 @@ impl<'a> TypeChecker<'a> {
         Some((index, var.local, values[index].get(var.local)))
     }
 
-    /// The compile-time value of `name`, if the checker knows it.
-    pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
-        Self::consteval_lookup(&self.consteval.env, &self.scopes, name)?.2
-    }
-
     /// The compile-time value of the variable that `id` names: its local, also when a nearer
     /// variable of its name hides it. A use with no ID names no variable.
     pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
@@ -1724,19 +1719,6 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
-    }
-
-    /// The holder of a borrow that `name` names here. The variable of a `let` whose value the
-    /// checker checks now is not in scope yet, so it gets the ID of that `let`. A task has no ID.
-    pub(crate) fn holder_of(&self, name: &str) -> Holder {
-        let local = match &self.current_let_local {
-            Some((n, local)) if n.as_ref() == name => Some(*local),
-            _ => self.local_of(name),
-        };
-        Holder {
-            name: name.to_string(),
-            local,
-        }
     }
 
     /// The variable of the use `id`. When the name finds a task's copy of that variable here, the
@@ -2419,14 +2401,6 @@ impl<'a> TypeChecker<'a> {
             .is_some_and(|local| self.borrow.bound_behind_ref.contains(&local))
     }
 
-    /// The innermost scope binding `name`. The tables that keep one entry per scope use the same
-    /// index.
-    pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
-        self.scopes
-            .iter()
-            .rposition(|scope| scope.contains_key(name))
-    }
-
     /// Records the parameter `local` of the function or closure whose scope is open now.
     pub(crate) fn record_param(&mut self, local: crate::syntax::LocalId, ty: Type) {
         self.borrow.current_params.insert(local, ty);
@@ -2444,14 +2418,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow.current_params.get(&self.local_of_use(id)?)
     }
 
-    /// Where the reference in the variable that `name` names here points. A reference
-    /// parameter points at memory of the caller until an assignment gives it a new value.
-    pub(crate) fn binding_ref_provenance(&self, name: &str) -> Option<RefProvenance> {
-        self.ref_provenance_of_local(self.local_of(name)?)
-    }
-
-    /// [`Self::binding_ref_provenance`] for the variable of the use `id`, also when a nearer
-    /// variable of its name hides it. `None` when no open scope has that variable.
+    /// Where the reference in the variable of the use `id` points, also when a nearer variable
+    /// of its name hides it. A reference parameter points at memory of the caller until an
+    /// assignment gives it a new value. `None` when no open scope has that variable.
     pub(crate) fn binding_ref_provenance_of_use(
         &self,
         id: &IdentifierExpr,
@@ -2536,25 +2505,14 @@ impl<'a> TypeChecker<'a> {
         };
     }
 
-    /// Where the pointer points that the view `name` names here was made from, when `name` is a
-    /// view of memory from a raw pointer. See `BorrowCx::foreign_views`.
-    pub(crate) fn foreign_view_provenance(&self, name: &str) -> Option<Option<RefProvenance>> {
-        let local = self.local_of(name)?;
-        self.borrow.foreign_views.get(&local).copied()
-    }
-
-    /// [`Self::foreign_view_provenance`] for the variable of the use `id`.
+    /// Where the pointer points that the view of the use `id` was made from, when that variable
+    /// is a view of memory from a raw pointer. See `BorrowCx::foreign_views`.
     pub(crate) fn foreign_view_provenance_of_use(
         &self,
         id: &IdentifierExpr,
     ) -> Option<Option<RefProvenance>> {
         let (local, _, _) = self.local_with_depth(id)?;
         self.borrow.foreign_views.get(&local).copied()
-    }
-
-    /// Whether the variable that `name` names here is a view of memory from a raw pointer.
-    pub(crate) fn is_foreign_view_var(&self, name: &str) -> bool {
-        self.foreign_view_provenance(name).is_some()
     }
 
     /// Whether the variable of the use `id` is a view of memory from a raw pointer. This finds

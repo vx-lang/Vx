@@ -3222,22 +3222,15 @@ impl<'a> TypeChecker<'a> {
         self.scopes.len().saturating_sub(1)
     }
 
-    /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
-    /// not open any more was declared in a block that has already ended, deeper than here.
     /// Whether no variable named `name` hides another one. The borrow table names variables, so
     /// two variables of one name share their records.
     pub(crate) fn declared_once(&self, name: &str) -> bool {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
 
-    pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
-        self.scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .unwrap_or(self.current_scope_depth() + 1)
-    }
-
-    /// [`Self::scope_depth_of`] for the variable of the use `id`.
+    /// The depth of the scope that declares the variable of the use `id`. Vx has no globals, so
+    /// a variable that is not open any more was declared in a block that has already ended,
+    /// deeper than here.
     pub(crate) fn scope_depth_of_use(&self, id: &IdentifierExpr) -> usize {
         self.local_with_depth(id)
             .map_or(self.current_scope_depth() + 1, |(_, _, depth)| depth)

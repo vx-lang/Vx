@@ -100,11 +100,6 @@ impl<'a> TypeChecker<'a> {
         self.view_of_local(self.local_of_use(id)?)
     }
 
-    /// The view that the variable of `name` here holds.
-    pub(crate) fn view_for(&self, name: &str) -> Option<&View> {
-        self.view_of_local(self.local_of(name)?)
-    }
-
     /// The variable of the use `id` holds no view now: it got a new value.
     pub(crate) fn remove_view_of_use(&mut self, id: &IdentifierExpr) {
         if let Some(local) = self.local_of_use(id) {
@@ -251,16 +246,18 @@ impl<'a> TypeChecker<'a> {
             };
         }
         let owner = self.borrowed_var_of_use(root);
-        let root = root.name.to_string();
-        let root_ty = self.lookup(&root).map(|(t, _)| t.clone());
+        // The variable of a block that ended, such as the block of an `if` arm whose value is
+        // this view, has no type here.
+        let root_ty = self.type_of_local(root).cloned();
         if root_ty.as_ref().is_some_and(Self::is_ref_type) {
-            let provenance = self.binding_ref_provenance(&root);
+            let provenance = self.binding_ref_provenance_of_use(root);
             // `rq[1]` with `rq = &q` points into `q`: the view keeps `q` borrowed after
             // `rq`'s last use.
-            let repeats = self.refers_to_a_broadcast(&root);
+            let repeats =
+                (owner.local).is_some_and(|l| self.borrow.refs_to_broadcasts.contains(&l));
             let behind = self
                 .borrow
-                .borrowed_by(&self.visible_holder(&root))
+                .borrowed_by(&self.holder_of_use(root))
                 .into_iter()
                 .map(|(o, p)| (o, places::join_paths(&p, &path)))
                 .collect();
@@ -268,8 +265,8 @@ impl<'a> TypeChecker<'a> {
             if repeats {
                 places::collapse_indices(&mut owner_path);
             }
-            let through_shared =
-                matches!(root_ty, Some(Type::Borrow { is_mut: false, .. })).then(|| root.clone());
+            let through_shared = matches!(root_ty, Some(Type::Borrow { is_mut: false, .. }))
+                .then(|| root.name.to_string());
             return View {
                 owners: vec![(owner, owner_path)],
                 behind,
@@ -279,7 +276,7 @@ impl<'a> TypeChecker<'a> {
             };
         }
         let provenance = match root_ty {
-            Some(_) => Some(RefProvenance::Local(self.scope_depth_of(&root))),
+            Some(_) => Some(RefProvenance::Local(self.scope_depth_of_use(root))),
             // The owner was declared in a block that has ended: the block of an `if` arm
             // whose value is this view.
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
@@ -366,6 +363,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn bind_view(
         &mut self,
         name: &str,
+        declared: crate::syntax::LocalId,
         is_mut: bool,
         expr: &Expr,
         prepared: Option<PreparedView>,
@@ -374,9 +372,10 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let declared = self
-            .local_of(name)
-            .expect("a `let` declares its variable first");
+        let holder = Holder {
+            name: name.to_string(),
+            local: Some(declared),
+        };
         self.borrow.views.remove(&declared);
         self.borrow.declared_views.remove(&declared);
         if let Expr::StructInit(s) = expr {
@@ -391,12 +390,11 @@ impl<'a> TypeChecker<'a> {
                     };
                     // A captured reference or borrowed holder: the closure holds what it borrows.
                     let source = self.holder_of_use(id);
-                    let to = self.holder_of(name);
-                    self.copy_borrows_tracked(&source, &to, self.scopes.len());
+                    self.copy_borrows_tracked(&source, &holder, self.scopes.len());
                 }
                 if let Some(PreparedView::Closure(closure_views)) = prepared {
                     for (view, view_is_mut) in closure_views {
-                        self.borrow_for_view(name, &view, view_is_mut);
+                        self.borrow_for_view(&holder, &view, view_is_mut);
                     }
                 }
                 return;
@@ -417,16 +415,15 @@ impl<'a> TypeChecker<'a> {
                 self.report_block_escape(name, depth, span);
             }
         }
-        self.borrow_for_view(name, &view, is_mut);
+        self.borrow_for_view(&holder, &view, is_mut);
         self.borrow
             .declared_views
             .insert(declared, view.owner().to_string());
         self.borrow.views.insert(declared, view);
     }
 
-    /// Record that `borrower` borrows each tensor `view` may point into.
-    fn borrow_for_view(&mut self, borrower: &str, view: &View, is_mut: bool) {
-        let holder = self.holder_of(borrower);
+    /// Record that `holder` borrows each tensor `view` may point into.
+    fn borrow_for_view(&mut self, holder: &Holder, view: &View, is_mut: bool) {
         for (owner, path) in view.owners.iter().chain(&view.behind) {
             if owner.local.is_some() && owner.local == holder.local {
                 continue;
@@ -530,7 +527,7 @@ impl<'a> TypeChecker<'a> {
     /// `tensor_view_1d(..)` or `tensor_view_2d(..)`, or a variable bound to one.
     fn is_foreign_view(&self, expr: &Expr) -> bool {
         match crate::syntax::expr::bare_unsafe_value(expr) {
-            Expr::Identifier(id) => self.is_foreign_view_var(&id.name),
+            Expr::Identifier(id) => self.is_foreign_view_use(id),
             e => Self::views_foreign_memory(e),
         }
     }
@@ -610,18 +607,17 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether `name` is a broadcast view or a reference that may point to one.
-    /// A broadcast repeats elements, so different indices on it can alias.
-    pub(crate) fn is_broadcast_root(&self, name: &str) -> bool {
-        self.view_for(name).is_some_and(|v| v.repeats) || self.refers_to_a_broadcast(name)
+    /// Whether the variable of the use `id` is a broadcast view or a reference that may point
+    /// to one. A broadcast repeats elements, so different indices on it can alias.
+    pub(crate) fn is_broadcast_root_use(&self, id: &IdentifierExpr) -> bool {
+        self.local_of_use(id)
+            .is_some_and(|local| self.is_a_broadcast_local(local))
     }
 
-    /// [`Self::is_broadcast_root`] for the variable of the use `id`.
-    pub(crate) fn is_broadcast_root_use(&self, id: &IdentifierExpr) -> bool {
-        self.local_of_use(id).is_some_and(|local| {
-            self.view_of_local(local).is_some_and(|v| v.repeats)
-                || self.borrow.refs_to_broadcasts.contains(&local)
-        })
+    /// [`Self::is_broadcast_root_use`] for the variable `local`, also one of a block that ended.
+    fn is_a_broadcast_local(&self, local: crate::syntax::LocalId) -> bool {
+        self.view_of_local(local).is_some_and(|v| v.repeats)
+            || self.borrow.refs_to_broadcasts.contains(&local)
     }
 
     /// Whether `expr` is a broadcast, or a view made from one, such as a row of it. A broadcast
@@ -634,7 +630,14 @@ impl<'a> TypeChecker<'a> {
                 "reshape" => self.repeats(&mc.base),
                 _ => false,
             },
-            Expr::Identifier(id) => self.is_broadcast_root(id.name.as_ref()),
+            // The variable of a block that ended keeps its entries, as in the value of an `if`.
+            Expr::Identifier(id) => match id.local {
+                Some(local) => self.is_a_broadcast_local(local),
+                None => {
+                    crate::hir::env::assert_names_no_variable(&self.scopes, id);
+                    false
+                }
+            },
             Expr::IndexAccess(ix) => self.repeats(&ix.base),
             Expr::MemberAccess(m) => self.repeats(&m.base),
             Expr::Borrow(b) => self.repeats(&b.expr),
@@ -654,28 +657,24 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether `name`, a `&` variable, may point to a broadcast, or to a view made from one.
-    fn refers_to_a_broadcast(&self, name: &str) -> bool {
-        self.local_of(name)
-            .is_some_and(|local| self.borrow.refs_to_broadcasts.contains(&local))
-    }
-
-    /// `let name = value` or `name = value`, where `name` has the type `ty`: record whether
-    /// `name` now may point to a broadcast. It records only a `&`, because a `&mut` of a broadcast
-    /// got E4019 already.
-    pub(crate) fn note_reference_to_a_broadcast(&mut self, name: &str, value: &Expr, ty: &Type) {
+    /// `let name = value` or `name = value`, where the use `target` names `name` and `name` has
+    /// the type `ty`: record whether `name` now may point to a broadcast. It records only a `&`,
+    /// because a `&mut` of a broadcast got E4019 already.
+    pub(crate) fn note_reference_to_a_broadcast(
+        &mut self,
+        target: &IdentifierExpr,
+        value: &Expr,
+        ty: &Type,
+    ) {
         if self.speculating {
             return;
         }
-        let Some(key) = self.local_of(name) else {
+        let Some((key, _, depth)) = self.local_with_depth(target) else {
             return;
         };
         if matches!(ty, Type::Borrow { is_mut: false, .. }) && self.repeats(value) {
             self.borrow.refs_to_broadcasts.insert(key);
-        } else if self
-            .scope_of(name)
-            .is_some_and(|scope| scope + 1 == self.scopes.len())
-        {
+        } else if depth + 1 == self.scopes.len() {
             self.borrow.refs_to_broadcasts.remove(&key);
         }
     }
@@ -713,7 +712,7 @@ impl<'a> TypeChecker<'a> {
     /// that captures the tensor reported it already.
     pub(crate) fn check_captures_not_broadcasts(
         &mut self,
-        captures: &[(crate::symbol::Symbol, Type)],
+        captures: &[(IdentifierExpr, Type)],
         uses: &[(crate::symbol::Symbol, crate::syntax::Span)],
         body: &Expr,
         closure: &crate::syntax::Span,
@@ -729,10 +728,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         });
-        for (name, ty) in captures {
+        for (capture, ty) in captures {
+            let name = &capture.name;
             let what = match ty {
-                Type::Tensor(..) if self.view_for(name.as_ref()).is_some_and(|v| v.repeats) => "is",
-                Type::Borrow { .. } if self.refers_to_a_broadcast(name.as_ref()) => "refers to",
+                Type::Tensor(..) if self.view_for_use(capture).is_some_and(|v| v.repeats) => "is",
+                Type::Borrow { .. }
+                    if (self.local_of_use(capture))
+                        .is_some_and(|l| self.borrow.refs_to_broadcasts.contains(&l)) =>
+                {
+                    "refers to"
+                }
                 _ => continue,
             };
             let mut used_here = uses.iter().filter(|(used, _)| used == name).peekable();
@@ -811,5 +816,44 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         self.check_not_a_broadcast(value, ty, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::LocalId;
+
+    /// The first `b` is a reference to a broadcast, and a later `b` hides it. A use that holds
+    /// the ID of the first `b` repeats elements. The name finds the later `b`, which does not.
+    #[test]
+    fn a_use_of_a_hidden_reference_to_a_broadcast_repeats() {
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let reference = Type::Borrow {
+            inner: Box::new(Type::Scalar(ElementType::F32)),
+            mem_space: None,
+            is_mut: false,
+            region_id: 0,
+        };
+        checker.insert_local("b".into(), reference.clone(), LocalId(0));
+        checker.borrow.refs_to_broadcasts.insert(LocalId(0));
+        checker.push_scope();
+        checker.insert_local("b".into(), reference, LocalId(1));
+        let b = |local| {
+            Expr::Identifier(IdentifierExpr {
+                local: Some(LocalId(local)),
+                name: "b".into(),
+                span: Span::default(),
+            })
+        };
+        assert!(
+            checker.repeats(&b(0)),
+            "the hidden `b` refers to a broadcast"
+        );
+        assert!(!checker.repeats(&b(1)), "the later `b` does not");
     }
 }
