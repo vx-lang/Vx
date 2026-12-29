@@ -188,7 +188,7 @@ impl CAddress {
   /// A copy of `addr`, or `BadAddress` when `addr` holds a NUL byte, because a C string ends at
   /// its first NUL.
   pub fn of(addr : &String) -> Result<CAddress, NetError> {
-    let ptr = unsafe { vx_string_try_as_c_str(addr.ptr) };
+    let ptr = addr.try_as_c_str();
     if is_null(ptr) {
       return Result<CAddress, NetError>::Err(NetError::BadAddress);
     }
@@ -199,7 +199,7 @@ impl CAddress {
 impl Drop for CAddress {
   /// Release the copy.
   fn drop(self : &mut CAddress) -> void {
-    let _freed = unsafe { vx_string_free_c_str(self.ptr) };
+    unsafe { String::free_c_str(self.ptr) };
   }
 }
 

@@ -203,8 +203,8 @@ enum PrintPiece {
     /// A float with this many decimals, from a `{:.N}`.
     Fixed(Val, u8),
     Value(Val),
-    /// A NUL-terminated copy of a `String`, which the runtime made and printing frees.
-    StringCopy(Val),
+    /// The bytes of a `String`: a pointer to them and their count.
+    StringBytes(Val, Val),
 }
 
 fn extents_agree(x: &str, y: &str) -> bool {
@@ -1276,12 +1276,11 @@ impl<'r> Lowerer<'r> {
                     last.imm = u64::from(decimals) + 1;
                 }
             }
-            // A NUL-terminated copy of a `String`, freed once it is printed.
-            PrintPiece::StringCopy(c) => {
-                self.emit_print(c.clone())?;
+            // The runtime prints the bytes in place. A `String` has no NUL at the end.
+            PrintPiece::StringBytes(data, len) => {
                 self.emit_runtime_call(
-                    "vx_string_free_c_str",
-                    &[c.reg],
+                    "vx_print_bytes",
+                    &[data.reg, len.reg],
                     LoweredTy::Scalar(ElementType::I32),
                 )
                 .ok_or(Decline::TypeNotModelled {
@@ -1299,31 +1298,24 @@ impl<'r> Lowerer<'r> {
         if let Expr::StringLiteral(sl) = arg {
             return Ok(PrintPiece::Text(sl.value.to_string()));
         }
-        // A `String` value prints its bytes: the runtime hands out a C copy of the handle in
-        // the `ptr` field, `vx_print_str` prints it, and the copy is freed. The runtime's entry
-        // points are the ones `std::string` declares, so a program that has not brought them
-        // into scope declines.
+        // A `String` value prints its bytes: the `data` and `len` fields of its `bytes`, a
+        // `Vec<u8>`. `vx_print_bytes` is the entry point that `std::string` declares, so a program
+        // that has not brought it into scope declines.
         let is_string = self.infer_ast_type(arg).is_some_and(
             |t| matches!(deref_to_pointee(&t), Type::Struct(n, _) if n.as_ref() == "String"),
         );
         if is_string {
             let (base, gid) = self.lower_agg_base(arg)?;
-            let access = self
-                .layout_of(&gid)
-                .and_then(|d| d.fields.iter().position(|f| f.name.as_ref() == "ptr"))
-                .map(encode_field_index)
-                .ok_or(Decline::TypeNotModelled {
-                    what: "a String with no ptr field",
-                })?;
-            let handle =
-                self.emit_typed(Opcode::FieldLoad, base, Register(0), LoweredTy::Ptr, access);
-            let missing = Decline::TypeNotModelled {
-                what: "a String print without std::string's runtime entry points in scope",
+            let (access, fty) = self.field_of(&gid, "bytes")?;
+            let FieldTy::Nominal(vec_gid) = fty else {
+                return Err(Decline::TypeNotModelled {
+                    what: "a String whose bytes field is not a Vec",
+                });
             };
-            let c = self
-                .emit_runtime_call("vx_string_as_c_str", &[handle.reg], LoweredTy::Ptr)
-                .ok_or(missing)?;
-            return Ok(PrintPiece::StringCopy(c));
+            let vec = self.emit_field_addr(base, vec_gid, access);
+            let data = self.load_field(vec, &vec_gid, "data")?;
+            let len = self.load_field(vec, &vec_gid, "len")?;
+            return Ok(PrintPiece::StringBytes(data, len));
         }
         Ok(PrintPiece::Value(
             self.lower_expr(Self::print_operand(arg))?,
