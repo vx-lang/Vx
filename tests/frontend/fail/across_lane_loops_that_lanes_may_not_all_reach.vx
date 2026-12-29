@@ -221,6 +221,61 @@ pub fn if_on_a_shared_tensor_at_a_mutable_index(c : &Tensor<i32, [4], Memory::HB
   return;
 }
 
+// The `let` hides the `&` tensor `c` with `y`, which the lanes write.
+pub fn if_on_memory_through_a_let_that_hides_a_shared_tensor(c : &Tensor<f32, [?, 32], Memory::HBM>, y : &mut Tensor<f32, [?, 32], Memory::HBM>, n : i32) -> void {
+  let c = y;
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:[[@LINE+1]]:{{.*}}this condition {{.*}} but it reads memory
+      if c[b][0] > 0.0 {
+        for t in 0..32 across lanes {
+          c[b][t] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// A name in a `match` pattern is a name of the region. Here `v` is an element that the lanes
+// write.
+pub fn if_on_a_match_pattern_variable(c : &mut Tensor<f32, [?, 32], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      match c[b][0] {
+        v => {
+          // CHECK: Error[E6032] at {{.*}}across_lane_loops_that_lanes_may_not_all_reach.vx:[[@LINE+1]]:{{.*}}this condition {{.*}} but `v` is not one of these
+          if v > 0.0 {
+            for t in 0..32 across lanes {
+              c[b][t] = 1.0;
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+// The pattern of a `match` on the index of the block holds the same value in each lane, so this
+// function gets no error.
+pub fn if_on_a_match_of_a_block_index(c : &mut Tensor<f32, [?, 32], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      match b % 2 {
+        v => {
+          if v == 1 {
+            for t in 0..32 across lanes {
+              c[b][t] = 2.0;
+            }
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   return 0;
 }

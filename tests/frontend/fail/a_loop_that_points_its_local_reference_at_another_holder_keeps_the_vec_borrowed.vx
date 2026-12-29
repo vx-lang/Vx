@@ -29,9 +29,7 @@ fn id<T>(x : T) -> T {
 // `hr` points at `other` after the first pass, but `h` still holds the reference from that pass.
 fn a_local_reference_reassigned_after_the_call(v : &mut Vec<i64>, other : &mut Holder) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let mut hr = &mut h;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -47,12 +45,8 @@ fn a_local_reference_reassigned_after_the_call(v : &mut Vec<i64>, other : &mut H
 // `hr` points at `h2` from the second pass on. The call runs in that pass and stores into `h2`.
 fn an_outer_reference_that_the_loop_points_at_another_holder(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
   let mut hr = &mut h;
   for i in 0..9 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable

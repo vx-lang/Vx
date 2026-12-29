@@ -9,14 +9,14 @@
 // The last assert is inside an `if` on `argc`, and it is true whether or not that branch runs.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK-LABEL: func.func @main
+// CHECK-LABEL: func.func @run
 // CHECK: arith.constant 2 : i64
 
 fn bump(x : &mut i64) -> void {
   *x = *x + 1i64;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let x = comptime {
     let mut v : i64 = 1i64;
     bump(&mut v);
@@ -31,4 +31,9 @@ fn main(argc : i32) -> i32 {
   };
   print(x);
   return 0;
+}
+
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
 }

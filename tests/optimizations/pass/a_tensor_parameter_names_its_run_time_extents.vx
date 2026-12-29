@@ -147,9 +147,7 @@ fn main() -> i32 {
   let g2 = Tensor<f32, [7]>::fill(1.0);
   println!("{} {} {} {} {} {} {}", area(&m), dot(&a, &b), quarter(&a), half_of_quarter(&b), positive(&f), in_a_closure(&f), first(&g));
   println!("{} {} {} {}", positive_through_a_let(&f), at_least_zero(&g2), checked(&f), first_of(&f));
-  let counter = Counter {
-    k : 1
-  };
+  let counter = Counter { k : 1 };
   let as_value : fn(&Tensor<f32, [?]>) -> usize = length;
   println!("{} {}", counter.rows(&m), as_value(&a));
 

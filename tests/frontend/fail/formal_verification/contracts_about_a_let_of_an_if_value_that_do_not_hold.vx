@@ -13,11 +13,7 @@
 // When `x < 3`, `v` is 1.
 fn _the_value_of_the_other_branch(x : i64) -> i64
 ensures x >= 3 || return == 2 {
-  let v = if x < 3 {
-    1i64
-  } else {
-    2i64
-  };
+  let v = if x < 3 { 1i64 } else { 2i64 };
   return v;
 }
 
@@ -25,11 +21,7 @@ ensures x >= 3 || return == 2 {
 fn _a_tensor(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
 requires a[0] == 1
 ensures return == 1 {
-  let r = if k {
-    a
-  } else {
-    c
-  };
+  let r = if k { a } else { c };
   return r[0];
 }
 
@@ -37,11 +29,7 @@ ensures return == 1 {
 // `bool` `k`, so it must not use `x < 3` alone as the condition of the first branch.
 fn _a_condition_with_a_bool(x : i64, k : bool) -> i64
 ensures x >= 3 || return == 1 {
-  let v = if k && x < 3 {
-    1i64
-  } else {
-    2i64
-  };
+  let v = if k && x < 3 { 1i64 } else { 2i64 };
   return v;
 }
 
@@ -60,11 +48,7 @@ ensures return == x {
 // The `v` in the first branch is the parameter `v`, so the new `v` is not always 2.
 fn _a_value_that_names_the_new_variable(v : i64, k : bool) -> i64
 ensures return == 2 {
-  let v = if k {
-    v + 1
-  } else {
-    2i64
-  };
+  let v = if k { v + 1 } else { 2i64 };
   return v;
 }
 

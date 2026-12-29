@@ -72,11 +72,7 @@ fn copy_of_a_copy(out : &mut Tensor<i32, [512], Memory::GPU_HBM>) -> void {
 fn if_value(out : &mut Tensor<i32, [512], Memory::GPU_HBM>, c : i32) -> void {
   spawn on(Topology::GPU) {
     for i in 0..100002 {
-      let t = if c > 0 {
-        out
-      } else {
-        out
-      };
+      let t = if c > 0 { out } else { out };
       t[2] = t[2] + 1;
     }
   }
@@ -94,9 +90,7 @@ fn tuple(out : &mut Tensor<i32, [512], Memory::GPU_HBM>) -> void {
 fn struct_field(out : &mut Tensor<i32, [512], Memory::GPU_HBM>) -> void {
   spawn on(Topology::GPU) {
     for i in 0..100004 {
-      let h = Holder {
-        buf: out, k: 1
-      };
+      let h = Holder { buf: out, k: 1 };
       let t = h.buf;
       t[4] = t[4] + h.k;
     }

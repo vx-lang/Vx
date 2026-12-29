@@ -16,7 +16,5 @@ pub trait Describe {
 }
 
 pub fn make() -> Point {
-  return Point {
-    x: 1
-  };
+  return Point { x: 1 };
 }

@@ -18,6 +18,7 @@
 // CHECK: {{^}}sum 30 log 5{{$}}
 // CHECK: {{^}}nested 10 count 4{{$}}
 // CHECK: {{^}}method 8 count 1{{$}}
+// CHECK: {{^}}total 5 count 2{{$}}
 
 struct Log {
   count : i64,
@@ -62,9 +63,7 @@ fn main() -> i32 {
   }));
 
   // The literal borrows `log` for reading, and the code after the call writes it.
-  let mut log = Log {
-    count: 15
-  };
+  let mut log = Log { count: 15 };
   let sum = twice(|| -> i64 {
     log.count
   });
@@ -89,5 +88,13 @@ fn main() -> i32 {
   });
   count = 1;
   println!("method {} count {}", m, count);
+
+  // The same statement reads `count` after the call.
+  count = 0;
+  let total = twice(|| -> i64 {
+    count += 1;
+    count
+  }) + count;
+  println!("total {} count {}", total, count);
   return 0;
 }

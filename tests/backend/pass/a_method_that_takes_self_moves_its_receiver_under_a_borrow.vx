@@ -48,18 +48,12 @@ fn id_of(n : &Noisy) -> i64 {
 }
 
 fn main() -> i32 {
-  let r : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy {
-    id: 1
-  });
+  let r : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy { id: 1 });
   show(&r.unwrap());
-  let s : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy {
-    id: 2
-  });
+  let s : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy { id: 2 });
   let k = s.unwrap().id();
   println!("id {}", k);
-  let t : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy {
-    id: 3
-  });
+  let t : Result<Noisy, i32> = Result<Noisy, i32>::Ok(Noisy { id: 3 });
   println!("printed {}", id_of(&t.unwrap()));
   println!("end");
   return 0;

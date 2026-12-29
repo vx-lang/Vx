@@ -40,16 +40,12 @@ struct Tagged<T, const B : i32> {
 
 fn too_big() -> Coeff<3329> {
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:10: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<3329>` for this struct literal{{$}}
-  return Coeff {
-    v : 3329
-  };
+  return Coeff { v : 3329 };
 }
 
 fn tag_too_big() -> Tagged<bool, 10> {
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:10: the compiler cannot prove the invariant `(0 <= v) && (v < B)` of `Tagged<bool, 10>` for this struct literal{{$}}
-  return Tagged {
-    tag : true, v : 10
-  };
+  return Tagged { tag : true, v : 10 };
 }
 
 // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:4: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<10>` for `c` at this `return`{{$}}
@@ -71,9 +67,7 @@ ensures return < 5i32 {
 }
 
 fn capture_in_a_closure() -> i32 {
-  let mut c : Coeff<10> = Coeff {
-    v : 9
-  };
+  let mut c : Coeff<10> = Coeff { v : 9 };
   let k = || {
     c.v = c.v + 1i32;
     // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:5: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<10>` for `c` at this `return`{{$}}
@@ -86,9 +80,7 @@ fn capture_in_a_closure() -> i32 {
 fn make_999(N : i32) -> Coeff<N + 0i32>
 requires N == 1000i32 {
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:10: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<N + 0>` for this struct literal{{$}}
-  return Coeff {
-    v : 999
-  };
+  return Coeff { v : 999 };
 }
 
 fn below_5(N : i32, c : &Coeff<N + 0i32>) -> i32
@@ -101,33 +93,21 @@ ensures return < 5i32 {
 fn convert(N : i32, M : i32, a : &Coeff<N + 0i32>) -> Coeff<M + 0i32>
 requires N < M {
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:10: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<M + 0>` for this struct literal{{$}}
-  return Coeff {
-    v : a.v
-  };
+  return Coeff { v : a.v };
 }
 
 fn grow_too_little<const B : i32>(a : Coeff<B>, b : Coeff<3329>) -> Coeff<B + 3327> {
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+2]]:10: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<3329 + 3327>` for this struct literal{{$}}
   // CHECK: Error[E8019] at {{.*}}.vx:[[@LINE+1]]:10: the compiler cannot prove the invariant `(-B < v) && (v < B)` of `Coeff<100 + 3327>` for this struct literal{{$}}
-  return Coeff {
-    v : a.v + b.v
-  };
+  return Coeff { v : a.v + b.v };
 }
 
 fn main() -> i32 {
-  let a : Coeff<3329> = Coeff {
-    v : 17
-  };
-  let b : Coeff<3329> = Coeff {
-    v : 20
-  };
+  let a : Coeff<3329> = Coeff { v : 17 };
+  let b : Coeff<3329> = Coeff { v : 20 };
   print(grow_too_little(a, b).v);
-  let small : Coeff<100> = Coeff {
-    v : 17
-  };
-  let c : Coeff<3329> = Coeff {
-    v : 20
-  };
+  let small : Coeff<100> = Coeff { v : 17 };
+  let c : Coeff<3329> = Coeff { v : 20 };
   print(grow_too_little(small, c).v);
   let d = make_999(1000i32);
   print(below_5(5i32, &d));

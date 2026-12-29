@@ -21,9 +21,7 @@ impl R {
 }
 
 fn make_r(x : &i64) -> R {
-  return R {
-    p : x, n : 0i64
-  };
+  return R { p : x, n : 0i64 };
 }
 
 fn main() -> i32 {

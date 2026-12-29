@@ -24,9 +24,7 @@ struct Output {
 }
 
 fn make(n : i32) -> Output {
-  return Output {
-    fd : n, extra : Option<i32>::None
-  };
+  return Output { fd : n, extra : Option<i32>::None };
 }
 
 fn open(n : i32) -> Result<Output, i32> {
@@ -57,25 +55,17 @@ fn match_of_calls(c : bool) -> i32 {
 fn match_of_literals(c : bool) -> i32 {
   let o = match c {
     true => {
-      Output {
-        fd : 5, extra : Option<i32>::None
-      }
+      Output { fd : 5, extra : Option<i32>::None }
     }
     false => {
-      Output {
-        fd : 6, extra : Option<i32>::Some(1)
-      }
+      Output { fd : 6, extra : Option<i32>::Some(1) }
     }
   };
   return o.fd;
 }
 
 fn if_of_calls(c : bool) -> i32 {
-  let o = if c {
-    make(3)
-  } else {
-    make(4)
-  };
+  let o = if c { make(3) } else { make(4) };
   return o.fd;
 }
 

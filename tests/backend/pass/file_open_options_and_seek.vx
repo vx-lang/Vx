@@ -21,7 +21,8 @@ fn is_invalid_input(error : FileError) -> bool {
   return match error {
     FileError::InvalidInput => {
       true
-    }, _ => {
+    },
+    _ => {
       false
     }
   };
@@ -83,7 +84,8 @@ fn main(root : Root) -> i32 {
   let exists = match duplicate.unwrap_err() {
     FileError::AlreadyExists => {
       true
-    }, _ => {
+    },
+    _ => {
       false
     }
   };

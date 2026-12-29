@@ -72,7 +72,17 @@ struct CubeOutcome {
 impl CubeSolver {
   pub fn new() -> CubeSolver {
     return CubeSolver {
-      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, stopped_cubes: 0, conflicts: 0i64, whole_task: true, proof_on: false, proof: Vec<i32>::new(), proof_starts: Vec<i32>::new(), inputs: 0
+      values: Vec<bool>::new(),
+      cubes: 0,
+      sat_cubes: 0,
+      unsat_cubes: 0,
+      stopped_cubes: 0,
+      conflicts: 0i64,
+      whole_task: true,
+      proof_on: false,
+      proof: Vec<i32>::new(),
+      proof_starts: Vec<i32>::new(),
+      inputs: 0
     };
   }
 
@@ -240,11 +250,7 @@ impl CubeSolver {
     let mut out = Vec<i32>::new();
     for i in 0..self.proof.get(at) {
       let h = self.proof.get(at + 1 + i);
-      out.push(if h > 0 {
-        h
-      } else {
-        self.inputs - h
-      });
+      out.push(if h > 0 { h } else { self.inputs - h });
     }
     return out;
   }
@@ -286,11 +292,7 @@ impl CubeSolver {
       self.proof.push(count);
       for i in 0..count {
         let h = steps.get(at + 1 + i);
-        self.proof.push(if h > 0 {
-          h
-        } else {
-          h - base
-        });
+        self.proof.push(if h > 0 { h } else { h - base });
       }
       at += count + 1;
     }
@@ -438,7 +440,10 @@ fn solve_cube(problem : &Solver, cube : &Vec<i32>, proof_on : bool, done : &Atom
   let mut values = Vec<bool>::new();
   if done.load(AtomicOrdering::Relaxed) {
     return CubeOutcome {
-      code: CUBE_STOPPED, values: values, conflicts: 0i64, proof: Vec<i32>::new()
+      code: CUBE_STOPPED,
+      values: values,
+      conflicts: 0i64,
+      proof: Vec<i32>::new()
     };
   }
   let mut s = Solver::new();
@@ -465,7 +470,10 @@ fn solve_cube(problem : &Solver, cube : &Vec<i32>, proof_on : bool, done : &Atom
         s.finish();
         done.store(true, AtomicOrdering::Relaxed);
         return CubeOutcome {
-          code: CUBE_SAT, values: values, conflicts: s.num_conflicts(), proof: Vec<i32>::new()
+          code: CUBE_SAT,
+          values: values,
+          conflicts: s.num_conflicts(),
+          proof: Vec<i32>::new()
         };
       },
       Stop::Partial => {},
@@ -478,19 +486,28 @@ fn solve_cube(problem : &Solver, cube : &Vec<i32>, proof_on : bool, done : &Atom
           proof = proof_without_cube(&s, problem.num_input_clauses(), cube);
         }
         return CubeOutcome {
-          code: CUBE_UNSAT, values: values, conflicts: s.num_conflicts(), proof: proof
+          code: CUBE_UNSAT,
+          values: values,
+          conflicts: s.num_conflicts(),
+          proof: proof
         };
       },
       Stop::Unknown => {
         if done.load(AtomicOrdering::Relaxed) {
           return CubeOutcome {
-            code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts(), proof: Vec<i32>::new()
+            code: CUBE_STOPPED,
+            values: values,
+            conflicts: s.num_conflicts(),
+            proof: Vec<i32>::new()
           };
         }
       }
     }
   }
   return CubeOutcome {
-    code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts(), proof: Vec<i32>::new()
+    code: CUBE_STOPPED,
+    values: values,
+    conflicts: s.num_conflicts(),
+    proof: Vec<i32>::new()
   };
 }

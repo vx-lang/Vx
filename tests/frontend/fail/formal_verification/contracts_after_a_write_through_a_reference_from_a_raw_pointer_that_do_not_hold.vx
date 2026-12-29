@@ -108,9 +108,7 @@ ensures return == 3i64 {
 fn _a_reference_from_a_method(t : Tensor<i64, [4]>) -> i64
 ensures return == 3i64 {
   let mut u = t;
-  let mut h = Holder {
-    p : u.as_mut_ptr()
-  };
+  let mut h = Holder { p : u.as_mut_ptr() };
   let r = h.target();
   u[0] = 3i64;
   *r = 7i64;

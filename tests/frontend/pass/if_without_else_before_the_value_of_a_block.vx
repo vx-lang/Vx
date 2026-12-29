@@ -10,7 +10,7 @@
 // an `if` as the block's value and give E3048, "this `if` has no `else`".
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK-LABEL: func.func @main
+// CHECK-LABEL: func.func @run
 // CHECK: arith.constant 3 : i32
 
 fn in_unsafe(argc : i32) -> i32 {
@@ -33,7 +33,7 @@ fn in_spawn(argc : i32) -> i32 {
   return 0;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let x = comptime {
     if argc > 100i32 {
       let _t : i32 = 1i32;
@@ -41,4 +41,9 @@ fn main(argc : i32) -> i32 {
     3i32
   };
   return x + in_unsafe(argc) + in_spawn(argc);
+}
+
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
 }

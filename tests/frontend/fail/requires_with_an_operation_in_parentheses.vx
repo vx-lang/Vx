@@ -35,7 +35,7 @@ requires (a < b) == (b < c) {
   return a;
 }
 
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   // CHECK-DAG: E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'product_of_a_sum' may not meet its precondition `(a + b) * c > 0`
   let a = product_of_a_sum(n, n, n);
   // CHECK-DAG: E8006] at {{.*}}.vx:[[@LINE+1]]:11: this call to 'difference_of_a_difference' may not meet its precondition `a - (b - c) > 0`
@@ -49,3 +49,8 @@ fn main(n : i32) -> i32 {
   return a + b + c + d + e;
 }
 // CHECK: 5 error(s) emitted
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
+}

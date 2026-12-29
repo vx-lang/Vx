@@ -11,11 +11,7 @@ fn main() -> i32 {
   let mut c3 = true;
   let mut m5 = &mut c3;
   let mut w4 = Vec<&i64>::new();
-  w4.push(if *m5 {
-    &x1
-  } else {
-    &x2
-  });
+  w4.push(if *m5 { &x1 } else { &x2 });
   *m5 = false;
   println!("{}", w4.len());
   return 0;

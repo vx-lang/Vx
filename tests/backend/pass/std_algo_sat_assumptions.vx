@@ -63,9 +63,7 @@ struct Formula {
 
 impl Formula {
   fn new() -> Formula {
-    return Formula {
-      clauses : Vec<Vec<i32>>::new()
-    };
+    return Formula { clauses : Vec<Vec<i32>>::new() };
   }
 
   fn add(self : &mut Formula, c : Vec<i32>) -> void {
@@ -110,11 +108,7 @@ impl Formula {
 fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
   for k in 0..lits.len() {
     let x = lits.get(k);
-    let v = if x > 0 {
-      x
-    } else {
-      -x
-    };
+    let v = if x > 0 { x } else { -x };
     let value = ((mask >> (v - 1)) & 1) == 1;
     let holds = value == (x > 0);
     if holds && !all {
@@ -367,7 +361,11 @@ fn answer_name(a : Answer) -> String {
 fn main() -> i32 {
   let mut state = 11u64;
   let mut random = Counts {
-    searches: 0, sat: 0, agree: 0, bad_models: 0, failed_ok: 0
+    searches: 0,
+    sat: 0,
+    agree: 0,
+    bad_models: 0,
+    failed_ok: 0
   };
   for k in 0..300 {
     let f = random_formula(&mut state, 25 + k % 25);
@@ -378,7 +376,11 @@ fn main() -> i32 {
   println!("random: formulas={} sat={} agree={} bad_models={} failed_ok={};", random.searches, random.sat, random.agree, random.bad_models, random.failed_ok);
 
   let mut one = Counts {
-    searches: 0, sat: 0, agree: 0, bad_models: 0, failed_ok: 0
+    searches: 0,
+    sat: 0,
+    agree: 0,
+    bad_models: 0,
+    failed_ok: 0
   };
   for k in 0..20 {
     let f = random_formula(&mut state, 30 + k);

@@ -1,0 +1,61 @@
+//===- a_later_variable_with_the_name_of_a_view_owner_is_not_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A row `t[0]` is a view: it borrows `t`. A view made from the row, as `cell = row`, and a
+// reference `&row` borrow the same `t`. Here a later `let` hides that `t` with a new variable,
+// which is not borrowed. So the new `t` can change, it need not be `mut` for a `mut` view, and
+// `t += row` reads another tensor.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}10 12 6 10{{$}}
+
+fn a_view_of_a_view() -> i32 {
+  let t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let mut t = Tensor<i32, [2, 3]>::fill(5);
+  let cell = row;
+  t[0][0] = 9;
+  return cell[0] + t[0][0];
+}
+
+fn a_mut_view_of_a_view() -> i32 {
+  let mut t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let t = 5;
+  let mut cell = row;
+  cell[0] = 7;
+  return cell[0] + t;
+}
+
+fn a_compound_assignment() -> i32 {
+  let t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let mut t = Tensor<i32, [3]>::fill(5);
+  t += row;
+  return t[0];
+}
+
+fn a_reference_to_a_view() -> i32 {
+  let t = Tensor<i32, [2, 3]>::fill(1);
+  let row = t[0];
+  let mut t = Tensor<i32, [2, 3]>::fill(5);
+  let r = &row;
+  t[0][0] = 9;
+  return r[0] + t[0][0];
+}
+
+fn main() -> i32 {
+  println!(
+    "{} {} {} {}",
+    a_view_of_a_view(),
+    a_mut_view_of_a_view(),
+    a_compound_assignment(),
+    a_reference_to_a_view()
+  );
+  return 0;
+}

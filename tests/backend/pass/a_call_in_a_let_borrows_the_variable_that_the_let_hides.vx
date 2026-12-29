@@ -1,0 +1,40 @@
+//===- a_call_in_a_let_borrows_the_variable_that_the_let_hides.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `set_r(&mut h, &y)` stores `&y` in `h`. Here the call is the value of `let y = ..` in a block.
+// The `&y` of the call borrows the outer `y`, which lives as long as `h`. So `h` can read it after
+// the block.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}27{{$}}
+
+struct Holder {
+  r : &i64,
+}
+
+fn set_r(h : &mut Holder, b : &i64) -> i64 {
+  h.r = b;
+  return 7i64;
+}
+
+fn read_after_the_block(n : i64) -> i64 {
+  let x = 1i64;
+  let mut h = Holder { r : &x };
+  let y = 2i64;
+  let mut k = 0i64;
+  if n > 0 {
+    let y = set_r(&mut h, &y);
+    k = y;
+  }
+  return *h.r * 10 + k;
+}
+
+fn main() -> i32 {
+  println!("{}", read_after_the_block(1i64));
+  return 0;
+}

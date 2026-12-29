@@ -1,0 +1,126 @@
+//===- tasks_and_closures_that_hide_a_captured_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task, a closure or a loop body that declares its own `x` and changes it does not change the
+// `x` from outside. So the code around a task can use that `x`, two tasks or a `&` reference can
+// call the closure, and a task that a loop starts can read the outer `x` while the next pass runs.
+//
+// CHECK: {{^}}14{{$}}
+// CHECK-NEXT: {{^}}17{{$}}
+// CHECK-NEXT: {{^}}11{{$}}
+// CHECK-NEXT: {{^}}8{{$}}
+// CHECK-NEXT: {{^}}13{{$}}
+// CHECK-NEXT: {{^}}11{{$}}
+
+fn keep(_n : i32) -> void {}
+
+fn a_task_with_its_own_x() -> i32 {
+  let mut x = 1;
+  let mut r = 0;
+  tasks {
+    let h = spawn {
+      let mut x = 2;
+      x = x + 1;
+      x
+    };
+    x = x + 10;
+    r = x + h.join();
+  }
+  return r;
+}
+
+fn a_task_that_reads_x_then_declares_its_own() -> i32 {
+  let x = 1;
+  let mut r = 0;
+  tasks {
+    let h = spawn {
+      let a = x;
+      let mut x = a;
+      x = x + 5;
+      x
+    };
+    r = x + 10;
+    r = r + h.join();
+  }
+  return r;
+}
+
+fn a_closure_that_reads_x_then_declares_its_own() -> i32 {
+  let x = 5;
+  let f = | | -> i32 {
+    let a = x;
+    let mut x = a;
+    x = x + 1;
+    x
+  };
+  let b = x;
+  return f() + b;
+}
+
+fn two_tasks_call_a_closure_with_its_own_n() -> i64 {
+  let n : i64 = 3;
+  let g = | | -> i64 {
+    let a = n;
+    let mut n = a;
+    n += 1;
+    n
+  };
+  let mut r : i64 = 0;
+  tasks {
+    let h1 = spawn {
+      g()
+    };
+    let h2 = spawn {
+      g()
+    };
+    r = h1.join() + h2.join();
+  };
+  return r;
+}
+
+fn a_loop_with_its_own_x() -> i32 {
+  let x = 7;
+  let mut total = 0;
+  tasks {
+    for i in 0..3 {
+      spawn {
+        keep(x);
+      };
+      let mut x = i;
+      x = x + 1;
+      total = total + x;
+    }
+  }
+  return total + x;
+}
+
+fn apply<F>(f : &F, x : i64) -> i64 {
+  return f(x);
+}
+
+fn a_closure_through_a_reference_with_its_own_total() -> i64 {
+  let total : i64 = 10;
+  let add = |x : i64| -> i64 {
+    let mut total = total;
+    total = total + x;
+    return total;
+  };
+  return apply(&add, 1i64);
+}
+
+fn main() -> i32 {
+  println!("{}", a_task_with_its_own_x());
+  println!("{}", a_task_that_reads_x_then_declares_its_own());
+  println!("{}", a_closure_that_reads_x_then_declares_its_own());
+  println!("{}", two_tasks_call_a_closure_with_its_own_n());
+  println!("{}", a_loop_with_its_own_x());
+  println!("{}", a_closure_through_a_reference_with_its_own_total());
+  return 0;
+}
