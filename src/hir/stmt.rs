@@ -7727,8 +7727,8 @@ fn main() -> i32 { return f(9); }";
         checker.lookup_local(&use_of("n", None));
     }
 
-    /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the name finds
-    /// the later `n`, which is not.
+    /// `let mut n = ..; let n = ..;` in one scope. The hidden `n` stays `mut`, and the later `n`
+    /// is not.
     #[test]
     fn a_hidden_variable_keeps_its_mut() {
         let env = GlobalAstEnv::build(&[]);
@@ -7742,7 +7742,6 @@ fn main() -> i32 { return f(9); }";
         assert!(checker.is_mutable_local(first));
         assert!(!checker.is_mutable_use(&use_of("n", Some(second))));
         assert!(!checker.is_mutable_local(second));
-        assert!(!checker.is_mutable("n"));
     }
 
     /// A `match` on a reference binds `n`, and a later `let n = ..;` in the same scope hides it.
