@@ -23,9 +23,7 @@ impl Drop for Noisy {
 }
 
 fn made(id : i32) -> Result<Noisy, i32> {
-  return Result<Noisy, i32>::Ok(Noisy {
-    id : id
-  });
+  return Result<Noisy, i32>::Ok(Noisy { id : id });
 }
 
 struct Base {
@@ -43,12 +41,7 @@ impl Base {
 }
 
 fn get_base(id : i32, fail : bool) -> Base {
-  return Base {
-    noisy : Noisy {
-      id : id
-    },
-    fail : fail
-  };
+  return Base { noisy : Noisy { id : id }, fail : fail };
 }
 
 fn value() -> Result<i32, i32> {
