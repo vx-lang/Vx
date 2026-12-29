@@ -1580,7 +1580,8 @@ impl<'a> TypeChecker<'a> {
             // The method can take `&mut self` when the receiver is a `let mut` or a `&mut`.
             let root = Self::arg_reborrow_base(receiver).map(|(root, _)| root);
             let can_change = self.call_may_change_argument(receiver)
-                || root.as_ref().is_none_or(|root| self.is_mutable(root));
+                || crate::hir::places::reborrow_base_use(receiver)
+                    .is_none_or(|root| self.is_mutable_use(root));
             changed.extend(root.filter(|_| can_change));
         }
         for (i, arg) in args.iter().enumerate() {
@@ -3444,7 +3445,8 @@ impl<'a> TypeChecker<'a> {
         let Some((root, path)) = direct.or_else(|| self.reborrow_base_and_path(lhs)) else {
             return;
         };
-        let base = self.borrowed_var(&root);
+        let root_use = crate::hir::places::root_use(lhs).expect("a place has a root variable");
+        let base = self.borrowed_var_of_use(root_use);
         let live = self.borrow.live_borrows(&base).to_vec();
         let shared = live
             .iter()
@@ -8019,6 +8021,56 @@ fn make() -> Wrap<Boxed<i32>> {
 }";
         let (_, diagnostics) = check_program(src);
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    /// A write to the first `x` through a use that holds its ID, after a later `let` hides it.
+    /// `r` borrows that `x`, so the write is an error (E4009). The name `x` finds the second
+    /// `x`, which nothing borrows.
+    #[test]
+    fn a_write_to_a_hidden_variable_sees_the_borrow_of_that_variable() {
+        let src = "fn f() -> i32 {
+  let mut x = 1;
+  let r = &x;
+  let mut x = 2;
+  x = 3;
+  return *r + x;
+}";
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut program = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let f = &mut program.functions[0];
+        crate::syntax::locals::number_locals(f);
+        let Statement::LetDecl(first) = &f.body[0] else {
+            panic!("the first statement is `let mut x = 1`");
+        };
+        let hidden = first.local;
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.locals = std::mem::take(&mut f.locals);
+        checker.push_scope();
+        // The function uses `r` after the write, at its `return`.
+        checker
+            .borrow
+            .enter_block(TypeChecker::block_uses(&f.body, None));
+        for (i, stmt) in f.body[..3].iter_mut().enumerate() {
+            checker.borrow.set_stmt(i);
+            checker.check_statement(stmt, &Type::Scalar(ElementType::I32), false);
+        }
+        // The fourth statement is `x = 3`, with a use that holds the ID of the first `x`.
+        checker.borrow.set_stmt(3);
+        let write = Expr::Identifier(use_of("x", hidden));
+        checker.check_assign_while_borrowed(&write, &[], true);
+        let errors = &checker.errors.inner;
+        let refused = errors
+            .iter()
+            .filter(|d| d.code == Some(crate::diagnostic::DiagnosticCode::E4009))
+            .count();
+        assert_eq!(refused, 1, "{errors:#?}");
     }
 }
 
