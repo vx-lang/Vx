@@ -486,7 +486,7 @@ impl<'a> TypeChecker<'a> {
                 if name.as_ref() == "true" || name.as_ref() == "false" {
                     return Type::Scalar(ElementType::Bool);
                 }
-                if let Some(ty) = self.check_extent_name_read(&name, span) {
+                if let Some(ty) = self.check_extent_name_read(id) {
                     return ty;
                 }
                 // A probe that drops its errors can type a name outside the scope that declares it.
@@ -541,7 +541,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     if self.tasks.atomic_operand {
-                        self.check_atomic_change_through(name.as_ref(), &span);
+                        self.check_atomic_change_through(id);
                     }
                 }
                 let lookup_res = (self.local_with_depth(id))
@@ -568,9 +568,7 @@ impl<'a> TypeChecker<'a> {
                 // The moved check comes first now. A moved variable keeps its binding, so
                 // the lookup succeeds and testing that first would let the use through.
                 // A field moved out leaves the rest of the variable usable, but not the whole.
-                let moved_field = (!field_base)
-                    .then(|| self.moved_field(name.as_ref(), &[]))
-                    .flatten();
+                let moved_field = (!field_base).then(|| self.moved_field(id, &[])).flatten();
                 if let Some(field) = moved_field {
                     let field = crate::hir::places::display_dotted(&field);
                     if !self.speculating {
@@ -1244,11 +1242,14 @@ impl<'a> TypeChecker<'a> {
                 // value again, which the assignment handles.
                 if !self.checking_assign_lhs && !self.speculating {
                     if let Some((root, mut path)) = Self::extract_base_and_path(obj) {
+                        let root_use = crate::hir::places::root_use(obj)
+                            .expect("a place with a name has a root");
                         // `p.b.id` after `p.b` moved: reported once, at `p.b`.
                         let base_moved =
-                            !path.is_empty() && self.moved_field(&root, &path).is_some();
+                            !path.is_empty() && self.moved_field(root_use, &path).is_some();
                         path.push(member.to_string());
-                        if let Some(field) = self.moved_field(&root, &path).filter(|_| !base_moved)
+                        if let Some(field) =
+                            self.moved_field(root_use, &path).filter(|_| !base_moved)
                         {
                             let field = crate::hir::places::display_dotted(&field);
                             self.errors.error_with_code(
@@ -2775,18 +2776,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// An atomic operation through the reference `name` changes what `name` points at. Code that
-    /// runs at the same time must not read that with a plain read (E4003): a task that holds it,
-    /// or, for an operation in a task, the code around the task.
-    fn check_atomic_change_through(&mut self, name: &str, span: &crate::syntax::Span) {
+    /// An atomic operation through the reference of the use `id` changes what it points at. Code
+    /// that runs at the same time must not read that with a plain read (E4003): a task that holds
+    /// it, or, for an operation in a task, the code around the task.
+    fn check_atomic_change_through(&mut self, id: &IdentifierExpr) {
+        let (name, span) = (&id.name, &id.span);
         let outside = self
-            .lookup_with_depth(name)
+            .local_with_depth(id)
             .is_some_and(|(_, _, d)| self.tasks.outside_the_task(d));
-        for (base, path) in self.borrow.borrowed_by(&self.visible_holder(name)) {
+        let holder = self.holder_of_use(id);
+        for (base, path) in self.borrow.borrowed_by(&holder) {
             for b in &self.borrow.live_borrows(&base).to_vec() {
-                let plain_read = !b.is_mut
-                    && b.holder_name() != Some(name)
-                    && self.places_may_alias(&path, &b.path);
+                let plain_read =
+                    !b.is_mut && !b.is_held_by(&holder) && self.places_may_alias(&path, &b.path);
                 if plain_read && (outside || crate::hir::check::tasks::is_task_hold(b)) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E4003,
@@ -3582,31 +3584,26 @@ impl<'a> TypeChecker<'a> {
         (!through_reference).then_some(root)
     }
 
-    /// The place, and the span of its variable, that a call on `place` or an index into it
-    /// uses after its arguments run. Find it before the check rewrites `v[i]` into a call.
+    /// The place that a call on `place` or an index into it uses after its arguments run: the
+    /// use of its variable, and the path. Find it before the check rewrites `v[i]` into a call.
     pub(crate) fn place_used_after_arguments(
         place: &Expr,
-    ) -> Option<(String, Vec<String>, crate::syntax::Span)> {
-        let (root, path) = Self::extract_base_and_path(place)?;
-        let mut at = place;
-        while let Expr::IndexAccess(IndexAccessExpr { base, .. })
-        | Expr::MemberAccess(MemberAccessExpr { base, .. }) = at
-        {
-            at = base;
-        }
-        Some((root, path, at.span()))
+    ) -> Option<(IdentifierExpr, Vec<String>)> {
+        let (_, path) = Self::extract_base_and_path(place)?;
+        let root = crate::hir::places::root_use(place).expect("a place with a name has a root");
+        Some((root.clone(), path))
     }
 
     /// The variable of `receiver`, and the moved marks before the arguments run.
     pub(crate) fn moved_marks_before_arguments(
         &self,
-        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        receiver: Option<&(IdentifierExpr, Vec<String>)>,
     ) -> Option<(LocalId, crate::hir::borrow_cx::MovedMarks)> {
-        let (root, ..) = receiver?;
+        let (root, _) = receiver?;
         if self.speculating {
             return None;
         }
-        let local = self.local_of(root)?;
+        let (local, ..) = self.local_with_depth(root)?;
         Some((local, std::rc::Rc::clone(&self.borrow.moved_vars)))
     }
 
@@ -3624,17 +3621,18 @@ impl<'a> TypeChecker<'a> {
     /// `is_index` is true for the index of a tensor, which is not a call.
     pub(crate) fn refuse_a_move_of_the_receiver(
         &mut self,
-        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        receiver: Option<&(IdentifierExpr, Vec<String>)>,
         before: Option<(LocalId, crate::hir::borrow_cx::MovedMarks)>,
         errors_before: usize,
         is_index: bool,
     ) {
-        let (Some((root, path, at)), Some((local, was))) = (receiver, before) else {
+        let (Some((root_use, path)), Some((local, was))) = (receiver, before) else {
             return;
         };
         if self.speculating || self.borrow.skip_borrow_check {
             return;
         }
+        let (root, at) = (root_use.name.as_ref(), &root_use.span);
         let whole = Self::field_place(root, path);
         let now = &self.borrow.moved_vars;
         // The same set: the arguments moved nothing.
@@ -3695,15 +3693,17 @@ impl<'a> TypeChecker<'a> {
     /// Gives whether it started, which the release needs.
     pub(crate) fn hold_for_the_arguments(
         &mut self,
-        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        receiver: Option<&(IdentifierExpr, Vec<String>)>,
         is_index: bool,
         before: Option<&crate::hir::borrow_cx::BorrowTable>,
     ) -> bool {
         if self.speculating {
             return false;
         }
-        let receiver = receiver
-            .and_then(|(root, path, _)| Some((root.clone(), self.local_of(root)?, path.clone())));
+        let receiver = receiver.and_then(|(root, path)| {
+            let (local, ..) = self.local_with_depth(root)?;
+            Some((root.name.to_string(), local, path.clone()))
+        });
         self.borrow
             .held_by_calls
             .push(crate::hir::borrow_cx::HeldByCall {
@@ -3865,11 +3865,11 @@ impl<'a> TypeChecker<'a> {
     /// it started, which [`Self::end_the_receiver_borrow`] needs.
     pub(crate) fn borrow_the_receiver_for_the_arguments(
         &mut self,
-        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        receiver: Option<&(IdentifierExpr, Vec<String>)>,
         receiver_ty: &Type,
         method: &str,
     ) -> bool {
-        let Some((root, path, _)) = receiver else {
+        let Some((root, path)) = receiver else {
             return false;
         };
         if self.speculating || matches!(receiver_ty, Type::Pointer(..)) {
@@ -3886,7 +3886,7 @@ impl<'a> TypeChecker<'a> {
             carried_from: None,
             through_reference: false,
         };
-        let base = self.borrowed_var(root);
+        let base = self.borrowed_var_of_use(root);
         self.borrow.record_again(&base, record.clone());
         if let Some(made) = self.borrow.operand_borrows.last_mut() {
             made.push((base.clone(), record.clone()));
@@ -4020,10 +4020,10 @@ impl<'a> TypeChecker<'a> {
     /// place that the call runs on, a value that holds it, or a value that an earlier argument
     /// borrows. In `g[0].push(if c { g = h; 1 } else { 0 })`, `push` would write into the
     /// vector that the assignment freed. The index of a tensor is the same. Gives whether it
-    /// reported.
+    /// reported. `root_use` is the use of the variable of the place.
     pub(crate) fn refuse_assigning_what_a_call_holds(
         &mut self,
-        root: &str,
+        root_use: &IdentifierExpr,
         path: &[String],
         place: &str,
         at: &crate::syntax::Span,
@@ -4032,7 +4032,7 @@ impl<'a> TypeChecker<'a> {
         {
             return false;
         }
-        let Some(local) = self.local_of(root) else {
+        let Some((local, ..)) = self.local_with_depth(root_use) else {
             return false;
         };
         let overlaps = |(_, l, p): &(String, crate::syntax::LocalId, Vec<String>)| {

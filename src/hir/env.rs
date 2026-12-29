@@ -2398,12 +2398,6 @@ impl<'a> TypeChecker<'a> {
         self.borrow.current_params.insert(local, ty);
     }
 
-    /// The type of the parameter that `name` names here. `None` when `name` names a local
-    /// variable, also one that hides a parameter.
-    pub(crate) fn current_param(&self, name: &str) -> Option<&Type> {
-        self.borrow.current_params.get(&self.local_of(name)?)
-    }
-
     /// The type of the parameter that the use `id` names. `None` when `id` names a local
     /// variable. This finds the variable by its ID.
     pub(crate) fn current_param_use(&self, id: &IdentifierExpr) -> Option<&Type> {
@@ -2535,9 +2529,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The moved field of `root` that `root.path` is, or is inside: `p.a` for `p.a.c` after
-    /// `let x = p.a`. With an empty `path`, any moved field of `root`.
-    pub(crate) fn moved_field(&self, root: &str, path: &[String]) -> Option<String> {
-        let local = self.local_of(root)?;
+    /// `let x = p.a`. With an empty `path`, any moved field of `root`. `root_use` is the use of
+    /// the variable `root`.
+    pub(crate) fn moved_field(&self, root_use: &IdentifierExpr, path: &[String]) -> Option<String> {
+        let root = root_use.name.as_ref();
+        let (local, ..) = self.local_with_depth(root_use)?;
         let place = Self::field_place(root, path);
         self.borrow
             .moved_vars

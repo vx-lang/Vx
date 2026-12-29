@@ -3472,7 +3472,7 @@ impl<'a> TypeChecker<'a> {
             place = format!("*{place}");
         }
         let Some(note) = shared else {
-            self.refuse_assigning_what_a_call_holds(&root, &path, &place, &lhs.span());
+            self.refuse_assigning_what_a_call_holds(root_use, &path, &place, &lhs.span());
             return;
         };
         self.errors.error_with_code(
@@ -7851,10 +7851,8 @@ fn main() -> i32 { return f(9); }";
         checker.insert_local("p".into(), i32_ty.clone(), param);
         checker.record_param(param, i32_ty.clone());
         set_all(&mut checker, param);
-        assert_eq!(checker.current_param("p"), Some(&i32_ty));
         let later = checker.new_local("p", crate::syntax::LocalKind::Let);
         checker.insert_local("p".into(), i32_ty.clone(), later);
-        assert_eq!(checker.current_param("p"), None);
         assert_eq!(
             checker.current_param_use(&use_of("p", Some(param))),
             Some(&i32_ty)

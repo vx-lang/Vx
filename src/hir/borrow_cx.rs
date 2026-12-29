@@ -910,10 +910,11 @@ impl BorrowCx {
 
     /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
     /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
+    /// `holder_of` gives the holder of a borrowed variable.
     pub(crate) fn mut_borrowed_by(
         &self,
         borrower: &StoreHolder,
-        visible: impl Fn(&Symbol) -> StoreHolder,
+        holder_of: impl Fn(&BorrowedVar) -> StoreHolder,
     ) -> Vec<StoreHolder> {
         let holder = Holder {
             name: borrower.name.to_string(),
@@ -927,7 +928,7 @@ impl BorrowCx {
             .filter(|(_, records)| borrows_base(records))
             .filter_map(|(base, _)| match self.shadow_of(base) {
                 Some(shadow) => shadow.holder.clone(),
-                None => Some(visible(&base.name)),
+                None => Some(holder_of(base)),
             })
             .collect();
         found.sort_by(|a, b| (&a.name, a.depth).cmp(&(&b.name, b.depth)));
