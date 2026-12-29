@@ -2576,10 +2576,17 @@ impl<'a> TypeChecker<'a> {
             .cloned()
     }
 
-    /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
-    /// the drop bookkeeping: `notes_drops` is false for it.
-    pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
-        let Some(local) = self.local_of(root) else {
+    /// `root.path` was moved out: `let x = p.a`. `root_use` is the use of the variable at the
+    /// root of the place. A field with nothing to drop needs no note to the drop bookkeeping:
+    /// `notes_drops` is false for it.
+    pub(crate) fn consume_field(
+        &mut self,
+        root_use: &IdentifierExpr,
+        path: &[String],
+        notes_drops: bool,
+    ) {
+        let root = root_use.name.as_ref();
+        let Some(local) = self.local_of_use(root_use) else {
             return;
         };
         let place = Self::field_place(root, path);
