@@ -1058,7 +1058,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(i) = self.scopes.iter().rposition(|s| s.contains_key(&*name)) {
             let outer = crate::hir::env::Holder {
                 name: name.to_string(),
-                local: self.local_of(name),
+                local: Some(self.scopes[i][&*name].local),
             };
             self.borrow.hold_at_least_to(&outer, i + 1);
         }
@@ -4625,7 +4625,7 @@ impl<'a> TypeChecker<'a> {
             // so we can prove future Verified<T> return conditions!
             // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
             // variable in scope hides a module `const` of its name in `a` and `b`.
-            let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
+            let hides = |name: &crate::symbol::Symbol| self.has_a_variable_named(name.as_ref());
             let expanded = self.expand_range_quantifiers(
                 &written,
                 &hides,
@@ -6066,8 +6066,10 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: _,
                 name,
+                local,
                 type_args,
                 args,
+                span,
                 ..
             }) => {
                 // Ignored on purpose: the checker has already instantiated the call and
@@ -6078,7 +6080,11 @@ impl<'a> TypeChecker<'a> {
                     Some(func) => func,
                     // A closure held in a variable: `add(41)` names the variable, and the
                     // body lives in the `Closure_N_call` the literal generated.
-                    None => self.closure_call_body(name.as_ref())?,
+                    None => self.closure_call_body(&IdentifierExpr {
+                        local: *local,
+                        name: name.clone(),
+                        span: *span,
+                    })?,
                 };
                 // A generated closure body takes its captured environment as a first
                 // parameter, and the call passes a struct for it. The environment is not a
@@ -6307,12 +6313,14 @@ impl<'a> TypeChecker<'a> {
             .map(|(func, _)| func)
     }
 
-    /// The generated body behind a closure held in a variable.
+    /// The generated body behind a closure held in a variable. `callee` is the use of the
+    /// variable, found by its ID. A call with no ID calls a function, not a variable.
     ///
     /// `let add = | y | comptime { .. }; add(41)` names `add`, which is a value of type
     /// `Closure_N`. What can be run is the `Closure_N_call` the literal generated.
-    fn closure_call_body(&self, name: &str) -> Option<&Function> {
-        let (Type::Struct(struct_name, _), _) = self.lookup(name)? else {
+    fn closure_call_body(&self, callee: &IdentifierExpr) -> Option<&Function> {
+        callee.local?;
+        let Type::Struct(struct_name, _) = self.type_of_local(callee)? else {
             return None;
         };
         self.closure_body_of(struct_name.as_ref())
@@ -6346,15 +6354,10 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         env: &HashMap<crate::symbol::Symbol, Value>,
     ) -> Option<Value> {
-        let Expr::Identifier(IdentifierExpr {
-            local: _,
-            name,
-            span: _,
-        }) = callee
-        else {
+        let Expr::Identifier(callee) = callee else {
             return None;
         };
-        let func = self.closure_call_body(name.as_ref())?;
+        let func = self.closure_call_body(callee)?;
         // The first parameter is the captured environment, which the call does not write.
         let skip = func.params.len().checked_sub(args.len())?;
         let mut local_env = HashMap::new();
@@ -8097,6 +8100,54 @@ fn make() -> Wrap<Boxed<i32>> {
             .filter(|d| d.code == Some(crate::diagnostic::DiagnosticCode::E4009))
             .count();
         assert_eq!(refused, 1, "{errors:#?}");
+    }
+
+    /// A `comptime` lambda `step`, then a later `let step = 5` that hides it. A call through
+    /// the ID of the first `step` runs the body of the lambda. The name `step` finds the
+    /// second `step`, which is a number, not a closure.
+    #[test]
+    fn a_call_of_a_hidden_closure_finds_its_body_by_id() {
+        let src = "fn f() -> i64 {
+  let step = |v : i64| comptime { v + 1i64 };
+  let step = 5i64;
+  return step;
+}";
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut program = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let f = &mut program.functions[0];
+        crate::syntax::locals::number_locals(f);
+        let (Statement::LetDecl(first), Statement::LetDecl(second)) = (&f.body[0], &f.body[1])
+        else {
+            panic!("the first two statements are the two `let`s of `step`");
+        };
+        let (closure, number) = (first.local, second.local);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.locals = std::mem::take(&mut f.locals);
+        checker.push_scope();
+        checker
+            .borrow
+            .enter_block(TypeChecker::block_uses(&f.body, None));
+        for (i, stmt) in f.body[..2].iter_mut().enumerate() {
+            checker.borrow.set_stmt(i);
+            checker.check_statement(stmt, &Type::Scalar(ElementType::I64), false);
+        }
+        assert!(
+            checker.errors.inner.is_empty(),
+            "{:#?}",
+            checker.errors.inner
+        );
+        let body = checker.closure_call_body(&use_of("step", closure));
+        assert!(body.is_some_and(|func| TypeChecker::is_closure_body(func.name.as_ref())));
+        assert!(checker.closure_call_body(&use_of("step", number)).is_none());
+        // A call with no ID calls a function `step`, and no function has that name.
+        assert!(checker.closure_call_body(&use_of("step", None)).is_none());
     }
 }
 

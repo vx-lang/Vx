@@ -2849,7 +2849,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let name = id.name.to_string();
-        if !self.is_device_topology(&spawn.top) || self.lookup(&name).is_some() {
+        if !self.is_device_topology(&spawn.top) || self.has_a_variable_named(&name) {
             return None;
         }
         let declares =

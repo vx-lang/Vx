@@ -248,7 +248,7 @@ impl<'a> TypeChecker<'a> {
     /// The value of the module `const` `name` where a type uses it: an integer `const` that no
     /// local of the same name hides.
     pub(crate) fn const_int(&self, name: &crate::symbol::Symbol) -> Option<i64> {
-        if self.lookup(name.as_ref()).is_some() {
+        if self.has_a_variable_named(name.as_ref()) {
             return None;
         }
         let decl = self.env.consts.get(name).copied()?;

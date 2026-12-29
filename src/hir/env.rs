@@ -2631,6 +2631,12 @@ impl<'a> TypeChecker<'a> {
             .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, id.name.to_string())))
     }
 
+    /// Whether a variable of the name `name` is in scope. Ask this only about the name itself,
+    /// such as whether a variable hides a constant of that name.
+    pub(crate) fn has_a_variable_named(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name))
+    }
+
     pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
         for scope in self.scopes.iter().rev() {
             if let Some(var) = scope.get(name) {
