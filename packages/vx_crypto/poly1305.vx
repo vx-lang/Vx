@@ -1,4 +1,4 @@
-//===- poly1305.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//===- poly1305.vx - Vx Crypto --------------------------------------*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
@@ -139,8 +139,8 @@ fn multiply(h : &mut Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> void {
   let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
   let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
   let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-  // Each d is below 2^60, so a carry is below 2^34, and the limbs below are below 2^27 after the
-  // last step.
+  // r is clamped, so each d is below 2^57, each carry is below 2^31, and c4 is below 2^29. The
+  // limbs below are below 2^27 after the last step.
   let c0 = d0.shift_right(26u32);
   let o0 = d0 & mask;
   let e1 = d1 + c0;
@@ -247,7 +247,8 @@ impl Poly1305 {
       self.used = 0;
     }
     let mask = secret(POLY1305_LIMB_MASK);
-    // Carry the limbs once. After `multiply`, limb 0 is below 2^26 and h is below 2^130 + 2^32.
+    // Carry the limbs once. After `multiply`, limb 0 is below 2^26 and h is below 2^130 + 2^32,
+    // because c4 is below 2^29 and so the carry into limb 1 is at most 38.
     // So limb 4 can be exactly 2^26, but only when h is at least 2^130. The select below then
     // picks g, whose limbs are all below 2^26.
     let h0 = self.h[0];
@@ -303,18 +304,26 @@ pub fn poly1305(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretByte
   return state.finish();
 }
 
-/// A `Choice` that is true when `tag` is the Poly1305 tag of `msg`. The comparison takes the same
-/// time for each tag of 16 bytes. A `tag` of another length is never right, and the length is
-/// public.
-pub fn poly1305_verify(key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Result<Choice, Poly1305Error> {
-  let expected = poly1305(key, msg)?;
+/// A `Choice` that is true when `tag` matches the 16-byte `expected` tag in constant time.
+/// A `tag` of another length is never right, and the length is public.
+/// Panics if `expected` does not have 16 bytes.
+pkg fn poly1305_tags_equal(expected : &SecretBytes, tag : &Slice<u8>) -> Choice {
+  assert(expected.len() == POLY1305_TAG_BYTES, "poly1305_tags_equal: expected tag must be 16 bytes");
   if tag.len() != POLY1305_TAG_BYTES {
-    return Result<Choice, Poly1305Error>::Ok(Choice::from_bool(false));
+    return Choice::from_bool(false);
   }
   // Each bit of `diff` is 1 when that bit differs in some byte.
   let mut diff = secret(0u8);
   for i in 0..POLY1305_TAG_BYTES {
     diff = diff | (expected[i] ^ secret(tag[i]));
   }
-  return Result<Choice, Poly1305Error>::Ok(diff.ct_eq(secret(0u8)));
+  return diff.ct_eq(secret(0u8));
+}
+
+/// A `Choice` that is true when `tag` is the Poly1305 tag of `msg`. The comparison takes the same
+/// time for each tag of 16 bytes. A `tag` of another length is never right, and the length is
+/// public.
+pub fn poly1305_verify(key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Result<Choice, Poly1305Error> {
+  let expected = poly1305(key, msg)?;
+  return Result<Choice, Poly1305Error>::Ok(poly1305_tags_equal(&expected, tag));
 }

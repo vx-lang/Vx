@@ -44,7 +44,7 @@ pub const CHACHA_BLOCK_BYTES : i32 = 64;
 const CHACHA_FOUR_BLOCK_BYTES : i32 = 256;
 
 // Length of an HChaCha20 nonce in bytes (draft-irtf-cfrg-xchacha-03 section 2.2).
-const HCHACHA_NONCE_BYTES : i32 = 16;
+const CHACHA_HNONCE_BYTES : i32 = 16;
 
 // Maximum number of 64-byte blocks under a 32-bit counter (2^32).
 const CHACHA_MAX_BLOCKS : u64 = 4294967296u64;
@@ -98,12 +98,7 @@ fn xor_rotl4(a : W4, b : W4, n : u32) -> W4 {
 }
 
 // One ChaCha20 quarter round on four secret words (RFC 8439 section 2.1).
-fn qr_secret(
-  a : Secret<u32>,
-  b : Secret<u32>,
-  c : Secret<u32>,
-  d : Secret<u32>
-) -> (Secret<u32>, Secret<u32>, Secret<u32>, Secret<u32>) {
+fn qr_secret(a : Secret<u32>, b : Secret<u32>, c : Secret<u32>, d : Secret<u32>) -> (Secret<u32>, Secret<u32>, Secret<u32>, Secret<u32>) {
   let a1 = a + b;
   let d1 = (d ^ a1).rotate_left(16u32);
   let c1 = c + d1;
@@ -312,6 +307,13 @@ fn append_block_words(
   push_le32_secret(out, x15 + c15);
 }
 
+// Writes one 64-byte ChaCha20 keystream block for `key`, `n0..n2`, and `ctr` into `out`.
+fn write_key_block(
+  out : &mut Vec<Secret<u8>>, key : &Vec<Secret<u32>>, ctr : u32, n0 : u32, n1 : u32, n2 : u32
+) -> void {
+  append_block_words(out, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], ctr, n0, n1, n2);
+}
+
 // Computes 4 parallel ChaCha20 keystream blocks for `ctr..ctr+3` into `$y0..$y15`.
 macro_rules blocks4_state {
   (
@@ -502,11 +504,7 @@ pub fn quarter_round(state : &mut Vec<u32>, a : i32, b : i32, c : i32, d : i32) 
 
 /// Computes one 64-byte ChaCha20 keystream block for `key`, `nonce`, and `counter`
 /// (RFC 8439 section 2.3).
-pub fn block(
-  key : &Slice<Secret<u8>>,
-  nonce : &Slice<u8>,
-  counter : u32
-) -> Result<SecretBytes, ChaChaError> {
+pub fn block(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, counter : u32) -> Result<SecretBytes, ChaChaError> {
   if key.len() != CHACHA_KEY_BYTES {
     return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadKeyLength);
   }
@@ -516,32 +514,23 @@ pub fn block(
   let mut out = Vec<Secret<u8>>::with_capacity(CHACHA_BLOCK_BYTES);
   append_block_words(
     &mut out,
-    load_le32_secret(key, 0),
-    load_le32_secret(key, 4),
-    load_le32_secret(key, 8),
-    load_le32_secret(key, 12),
-    load_le32_secret(key, 16),
-    load_le32_secret(key, 20),
-    load_le32_secret(key, 24),
-    load_le32_secret(key, 28),
+    load_le32_secret(key, 0), load_le32_secret(key, 4),
+    load_le32_secret(key, 8), load_le32_secret(key, 12),
+    load_le32_secret(key, 16), load_le32_secret(key, 20),
+    load_le32_secret(key, 24), load_le32_secret(key, 28),
     counter,
-    load_le32_public(nonce, 0),
-    load_le32_public(nonce, 4),
-    load_le32_public(nonce, 8)
+    load_le32_public(nonce, 0), load_le32_public(nonce, 4), load_le32_public(nonce, 8)
   );
   return Result<SecretBytes, ChaChaError>::Ok(SecretBytes::from_vec(out));
 }
 
 /// Derives a 32-byte subkey from a 32-byte `key` and a 16-byte `nonce` using HChaCha20
 /// (draft-irtf-cfrg-xchacha-03 section 2.2).
-pub fn hchacha20(
-  key : &Slice<Secret<u8>>,
-  nonce : &Slice<u8>
-) -> Result<SecretBytes, ChaChaError> {
+pub fn hchacha20(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<SecretBytes, ChaChaError> {
   if key.len() != CHACHA_KEY_BYTES {
     return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadKeyLength);
   }
-  if nonce.len() != HCHACHA_NONCE_BYTES {
+  if nonce.len() != CHACHA_HNONCE_BYTES {
     return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadNonceLength);
   }
   let mut x0 = secret(CHACHA_SIGMA0);
@@ -615,32 +604,44 @@ impl ChaCha20 {
     };
   }
 
-  /// Creates a ChaCha20 cipher for a 12-byte nonce, or an XChaCha20 cipher for a 24-byte nonce.
-  /// Both variants require a 32-byte key.
+  fn load_key_words(key : &Slice<Secret<u8>>) -> Vec<Secret<u32>> {
+    let mut k = Vec<Secret<u32>>::with_capacity(8);
+    for i in 0..8 {
+      k.push(load_le32_secret(key, 4 * i));
+    }
+    return k;
+  }
+
+  /// Creates a ChaCha20 cipher for a 32-byte key and a 12-byte nonce (RFC 8439 section 2.4).
+  /// Any other nonce length returns `BadNonceLength`.
   pub fn new(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError> {
     if key.len() != CHACHA_KEY_BYTES {
       return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadKeyLength);
     }
-    let mut k = Vec<Secret<u32>>::with_capacity(8);
-    if nonce.len() == CHACHA_NONCE_BYTES {
-      for i in 0..8 {
-        k.push(load_le32_secret(key, 4 * i));
-      }
-      return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
-        k, load_le32_public(nonce, 0), load_le32_public(nonce, 4), load_le32_public(nonce, 8)
-      ));
+    if nonce.len() != CHACHA_NONCE_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadNonceLength);
     }
-    if nonce.len() == CHACHA_XNONCE_BYTES {
-      let subkey = hchacha20(key, &nonce.slice(0, HCHACHA_NONCE_BYTES))?;
-      let sk_slice = subkey.slice(0, CHACHA_KEY_BYTES);
-      for i in 0..8 {
-        k.push(load_le32_secret(&sk_slice, 4 * i));
-      }
-      return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
-        k, 0u32, load_le32_public(nonce, 16), load_le32_public(nonce, 20)
-      ));
+    return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
+      ChaCha20::load_key_words(key),
+      load_le32_public(nonce, 0), load_le32_public(nonce, 4), load_le32_public(nonce, 8)
+    ));
+  }
+
+  /// Creates an XChaCha20 cipher for a 32-byte key and a 24-byte nonce
+  /// (draft-irtf-cfrg-xchacha-03 section 2.3). Any other nonce length returns `BadNonceLength`.
+  pub fn new_x(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError> {
+    if key.len() != CHACHA_KEY_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadKeyLength);
     }
-    return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadNonceLength);
+    if nonce.len() != CHACHA_XNONCE_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadNonceLength);
+    }
+    let subkey = hchacha20(key, &nonce.slice(0, CHACHA_HNONCE_BYTES))?;
+    let sk_slice = subkey.slice(0, CHACHA_KEY_BYTES);
+    return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
+      ChaCha20::load_key_words(&sk_slice),
+      0u32, load_le32_public(nonce, 16), load_le32_public(nonce, 20)
+    ));
   }
 
   /// Sets the 32-bit block counter and drops any buffered keystream bytes.
@@ -669,30 +670,48 @@ impl ChaCha20 {
     return Result<void, ChaChaError>::Ok();
   }
 
+  // Returns the current block counter and advances it by one, setting `overflow` after
+  // block 2^32 - 1. Caller must ensure `self.overflow` is false.
+  fn take_counter(self : &mut ChaCha20) -> u32 {
+    let ctr = self.counter;
+    self.overflow = ctr == 0xFFFFFFFFu32;
+    self.counter = ctr.wrapping_add(1u32);
+    return ctr;
+  }
+
   // Generates one 64-byte keystream block for `self.counter` into `self.buf` and advances the
   // counter. Caller must ensure `self.overflow` is false.
   fn fill_buf(self : &mut ChaCha20) -> void {
-    let ctr = self.counter;
+    let ctr = self.take_counter();
     self.buf.clear();
-    append_block_words(
-      &mut self.buf,
-      self.key[0], self.key[1], self.key[2], self.key[3],
-      self.key[4], self.key[5], self.key[6], self.key[7],
-      ctr, self.n0, self.n1, self.n2
-    );
-    self.overflow = ctr == 0xFFFFFFFFu32;
-    self.counter = ctr.wrapping_add(1u32);
+    write_key_block(&mut self.buf, &self.key, ctr, self.n0, self.n1, self.n2);
     self.buf_len = CHACHA_BLOCK_BYTES;
+  }
+
+  /// Generates the next 64-byte keystream block as `SecretBytes`, advances the block counter, and
+  /// drops any unused partial-block buffer.
+  ///
+  /// Returns `CounterOverflow` if the cipher already generated block 2^32 - 1.
+  ///
+  /// Only `vx_crypto::aead` calls this `pkg fn`. It calls it on a new cipher at counter 0 with an
+  /// empty buffer, so no test reaches the `self.overflow` branch or drops a non-empty buffer at
+  /// `self.buf_len = 0`. A test program outside `vx_crypto` cannot call a `pkg fn`. Those lines
+  /// guard future package callers that call `keystream_block` on a used cipher.
+  pkg fn keystream_block(self : &mut ChaCha20) -> Result<SecretBytes, ChaChaError> {
+    if self.overflow {
+      return Result<SecretBytes, ChaChaError>::Err(ChaChaError::CounterOverflow);
+    }
+    self.buf_len = 0;
+    let ctr = self.take_counter();
+    let mut out = Vec<Secret<u8>>::with_capacity(CHACHA_BLOCK_BYTES);
+    write_key_block(&mut out, &self.key, ctr, self.n0, self.n1, self.n2);
+    return Result<SecretBytes, ChaChaError>::Ok(SecretBytes::from_vec(out));
   }
 
   /// XORs each byte of `src` with the keystream and appends the result to `dst`.
   ///
   /// Returns `CounterOverflow` and appends nothing if the input requires a block past 2^32 - 1.
-  pub fn xor_key_stream(
-    self : &mut ChaCha20,
-    src : &Slice<u8>,
-    dst : &mut Vec<u8>
-  ) -> Result<void, ChaChaError> {
+  pub fn xor_key_stream(self : &mut ChaCha20, src : &Slice<u8>, dst : &mut Vec<u8>) -> Result<void, ChaChaError> {
     let n = src.len();
     if n == 0 {
       return Result<void, ChaChaError>::Ok();

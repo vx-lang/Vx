@@ -20,7 +20,7 @@
 // CHECK: go_step: 82 passed, 0 failed
 // CHECK: set_counter: 14 passed, 0 failed
 // CHECK: last_block: 38 passed, 0 failed
-// CHECK: errors: 18 passed, 0 failed
+// CHECK: errors: 29 passed, 0 failed
 // CHECK: every vector passed
 
 import core::convert;
@@ -33,9 +33,9 @@ import std::root;
 import std::vec;
 import vx_crypto::chacha20;
 
-const SPACE : u8 = 32u8;
-const NEWLINE : u8 = 10u8;
-const DASH : u8 = 45u8;
+const CHACHA_TEST_SPACE : u8 = 32u8;
+const CHACHA_TEST_NEWLINE : u8 = 10u8;
+const CHACHA_TEST_DASH : u8 = 45u8;
 
 struct Records {
   text : Vec<u8>,
@@ -55,11 +55,11 @@ fn hex_digit(c : u8) -> u8 {
 impl Records {
   fn word(self : &mut Records) -> (i32, i32) {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] == SPACE {
+    while self.at < n && self.text[self.at] == CHACHA_TEST_SPACE {
       self.at = self.at + 1;
     }
     let start = self.at;
-    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != CHACHA_TEST_SPACE && self.text[self.at] != CHACHA_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     return (start, self.at);
@@ -88,7 +88,7 @@ impl Records {
 
   fn bytes(self : &mut Records) -> Vec<u8> {
     let (start, end) = self.word();
-    if end - start == 1 && self.text[start] == DASH {
+    if end - start == 1 && self.text[start] == CHACHA_TEST_DASH {
       return Vec<u8>::new();
     }
     let mut out = Vec<u8>::with_capacity((end - start) / 2);
@@ -117,7 +117,7 @@ impl Records {
 
   fn next_line(self : &mut Records) -> void {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != CHACHA_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     if self.at < n {
@@ -251,9 +251,16 @@ impl Tally {
   }
 }
 
+fn make_cipher(use_x : bool, key : &SecretBytes, nonce : &Vec<u8>) -> ChaCha20 {
+  if use_x {
+    return ChaCha20::new_x(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+  }
+  return ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+}
+
 // parity: go:chacha20/TestNoOverlap
-fn test_go_no_overlap(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
-  let mut c = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+fn test_go_no_overlap(use_x : bool, key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
+  let mut c = make_cipher(use_x, key, nonce);
   let mut out = Vec<u8>::with_capacity(input.len());
   let r = c.xor_key_stream(&input.slice(0, input.len()), &mut out);
   if !r.is_ok() {
@@ -263,8 +270,8 @@ fn test_go_no_overlap(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, wa
 }
 
 // parity: go:chacha20/TestOverlap
-fn test_go_overlap(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
-  let mut c = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+fn test_go_overlap(use_x : bool, key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
+  let mut c = make_cipher(use_x, key, nonce);
   let mut data = clone_vec(input);
   let r = c.xor_in_place(&mut data);
   if !r.is_ok() {
@@ -274,7 +281,7 @@ fn test_go_overlap(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want 
 }
 
 // parity: go:chacha20/TestUnaligned
-fn test_go_unaligned(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
+fn test_go_unaligned(use_x : bool, key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>) -> bool {
   let max_off = 8;
   let n = input.len();
   let mut src_buf = zero_vec(n + max_off);
@@ -284,7 +291,7 @@ fn test_go_unaligned(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, wan
     }
     let src_slice = src_buf.slice(i, i + n);
     for j in 0..max_off {
-      let mut c = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+      let mut c = make_cipher(use_x, key, nonce);
       let mut dst = Vec<u8>::with_capacity(j + n);
       for p in 0..j {
         dst.push((0xA5 + p) as u8);
@@ -307,10 +314,10 @@ fn test_go_unaligned(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, wan
 }
 
 // parity: go:chacha20/TestStep
-fn test_go_step(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>, seed : i32) -> bool {
+fn test_go_step(use_x : bool, key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &Vec<u8>, seed : i32) -> bool {
   let steps : Tensor<i32, [10]> = [1, 3, 4, 7, 8, 17, 24, 30, 64, 256];
   let n = input.len();
-  let mut c = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+  let mut c = make_cipher(use_x, key, nonce);
   let mut out = Vec<u8>::with_capacity(n);
   let mut state = (seed as u32) * 1103515245u32 + 12345u32;
   let mut i = 0;
@@ -333,7 +340,7 @@ fn test_go_step(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &
   }
 
   // Also test stepped calls with xor_in_place so its buffer-drain branches are exercised.
-  let mut c2 = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+  let mut c2 = make_cipher(use_x, key, nonce);
   let mut out2 = Vec<u8>::with_capacity(n);
   let mut j = 0;
   while j < n {
@@ -547,6 +554,7 @@ fn run_error_tests(t : &mut Tally) -> void {
   let k31 = to_secret(&zero_vec(31));
   let k32 = to_secret(&zero_vec(32));
   let k33 = to_secret(&zero_vec(33));
+  let n0 = zero_vec(0);
   let n11 = zero_vec(11);
   let n12 = zero_vec(12);
   let n13 = zero_vec(13);
@@ -577,14 +585,27 @@ fn run_error_tests(t : &mut Tally) -> void {
   t.check(is_secret_err_kind(hchacha20(&k32.slice(0, 32), &n17.slice(0, 17)), ChaChaError::BadNonceLength), 310);
   t.check(is_secret_err_kind(hchacha20(&k32.slice(0, 32), &n12.slice(0, 12)), ChaChaError::BadNonceLength), 311);
 
-  // ChaCha20::new() error checks.
+  // ChaCha20::new() accepts only 12-byte nonces and refuses 0, 11, 13, 16, 23, 24, and 25.
   t.check(is_cipher_err_kind(ChaCha20::new(&k31.slice(0, 31), &n12.slice(0, 12)), ChaChaError::BadKeyLength), 312);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k33.slice(0, 33), &n24.slice(0, 24)), ChaChaError::BadKeyLength), 313);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n11.slice(0, 11)), ChaChaError::BadNonceLength), 314);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n13.slice(0, 13)), ChaChaError::BadNonceLength), 315);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n16.slice(0, 16)), ChaChaError::BadNonceLength), 316);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n23.slice(0, 23)), ChaChaError::BadNonceLength), 317);
-  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n25.slice(0, 25)), ChaChaError::BadNonceLength), 318);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k33.slice(0, 33), &n12.slice(0, 12)), ChaChaError::BadKeyLength), 313);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n0.slice(0, 0)), ChaChaError::BadNonceLength), 314);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n11.slice(0, 11)), ChaChaError::BadNonceLength), 315);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n13.slice(0, 13)), ChaChaError::BadNonceLength), 316);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n16.slice(0, 16)), ChaChaError::BadNonceLength), 317);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n23.slice(0, 23)), ChaChaError::BadNonceLength), 318);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n24.slice(0, 24)), ChaChaError::BadNonceLength), 319);
+  t.check(is_cipher_err_kind(ChaCha20::new(&k32.slice(0, 32), &n25.slice(0, 25)), ChaChaError::BadNonceLength), 320);
+
+  // ChaCha20::new_x() accepts only 24-byte nonces and refuses 0, 11, 12, 13, 16, 23, and 25.
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k31.slice(0, 31), &n24.slice(0, 24)), ChaChaError::BadKeyLength), 321);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k33.slice(0, 33), &n24.slice(0, 24)), ChaChaError::BadKeyLength), 322);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n0.slice(0, 0)), ChaChaError::BadNonceLength), 323);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n11.slice(0, 11)), ChaChaError::BadNonceLength), 324);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n12.slice(0, 12)), ChaChaError::BadNonceLength), 325);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n13.slice(0, 13)), ChaChaError::BadNonceLength), 326);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n16.slice(0, 16)), ChaChaError::BadNonceLength), 327);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n23.slice(0, 23)), ChaChaError::BadNonceLength), 328);
+  t.check(is_cipher_err_kind(ChaCha20::new_x(&k32.slice(0, 32), &n25.slice(0, 25)), ChaChaError::BadNonceLength), 329);
 }
 
 fn main(root : Root) -> i32 {
@@ -630,23 +651,24 @@ fn main(root : Root) -> i32 {
       let want = r.bytes();
       let got = block(&key.slice(0, key.len()), &nonce.slice(0, nonce.len()), counter).unwrap();
       blk_tally.check(same_u8(&declassify_secret(&got), &want), 2);
-    } else if kind == 69u8 {
-      // E: ChaCha20 and XChaCha20 encryption test vectors with explicit counter.
+    } else if kind == 69u8 || kind == 88u8 {
+      // E: ChaCha20 (`new`), X: XChaCha20 (`new_x`) encryption vectors with explicit counter.
       // parity: rfc8439:2.4.2
       // parity: rfc8439:A.2
       // parity: xchacha:A.2.2
+      let use_x = kind == 88u8;
       r.skip_word();
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();
       let counter = r.number() as u32;
       let pt = r.bytes();
       let want = r.bytes();
-      let mut cipher = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+      let mut cipher = make_cipher(use_x, &key, &nonce);
       let ok_ctr = cipher.set_counter(counter).is_ok();
       let mut out = Vec<u8>::with_capacity(pt.len());
       let ok_xor = cipher.xor_key_stream(&pt.slice(0, pt.len()), &mut out).is_ok();
       // Also verify decryption returns the original plaintext via xor_in_place.
-      let mut dec = ChaCha20::new(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
+      let mut dec = make_cipher(use_x, &key, &nonce);
       let ok_dctr = dec.set_counter(counter).is_ok();
       let mut back = clone_vec(&out);
       let ok_dxor = dec.xor_in_place(&mut back).is_ok();
@@ -661,18 +683,19 @@ fn main(root : Root) -> i32 {
       let want = r.bytes();
       let got = hchacha20(&key.slice(0, key.len()), &nonce.slice(0, nonce.len())).unwrap();
       hch_tally.check(same_u8(&declassify_secret(&got), &want), 4);
-    } else if kind == 71u8 {
-      // G: Go testVectors entry tested under all Go test modes.
+    } else if kind == 71u8 || kind == 89u8 {
+      // G: Go ChaCha20 (`new`), Y: Go XChaCha20 (`new_x`) testVectors entry under all Go test modes.
       // parity: go:chacha20/testVectors
+      let use_x = kind == 89u8;
       r.skip_word();
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();
       let inp = r.bytes();
       let want = r.bytes();
-      let ok_no = test_go_no_overlap(&key, &nonce, &inp, &want);
-      let ok_ov = test_go_overlap(&key, &nonce, &inp, &want);
-      let ok_un = test_go_unaligned(&key, &nonce, &inp, &want);
-      let ok_st = test_go_step(&key, &nonce, &inp, &want, go_index + 123);
+      let ok_no = test_go_no_overlap(use_x, &key, &nonce, &inp, &want);
+      let ok_ov = test_go_overlap(use_x, &key, &nonce, &inp, &want);
+      let ok_un = test_go_unaligned(use_x, &key, &nonce, &inp, &want);
+      let ok_st = test_go_step(use_x, &key, &nonce, &inp, &want, go_index + 123);
       go_no_overlap_tally.check(ok_no, 1000 + go_index);
       go_overlap_tally.check(ok_ov, 2000 + go_index);
       go_unaligned_tally.check(ok_un, 3000 + go_index);

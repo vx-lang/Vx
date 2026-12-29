@@ -5,7 +5,9 @@
 """Writes the test vectors of Poly1305 as the text records that
 tests/frontend/pass/packages/vx_crypto_poly1305.vx reads.
 
-Usage: poly1305.py <go-crypto folder> > poly1305.txt
+Usage:
+  poly1305.py <go-crypto folder> > poly1305.txt
+  poly1305.py --check-openssl
 
 The folder is golang.org/x/crypto at commit 9fdfd382df7f. The script reads
 internal/poly1305/vectors_test.go in it.
@@ -18,7 +20,9 @@ of the Go package follow. Each record is one line, and bytes are hex, lowest byt
 
 A B record is the burn-in test of Go with fewer rounds. Go runs 10^10 rounds only with its -stress
 flag, and its tag is 5e3b866aea0b636d240c83c428f84bfa. Each round sets the key and the message
-from the tag of the round before. The script runs the rounds with the plain Poly1305.
+from the tag of the round before. This script computes the 10000-round tag with its own Python
+Poly1305, and `poly1305.py --check-openssl` checks both that burn-in tag and the X vector against
+OpenSSL through Python `cryptography`.
 
 The source is R for RFC 8439, G for Go and X for a vector that this project added. The number counts the vectors of a source from 1.
 A message of 0 bytes is "-". The state is "-", or the start value of the accumulator h in hex
@@ -84,9 +88,12 @@ HEADER = """# Test vectors for Poly1305. packages/vx_crypto/tests/vectors/poly13
 # Source 1, records R: RFC 8439, section 2.5.2 and Appendix A.3 (vectors 1 to 11).
 # Source 2, records G: golang.org/x/crypto at commit 9fdfd382df7f, internal/poly1305/vectors_test.go.
 #   Copyright 2018 The Go Authors (BSD-3-Clause). Four of its vectors set the start value of h.
-# Source 3, records X: vectors that this project added. The Python code in poly1305.py gave the tags.
+# Source 3, records X: vectors that this project added. The Python code in poly1305.py computes
+#   the tag, and `poly1305.py --check-openssl` checks it against OpenSSL.
 # Format: V <source> <number> <key> <message> <tag> <state>. Bytes are hex. "-" is an empty message
-# or no state. The record "B <rounds> <tag>" is the burn-in test of Go with fewer rounds."""
+# or no state. The record "B <rounds> <tag>" is the burn-in test of Go with 10000 rounds. The
+# Python code in poly1305.py computes its tag, and `poly1305.py --check-openssl` checks it against
+# OpenSSL."""
 
 
 def poly1305(key, msg, h=0):
@@ -112,11 +119,14 @@ def record(source, number, key, msg, tag, state=None):
 
 
 # Vectors that this project added. Each makes a limb of h reach 2^26 in the code of poly1305.vx,
-# so the carry of that limb matters. The tags come from the Python Poly1305 above.
+# so the carry of that limb matters. The tag (06000000000000000000000000000000) comes from the
+# Python Poly1305 above, and `poly1305.py --check-openssl` checks it against OpenSSL.
 EXTRA = [
     ("04" + "00" * 31, "ff" * 16),
 ]
 
+# Reduced round count for Go's TestBurnin loop. The tag (5c79f178bdbed31fee694ffae49915c5) comes
+# from the Python Poly1305 above, and `poly1305.py --check-openssl` checks it against OpenSSL.
 BURN_IN_ROUNDS = 10000
 
 
@@ -129,6 +139,38 @@ def burn_in(rounds):
         key = out + out
         msg = out + out[:9]
     return out.hex()
+
+
+def check_openssl():
+    """Check the EXTRA vectors and the burn-in tag against OpenSSL through Python `cryptography`."""
+    from cryptography.hazmat.backends.openssl import backend
+    from cryptography.hazmat.primitives.poly1305 import Poly1305
+
+    failed = 0
+    for number, (key_hex, msg_hex) in enumerate(EXTRA, 1):
+        key = bytes.fromhex(key_hex)
+        msg = bytes.fromhex(msg_hex)
+        want = poly1305(key, msg).hex()
+        got = Poly1305.generate_tag(key, msg).hex()
+        ok = got == want
+        failed += 0 if ok else 1
+        print(f"X {number} ({got}): {'same as' if ok else 'NOT the same as'} {backend.openssl_version_text()}")
+
+    key = bytes([1] * 32)
+    msg = bytes([2] * 25)
+    for _ in range(BURN_IN_ROUNDS):
+        out = Poly1305.generate_tag(key, msg)
+        key = out + out
+        msg = out + out[:9]
+    got_burn = out.hex()
+    want_burn = burn_in(BURN_IN_ROUNDS)
+    ok_burn = got_burn == want_burn
+    failed += 0 if ok_burn else 1
+    print(
+        f"B {BURN_IN_ROUNDS} ({got_burn}): "
+        f"{'same as' if ok_burn else 'NOT the same as'} {backend.openssl_version_text()}"
+    )
+    return 1 if failed else 0
 
 
 def go_vectors(text):
@@ -144,6 +186,8 @@ def go_vectors(text):
 
 
 def main():
+    if sys.argv[1:] == ["--check-openssl"]:
+        return check_openssl()
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     text = open(sys.argv[1] + "/internal/poly1305/vectors_test.go").read()
@@ -157,7 +201,8 @@ def main():
     for number, (key, msg) in enumerate(EXTRA, 1):
         print(record("X", number, key, msg, poly1305(bytes.fromhex(key), bytes.fromhex(msg)).hex()))
     print("B %d %s" % (BURN_IN_ROUNDS, burn_in(BURN_IN_ROUNDS)))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

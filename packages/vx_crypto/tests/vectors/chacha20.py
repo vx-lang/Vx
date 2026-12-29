@@ -19,14 +19,21 @@ Record format (one record per line, decimal integers, lowercase hex bytes, "-" f
     ChaCha20 block function test (RFC 8439 section 2.3.2 and Appendix A.1).
 
   E <id> <key_hex> <nonce_hex> <counter> <plaintext_hex> <ciphertext_hex>
-    ChaCha20 or XChaCha20 encryption test with an explicit initial counter
-    (RFC 8439 section 2.4.2, Appendix A.2, and draft-irtf-cfrg-xchacha-03 Appendix A.2.2).
+    RFC 8439 ChaCha20 encryption test with an explicit initial counter (12-byte nonce,
+    section 2.4.2 and Appendix A.2).
+
+  X <id> <key_hex> <nonce_hex> <counter> <plaintext_hex> <ciphertext_hex>
+    XChaCha20 encryption test with an explicit initial counter (24-byte nonce,
+    draft-irtf-cfrg-xchacha-03 Appendix A.2.2).
 
   H <id> <key_hex> <nonce_hex> <out_hex>
     HChaCha20 test (draft-irtf-cfrg-xchacha-03 section 2.2.1 and Go TestHChaCha20).
 
   G <id> <key_hex> <nonce_hex> <input_hex> <output_hex>
-    Go golang.org/x/crypto/chacha20 testVectors entry (12-byte or 24-byte nonce, counter 0).
+    Go golang.org/x/crypto/chacha20 testVectors ChaCha20 entry (12-byte nonce, counter 0).
+
+  Y <id> <key_hex> <nonce_hex> <input_hex> <output_hex>
+    Go golang.org/x/crypto/chacha20 testVectors XChaCha20 entry (24-byte nonce, counter 0).
 """
 
 import os
@@ -249,6 +256,10 @@ RFC8439_ENC_VECTORS = [
             "87b58dfd728afa36757a797ac188d1"
         ),
     ),
+]
+
+# draft-irtf-cfrg-xchacha-03 Appendix A.2.2: XChaCha20 encryption test vector.
+XCHACHA_ENC_VECTORS = [
     # draft-irtf-cfrg-xchacha-03 Appendix A.2.2 (XChaCha20 with block counter = 1, 304 bytes)
     (
         "xchacha:A.2.2",
@@ -350,11 +361,20 @@ def main():
     for vid, key, nonce, ctr, pt, ct in RFC8439_ENC_VECTORS:
         lines.append(f"E {vid} {fmt_hex(key)} {fmt_hex(nonce)} {ctr} {fmt_hex(pt)} {fmt_hex(ct)}")
 
+    for vid, key, nonce, ctr, pt, ct in XCHACHA_ENC_VECTORS:
+        lines.append(f"X {vid} {fmt_hex(key)} {fmt_hex(nonce)} {ctr} {fmt_hex(pt)} {fmt_hex(ct)}")
+
     for vid, key, nonce, out in HCHACHA20_VECTORS:
         lines.append(f"H {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(out)}")
 
     for idx, (nonce, key, inp, out) in enumerate(go_vectors):
-        lines.append(f"G go:{idx} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(inp)} {fmt_hex(out)}")
+        if len(nonce) == 24:
+            rec_kind = "G"
+        elif len(nonce) == 48:
+            rec_kind = "Y"
+        else:
+            sys.exit(f"unexpected Go nonce hex length {len(nonce)} at go:{idx}")
+        lines.append(f"{rec_kind} go:{idx} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(inp)} {fmt_hex(out)}")
 
     print("\n".join(lines))
 

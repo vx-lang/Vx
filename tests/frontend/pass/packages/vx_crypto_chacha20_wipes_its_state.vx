@@ -1,10 +1,13 @@
 // RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=DROP
 // RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=USE
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=XUSE
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=NEWX
 //
-// ChaCha20 keeps its key words and its 64-byte keystream buffer in heap vectors of secrets. The
-// checks read the LLVM IR with no `-O` option, where each function stays whole. The `Drop` of
-// `ChaCha20` calls `Vec::wipe` on both `key` and `buf`, and the function that uses `ChaCha20`
-// calls that `drop`.
+// ChaCha20 keeps its key words (the XChaCha20 subkey for `new_x`) and its 64-byte keystream
+// buffer in heap vectors of secrets. The checks read the LLVM IR with no `-O` option, where each
+// function stays whole. The `Drop` of `ChaCha20` calls `Vec::wipe` on both `key` and `buf`,
+// `ChaCha20::new_x` drops its temporary HChaCha20 `SecretBytes` subkey, and both `encrypt_once`
+// and `xencrypt_once` call `ChaCha20::drop`.
 //
 // Sources: packages/vx_crypto/chacha20.vx.
 //
@@ -18,6 +21,12 @@
 //
 // USE-LABEL: define {{.*}}@encrypt_once(
 // USE: call void @"ChaCha20$drop"(
+//
+// XUSE-LABEL: define {{.*}}@xencrypt_once(
+// XUSE: call void @"ChaCha20$drop"(
+//
+// NEWX-LABEL: define hidden {{.*}}@"ChaCha20::new_x"(
+// NEWX: call void @"SecretBytes$drop"(
 import core::ct;
 import core::result;
 import core::slice;
@@ -34,11 +43,20 @@ fn encrypt_once(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, data : &Slice<u8>)
   return out;
 }
 
+fn xencrypt_once(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, data : &Slice<u8>) -> Vec<u8> {
+  let mut cipher = ChaCha20::new_x(key, nonce).unwrap();
+  let mut out = Vec<u8>::with_capacity(data.len());
+  cipher.xor_key_stream(data, &mut out).unwrap();
+  return out;
+}
+
 fn main(root : Root) -> i32 {
   let key = SecretBytes::random(&root.entropy, CHACHA_KEY_BYTES);
   let nonce = root.entropy.bytes(CHACHA_NONCE_BYTES);
+  let xnonce = root.entropy.bytes(CHACHA_XNONCE_BYTES);
   let data = root.entropy.bytes(16);
   let out = encrypt_once(&key.slice(0, key.len()), &nonce.slice(0, nonce.len()), &data.slice(0, data.len()));
-  println!("encrypted {} bytes", out.len());
+  let xout = xencrypt_once(&key.slice(0, key.len()), &xnonce.slice(0, xnonce.len()), &data.slice(0, data.len()));
+  println!("encrypted {} and {} bytes", out.len(), xout.len());
   return 0;
 }

@@ -29,7 +29,8 @@ ciphertext, nonces, and associated data are `&Slice<u8>` and `Vec<u8>`.
 | `quarter_round` | `pub fn quarter_round(state : &mut Vec<u32>, a : i32, b : i32, c : i32, d : i32) -> void` | RFC 8439 quarter round on four words of `state` |
 | `block` | `pub fn block(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, counter : u32) -> Result<SecretBytes, ChaChaError>` | One 64-byte ChaCha20 keystream block |
 | `hchacha20` | `pub fn hchacha20(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<SecretBytes, ChaChaError>` | 32-byte subkey from a 32-byte key and 16-byte nonce |
-| `ChaCha20::new` | `pub fn new(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError>` | Stream cipher for a 12-byte (ChaCha20) or 24-byte (XChaCha20) nonce |
+| `ChaCha20::new` | `pub fn new(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError>` | ChaCha20 stream cipher (12-byte nonce only) |
+| `ChaCha20::new_x` | `pub fn new_x(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError>` | XChaCha20 stream cipher (24-byte nonce only) |
 | `ChaCha20::set_counter` | `pub fn set_counter(self : &mut ChaCha20, counter : u32) -> Result<void, ChaChaError>` | Sets the 32-bit block counter and drops buffered keystream bytes |
 | `ChaCha20::xor_key_stream` | `pub fn xor_key_stream(self : &mut ChaCha20, src : &Slice<u8>, dst : &mut Vec<u8>) -> Result<void, ChaChaError>` | XORs `src` with the keystream and appends to `dst` |
 | `ChaCha20::xor_in_place` | `pub fn xor_in_place(self : &mut ChaCha20, data : &mut Vec<u8>) -> Result<void, ChaChaError>` | XORs `data` in place with the keystream |
@@ -60,13 +61,14 @@ ciphertext, nonces, and associated data are `&Slice<u8>` and `Vec<u8>`.
 | `xseal` | `pub fn xseal(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, plaintext : &Slice<u8>, ad : &Slice<u8>) -> Result<Vec<u8>, AeadError>` | XChaCha20-Poly1305 (24-byte nonce only): encrypts `plaintext` and authenticates `ad`, returning ciphertext followed by a 16-byte tag |
 | `xopen` | `pub fn xopen(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, ciphertext : &Slice<u8>, ad : &Slice<u8>) -> Result<Vec<u8>, AeadError>` | XChaCha20-Poly1305 (24-byte nonce only): verifies the tag in constant time before decrypting and returning plaintext |
 
-ChaCha20-Poly1305 (`seal`, `open`) and XChaCha20-Poly1305 (`xseal`, `xopen`) are separate
-functions. `seal` and `open` accept only a 12-byte nonce, and `xseal` and `xopen` accept only a
-24-byte nonce. Any other nonce length gives `BadNonceLength`. They do not select the variant from
-the nonce length because HChaCha20 returns words 0..3 and 12..15 of the ChaCha20 rounds, and a
-ChaCha20 block adds only public words to those same words. If one function accepted both lengths,
-one known plaintext block of a 12-byte-nonce message would reveal an XChaCha20 subkey, and an
-attacker could forge 24-byte-nonce messages under the same key.
+ChaCha20 (`ChaCha20::new`, `seal`, `open`) and XChaCha20 (`ChaCha20::new_x`, `xseal`, `xopen`)
+are separate functions. `ChaCha20::new`, `seal`, and `open` accept only a 12-byte nonce, and
+`ChaCha20::new_x`, `xseal`, and `xopen` accept only a 24-byte nonce. Any other nonce length gives
+`BadNonceLength`. They do not select the variant from the nonce length because HChaCha20 returns
+words 0..3 and 12..15 of the ChaCha20 rounds, and a ChaCha20 block adds only public words to those
+same words. If one function accepted both lengths, one known plaintext block of a 12-byte-nonce
+message would reveal an XChaCha20 subkey, exposing the XChaCha20 keystream and letting an attacker
+forge 24-byte-nonce messages under the same key.
 
 ## Sealing and opening a message
 
@@ -124,22 +126,27 @@ ciphertext: 18 bytes, plaintext: 2 bytes
 
 - **No trusted code.** None of the files in `packages/vx_crypto` use `unsafe`, `mlir!`, or `extern`.
   Every test compiles with `--no-trusted-code vx_crypto`.
-- **Constant-time secrets.** Keys, subkeys, ChaCha20 round states, Poly1305 accumulators, and
-  computed tags stay in `Secret<T>` and `SecretBytes`. `vxc` rejects any branch, division, shift
-  amount, or index that depends on a `Secret` value (E8101).
+- **Constant-time secrets.** Keys, subkeys, ChaCha20 round states, block 0 keystream bytes,
+  Poly1305 one-time keys and accumulators, and computed tags stay in `Secret<T>` and `SecretBytes`.
+  `vxc` rejects any branch, division, shift amount, or index that depends on a `Secret` value
+  (E8101).
 - **Audited declassifications.** `vxc --audit` lists every `declassify` call in the package:
   - `chacha20.vx`: two calls (`xor_word_public` and `xor_byte_public`) that declassify the XOR of
-    the secret keystream with caller data to return the public cipher output.
+    the secret keystream with caller data to return the public cipher output. Neither is used for
+    the Poly1305 one-time key, which comes from `ChaCha20::keystream_block` as `SecretBytes`.
   - `poly1305.vx`: zero calls.
-  - `aead.vx`: two calls, one in `seal_ietf` (used by `seal` and `xseal`) to append the 16 public
-    tag bytes to the ciphertext, and one in `open_ietf` (used by `open` and `xopen`) to turn the
-    constant-time tag comparison `Choice` into a `Result`.
+  - `aead.vx`: two calls, one in `seal_with_cipher` (used by `seal` and `xseal`) to append the 16
+    public tag bytes to the ciphertext, and one in `open_with_cipher` (used by `open` and `xopen`)
+    to turn the constant-time tag comparison `Choice` into a `Result`.
 - **Zeroing on drop.** `SecretBytes`, `ChaCha20`, and `Poly1305` wipe their heap buffers in `Drop`
-  with `Vec::wipe` (backed by `core::reset`), and `Poly1305::finish` wipes its accumulator. Two
-  LLVM IR tests (`vx_crypto_chacha20_wipes_its_state.vx` and
-  `vx_crypto_poly1305_wipes_its_state.vx`) check that these wipes stay in the emitted IR. Limits
-  of `core::reset`: it wipes only the heap buffers. Copies in stack slots and registers stay, and
-  a panic runs no `Drop`.
+  with `core::reset` (directly or through `Vec::wipe`), and `Poly1305::finish` wipes its
+  accumulator. In `aead.vx`, both the block 0 keystream and the 32-byte Poly1305 one-time key stay
+  in `SecretBytes` and are wiped on `Drop`. Three LLVM IR tests
+  (`vx_crypto_chacha20_wipes_its_state.vx`, `vx_crypto_poly1305_wipes_its_state.vx`, and
+  `vx_crypto_aead_wipes_the_poly1305_key.vx`) check that the wipes stay in the emitted IR,
+  including the XChaCha20 subkey in `ChaCha20::new_x` and the Poly1305 key and keystream block in
+  `aead.vx`. Limits of `core::reset`: it wipes only the heap buffers. Copies in stack slots and
+  registers stay, and a panic runs no `Drop`.
 
 ## Sources and licenses
 
@@ -160,12 +167,13 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | Module | Vectors and checks | Test |
 | --- | --- | --- |
 | `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1, A.2.2), `golang.org/x/crypto/chacha20` (82 vectors plus overlap, unaligned, step, counter, and overflow tests) | `vx_crypto_chacha20.vx` |
-| `chacha20.vx` | LLVM IR check that `ChaCha20::drop` wipes `key` and `buf` | `vx_crypto_chacha20_wipes_its_state.vx` |
+| `chacha20.vx` | LLVM IR check that `ChaCha20::drop` wipes `key` and `buf` (for both `new` and `new_x`) and `ChaCha20::new_x` drops its temporary `SecretBytes` subkey | `vx_crypto_chacha20_wipes_its_state.vx` |
 | `poly1305.vx` | RFC 8439 (2.5.2, A.3), `golang.org/x/crypto/internal/poly1305` (68 of 72 vectors, skipping the 4 that set a start state, plus split writes and burn-in) | `vx_crypto_poly1305.vx` |
 | `poly1305.vx` | LLVM IR check that `Poly1305::drop` wipes `h`, `r`, and `s`, and `Poly1305::finish` wipes `h` | `vx_crypto_poly1305_wipes_its_state.vx` |
 | `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
+| `aead.vx` | LLVM IR check that `poly1305_key_from_cipher` calls `ChaCha20::keystream_block` and drops the block 0 `SecretBytes` with no `declassify` in its body, `ChaCha20::keystream_block` calls no `declassify`, `xor_key_stream`, `xor_in_place`, `xor_byte_public`, or `xor_word_public` in its body, `seal_with_cipher` and `open_with_cipher` drop the Poly1305 key and tag `SecretBytes` on every exit path, and `seal`, `open`, `xseal`, and `xopen` drop `ChaCha20` | `vx_crypto_aead_wipes_the_poly1305_key.vx` |
 
-Run each test from the repository root:
+Run each vector test from the repository root:
 
 ```bash
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
@@ -176,6 +184,45 @@ env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto
 
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   tests/frontend/pass/packages/vx_crypto_aead.vx --run < packages/vx_crypto/tests/vectors/aead.txt
+```
+
+Run the three LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
+from the LLVM `bin` folder on `PATH` (for example after `source config.local`):
+
+```bash
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --check-prefix=DROP
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --check-prefix=USE
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --check-prefix=XUSE
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx --check-prefix=NEWX
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --check-prefix=DROP
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --check-prefix=FINISH
+
+vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --emit-llvm 2>&1 \
+  | mlir-translate --mlir-to-llvmir \
+  | FileCheck tests/frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx --check-prefix=ONESHOT
+
+for prefix in SBDROP SBWIPE KEYGEN KSBLOCK SEAL OPEN SEALFN OPENFN XSEALFN XOPENFN; do
+  vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx --emit-llvm 2>&1 \
+    | mlir-translate --mlir-to-llvmir \
+    | FileCheck tests/frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx --check-prefix=$prefix
+done
 ```
 
 To regenerate the vector files from local upstream checkouts without network access:

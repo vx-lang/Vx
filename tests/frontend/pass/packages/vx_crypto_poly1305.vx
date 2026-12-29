@@ -10,8 +10,8 @@
 //
 // Four of the 72 vectors of Go set the start value of the accumulator. `Poly1305` has no way to
 // set it, so this test runs 68 of 72 Go vectors and skips those 4. The burn-in test of Go runs
-// 10^10 rounds and only with its -stress flag. The program runs 10000 rounds, with a tag from a
-// Python program.
+// 10^10 rounds and only with its -stress flag. The program runs 10000 rounds, with a tag computed
+// by poly1305.py and checked against OpenSSL by `poly1305.py --check-openssl`.
 //
 // parity: go:poly1305/testData
 // parity: go:poly1305/TestSum
@@ -51,9 +51,9 @@ import std::root;
 import std::vec;
 import vx_crypto::poly1305;
 
-const SPACE : u8 = 32u8;
-const NEWLINE : u8 = 10u8;
-const DASH : u8 = 45u8;
+const POLY1305_TEST_SPACE : u8 = 32u8;
+const POLY1305_TEST_NEWLINE : u8 = 10u8;
+const POLY1305_TEST_DASH : u8 = 45u8;
 
 // The records of the vectors, one on each line.
 struct Records {
@@ -72,11 +72,11 @@ impl Records {
   // Skips the spaces, and gives the start and the end of the next word of the line.
   fn word(self : &mut Records) -> (i32, i32) {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] == SPACE {
+    while self.at < n && self.text[self.at] == POLY1305_TEST_SPACE {
       self.at = self.at + 1;
     }
     let start = self.at;
-    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != POLY1305_TEST_SPACE && self.text[self.at] != POLY1305_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     return (start, self.at);
@@ -101,7 +101,7 @@ impl Records {
   fn bytes(self : &mut Records) -> Vec<u8> {
     let (start, end) = self.word();
     let mut out = Vec<u8>::new();
-    if end - start == 1 && self.text[start] == DASH {
+    if end - start == 1 && self.text[start] == POLY1305_TEST_DASH {
       return out;
     }
     let mut i = start;
@@ -115,12 +115,12 @@ impl Records {
   // True when the next word is "-".
   fn is_dash(self : &mut Records) -> bool {
     let (start, end) = self.word();
-    return end - start == 1 && self.text[start] == DASH;
+    return end - start == 1 && self.text[start] == POLY1305_TEST_DASH;
   }
 
   fn next_line(self : &mut Records) -> void {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] != NEWLINE {
+    while self.at < n && self.text[self.at] != POLY1305_TEST_NEWLINE {
       self.at = self.at + 1;
     }
     if self.at < n {
