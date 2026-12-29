@@ -1,0 +1,553 @@
+//===- scalar25519.vx - Vx Crypto -----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Scalars modulo the Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+// Applications use `vx_crypto::ed25519`. This module is one of the parts it is made of.
+//
+// Sources:
+// - RFC 8032, sections 5.1 (order L) and 5.1.5 (scalar clamping).
+// - golang.org/x/crypto at commit c4a91bd4f524 (BSD-3-Clause, Copyright The Go Authors),
+//   ed25519/internal/edwards25519/edwards25519.go: `ScReduce`, `ScMulAdd`, `load3` and `load4`
+//   (Go ports of the public domain ref10 code in SUPERCOP).
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   crypto/internal/fips140/edwards25519/scalar.go: `isReduced`, `SetBytesWithClamping`,
+//   `signedRadix16`, `nonAdjacentForm` and the scalar API.
+//
+// Every `Scalar` holds 32 canonical little-endian secret bytes and wipes them on `Drop`.
+// Arithmetic works in 21-bit signed limbs of `Secret<i64>` with no branch or index on a secret.
+// The only `declassify` is in `scalar_from_canonical_bytes`, because whether the input is below L
+// is the public `Ok` or `NotCanonical` result of that call. `scalar_non_adjacent_form` operates
+// on public scalar bytes only, for signature verification.
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// Length of a canonical Ed25519 scalar in bytes.
+pub const SCALAR25519_BYTES : i32 = 32;
+
+/// Length of a wide uniform input to `scalar_from_uniform_bytes` in bytes.
+pub const SCALAR25519_UNIFORM_BYTES : i32 = 64;
+
+/// Number of signed radix-16 digits produced by `scalar_signed_radix16`.
+pub const SCALAR25519_RADIX16_DIGITS : i32 = 64;
+
+/// Number of non-adjacent form digits produced by `scalar_non_adjacent_form`.
+pub const SCALAR25519_NAF_DIGITS : i32 = 256;
+
+/// Minimum window width `w` accepted by `scalar_non_adjacent_form`.
+pub const SCALAR25519_MIN_NAF_W : i32 = 2;
+
+/// Maximum window width `w` accepted by `scalar_non_adjacent_form`.
+pub const SCALAR25519_MAX_NAF_W : i32 = 8;
+
+const SCALAR25519_MASK21 : i64 = 2097151i64;
+
+/// Errors returned when constructing a `Scalar` from bytes.
+pub enum ScalarError {
+  // Input slice does not have the expected length (32 or 64 bytes).
+  BadLength,
+  // Input 32-byte little-endian integer is not strictly below L.
+  NotCanonical,
+}
+
+impl Copy for ScalarError {}
+
+/// A secret scalar modulo L = 2^252 + 27742317777372353535851937790883648493.
+/// Stored as 32 canonical little-endian secret bytes. `Drop` wipes the bytes.
+pub struct Scalar {
+  bytes : SecretBytes,
+}
+
+impl Drop for Scalar {
+  fn drop(self : &mut Scalar) -> void {
+    self.bytes.wipe();
+  }
+}
+
+// ref10 load3
+fn load3_secret(s : &Slice<Secret<u8>>, at : i32) -> Secret<i64> {
+  let b0 = s[at].to_i64();
+  let b1 = s[at + 1].to_i64().shift_left(8u32);
+  let b2 = s[at + 2].to_i64().shift_left(16u32);
+  return b0 | b1 | b2;
+}
+
+// ref10 load4
+fn load4_secret(s : &Slice<Secret<u8>>, at : i32) -> Secret<i64> {
+  let b0 = s[at].to_i64();
+  let b1 = s[at + 1].to_i64().shift_left(8u32);
+  let b2 = s[at + 2].to_i64().shift_left(16u32);
+  let b3 = s[at + 3].to_i64().shift_left(24u32);
+  return b0 | b1 | b2 | b3;
+}
+
+fn load_le64_secret(s : &Slice<Secret<u8>>, at : i32) -> Secret<u64> {
+  let mut out = secret(0u64);
+  for i in 0..8 {
+    out = out | s[at + i].to_u64().shift_left((i * 8) as u32);
+  }
+  return out;
+}
+
+fn load_le64_public(s : &Slice<u8>, at : i32) -> u64 {
+  let mut out = 0u64;
+  for i in 0..8 {
+    out = out | ((s[at + i] as u64) << ((i * 8) as u64));
+  }
+  return out;
+}
+
+// Constant-time borrow bit of `x - y - borrow` for 64-bit unsigned words (Go's math/bits.Sub64).
+fn sub64_borrow(x : Secret<u64>, y : Secret<u64>, borrow : Secret<u64>) -> Secret<u64> {
+  let diff = x - y - borrow;
+  return ((!x & y) | (!(x ^ y) & diff)).shift_right(63u32);
+}
+
+// Go's isReduced: constant-time check that 32 little-endian bytes are strictly below L.
+fn is_reduced(s : &Slice<Secret<u8>>) -> Choice {
+  let s0 = load_le64_secret(s, 0);
+  let s1 = load_le64_secret(s, 8);
+  let s2 = load_le64_secret(s, 16);
+  let s3 = load_le64_secret(s, 24);
+  // L - 1 as four little-endian 64-bit words.
+  let b0 = sub64_borrow(secret(0x5812631a5cf5d3ecu64), s0, secret(0u64));
+  let b1 = sub64_borrow(secret(0x14def9dea2f79cd6u64), s1, b0);
+  let b2 = sub64_borrow(secret(0u64), s2, b1);
+  let b3 = sub64_borrow(secret(0x1000000000000000u64), s3, b2);
+  return b3.ct_eq(secret(0u64));
+}
+
+// Loads 32 little-endian secret bytes into 12 limbs of 21 bits (limb 11 holds 25 bits), as in
+// ref10 ScMulAdd.
+fn load_12_limbs(a : &Slice<Secret<u8>>) -> Vec<Secret<i64>> {
+  let mask = secret(SCALAR25519_MASK21);
+  let mut out = Vec<Secret<i64>>::with_capacity(12);
+  out.push(mask & load3_secret(a, 0));
+  out.push(mask & load4_secret(a, 2).shift_right(5u32));
+  out.push(mask & load3_secret(a, 5).shift_right(2u32));
+  out.push(mask & load4_secret(a, 7).shift_right(7u32));
+  out.push(mask & load4_secret(a, 10).shift_right(4u32));
+  out.push(mask & load3_secret(a, 13).shift_right(1u32));
+  out.push(mask & load4_secret(a, 15).shift_right(6u32));
+  out.push(mask & load3_secret(a, 18).shift_right(3u32));
+  out.push(mask & load3_secret(a, 21));
+  out.push(mask & load4_secret(a, 23).shift_right(5u32));
+  out.push(mask & load3_secret(a, 26).shift_right(2u32));
+  out.push(load4_secret(a, 28).shift_right(7u32));
+  return out;
+}
+
+// Folds limb `s[k]` into `s[k - 12 .. k - 6]` using 2^252 == 2^252 - L (mod L), as in ref10
+// ScReduce and ScMulAdd.
+fn reduce_limb(s : &mut Vec<Secret<i64>>, k : i32) -> void {
+  let v = s[k];
+  s[k - 12] = s[k - 12] + v * secret(666643i64);
+  s[k - 11] = s[k - 11] + v * secret(470296i64);
+  s[k - 10] = s[k - 10] + v * secret(654183i64);
+  s[k - 9] = s[k - 9] - v * secret(997805i64);
+  s[k - 8] = s[k - 8] + v * secret(136657i64);
+  s[k - 7] = s[k - 7] - v * secret(683901i64);
+  s[k] = secret(0i64);
+}
+
+// Signed centered carry: `(s[i] + (1 << 20)) >> 21` (arithmetic shift right).
+fn carry_centered(s : &mut Vec<Secret<i64>>, i : i32) -> void {
+  let c = (s[i] + secret(1i64 << 20i64)).shift_right(21u32);
+  s[i + 1] = s[i + 1] + c;
+  s[i] = s[i] - c.shift_left(21u32);
+}
+
+// Non-negative carry: `s[i] >> 21` (arithmetic shift right).
+fn carry_nonneg(s : &mut Vec<Secret<i64>>, i : i32) -> void {
+  let c = s[i].shift_right(21u32);
+  s[i + 1] = s[i + 1] + c;
+  s[i] = s[i] - c.shift_left(21u32);
+}
+
+// Packs 12 canonical 21-bit limbs into 32 little-endian secret bytes, as in ref10 ScReduce and
+// ScMulAdd.
+fn pack_12_limbs(s : &Vec<Secret<i64>>) -> Vec<Secret<u8>> {
+  let s0 = s[0];
+  let s1 = s[1];
+  let s2 = s[2];
+  let s3 = s[3];
+  let s4 = s[4];
+  let s5 = s[5];
+  let s6 = s[6];
+  let s7 = s[7];
+  let s8 = s[8];
+  let s9 = s[9];
+  let s10 = s[10];
+  let s11 = s[11];
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  out.push(s0.to_u8());
+  out.push(s0.shift_right(8u32).to_u8());
+  out.push((s0.shift_right(16u32) | s1.shift_left(5u32)).to_u8());
+  out.push(s1.shift_right(3u32).to_u8());
+  out.push(s1.shift_right(11u32).to_u8());
+  out.push((s1.shift_right(19u32) | s2.shift_left(2u32)).to_u8());
+  out.push(s2.shift_right(6u32).to_u8());
+  out.push((s2.shift_right(14u32) | s3.shift_left(7u32)).to_u8());
+  out.push(s3.shift_right(1u32).to_u8());
+  out.push(s3.shift_right(9u32).to_u8());
+  out.push((s3.shift_right(17u32) | s4.shift_left(4u32)).to_u8());
+  out.push(s4.shift_right(4u32).to_u8());
+  out.push(s4.shift_right(12u32).to_u8());
+  out.push((s4.shift_right(20u32) | s5.shift_left(1u32)).to_u8());
+  out.push(s5.shift_right(7u32).to_u8());
+  out.push((s5.shift_right(15u32) | s6.shift_left(6u32)).to_u8());
+  out.push(s6.shift_right(2u32).to_u8());
+  out.push(s6.shift_right(10u32).to_u8());
+  out.push((s6.shift_right(18u32) | s7.shift_left(3u32)).to_u8());
+  out.push(s7.shift_right(5u32).to_u8());
+  out.push(s7.shift_right(13u32).to_u8());
+  out.push(s8.to_u8());
+  out.push(s8.shift_right(8u32).to_u8());
+  out.push((s8.shift_right(16u32) | s9.shift_left(5u32)).to_u8());
+  out.push(s9.shift_right(3u32).to_u8());
+  out.push(s9.shift_right(11u32).to_u8());
+  out.push((s9.shift_right(19u32) | s10.shift_left(2u32)).to_u8());
+  out.push(s10.shift_right(6u32).to_u8());
+  out.push((s10.shift_right(14u32) | s11.shift_left(7u32)).to_u8());
+  out.push(s11.shift_right(1u32).to_u8());
+  out.push(s11.shift_right(9u32).to_u8());
+  out.push(s11.shift_right(17u32).to_u8());
+  return out;
+}
+
+// Shared reduction tail of ref10 ScReduce and ScMulAdd: reduces 24 limbs mod L to 32 canonical
+// little-endian secret bytes.
+fn reduce_24_limbs(s : &mut Vec<Secret<i64>>) -> Vec<Secret<u8>> {
+  let mut k = 23;
+  while k >= 18 {
+    reduce_limb(s, k);
+    k = k - 1;
+  }
+
+  // Carry even limbs 6..=16, then odd limbs 7..=15.
+  for j in 3..9 {
+    carry_centered(s, 2 * j);
+  }
+  for j in 3..8 {
+    carry_centered(s, 2 * j + 1);
+  }
+
+  k = 17;
+  while k >= 12 {
+    reduce_limb(s, k);
+    k = k - 1;
+  }
+
+  // Carry even limbs 0..=10, then odd limbs 1..=11.
+  for j in 0..6 {
+    carry_centered(s, 2 * j);
+  }
+  for j in 0..6 {
+    carry_centered(s, 2 * j + 1);
+  }
+
+  reduce_limb(s, 12);
+  for i in 0..12 {
+    carry_nonneg(s, i);
+  }
+
+  reduce_limb(s, 12);
+  for i in 0..11 {
+    carry_nonneg(s, i);
+  }
+
+  return pack_12_limbs(s);
+}
+
+// ref10 ScReduce: reduces a 64-byte little-endian integer modulo L.
+fn sc_reduce(b : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  let mask = secret(SCALAR25519_MASK21);
+  let mut s = Vec<Secret<i64>>::with_capacity(24);
+  s.push(mask & load3_secret(b, 0));
+  s.push(mask & load4_secret(b, 2).shift_right(5u32));
+  s.push(mask & load3_secret(b, 5).shift_right(2u32));
+  s.push(mask & load4_secret(b, 7).shift_right(7u32));
+  s.push(mask & load4_secret(b, 10).shift_right(4u32));
+  s.push(mask & load3_secret(b, 13).shift_right(1u32));
+  s.push(mask & load4_secret(b, 15).shift_right(6u32));
+  s.push(mask & load3_secret(b, 18).shift_right(3u32));
+  s.push(mask & load3_secret(b, 21));
+  s.push(mask & load4_secret(b, 23).shift_right(5u32));
+  s.push(mask & load3_secret(b, 26).shift_right(2u32));
+  s.push(mask & load4_secret(b, 28).shift_right(7u32));
+  s.push(mask & load4_secret(b, 31).shift_right(4u32));
+  s.push(mask & load3_secret(b, 34).shift_right(1u32));
+  s.push(mask & load4_secret(b, 36).shift_right(6u32));
+  s.push(mask & load3_secret(b, 39).shift_right(3u32));
+  s.push(mask & load3_secret(b, 42));
+  s.push(mask & load4_secret(b, 44).shift_right(5u32));
+  s.push(mask & load3_secret(b, 47).shift_right(2u32));
+  s.push(mask & load4_secret(b, 49).shift_right(7u32));
+  s.push(mask & load4_secret(b, 52).shift_right(4u32));
+  s.push(mask & load3_secret(b, 55).shift_right(1u32));
+  s.push(mask & load4_secret(b, 57).shift_right(6u32));
+  s.push(load4_secret(b, 60).shift_right(3u32));
+  let out = reduce_24_limbs(&mut s);
+  s.wipe();
+  return out;
+}
+
+// ref10 ScMulAdd: computes (a * b + c) mod L from three 32-byte little-endian scalars.
+fn sc_mul_add(a : &Slice<Secret<u8>>, b : &Slice<Secret<u8>>, c : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  let mut av = load_12_limbs(a);
+  let mut bv = load_12_limbs(b);
+  let mut cv = load_12_limbs(c);
+  let mut s = Vec<Secret<i64>>::with_capacity(24);
+  for i in 0..12 {
+    s.push(cv[i]);
+  }
+  for _i in 12..24 {
+    s.push(secret(0i64));
+  }
+  for i in 0..12 {
+    for j in 0..12 {
+      s[i + j] = s[i + j] + av[i] * bv[j];
+    }
+  }
+  // Carry even limbs 0..=22, then odd limbs 1..=21.
+  for j in 0..12 {
+    carry_centered(&mut s, 2 * j);
+  }
+  for j in 0..11 {
+    carry_centered(&mut s, 2 * j + 1);
+  }
+  let out = reduce_24_limbs(&mut s);
+  av.wipe();
+  bv.wipe();
+  cv.wipe();
+  s.wipe();
+  return out;
+}
+
+// L - 1 as a canonical scalar, used by `scalar_sub` and `scalar_neg`.
+fn scalar_minus_one() -> Scalar {
+  let mut v = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  v.push(secret(236u8));
+  v.push(secret(211u8));
+  v.push(secret(245u8));
+  v.push(secret(92u8));
+  v.push(secret(26u8));
+  v.push(secret(99u8));
+  v.push(secret(18u8));
+  v.push(secret(88u8));
+  v.push(secret(214u8));
+  v.push(secret(156u8));
+  v.push(secret(247u8));
+  v.push(secret(162u8));
+  v.push(secret(222u8));
+  v.push(secret(249u8));
+  v.push(secret(222u8));
+  v.push(secret(20u8));
+  for _i in 16..31 {
+    v.push(secret(0u8));
+  }
+  v.push(secret(16u8));
+  return Scalar { bytes : SecretBytes::from_vec(v) };
+}
+
+/// The zero scalar (0 mod L).
+pub fn scalar_zero() -> Scalar {
+  let mut v = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  for _i in 0..SCALAR25519_BYTES {
+    v.push(secret(0u8));
+  }
+  return Scalar { bytes : SecretBytes::from_vec(v) };
+}
+
+/// The scalar 1 (1 mod L).
+pub fn scalar_one() -> Scalar {
+  let mut v = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  v.push(secret(1u8));
+  for _i in 1..SCALAR25519_BYTES {
+    v.push(secret(0u8));
+  }
+  return Scalar { bytes : SecretBytes::from_vec(v) };
+}
+
+/// Reduces a 64-byte little-endian integer modulo L (Go's `SetUniformBytes`, ref10 `ScReduce`).
+/// Returns `ScalarError::BadLength` if `b` does not have 64 bytes.
+pub fn scalar_from_uniform_bytes(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_UNIFORM_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  return Result<Scalar, ScalarError>::Ok(Scalar {
+    bytes : SecretBytes::from_vec(sc_reduce(b)),
+  });
+}
+
+/// Builds a `Scalar` from 32 canonical little-endian bytes strictly below L
+/// (Go's `SetCanonicalBytes`).
+/// Returns `BadLength` if `b` does not have 32 bytes, or `NotCanonical` if `b >= L`.
+pub fn scalar_from_canonical_bytes(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  // Whether `b` is a valid canonical scalar (< L) is the public result of this check.
+  if !is_reduced(b).declassify() {
+    return Result<Scalar, ScalarError>::Err(ScalarError::NotCanonical);
+  }
+  return Result<Scalar, ScalarError>::Ok(Scalar { bytes : SecretBytes::from_slice(b) });
+}
+
+/// Clamps 32 bytes as in RFC 8032 section 5.1.5 and reduces modulo L
+/// (Go's `SetBytesWithClamping`).
+/// Returns `ScalarError::BadLength` if `b` does not have 32 bytes.
+pub fn scalar_from_bytes_with_clamping(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  let mut wide = Vec<Secret<u8>>::with_capacity(SCALAR25519_UNIFORM_BYTES);
+  for i in 0..SCALAR25519_BYTES {
+    wide.push(b[i]);
+  }
+  for _i in SCALAR25519_BYTES..SCALAR25519_UNIFORM_BYTES {
+    wide.push(secret(0u8));
+  }
+  wide[0] = wide[0] & secret(248u8);
+  wide[31] = (wide[31] & secret(63u8)) | secret(64u8);
+  let out = sc_reduce(&wide.slice(0, SCALAR25519_UNIFORM_BYTES));
+  wide.wipe();
+  return Result<Scalar, ScalarError>::Ok(Scalar { bytes : SecretBytes::from_vec(out) });
+}
+
+/// Computes `a * b + c mod L` (Go's `MultiplyAdd`, ref10 `ScMulAdd`).
+pub fn scalar_mul_add(a : &Scalar, b : &Scalar, c : &Scalar) -> Scalar {
+  let sa = a.bytes.slice(0, SCALAR25519_BYTES);
+  let sb = b.bytes.slice(0, SCALAR25519_BYTES);
+  let sc = c.bytes.slice(0, SCALAR25519_BYTES);
+  return Scalar {
+    bytes : SecretBytes::from_vec(sc_mul_add(&sa, &sb, &sc)),
+  };
+}
+
+/// Computes `a + b mod L` as `1 * a + b mod L` using `scalar_mul_add`.
+pub fn scalar_add(a : &Scalar, b : &Scalar) -> Scalar {
+  let one = scalar_one();
+  return scalar_mul_add(&one, a, b);
+}
+
+/// Computes `a - b mod L` as `(L - 1) * b + a mod L` using `scalar_mul_add`.
+pub fn scalar_sub(a : &Scalar, b : &Scalar) -> Scalar {
+  let minus_one = scalar_minus_one();
+  return scalar_mul_add(&minus_one, b, a);
+}
+
+/// Computes `-a mod L` as `(L - 1) * a + 0 mod L` using `scalar_mul_add`.
+pub fn scalar_neg(a : &Scalar) -> Scalar {
+  let minus_one = scalar_minus_one();
+  let zero = scalar_zero();
+  return scalar_mul_add(&minus_one, a, &zero);
+}
+
+/// Computes `a * b mod L` as `a * b + 0 mod L` using `scalar_mul_add`.
+pub fn scalar_mul(a : &Scalar, b : &Scalar) -> Scalar {
+  let zero = scalar_zero();
+  return scalar_mul_add(a, b, &zero);
+}
+
+/// Returns the 32 canonical little-endian secret bytes of `a` (Go's `Bytes`).
+pub fn scalar_to_bytes(a : &Scalar) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  for i in 0..SCALAR25519_BYTES {
+    out.push(a.bytes[i]);
+  }
+  return out;
+}
+
+/// Constant-time equality of two canonical scalars (Go's `Equal`).
+pub fn scalar_equal(a : &Scalar, b : &Scalar) -> Choice {
+  let mut diff = secret(0u8);
+  for i in 0..SCALAR25519_BYTES {
+    diff = diff | (a.bytes[i] ^ b.bytes[i]);
+  }
+  return diff.ct_eq(secret(0u8));
+}
+
+/// Converts a canonical scalar into 64 signed radix-16 digits in `[-8, 8)` (Go's `signedRadix16`).
+pub fn scalar_signed_radix16(a : &Scalar) -> Vec<Secret<i8>> {
+  let mut digits = Vec<Secret<i8>>::with_capacity(SCALAR25519_RADIX16_DIGITS);
+  for i in 0..SCALAR25519_BYTES {
+    let byte = a.bytes[i];
+    digits.push((byte & secret(15u8)).to_i8());
+    digits.push((byte.shift_right(4u32) & secret(15u8)).to_i8());
+  }
+  for i in 0..(SCALAR25519_RADIX16_DIGITS - 1) {
+    let carry = (digits[i] + secret(8i8)).shift_right(4u32);
+    digits[i] = digits[i] - carry.shift_left(4u32);
+    digits[i + 1] = digits[i + 1] + carry;
+  }
+  return digits;
+}
+
+/// Computes the width-`w` non-adjacent form (256 digits) of a public 32-byte little-endian scalar
+/// whose top bit is 0 (Go's `nonAdjacentForm`, adapted from curve25519-dalek).
+///
+/// # Panics
+///
+/// Panics if `a` does not have 32 bytes, `a[31] > 127`, or `w` is outside `2..=8`.
+pub fn scalar_non_adjacent_form(a : &Slice<u8>, w : i32) -> Vec<i8> {
+  if a.len() != SCALAR25519_BYTES {
+    panic("scalar_non_adjacent_form: scalar must be 32 bytes");
+  }
+  if a[31] > 127u8 {
+    panic("scalar_non_adjacent_form: scalar has high bit set");
+  }
+  if w < SCALAR25519_MIN_NAF_W || w > SCALAR25519_MAX_NAF_W {
+    panic("scalar_non_adjacent_form: w must be between 2 and 8");
+  }
+  let mut naf = Vec<i8>::with_capacity(SCALAR25519_NAF_DIGITS);
+  for _i in 0..SCALAR25519_NAF_DIGITS {
+    naf.push(0i8);
+  }
+  let mut digits = Vec<u64>::with_capacity(5);
+  for i in 0..4 {
+    digits.push(load_le64_public(a, i * 8));
+  }
+  digits.push(0u64);
+
+  let width = 1u64 << (w as u64);
+  let window_mask = width - 1u64;
+  let half_width = width >> 1u64;
+
+  let mut pos : i32 = 0;
+  let mut carry : u64 = 0u64;
+  while pos < SCALAR25519_NAF_DIGITS {
+    let index_u64 = pos / 64;
+    let index_bit = pos % 64;
+    let mut bit_buf : u64 = 0u64;
+    if index_bit < 64 - w {
+      bit_buf = digits[index_u64] >> (index_bit as u64);
+    } else {
+      bit_buf = (digits[index_u64] >> (index_bit as u64)) | (digits[index_u64 + 1] << ((64 - index_bit) as u64));
+    }
+
+    let window = carry + (bit_buf & window_mask);
+    if (window & 1u64) == 0u64 {
+      pos = pos + 1;
+      continue;
+    }
+
+    if window < half_width {
+      carry = 0u64;
+      naf[pos] = window as i8;
+    } else {
+      carry = 1u64;
+      naf[pos] = ((window as i64) - (width as i64)) as i8;
+    }
+    pos = pos + w;
+  }
+  return naf;
+}
