@@ -2305,11 +2305,12 @@ impl<'a> TypeChecker<'a> {
         insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
     }
 
-    /// Mark `name` as moved for the checks of later uses, but keep its drop at the end of its
-    /// scope, because the variable still owns its value.
-    pub(crate) fn mark_used_keep_drop(&mut self, name: &str) {
-        if let Some(local) = self.local_of(name) {
-            insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
+    /// Mark the variable of the use `id` as moved for the checks of later uses, but keep its drop
+    /// at the end of its scope, because the variable still owns its value. This finds the
+    /// variable by its ID.
+    pub(crate) fn mark_used_keep_drop(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
+            insert_shared(&mut self.borrow.moved_vars, (local, id.name.to_string()));
         }
     }
 
@@ -2617,12 +2618,6 @@ impl<'a> TypeChecker<'a> {
         retain_shared(&mut self.borrow.moved_vars, |(l, m)| {
             *l != local || !is_inside(m)
         });
-    }
-
-    /// Whether the variable that `name` finds here is moved.
-    pub fn is_moved(&self, name: &str) -> bool {
-        self.local_of(name)
-            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, name.to_string())))
     }
 
     /// Whether the variable that the use `id` names is moved. This finds the variable by its ID.

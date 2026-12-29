@@ -7782,27 +7782,32 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let first = checker.new_local("n", crate::syntax::LocalKind::Let);
         checker.insert_local("n".into(), i32_ty.clone(), first);
-        checker.mark_used_keep_drop("n");
+        let first_use = use_of("n", Some(first));
+        checker.mark_used_keep_drop(&first_use);
         let second = checker.new_local("n", crate::syntax::LocalKind::Let);
         checker.insert_local("n".into(), i32_ty.clone(), second);
+        let second_use = use_of("n", Some(second));
         assert!(checker
             .borrow
             .moved_vars
             .contains(&(first, "n".to_string())));
-        assert!(!checker.is_moved("n"));
-        let first_use = use_of("n", Some(first));
         assert!(checker.is_moved_use(&first_use));
-        assert!(!checker.is_moved_use(&use_of("n", Some(second))));
+        assert!(!checker.is_moved_use(&second_use));
         // A second check of a binder, as in a loop body, starts its variable with no moves.
-        checker.mark_used_keep_drop("n");
-        assert!(checker.is_moved("n"));
+        checker.mark_used_keep_drop(&second_use);
+        assert!(checker.is_moved_use(&second_use));
         checker.insert_local("n".into(), i32_ty, second);
-        assert!(!checker.is_moved("n"));
+        assert!(!checker.is_moved_use(&second_use));
         // A new value for the hidden `n` ends only its own move.
-        checker.mark_used_keep_drop("n");
+        checker.mark_used_keep_drop(&second_use);
         checker.unconsume(&first_use);
         assert!(!checker.is_moved_use(&first_use));
-        assert!(checker.is_moved("n"));
+        assert!(checker.is_moved_use(&second_use));
+        // A mark through the ID of the hidden `n` marks only that `n`.
+        checker.unconsume(&second_use);
+        checker.mark_used_keep_drop(&first_use);
+        assert!(checker.is_moved_use(&first_use));
+        assert!(!checker.is_moved_use(&second_use));
     }
 
     /// `let p : *const i32 = ..; let p = 0;` in one scope. The pointer value of the hidden `p`
@@ -7828,6 +7833,33 @@ fn main() -> i32 { return f(9); }";
         assert!(checker
             .pointer_value_for(&use_of("p", Some(later)), &zero)
             .is_none());
+    }
+
+    /// `let p : *const i32 = ..; let p = 0;` in one scope. The hidden `p` is a pointer, so a
+    /// store through it reaches memory that the function does not own. The later `p` is a
+    /// number. A name with no ID names no variable.
+    #[test]
+    fn a_hidden_pointer_is_a_reference_by_its_id() {
+        use crate::hir::borrow_cx::BorrowedVar;
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("p", crate::syntax::LocalKind::Let);
+        let pointer = Type::Pointer(Box::new(i32_ty.clone()), None, false);
+        checker.insert_local("p".into(), pointer, first);
+        let later = checker.new_local("p", crate::syntax::LocalKind::Let);
+        checker.insert_local("p".into(), i32_ty, later);
+        let var = |local| BorrowedVar {
+            name: "p".into(),
+            local,
+        };
+        assert!(checker.is_reference_var(&var(Some(first))));
+        assert!(!checker.is_reference_var(&var(Some(later))));
+        assert!(!checker.is_reference_var(&var(None)));
     }
 
     /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the
