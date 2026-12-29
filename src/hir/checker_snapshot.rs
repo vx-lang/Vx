@@ -381,7 +381,7 @@ pub(crate) struct CheckerSnapshot {
     indexed_name: Option<crate::symbol::Symbol>,
     value_unused: bool,
     cancel_loops: Vec<Option<Vec<String>>>,
-    extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    extent_homes: HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     in_drop: bool,
     in_wait_limit: bool,
     within_depth: usize,

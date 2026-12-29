@@ -91,8 +91,8 @@ pub fn give_new_ids(f: &mut Function) {
 
 /// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
 /// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
-/// its name. Only a drop can name a local that a nearer binder hides. A use with no ID is not
-/// checked yet.
+/// its name. Only a drop and the read of an extent (`t.$extent`) can name a local that a nearer
+/// binder hides. A use with no ID is not checked yet.
 pub fn check_locals(f: &mut Function) {
     let mut n = Numbering::new(Mode::Check, f);
     n.parameters(f);
@@ -559,7 +559,16 @@ impl Numbering {
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::Array(a) => a.elements.iter_mut().for_each(|e| self.expr(e)),
-            Expr::MemberAccess(m) => self.expr(&mut m.base),
+            Expr::MemberAccess(m) => {
+                // The read of an extent reads its parameter, also when a later `let` hides it.
+                let hidden_extent_read = self.mode == Mode::Check
+                    && m.member.as_ref() == "$extent"
+                    && matches!(&*m.base, Expr::Identifier(id)
+                        if id.local.is_some_and(|l| self.in_scope(l)));
+                if !hidden_extent_read {
+                    self.expr(&mut m.base);
+                }
+            }
             Expr::IndexAccess(i) => {
                 self.expr(&mut i.base);
                 self.expr(&mut i.index);
