@@ -875,11 +875,12 @@ impl<'a> TypeChecker<'a> {
                 let from_a_raw_pointer =
                     self.may_give_a_reference_from_a_raw_pointer(&decl.expr, &Default::default());
                 self.check_let_decl_stmt(decl, consume);
-                self.note_a_reference_from_a_raw_pointer(
-                    &decl.name,
-                    decl.local,
-                    from_a_raw_pointer,
-                );
+                let declared = IdentifierExpr {
+                    local: decl.local,
+                    name: decl.name.clone(),
+                    span: decl.span,
+                };
+                self.note_a_reference_from_a_raw_pointer(&declared, from_a_raw_pointer);
                 self.note_token_let(&decl.name, decl.local, decl.span);
             }
             Statement::ForLoop(floop) => self.check_for_loop_stmt(floop, consume, return_type),
@@ -931,8 +932,7 @@ impl<'a> TypeChecker<'a> {
                         root = &m.base;
                     }
                     if let Expr::Identifier(id) = root {
-                        let (name, local) = (id.name.clone(), id.local);
-                        self.note_a_reference_from_a_raw_pointer(&name, local, from_a_raw_pointer);
+                        self.note_a_reference_from_a_raw_pointer(id, from_a_raw_pointer);
                     }
                 }
             }
@@ -2152,11 +2152,12 @@ impl<'a> TypeChecker<'a> {
         self.insert_local(iter.clone(), iter_ty, local); // Still assuming i64 for most things, but it works for our current test cases.
         let from_a_raw_pointer =
             self.may_give_a_reference_from_a_raw_pointer(iterable, &Default::default());
-        self.note_a_reference_from_a_raw_pointer(
-            &iter.as_str().into(),
-            Some(local),
-            from_a_raw_pointer,
-        );
+        let loop_variable = IdentifierExpr {
+            local: Some(local),
+            name: iter.as_str().into(),
+            span: Span::default(),
+        };
+        self.note_a_reference_from_a_raw_pointer(&loop_variable, from_a_raw_pointer);
 
         // A range loop constrains its induction variable: `for i in a..b` gives
         // `a <= i && i < b` for the body. Recorded as prover facts so bounds obligations
