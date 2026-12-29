@@ -229,7 +229,6 @@ pub(crate) struct StoreHolder {
 
 #[derive(Clone)]
 pub(crate) struct ShadowedBorrows {
-    name: Symbol,
     /// What the name found before the new variable hid it.
     var: BorrowedVar,
     hidden_at: usize,
@@ -1224,16 +1223,9 @@ impl BorrowCx {
 
     /// A new variable of the name, declared at `depth`, hides `var`, which `holder` describes.
     /// The borrows of `var` stay in the table.
-    pub(crate) fn shadow(
-        &mut self,
-        name: &Symbol,
-        var: BorrowedVar,
-        depth: usize,
-        holder: Option<StoreHolder>,
-    ) {
+    pub(crate) fn shadow(&mut self, var: BorrowedVar, depth: usize, holder: Option<StoreHolder>) {
         if self.active_borrows.contains_key(&var) || holder.is_some() {
             self.shadowed.push(ShadowedBorrows {
-                name: name.clone(),
                 var,
                 hidden_at: depth,
                 holder,
@@ -1256,34 +1248,15 @@ impl BorrowCx {
         self.shadowed = shadowed;
     }
 
-    /// Each borrow of a variable that the innermost loop body does not declare. For a name
-    /// that the body declares too, `inner_shadow_depth` gives the depth of that declaration, and
-    /// the borrows of the variable that it hides count.
-    pub(crate) fn outer_borrows_for_depth(
+    /// Each borrow of a variable that `of` accepts, with that variable.
+    pub(crate) fn borrows_of_variables(
         &self,
-        inner_shadow_depth: impl Fn(&str) -> Option<usize>,
+        of: impl Fn(&BorrowedVar) -> bool,
     ) -> Vec<(BorrowedVar, BorrowRecord)> {
-        // For each name that the body declares: the variable that the body's first `let` of the
-        // name hides.
-        let mut hidden_by_the_body: HashMap<&Symbol, &BorrowedVar> = HashMap::new();
-        for s in &self.shadowed {
-            if inner_shadow_depth(s.name.as_ref()) == Some(s.hidden_at) {
-                hidden_by_the_body.entry(&s.name).or_insert(&s.var);
-            }
-        }
-        let mut out = Vec::new();
-        for (base, records) in &self.active_borrows {
-            let outer = match self.shadow_of(base) {
-                Some(_) => hidden_by_the_body.get(&base.name) == Some(&base),
-                None => inner_shadow_depth(base.name.as_ref()).is_none(),
-            };
-            if outer {
-                for r in records {
-                    out.push((base.clone(), r.clone()));
-                }
-            }
-        }
-        out
+        (self.active_borrows.iter())
+            .filter(|(base, _)| of(base))
+            .flat_map(|(base, records)| records.iter().map(move |r| (base.clone(), r.clone())))
+            .collect()
     }
 
     /// Clone the whole borrow table (a speculative/expression check restores it afterwards).

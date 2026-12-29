@@ -1693,7 +1693,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
         let previous = self.lookup(name).map(|_| self.store_holder(name));
         let var = self.borrowed_var(name);
-        self.borrow.shadow(name, var, self.scopes.len(), previous);
+        self.borrow.shadow(var, self.scopes.len(), previous);
     }
 
     /// A new local of the function being checked, for a variable that the checker adds.
