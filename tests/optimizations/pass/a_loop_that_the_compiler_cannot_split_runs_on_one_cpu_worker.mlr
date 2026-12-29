@@ -10,7 +10,7 @@
 module {
   func.func private @vx_host_worker_count() -> i64
 
-  vx.kernel @loop_with_no_end_marker(100) {vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> () {
+  vx.kernel @vx_npu_kernel_loop_with_no_end_marker(100) {vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> () {
   ^bb0(%o: memref<64xi64>):
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
@@ -35,7 +35,7 @@ module {
 
   func.func @main() -> i32 {
     %o = memref.alloc() : memref<64xi64>
-    vx.launch @loop_with_no_end_marker(%o) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> ()
+    vx.launch @vx_npu_kernel_loop_with_no_end_marker(%o) {topology = 100 : i32, vx_parallel_trip = 64 : i64} : (memref<64xi64>) -> ()
     vx.barrier
     %c63 = arith.constant 63 : index
     %workers = memref.load %o[%c63] : memref<64xi64>
