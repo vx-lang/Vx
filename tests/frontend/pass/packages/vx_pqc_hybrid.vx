@@ -1,0 +1,355 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/openssl/x25519_mlkem768.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// RUN: vxc --audit --package vx_pqc=packages/vx_pqc %s 2>&1 | FileCheck %s --check-prefix=AUDIT
+//
+// `vxc --audit` lists each fact that the compiler trusts, and each call of `declassify`. In
+// hybrid.vx it lists only two calls of `declassify`: one sends an X25519 public key, and one checks
+// for an X25519 secret of 0. It lists one in ml_kem.vx, and nothing else in the package.
+//
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NEXT: packages/vx_pqc/hybrid.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NEXT: packages/vx_pqc/ml_kem.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: core and std:
+//
+// `vx_pqc::hybrid`, the key agreement X25519MLKEM768 of RFC 10024, against 4 vectors that the
+// program reads from standard input. RFC 10024 has no test vectors, so OpenSSL made these:
+// packages/vx_pqc/tests/openssl/x25519_mlkem768_vectors.c made x25519_mlkem768.txt, and says
+// how. Vector 1 uses the X25519 keys of Alice and Bob from section 6.1 of RFC 7748.
+//
+// For each vector, the client makes its key share from the seeds, and the server answers from its
+// message and scalar. Both sides must get the shared secret of the vector.
+//
+// CHECK: vector 1: client share right, server share right, server secret right, client secret right
+// CHECK-NEXT: vector 2: client share right, server share right, server secret right, client secret right
+// CHECK-NEXT: vector 3: client share right, server share right, server secret right, client secret right
+// CHECK-NEXT: vector 4: client share right, server share right, server secret right, client secret right
+// CHECK-NEXT: vector 1, the X25519 half of the secret: 4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+//
+// Then the program changes the values of vector 1. The server must refuse a client share of the
+// wrong length, a coefficient of 4095 (not below q), and the X25519 public keys 0 and 1: each one
+// gives an X25519 secret of 0. The client must refuse a server share of the wrong length, and the
+// X25519 public key 0. A changed ciphertext gives another ML-KEM secret and the same X25519 one.
+//
+// CHECK-NEXT: server, client share 1 byte short: illegal_parameter
+// CHECK-NEXT: server, client share 1 byte long: illegal_parameter
+// CHECK-NEXT: server, coefficient 4095: illegal_parameter
+// CHECK-NEXT: server, X25519 public key 0: illegal_parameter
+// CHECK-NEXT: server, X25519 public key 1: illegal_parameter
+// CHECK-NEXT: client, server share 1 byte short: illegal_parameter
+// CHECK-NEXT: client, server share 1 byte long: illegal_parameter
+// CHECK-NEXT: client, X25519 public key 0: illegal_parameter
+// CHECK-NEXT: client, changed ciphertext: ML-KEM half changed: true, X25519 half same: true
+//
+// Last, a client and a server with random keys from `root.entropy` get the same secret.
+//
+// CHECK-NEXT: random keys: same secret: true, two clients differ: true
+// CHECK-NEXT: every check passed
+
+import core::ct;
+import core::option;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::io;
+import std::root;
+import std::vec;
+import vx_pqc::hybrid;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn number(self : &mut Records) -> i32 {
+    let (start, end) = self.word();
+    let mut value = 0;
+    for i in start..end {
+      value = value * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+// One vector: the inputs of both sides, and what they must give.
+struct Vector {
+  d : SecretBytes,
+  z : SecretBytes,
+  a : SecretBytes,
+  m : SecretBytes,
+  b : SecretBytes,
+  client_share : Vec<u8>,
+  server_share : Vec<u8>,
+  secret : Vec<u8>,
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+// The values of secret bytes, to compare two secrets.
+fn values(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn copy_of(v : &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+fn part(v : &Vec<u8>, from : i32, to : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in from..to {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn right(ok : bool) -> String {
+  if ok {
+    return String::from_literal("right");
+  }
+  return String::from_literal("FAIL");
+}
+
+fn print_hex(label : String, v : &Vec<u8>) -> void {
+  let digits = String::from_literal("0123456789abcdef");
+  let mut s = String::new();
+  for i in 0..v.len() {
+    s.push_ascii(digits.byte(i32::from(v[i] >> 4u8)));
+    s.push_ascii(digits.byte(i32::from(v[i] & 15u8)));
+  }
+  println!("{}: {}", label, s);
+}
+
+fn alert(e : X25519MlKem768Error) -> String {
+  let mut out = String::from_literal("internal_error");
+  match e {
+    X25519MlKem768Error::IllegalParameter => {
+      out = String::from_literal("illegal_parameter");
+    }
+    X25519MlKem768Error::InternalError => {
+    }
+  }
+  return out;
+}
+
+// What the server gives for `client_share`: an alert, or "ok".
+fn server_outcome(v : &Vector, client_share : &Vec<u8>) -> String {
+  let mut out = String::from_literal("ok");
+  match x25519_mlkem768_server_internal(&all(client_share), &all_secret(&v.m), &all_secret(&v.b)) {
+    Result<(Vec<u8>, SecretBytes), X25519MlKem768Error>::Ok(_answer) => {
+    }
+    Result<(Vec<u8>, SecretBytes), X25519MlKem768Error>::Err(e) => {
+      out = alert(e);
+    }
+  }
+  return out;
+}
+
+// What the client of `v` gives for `server_share`: an alert, or "ok".
+fn client_outcome(client : &X25519MlKem768Client, server_share : &Vec<u8>) -> String {
+  let mut out = String::from_literal("ok");
+  match client.finish(&all(server_share)) {
+    Result<SecretBytes, X25519MlKem768Error>::Ok(_secret) => {
+    }
+    Result<SecretBytes, X25519MlKem768Error>::Err(e) => {
+      out = alert(e);
+    }
+  }
+  return out;
+}
+
+// Runs vector `v` on both sides, and prints which values are right. Returns whether all are. The
+// server answers the client share of the vector, and the client finishes with the server share
+// of the vector, so a wrong value of one side does not change the checks of the other.
+fn check(number : i32, v : &Vector) -> bool {
+  let (client, share) = X25519MlKem768Client::from_seeds(&all_secret(&v.d), &all_secret(&v.z), &all_secret(&v.a));
+  let (server_share, server_secret) = x25519_mlkem768_server_internal(&all(&v.client_share), &all_secret(&v.m), &all_secret(&v.b)).unwrap();
+  let client_secret = client.finish(&all(&v.server_share)).unwrap();
+  let ok_share = same(&share, &v.client_share);
+  let ok_server_share = same(&server_share, &v.server_share);
+  let ok_server_secret = same(&values(&server_secret), &v.secret);
+  let ok_client_secret = same(&values(&client_secret), &v.secret);
+  println!(
+    "vector {}: client share {}, server share {}, server secret {}, client secret {}",
+    number,
+    right(ok_share),
+    right(ok_server_share),
+    right(ok_server_secret),
+    right(ok_client_secret)
+  );
+  return ok_share && ok_server_share && ok_server_secret && ok_client_secret;
+}
+
+// The changes of vector `v` that a server or a client must refuse.
+fn check_refusals(v : &Vector) -> void {
+  let short_client = part(&v.client_share, 0, X25519_MLKEM768_CLIENT_SHARE_BYTES - 1);
+  println!("server, client share 1 byte short: {}", server_outcome(v, &short_client));
+  let mut long_client = copy_of(&v.client_share);
+  long_client.push(0u8);
+  println!("server, client share 1 byte long: {}", server_outcome(v, &long_client));
+  // The first coefficient of t is the first byte and the low 4 bits of the second one.
+  let mut too_large = copy_of(&v.client_share);
+  too_large.set(0, 255u8);
+  too_large.set(1, v.client_share[1] | 15u8);
+  println!("server, coefficient 4095: {}", server_outcome(v, &too_large));
+  // The X25519 public key is the last 32 bytes of the client share.
+  let mut zero_key = copy_of(&v.client_share);
+  for i in 1184..X25519_MLKEM768_CLIENT_SHARE_BYTES {
+    zero_key.set(i, 0u8);
+  }
+  println!("server, X25519 public key 0: {}", server_outcome(v, &zero_key));
+  zero_key.set(1184, 1u8);
+  println!("server, X25519 public key 1: {}", server_outcome(v, &zero_key));
+
+  let (client, _share) = X25519MlKem768Client::from_seeds(&all_secret(&v.d), &all_secret(&v.z), &all_secret(&v.a));
+  let short_server = part(&v.server_share, 0, X25519_MLKEM768_SERVER_SHARE_BYTES - 1);
+  println!("client, server share 1 byte short: {}", client_outcome(&client, &short_server));
+  let mut long_server = copy_of(&v.server_share);
+  long_server.push(0u8);
+  println!("client, server share 1 byte long: {}", client_outcome(&client, &long_server));
+  let mut zero_server = copy_of(&v.server_share);
+  for i in 1088..X25519_MLKEM768_SERVER_SHARE_BYTES {
+    zero_server.set(i, 0u8);
+  }
+  println!("client, X25519 public key 0: {}", client_outcome(&client, &zero_server));
+  let mut changed = copy_of(&v.server_share);
+  changed.set(0, v.server_share[0] ^ 1u8);
+  let other = values(&client.finish(&all(&changed)).unwrap());
+  println!(
+    "client, changed ciphertext: ML-KEM half changed: {}, X25519 half same: {}",
+    !same(&part(&other, 0, 32), &part(&v.secret, 0, 32)),
+    same(&part(&other, 32, 64), &part(&v.secret, 32, 64))
+  );
+}
+
+fn check_random(entropy : &Entropy) -> void {
+  let (client, share) = X25519MlKem768Client::new(entropy);
+  let (_other, other_share) = X25519MlKem768Client::new(entropy);
+  let (server_share, server_secret) = x25519_mlkem768_server(entropy, &all(&share)).unwrap();
+  let client_secret = client.finish(&all(&server_share)).unwrap();
+  println!(
+    "random keys: same secret: {}, two clients differ: {}",
+    same(&values(&server_secret), &values(&client_secret)),
+    !same(&share, &other_share)
+  );
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut vectors = Vec<Vector>::new();
+  let mut all_right = true;
+  while !r.at_end() {
+    let _v = r.bytes();
+    let number = r.number();
+    let v = Vector {
+      d : secret_bytes(&r.bytes()),
+      z : secret_bytes(&r.bytes()),
+      a : secret_bytes(&r.bytes()),
+      m : secret_bytes(&r.bytes()),
+      b : secret_bytes(&r.bytes()),
+      client_share : r.bytes(),
+      server_share : r.bytes(),
+      secret : r.bytes()
+    };
+    r.next_line();
+    if !check(number, &v) {
+      all_right = false;
+    }
+    vectors.push(v);
+  }
+  print_hex(String::from_literal("vector 1, the X25519 half of the secret"), &part(&vectors[0].secret, 32, 64));
+  check_refusals(&vectors[0]);
+  check_random(&root.entropy);
+  if all_right && vectors.len() == 4 {
+    println!("every check passed");
+  }
+  return 0;
+}

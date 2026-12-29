@@ -2171,7 +2171,7 @@ fn lower_task_block<'c>(
                     ))
                 })
                 .collect();
-            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts)
+            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts, this.ret.as_deref())
                 || leaves_the_block(&this.stmts, false)
                 || leaves_the_block(&tail, false);
             let needs_exits = exits || this.fails_as.is_some();

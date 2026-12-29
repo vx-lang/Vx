@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // `*mut T as *const T` and back keep the address: what is written through one is read
-// through the other.
+// through the other. The cast back to `*mut T` needs `unsafe`.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
@@ -22,7 +22,7 @@ fn main() -> i32 {
   print!("; ");
 
   let lit : *const i8 = "xyz";
-  let back : *mut i8 = lit as *mut i8;
+  let back : *mut i8 = unsafe { lit as *mut i8 };
   print!("second_byte=");
   unsafe { print(back[1i64] as i64); }
   print!(";");

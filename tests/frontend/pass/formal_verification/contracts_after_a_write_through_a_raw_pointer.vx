@@ -4,8 +4,10 @@
 // A write through a raw pointer ends the facts about elements, and the other facts stay: the
 // length of a `Vec`, a number, and the part of a fact without an element. A call that gets no raw
 // pointer keeps the facts about elements, also a call that gets a `Vec`. So does a call that gets
-// only `*const` pointers, such as a `Slice`, because a write through a `*const` is an error. The
-// prover proves each `ensures` below.
+// only `*const` pointers, such as a `Slice`, because a write through a `*const` is an error. So
+// does a call that gets a number read through a raw pointer, as `_twice(unsafe { *p })` and
+// `_twice(*r)` after `let r = unsafe { &*p }` do, also in a loop. The prover proves each `ensures`
+// below.
 // `contracts_after_a_write_through_a_raw_pointer_that_do_not_hold.vx` has the proofs that it must
 // refuse.
 
@@ -78,6 +80,32 @@ fn _a_call_with_a_slice(t : &mut Tensor<i64, [4]>, s : &Slice<i64>) -> i64
 requires t[0] == 3i64
 ensures return == 3i64 {
   _length_of(s);
+  return t[0];
+}
+
+fn _a_call_with_a_number_read_through_a_pointer(t : &mut Tensor<i64, [4]>, p : *mut i64) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  _twice(unsafe { *p });
+  return t[0];
+}
+
+fn _a_number_read_through_a_pointer_in_a_loop(t : &mut Tensor<i64, [4]>, p : *mut i64) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  for _k in 0i32..2i32 {
+    _twice(unsafe { *p });
+  }
+  return t[0];
+}
+
+fn _a_reference_made_from_a_pointer_in_a_loop(t : &mut Tensor<i64, [4]>, p : *mut i64) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  for _k in 0i32..2i32 {
+    let r = unsafe { &*p };
+    _twice(*r);
+  }
   return t[0];
 }
 

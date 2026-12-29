@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // A task moves `b` into its own local `t`, and its last expression is a `match` on a call that
-// takes `t`. The compiler looks at the type of that last expression before it checks the task
-// body, and then `t` does not exist yet. That look must not report `t` as undefined.
+// takes `t`. The compiler gets the type of that last expression from the check of the task
+// body, where `t` exists. It must not report `t` as undefined.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}ok 5{{$}}

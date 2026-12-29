@@ -25,6 +25,10 @@ lists what to change. Each item shows the Rust form and the Vx form.
 
 - **The return type is always written.** `fn log(x : i32)` is `fn log(x : i32) -> void`, and
   `main` returns `i32`: `fn main() -> i32 { .. return 0; }`.
+- **`main` gets the rights of the program.** Vx has no `std::env::args()`, and `File::open` takes
+  a `&Files`. A `main` written `fn main(root : Root, args : Vec<String>) -> i32` gets the
+  command line in `args`. It passes `&root.files` to the code that opens files.
+  [Your first program](first-program.md#what-main-can-take) lists the three forms of `main`.
 - **`self` has a type.** `fn get(&self)` is `fn get(self : &Self)`, `&mut self` is
   `self : &mut Self`, and `self` is `self : Self`. The type's own name works too:
   `self : &Point`.
@@ -82,6 +86,13 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **A field cannot move out of a value with no name.** Rust accepts `let x = make().a;`. Vx gives
   E4013, because the value drops all of its fields at the end of the statement. Write
   `let m = make();` and then `let x = m.a;`.
+- **A `&` borrow reaches through raw pointer fields.** In Rust, a `*mut T` field read through a
+  `&S` is still a `*mut T`. In Vx it reads as `*const T`, so a `&S` also keeps the memory that the
+  field points to unchanged. Put memory that a method on `&self` changes in a `SharedCell`, the Vx
+  form of `UnsafeCell`. A `*mut SharedCell<T>` field stays `*mut`.
+- **A cast from `*const T` to `*mut T` needs `unsafe`.** Rust allows `p as *mut T` in safe code,
+  and only the write through it needs `unsafe`. Vx gives E5002 for the cast outside an `unsafe`
+  block, because a `*const T` can point to memory that a `&` borrow keeps unchanged.
 - **A closure or a task holds the whole variable.** Rust 2021 captures only the fields that a
   closure uses. In Vx, a closure or a task that changes `s.v` holds all of `s`, until the last use
   of the closure or the join of the task. Borrow the field first: `let v = &mut s.v;`.

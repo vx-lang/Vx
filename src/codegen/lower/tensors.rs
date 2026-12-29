@@ -447,9 +447,9 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         // at the first variable the value was bound to -- every `let` is an `alloca` and a store,
         // and the read is a load whose operand is the slot. The way home was compiled into a
         // `memcpy` from device memory for exactly that reason (#321, #348).
-        let source_topology_id = gen
-            .infer_ast_type(&self.expr)
-            .map_or(0, |ty| crate::arch::source_topology_id(&ty));
+        let source_topology_id = gen.infer_ast_type(&self.expr).map_or(0, |ty| {
+            crate::arch::source_topology_id(&ty, |p| gen.placement_space(p))
+        });
 
         use melior::ir::operation::OperationLike;
         // The source's type in the default memory space.

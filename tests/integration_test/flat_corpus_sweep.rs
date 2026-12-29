@@ -285,8 +285,10 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
+        "frontend/pass/packages/vx_pqc_hybrid.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_cctv.vx",    // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem_decaps_wipes_its_copy_of_the_key.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_with_random_keys.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
@@ -296,7 +298,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
         "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package
+        "frontend/pass/packages/vx_pqc_slh_dsa_wipes_its_copies_of_the_secret_key.vx", // needs --package
         "frontend/pass/packages/vx_pqc_x25519.vx",         // needs --package
+        "frontend/pass/packages/vx_pqc_x25519_wipes_the_limbs_of_each_number.vx", // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path
@@ -357,6 +361,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/methods_that_return_a_reference_to_a_tensor_field.vx",
         // needs --machine
+        "optimizations/pass/names_of_borrowed_host_variables_in_an_apple_gpu_kernel.vx",
+        // needs --machine
         "optimizations/pass/a_tensor_that_a_called_function_writes_is_not_const_on_the_apple_gpu.vx",
         // needs --machine
         "optimizations/pass/blocks_write_at_rows_from_a_distinct_tensor.vx",
@@ -394,6 +400,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_parallel_loop_that_reads_the_extent_of_a_tensor_that_it_writes_runs_in_parallel.vx",
         // needs --machine
         "optimizations/pass/a_tensor_parameter_names_its_run_time_extents.vx",
+        // needs --machine
+        "optimizations/pass/matmul_in_memory_the_host_cannot_read.vx",
     ];
     // Each program is its own run of vxc, so the programs run in parallel. `collect` keeps the
     // order of the corpus, so the messages below do not change from run to run.

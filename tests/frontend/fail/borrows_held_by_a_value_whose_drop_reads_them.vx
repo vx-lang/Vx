@@ -8,8 +8,9 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s
 //
 // A value whose type has a `drop` that can read its references is dropped at the end of its
-// block, so what it borrows stays borrowed until then, also inside another struct. A function
-// cannot return a reference held in a `&mut` of a value dropped as it returns.
+// block, so what it borrows stays borrowed until then, also inside another struct or after a
+// `let` of its name hides it. A function cannot return a reference held in a `&mut` of a value
+// dropped as it returns.
 
 import core::ops;
 import std::vec;
@@ -67,6 +68,56 @@ fn assign_while_a_field_holds_a_reader() -> i32 {
   return x;
 }
 
+fn push_while_a_hidden_reader_holds_an_element() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(11);
+  let rd = Reader { r : first(&v) };
+  let rd = 3;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  v.push(12);
+  return rd;
+}
+
+fn assign_while_a_hidden_reader_holds_it() -> i32 {
+  let mut x = 1;
+  let rd = Reader { r : &x };
+  let rd = 3;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return x + rd;
+}
+
+fn assign_while_an_inner_vector_hides_the_reader() -> i32 {
+  let mut x = 1;
+  let rd = Reader { r : &x };
+  if x > 0 {
+    let rd = Vec<i32>::new();
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 5;
+    return rd.len() as i32;
+  }
+  return x;
+}
+
+// The second pass of the loop assigns `x` while `rd` holds it from the first pass.
+fn assign_in_a_loop_while_an_inner_vector_hides_the_reader() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut rd = Reader { r : &y };
+  let mut i = 0;
+  while i < 2 {
+    if i > 0 {
+      let rd = Vec<i32>::new();
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      i = i + (rd.len() as i32);
+    }
+    rd = Reader { r : &x };
+    i = i + 1;
+  }
+  return x;
+}
+
 fn get(s : Setter) -> &u8 {
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a reference that `s` holds in a `&mut`
   return s.r;
@@ -76,7 +127,9 @@ fn main() -> i32 {
   let mut x : u8 = 64u8;
   let r = get(Setter { r : &mut x });
   return push_while_a_reader_holds_an_element() + assign_while_a_reader_holds_it()
-  + assign_while_a_field_holds_a_reader() + ((*r) as i32);
+  + assign_while_a_field_holds_a_reader() + push_while_a_hidden_reader_holds_an_element()
+  + assign_while_a_hidden_reader_holds_it() + assign_while_an_inner_vector_hides_the_reader()
+  + assign_in_a_loop_while_an_inner_vector_hides_the_reader() + ((*r) as i32);
 }
 
-// CHECK: 4 error(s) emitted
+// CHECK: 8 error(s) emitted

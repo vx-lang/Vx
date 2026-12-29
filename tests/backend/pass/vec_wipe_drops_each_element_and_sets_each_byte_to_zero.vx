@@ -1,0 +1,73 @@
+//===- vec_wipe_drops_each_element_and_sets_each_byte_to_zero.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `wipe` of `Vec` drops each element, leaves the vector empty, and sets each byte of the buffer
+// to 0, also past the length. The vector of bytes has room for 8 and holds 5 after `truncate`, so
+// its last 3 bytes still hold old values. The program reads all 8 through a raw pointer. Each
+// `Noisy` prints a line when it drops: `wipe` drops each one, and the end of `main` drops none
+// again.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: before: 11 12 13 14 15, past the length: 16 17 18
+// CHECK-NEXT: after: length 0, capacity 8, bytes: 0 0 0 0 0 0 0 0
+// CHECK-NEXT: drop of 1
+// CHECK-NEXT: drop of 2
+// CHECK-NEXT: after the wipe
+// CHECK-NEXT: an empty vector: length 0
+// CHECK-NOT: drop of
+import std::vec;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop of {}", self.id);
+  }
+}
+
+// The `n` bytes at `p`.
+fn show(p : *const u8, n : i32) -> void {
+  for i in 0..n {
+    print!(" {}", unsafe { p[i] });
+  }
+  println!("");
+}
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::with_capacity(8);
+  for i in 0..8 {
+    v.push((11 + i) as u8);
+  }
+  v.truncate(5);
+  let p : *const u8 = v.as_ptr();
+  print!("before:");
+  for i in 0..5 {
+    print!(" {}", v[i]);
+  }
+  print!(", past the length:");
+  for i in 5..8 {
+    print!(" {}", unsafe { p[i] });
+  }
+  println!("");
+  v.wipe();
+  print!("after: length {}, capacity {}, bytes:", v.len(), v.capacity());
+  show(p, 8);
+
+  let mut noisy = Vec<Noisy>::with_capacity(2);
+  noisy.push(Noisy { id : 1 });
+  noisy.push(Noisy { id : 2 });
+  noisy.wipe();
+  println!("after the wipe");
+
+  let mut empty = Vec<u64>::new();
+  empty.wipe();
+  println!("an empty vector: length {}", empty.len());
+  return 0;
+}

@@ -79,27 +79,31 @@ pub fn number_locals(f: &mut Function) {
 }
 
 /// Gives an ID to each binder of `f` that has none: a variable that the checker added. A use
-/// with no ID gets the ID of its binder when that binder is one of these, or has an ID from
-/// `first_new` on, which the checker gave. The other IDs stay.
-pub fn give_new_ids(f: &mut Function, first_new: usize) {
+/// with no ID gets the ID of the variable that its name finds. The other IDs stay. A call with no
+/// ID stays a call of a function.
+pub fn give_new_ids(f: &mut Function) {
     let mut n = Numbering::new(Mode::GiveNew, f);
     n.parameters(f);
     n.locals = std::mem::take(&mut f.locals);
-    n.new = (first_new..n.locals.len())
-        .map(|i| LocalId(i as u32))
-        .collect();
     n.function_body(f);
     f.locals = n.locals;
 }
 
 /// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
 /// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
-/// its name. Only a drop can name a local that a nearer binder hides. A use with no ID is not
-/// checked yet.
+/// its name. Only a drop and the read of an extent (`t.$extent`) can name a local that a nearer
+/// binder hides. A use with no ID is not checked yet.
 pub fn check_locals(f: &mut Function) {
     let mut n = Numbering::new(Mode::Check, f);
     n.parameters(f);
     n.function_body(f);
+}
+
+/// The locals that the types written in the body of `f` name, as `n` in `Tensor<f32, [n, n]>`.
+pub fn locals_that_types_name(f: &mut Function) -> HashSet<LocalId> {
+    let mut n = Numbering::new(Mode::TypeUses, f);
+    n.function_body(f);
+    n.type_uses
 }
 
 /// Changes each use of `from` in `stmts` and `value` to a use of `to`.
@@ -113,7 +117,8 @@ pub fn move_uses(stmts: &mut [Statement], value: Option<&mut Expr>, from: LocalI
         in_drop: false,
         renumbered: HashMap::new(),
         seen: HashSet::new(),
-        new: HashSet::new(),
+        in_type: false,
+        type_uses: HashSet::new(),
     };
     n.stmts(stmts);
     if let Some(e) = value {
@@ -175,12 +180,15 @@ impl Function {
 enum Mode {
     /// Gives each binder a new ID, and each use the ID of its binder.
     Give,
-    /// Gives a new ID only to a binder with none, and to the uses with none of such a binder.
+    /// Gives a new ID only to a binder with none, and to each use with none the ID that its name
+    /// finds.
     GiveNew,
     /// Checks the IDs.
     Check,
     /// Changes each use of one local to a use of another.
     Move { from: LocalId, to: LocalId },
+    /// Lists the locals that the types in a body name. Changes nothing.
+    TypeUses,
 }
 
 struct Numbering {
@@ -198,8 +206,10 @@ struct Numbering {
     renumbered: HashMap<LocalId, LocalId>,
     /// The IDs that the binders hold, in check mode.
     seen: HashSet<LocalId>,
-    /// The IDs that this walk or the checker gave, in `GiveNew` mode.
-    new: HashSet<LocalId>,
+    /// The walk is in a type that the body writes.
+    in_type: bool,
+    /// The locals that a type in the body names, in `TypeUses` mode.
+    type_uses: HashSet<LocalId>,
 }
 
 impl Numbering {
@@ -213,7 +223,8 @@ impl Numbering {
             in_drop: false,
             renumbered: HashMap::new(),
             seen: HashSet::new(),
-            new: HashSet::new(),
+            in_type: false,
+            type_uses: HashSet::new(),
         }
     }
 
@@ -254,7 +265,6 @@ impl Numbering {
         let id = match (&self.mode, *slot) {
             (Mode::Give, _) | (Mode::GiveNew, None) => {
                 let id = add_local(&mut self.locals, name, kind);
-                self.new.insert(id);
                 if let (Mode::Give, Some(old)) = (&self.mode, *slot) {
                     self.renumbered.insert(old, id);
                 }
@@ -263,7 +273,7 @@ impl Numbering {
             }
             (Mode::GiveNew, Some(id)) => id,
             // A binder only declares a name here.
-            (Mode::Move { .. }, _) => return,
+            (Mode::Move { .. } | Mode::TypeUses, _) => return,
             (Mode::Check, _) => {
                 let f = &self.function;
                 let id = slot.unwrap_or_else(|| panic!("`{name}` in `{f}` declares no local"));
@@ -296,7 +306,7 @@ impl Numbering {
         match (&self.mode, d.local) {
             (Mode::Give, Some(l)) => d.local = self.renumbered.get(&l).copied().or(found),
             (Mode::Give, None) => d.local = found,
-            (Mode::GiveNew, None) => d.local = found.filter(|l| self.new.contains(l)),
+            (Mode::GiveNew, None) => d.local = found,
             (Mode::Move { from, to }, Some(l)) if l == *from => d.local = Some(*to),
             (Mode::Check, Some(l)) => assert!(
                 self.in_scope(l),
@@ -325,6 +335,13 @@ impl Numbering {
 
     fn use_of(&mut self, id: &mut IdentifierExpr) {
         self.name_use(&id.name, &mut id.local, id.span);
+        assert!(
+            self.mode != Mode::Check || id.local.is_some() || self.find(&id.name).is_none(),
+            "`{}` at {:?} in `{}` names a local but holds no ID",
+            id.name,
+            id.span,
+            self.function
+        );
     }
 
     /// A use of `name` at `span`, with its local in `local`. A call of `name` is a use too: a
@@ -336,7 +353,7 @@ impl Numbering {
                 *local = self.renumbered.get(&l).copied().or(found)
             }
             (Mode::Give, _) => *local = found,
-            (Mode::GiveNew, None) => *local = found.filter(|l| self.new.contains(l)),
+            (Mode::GiveNew, None) => *local = found,
             (Mode::Move { from, to }, Some(l)) if l == *from => *local = Some(*to),
             (Mode::Check, Some(l)) => assert!(
                 Some(l) == found || self.in_drop && self.in_scope(l),
@@ -344,7 +361,10 @@ impl Numbering {
                  {found:?}",
                 self.function
             ),
-            (Mode::GiveNew | Mode::Check | Mode::Move { .. }, _) => {}
+            (Mode::GiveNew | Mode::Check | Mode::Move { .. } | Mode::TypeUses, _) => {}
+        }
+        if let (Mode::TypeUses, true, Some(l)) = (&self.mode, self.in_type, *local) {
+            self.type_uses.insert(l);
         }
     }
 
@@ -373,6 +393,9 @@ impl Numbering {
         match stmt {
             Statement::LetDecl(l) => {
                 // The value is read before the new name exists: `let x = x + 1`.
+                if let Some(t) = &mut l.ty_ann {
+                    self.ty(t);
+                }
                 self.expr(&mut l.expr);
                 self.bind(&l.name, LocalKind::Let, &mut l.local);
             }
@@ -384,6 +407,10 @@ impl Numbering {
             Statement::ExprStmt(e) => self.expr(&mut e.expr),
             Statement::ForLoop(l) => {
                 self.expr(&mut l.iterable);
+                // The count of `across lanes(n)` is read before the loop starts.
+                if let Some(n) = l.across.as_mut().and_then(|a| a.share.as_mut()) {
+                    self.expr(n);
+                }
                 self.open();
                 self.bind(&l.iter.as_str().into(), LocalKind::For, &mut l.local);
                 l.invariants.iter_mut().for_each(|e| self.expr(e));
@@ -430,24 +457,101 @@ impl Numbering {
         }
     }
 
+    /// The types that the program writes in a body. A dimension can name a variable, as `n` in
+    /// `Tensor<f32, [n, n]>::uninit()`.
+    fn types<'t>(&mut self, types: impl Iterator<Item = &'t mut Type>) {
+        types.for_each(|t| self.ty(t));
+    }
+
+    fn ty(&mut self, t: &mut Type) {
+        match t {
+            Type::Tensor(_, dims, _) => {
+                for d in dims {
+                    if let Dim::Static(e) = d {
+                        let in_type = std::mem::replace(&mut self.in_type, true);
+                        self.expr(e);
+                        self.in_type = in_type;
+                    }
+                }
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Pointer(inner, _, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => self.ty(inner),
+            Type::GenericInstance(base, args) => {
+                self.ty(base);
+                self.types(args.iter_mut());
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                self.types(params.iter_mut());
+                self.ty(ret);
+            }
+            Type::Scalar(_)
+            | Type::Struct(..)
+            | Type::Enum(..)
+            | Type::Generic(..)
+            | Type::Module(..)
+            | Type::Simd(..)
+            | Type::Const(_)
+            | Type::Unknown => {}
+        }
+    }
+
+    /// The uses in the index of a device, such as `x` in `Topology::NPU[x]`.
+    fn topology(&mut self, t: &mut Topology) {
+        match t {
+            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => self.expr(e),
+            Topology::Slice(inner, start, end) => {
+                self.topology(inner);
+                self.expr(start);
+                self.expr(end);
+            }
+            Topology::Custom(_, Some(e)) => self.expr(e),
+            Topology::Custom(_, None)
+            | Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Current => {}
+        }
+    }
+
     fn expr(&mut self, e: &mut Expr) {
         match e {
             Expr::Identifier(id) => self.use_of(id),
             Expr::Number(_)
             | Expr::StringLiteral(_)
-            | Expr::TransferPredicate(_)
             | Expr::MemorySpace(_)
-            | Expr::Topology(_)
-            | Expr::MacroCall(_)
-            | Expr::SizeOf(_) => {}
+            | Expr::MacroCall(_) => {}
+            Expr::Topology(t) => self.topology(&mut t.top),
+            Expr::TransferPredicate(p) => {
+                self.topology(&mut p.from);
+                self.topology(&mut p.to);
+            }
+            Expr::SizeOf(s) => self.ty(&mut s.target_ty),
             Expr::EnumVariant(v) => {
+                self.types(v.type_args.iter_mut().flatten());
                 for e in v.payload.iter_mut().flatten() {
                     self.expr(e);
                 }
             }
-            Expr::Transfer(t) => self.expr(&mut t.expr),
+            Expr::Transfer(t) => {
+                self.expr(&mut t.expr);
+                if let Some(device) = &mut t.device {
+                    self.topology(device);
+                }
+            }
             Expr::FunctionCall(c) => {
-                self.name_use(&c.name, &mut c.local, c.span);
+                // A call that the compiler wrote with no ID calls a function.
+                if !(self.mode == Mode::GiveNew && c.local.is_none()) {
+                    self.name_use(&c.name, &mut c.local, c.span);
+                }
+                self.types(c.owner_type_args.iter_mut().flatten());
+                self.types(c.type_args.iter_mut().flatten());
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::IndirectCall(c) => {
@@ -455,13 +559,23 @@ impl Numbering {
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::Array(a) => a.elements.iter_mut().for_each(|e| self.expr(e)),
-            Expr::MemberAccess(m) => self.expr(&mut m.base),
+            Expr::MemberAccess(m) => {
+                // The read of an extent reads its parameter, also when a later `let` hides it.
+                let hidden_extent_read = self.mode == Mode::Check
+                    && m.member.as_ref() == "$extent"
+                    && matches!(&*m.base, Expr::Identifier(id)
+                        if id.local.is_some_and(|l| self.in_scope(l)));
+                if !hidden_extent_read {
+                    self.expr(&mut m.base);
+                }
+            }
             Expr::IndexAccess(i) => {
                 self.expr(&mut i.base);
                 self.expr(&mut i.index);
             }
             Expr::MethodCall(m) => {
                 self.expr(&mut m.base);
+                self.types(m.type_args.iter_mut().flatten());
                 m.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::BinaryOp(b) => {
@@ -481,9 +595,15 @@ impl Numbering {
             Expr::Dereference(d) => self.expr(&mut d.expr),
             Expr::UnsafeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::ComptimeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
-            Expr::SpawnOn(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
+            Expr::SpawnOn(b) => {
+                self.topology(&mut b.top);
+                self.block_and_value(&mut b.stmts, b.ret.as_mut());
+            }
             Expr::TaskBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
-            Expr::StructInit(s) => s.fields.iter_mut().for_each(|(_, e)| self.expr(e)),
+            Expr::StructInit(s) => {
+                self.types(s.type_args.iter_mut());
+                s.fields.iter_mut().for_each(|(_, e)| self.expr(e));
+            }
             Expr::If(i) => {
                 self.expr(&mut i.cond);
                 self.block(&mut i.then_block);
@@ -515,6 +635,7 @@ impl Numbering {
             }
             Expr::VecMacro(v) => v.elements.iter_mut().for_each(|e| self.expr(e)),
             Expr::Closure(c) => {
+                self.types(c.params.iter_mut().map(|(_, t)| t).chain(c.ret_ty.as_mut()));
                 self.open();
                 let renumber = self.mode == Mode::Give;
                 let mut ids = Vec::new();
@@ -530,12 +651,16 @@ impl Numbering {
                 self.expr(&mut c.body);
                 self.close();
             }
-            Expr::AsCast(c) => self.expr(&mut c.expr),
+            Expr::AsCast(c) => {
+                self.expr(&mut c.expr);
+                self.ty(&mut c.target_ty);
+            }
             Expr::Print(p) => p.args.iter_mut().for_each(|e| self.expr(e)),
             Expr::Println(p) => p.args.iter_mut().for_each(|e| self.expr(e)),
             Expr::InlineMlir(m) => {
                 m.inputs.iter_mut().for_each(|(_, e, _)| self.expr(e));
                 m.clobbers.iter_mut().for_each(|e| self.expr(e));
+                m.ensures.iter_mut().for_each(|e| self.expr(e));
             }
         }
     }

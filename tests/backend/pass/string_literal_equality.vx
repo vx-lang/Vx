@@ -9,8 +9,9 @@
 // `c_str_equals` from `core::c_str`. Each literal is its own copy in memory, so `s == "hello"`
 // is true only when the text is compared. A string that starts with the literal, such as
 // "hello!", is not equal to it. A `match` arm with a string literal compares the text in the
-// same way, also when the subject is a call. When both sides are literals, the comparison
-// runs while compiling, and `both_literals` has no call left.
+// same way, also when the subject is a call. A variable of the program named `match_subject`
+// keeps its own value in such arms. When both sides are literals, the comparison runs while
+// compiling, and `both_literals` has no call left.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -20,6 +21,7 @@
 // CHECK: {{^}}literal first: true, != same: false, != other: true{{$}}
 // CHECK: {{^}}empty: true, hello is empty: false{{$}}
 // CHECK: {{^}}match: 1 2 3, on a call: 1 2 3{{$}}
+// CHECK: {{^}}a variable named match_subject: 7 0{{$}}
 // CHECK: {{^}}both literals: 110{{$}}
 // FOLD-LABEL: func.func @both_literals
 // FOLD-NOT: call
@@ -75,6 +77,19 @@ fn kind(n : i32) -> i32 {
   return k;
 }
 
+fn a_variable_named_match_subject(n : i32) -> i32 {
+  let match_subject = 7;
+  let k = match greeting(n) {
+    "hello" => {
+      match_subject
+    },
+    _ => {
+      0
+    }
+  };
+  return k;
+}
+
 fn both_literals() -> i32 {
   let a = "abc" == "abc";
   let b = "abc" != "abd";
@@ -89,6 +104,7 @@ fn main() -> i32 {
   println!("literal first: {}, != same: {}, != other: {}", "hello" == hello, hello != "hello", hello != "help");
   println!("empty: {}, hello is empty: {}", empty == "", hello == "");
   println!("match: {} {} {}, on a call: {} {} {}", code("hello"), code("help"), code("hel"), kind(0), kind(1), kind(2));
+  println!("a variable named match_subject: {} {}", a_variable_named_match_subject(0), a_variable_named_match_subject(1));
   println!("both literals: {}", both_literals());
   return 0;
 }

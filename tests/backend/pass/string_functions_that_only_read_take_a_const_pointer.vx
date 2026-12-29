@@ -1,0 +1,35 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The functions of `std::string` that only read a string take a `*const i8`. So code that has
+// only a `*const` pointer to a string can call them.
+//
+// CHECK: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}1{{$}}
+// CHECK-NEXT: {{^}}0{{$}}
+// CHECK-NEXT: {{^}}104{{$}}
+// CHECK-NEXT: {{^}}101{{$}}
+
+import core::convert;
+import std::string;
+
+fn main() -> i32 {
+  unsafe {
+    let s = vx_string_from_c_str("hello");
+    let other = vx_string_from_c_str("world");
+    let r : *const i8 = s;
+    let o : *const i8 = other;
+    println!("{}", vx_string_len(r));
+    println!("{}", vx_string_eq(r, r));
+    println!("{}", vx_string_eq(r, o));
+    let c = vx_string_as_c_str(r);
+    println!("{}", i32::from(c[0i64]));
+    let t = vx_string_try_as_c_str(r);
+    println!("{}", i32::from(t[1i64]));
+    vx_string_free_c_str(c);
+    vx_string_free_c_str(t);
+    vx_string_drop(s);
+    vx_string_drop(other);
+  }
+  return 0;
+}
