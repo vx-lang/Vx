@@ -3694,8 +3694,9 @@ impl<'a> TypeChecker<'a> {
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
             if !held_until_return && !self.speculating {
                 if !reads_target {
-                    self.borrow
-                        .end_reassigned_borrows(&target, self.declared_once(&id.name));
+                    // The end stays after the statement, also when an outer variable has the
+                    // name of `r`: the borrows of `r` are under its ID.
+                    self.borrow.end_reassigned_borrows(&target, true);
                     self.record_loop_kill_holder(&target);
                 } else {
                     let held: Vec<crate::hir::env::Holder> = (self.borrow.borrowed_by(&target))
@@ -3774,10 +3775,8 @@ impl<'a> TypeChecker<'a> {
                 if !self.speculating {
                     // After the value is checked, so `m = &mut *m` still conflicts with an
                     // older `&mut *m`.
-                    self.borrow.end_borrows_through(
-                        &self.borrowed_var_of_use(id),
-                        self.declared_once(&id.name),
-                    );
+                    self.borrow
+                        .end_borrows_through(&self.borrowed_var_of_use(id), true);
                     let depth = self.borrow_holder_depth(&target);
                     for from in Self::value_variables(rhs) {
                         let source = self.holder_of_use(&from);
