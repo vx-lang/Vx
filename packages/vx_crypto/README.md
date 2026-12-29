@@ -1,7 +1,8 @@
 # vx_crypto
 
 CPU cryptography in Vx. The package gives ChaCha20, XChaCha20, HChaCha20, Poly1305,
-ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, and scrypt.
+ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, scrypt, and the
+BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions.
 
 ## Modules
 
@@ -14,6 +15,8 @@ ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, and
 | `hkdf.vx` | HKDF-Extract, HKDF-Expand, one-shot HKDF, and streaming `HkdfReader` | RFC 5869 sections 2.2 and 2.3 |
 | `pbkdf2.vx` | PBKDF2 with HMAC-SHA-2 | RFC 8018 section 5.2 |
 | `scrypt.vx` | scrypt memory-hard key derivation function, plus Salsa20/8, BlockMix, and ROMix helpers | RFC 7914 sections 2 to 6 |
+| `blake2b.vx` | BLAKE2b hash and MAC, one-shot and streaming, and the BLAKE2Xb extendable output function | RFC 7693 sections 2 and 3, BLAKE2X note |
+| `blake2s.vx` | BLAKE2s hash and MAC, one-shot and streaming, and the BLAKE2Xs extendable output function | RFC 7693 sections 2 and 3, BLAKE2X note |
 
 ## Public interface
 
@@ -127,6 +130,47 @@ forge 24-byte-nonce messages under the same key.
 | `block_mix` | `pub fn block_mix(b : &Vec<u32>, r : i32) -> Vec<u32>` | RFC 7914 section 4 BlockMix on `32 * r` words (public for test vectors) |
 | `ro_mix` | `pub fn ro_mix(b : &Vec<u32>, r : i32, log_n : i32) -> Vec<u32>` | RFC 7914 section 5 ROMix on `32 * r` words (public for test vectors) |
 
+### `vx_crypto::blake2b`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `BLAKE2B_BLOCK_BYTES` | `pub const BLAKE2B_BLOCK_BYTES : i32 = 128` | Message block length in bytes |
+| `BLAKE2B_MAX_BYTES` | `pub const BLAKE2B_MAX_BYTES : i32 = 64` | Largest digest length in bytes |
+| `BLAKE2B_MAX_KEY_BYTES` | `pub const BLAKE2B_MAX_KEY_BYTES : i32 = 64` | Largest key length in bytes |
+| `BLAKE2B_XOF_MAX_UNKNOWN_BYTES` | `pub const BLAKE2B_XOF_MAX_UNKNOWN_BYTES : u64 = 274877906944` | Largest BLAKE2Xb output in unknown-length mode: 2^32 pieces of 64 bytes (256 GiB) |
+| `BLAKE2X_UNKNOWN_LENGTH` | `pub const BLAKE2X_UNKNOWN_LENGTH : i32 = 0` | XOF length for an output of unknown length (Go's `OutputLengthUnknown`) |
+| `Blake2Error` | `pub enum Blake2Error { BadSize, BadKeyLength, KeyRequired, Finished, TooLong }` | Errors from BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs |
+| `Blake2b::new` | `pub fn new(size : i32, key : &Slice<Secret<u8>>) -> Result<Blake2b, Blake2Error>` | Streaming state for a `size`-byte digest (1 to 64) and a key of 0 to 64 bytes. An empty key gives an unkeyed hash |
+| `Blake2b::update` | `pub fn update(self : &mut Blake2b, msg : &Slice<u8>) -> Result<void, Blake2Error>` | Absorbs public message bytes |
+| `Blake2b::update_secret` | `pub fn update_secret(self : &mut Blake2b, msg : &Slice<Secret<u8>>) -> Result<void, Blake2Error>` | Absorbs secret message bytes with no `declassify` |
+| `Blake2b::finish` | `pub fn finish(self : &mut Blake2b) -> Result<SecretBytes, Blake2Error>` | Returns the digest and wipes the state. A later `update` or `finish` gives `Finished` |
+| `blake2b_hash` | `pub fn blake2b_hash(size : i32, msg : &Slice<u8>) -> Result<Vec<u8>, Blake2Error>` | Unkeyed `size`-byte digest of public `msg` |
+| `blake2b_512`, `blake2b_384`, `blake2b_256` | `pub fn blake2b_512(msg : &Slice<u8>) -> Vec<u8>` | Unkeyed 64-, 48-, and 32-byte digests of public `msg` |
+| `blake2b_mac` | `pub fn blake2b_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | Keyed `size`-byte digest |
+| `blake2b_add_counter` | `pub fn blake2b_add_counter(t0 : u64, t1 : u64, inc : u64) -> (u64, u64)` | Adds to the 128-bit byte counter (public so that tests reach the carry into the high word) |
+| `Blake2Xb::new` | `pub fn new(length : u32, key : &Slice<Secret<u8>>) -> Result<Blake2Xb, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `0xFFFFFFFF` gives `TooLong`, as in Go |
+| `Blake2Xb::update`, `Blake2Xb::update_secret` | `pub fn update(self : &mut Blake2Xb, msg : &Slice<u8>) -> Result<void, Blake2Error>` | Absorb public or secret input before the first `read` |
+| `Blake2Xb::read` | `pub fn read(self : &mut Blake2Xb, n : i32) -> Result<SecretBytes, Blake2Error>` | Reads the next `n` output bytes. Reading past the length, or past 2^32 pieces of 64 bytes, gives `TooLong` |
+
+### `vx_crypto::blake2s`
+
+`Blake2s` and `Blake2Xs` have the same methods as `Blake2b` and `Blake2Xb`. `Blake2Error` and
+`BLAKE2X_UNKNOWN_LENGTH` come from `vx_crypto::blake2b`.
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `BLAKE2S_BLOCK_BYTES` | `pub const BLAKE2S_BLOCK_BYTES : i32 = 64` | Message block length in bytes |
+| `BLAKE2S_MAX_BYTES` | `pub const BLAKE2S_MAX_BYTES : i32 = 32` | Largest digest length in bytes |
+| `BLAKE2S_MAX_KEY_BYTES` | `pub const BLAKE2S_MAX_KEY_BYTES : i32 = 32` | Largest key length in bytes |
+| `BLAKE2S_XOF_MAX_UNKNOWN_BYTES` | `pub const BLAKE2S_XOF_MAX_UNKNOWN_BYTES : u64 = 137438953472` | Largest BLAKE2Xs output in unknown-length mode: 2^32 pieces of 32 bytes (128 GiB) |
+| `Blake2s::new` | `pub fn new(size : i32, key : &Slice<Secret<u8>>) -> Result<Blake2s, Blake2Error>` | Streaming state for a `size`-byte digest (1 to 32) and a key of 0 to 32 bytes |
+| `blake2s_hash` | `pub fn blake2s_hash(size : i32, msg : &Slice<u8>) -> Result<Vec<u8>, Blake2Error>` | Unkeyed `size`-byte digest of public `msg` |
+| `blake2s_256` | `pub fn blake2s_256(msg : &Slice<u8>) -> Vec<u8>` | Unkeyed 32-byte digest of public `msg` |
+| `blake2s_mac` | `pub fn blake2s_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | Keyed `size`-byte digest |
+| `blake2s_128_mac` | `pub fn blake2s_128_mac(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | 16-byte keyed digest. An empty key gives `KeyRequired`, as Go's `New128` refuses it |
+| `blake2s_add_counter` | `pub fn blake2s_add_counter(t0 : u32, t1 : u32, inc : u32) -> (u32, u32)` | Adds to the 64-bit byte counter (public so that tests reach the carry into the high word) |
+| `Blake2Xs::new` | `pub fn new(length : u16, key : &Slice<Secret<u8>>) -> Result<Blake2Xs, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `65535` gives `TooLong`, as in Go |
+
 ## Sealing and opening a message
 
 Give `vxc` the folder of the package with `--package`:
@@ -201,6 +245,10 @@ ciphertext: 18 bytes, plaintext: 2 bytes
     as plain HMAC messages, wiping each temporary buffer right after `Hmac` absorbs it.
   - `pbkdf2.vx`: one call (`copy_plain_bytes`) to pass each `U_j` to `Hmac` as a plain message,
     wiping the buffer after use.
+  - `blake2b.vx` and `blake2s.vx`: one call each (`b2b_declassify_public_digest` and
+    `b2s_declassify_public_digest`), only in the unkeyed one-shot hashes of public bytes
+    (`blake2b_hash`, `blake2b_512` and the others), where no key and no secret input entered the
+    state. Keyed digests, `finish` and the XOF `read` return `SecretBytes`.
   - `scrypt.vx`: four calls in `load_secret_word` (one per byte of a 32-bit word) to declassify
     block `B` for ROMix. ROMix indexes its lookup table by an address that depends on the data of
     `B`, which is the design of scrypt, and `vxc` rejects an index on a `Secret`. ROMix then passes
@@ -217,14 +265,17 @@ ciphertext: 18 bytes, plaintext: 2 bytes
 - **Zeroing on drop.** `SecretBytes`, `ChaCha20`, and `Poly1305` wipe their heap buffers in `Drop`
   with `core::reset` (directly or through `Vec::wipe`), and `Poly1305::finish` wipes its
   accumulator. In `aead.vx`, both the block 0 keystream and the 32-byte Poly1305 one-time key stay
-  in `SecretBytes` and are wiped on `Drop`. Three LLVM IR tests
-  (`vx_crypto_chacha20_wipes_its_state.vx`, `vx_crypto_poly1305_wipes_its_state.vx`, and
-  `vx_crypto_aead_wipes_the_poly1305_key.vx`) check that the wipes stay in the emitted IR, including
-  the XChaCha20 subkey in `ChaCha20::new_x` and the Poly1305 key and keystream block in `aead.vx`.
+  in `SecretBytes` and are wiped on `Drop`. Four LLVM IR tests
+  (`vx_crypto_chacha20_wipes_its_state.vx`, `vx_crypto_poly1305_wipes_its_state.vx`,
+  `vx_crypto_aead_wipes_the_poly1305_key.vx`, and `vx_crypto_blake2_wipes_its_state.vx`) check
+  that the wipes stay in the emitted IR, including the XChaCha20 subkey in `ChaCha20::new_x`, the
+  Poly1305 key and keystream block in `aead.vx`, and the BLAKE2 state, buffer, root digest, and
+  XOF output buffer in `blake2b.vx` and `blake2s.vx`.
   Limits of `core::reset`: it wipes only the heap buffers. Copies in stack slots and registers stay,
   and a panic runs no `Drop`. `Hmac` wipes its key block in `Drop`, `HkdfReader` drops its `Hmac`
   and `SecretBytes`, and `pbkdf2.vx` and `scrypt.vx` wipe their temporary plain buffers and ROMix
-  buffers before return. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
+  buffers before return. `Blake2b`, `Blake2s`, `Blake2Xb`, and `Blake2Xs` wipe their state words
+  and buffers in `finish` and in `Drop`. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
 
 ## Sources and licenses
 
@@ -244,6 +295,10 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | RFC 7914, *The scrypt Password-Based Key Derivation Function* | August 2016 | IETF Trust | scrypt specification (sections 2 to 6) and test vectors (sections 8 to 12) |
 | `golang/go` (`crypto/hmac`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `hmac` |
 | `golang.org/x/crypto` (`hkdf`, `pbkdf2`, `scrypt`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `hkdf`, `pbkdf2`, and `scrypt` |
+| RFC 7693, *The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC)* | November 2015 | IETF Trust | BLAKE2b and BLAKE2s specification (sections 2 and 3) and test vectors (Appendices A, B, and E) |
+| BLAKE2X note by Aumasson, Neves, Wilcox-O'Hearn, and Winnerlein | `blake2x.pdf` on blake2.net | Specification only, no text or code copied | BLAKE2Xb and BLAKE2Xs parameter blocks |
+| `golang.org/x/crypto` (`blake2b`, `blake2s`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `blake2b` and `blake2s` |
+| `BLAKE2/BLAKE2` | `ed1974ea8343` | CC0-1.0, OpenSSL, or Apache-2.0 | Test vectors in `blake2b-kat.txt`, `blake2s-kat.txt`, and `blake2-kat.json` |
 | `C2SP/wycheproof` (KDF suites) | `cb2308fa39a7` | Apache-2.0 | Test vectors in `hmac_sha256_test.json` (174 cases), `hmac_sha512_test.json` (174 cases), `hkdf_sha256_test.json` (86 cases), `hkdf_sha512_test.json` (83 cases), `pbkdf2_hmacsha256_test.json` (60 cases), and `pbkdf2_hmacsha512_test.json` (58 cases) |
 
 ## Tests
@@ -262,6 +317,9 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `hmac.vx` | RFC 4231 (4.2 to 4.8: 28 vectors), `golang/go` `crypto/hmac` (20 SHA-2 vectors and `TestEqual`), Wycheproof (174 HMAC-SHA-256 and 174 HMAC-SHA-512 cases), and 96 extra boundary vectors | `vx_crypto_hmac.vx` |
 | `hkdf.vx` | RFC 5869 (A.1 to A.3: 3 vectors), `golang.org/x/crypto/hkdf` (4 SHA-256 vectors, multi-read, and 255-block limit), Wycheproof (86 HKDF-SHA-256 and 83 HKDF-SHA-512 cases), and 28 extra vectors | `vx_crypto_hkdf.vx` |
 | `pbkdf2.vx`, `scrypt.vx` | RFC 7914 (sections 8 to 12, including `N = 2^20, r = 8`), `golang.org/x/crypto` (5 PBKDF2, 7 scrypt `good`, and 7 scrypt `bad` vectors), Wycheproof (60 PBKDF2-HMAC-SHA-256 and 58 PBKDF2-HMAC-SHA-512 cases), and 119 extra key and parameter vectors | `vx_crypto_scrypt.vx` |
+| `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), `golang.org/x/crypto` (`hashes`, `hashes128`, `hashes2X`, the unknown-length XOF vectors, and `TestSelfTest`), 132 extra vectors from Python's `hashlib`, and 4 long BLAKE2X vectors past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
+| `blake2s.vx` (past 4 GiB) | 2 Python `hashlib.blake2s` vectors at 2^32 bytes (carry in `finish`) and 2^32 + 65 bytes (keyed, carry in `update` and `update_secret`) | `vx_crypto_blake2s_past_4_gib.vx` |
+| `blake2b.vx`, `blake2s.vx` | LLVM IR check that `Blake2b::drop`, `Blake2b::finish`, `Blake2s::drop`, and `Blake2s::finish` wipe `h` and `buf`, and `Blake2Xb::drop` and `Blake2Xs::drop` wipe `root` and `out_buf` | `vx_crypto_blake2_wipes_its_state.vx` |
 | `scrypt.vx` (1 GiB limits) | 2 OpenSSL-generated 1 GiB limit vectors (`log_n = 1, r = 1, p = 2^23` and `log_n = 1, r = 2^22, p = 1`) | `vx_crypto_scrypt_at_its_memory_limit.vx` |
 
 Run each vector test from the repository root:
@@ -291,9 +349,17 @@ env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   --package vx_pqc=packages/vx_pqc \
   tests/frontend/pass/packages/vx_crypto_scrypt_at_its_memory_limit.vx --run < packages/vx_crypto/tests/vectors/scrypt_limits.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_blake2.vx --run < packages/vx_crypto/tests/vectors/blake2.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx --run < packages/vx_crypto/tests/vectors/blake2_limits.txt
 ```
 
-Run the three LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
+Run the four LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
 from the LLVM `bin` folder on `PATH` (for example after `source config.local`):
 
 ```bash
@@ -330,6 +396,12 @@ for prefix in SBDROP SBWIPE KEYGEN KSBLOCK SEAL OPEN SEALFN OPENFN XSEALFN XOPEN
     | mlir-translate --mlir-to-llvmir \
     | FileCheck tests/frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx --check-prefix=$prefix
 done
+
+for prefix in B2B_DROP B2S_DROP B2B_FINISH B2S_FINISH B2XB_DROP B2XS_DROP B2B_MAC B2S_MAC B2XB_USE B2XS_USE; do
+  vxc --package vx_crypto=packages/vx_crypto tests/frontend/pass/packages/vx_crypto_blake2_wipes_its_state.vx --emit-llvm 2>&1 \
+    | mlir-translate --mlir-to-llvmir \
+    | FileCheck tests/frontend/pass/packages/vx_crypto_blake2_wipes_its_state.vx --check-prefix=$prefix
+done
 ```
 
 To regenerate the vector files from local upstream checkouts without network access:
@@ -342,4 +414,6 @@ python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/t
 python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py --limits > packages/vx_crypto/tests/vectors/scrypt_limits.txt
+python3 -I packages/vx_crypto/tests/vectors/blake2.py /path/to/blake2-ref /path/to/go-crypto > packages/vx_crypto/tests/vectors/blake2.txt
+python3 -I packages/vx_crypto/tests/vectors/blake2.py --limits > packages/vx_crypto/tests/vectors/blake2_limits.txt
 ```
