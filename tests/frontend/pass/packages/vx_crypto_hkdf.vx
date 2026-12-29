@@ -1,0 +1,643 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/hkdf.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Tests `vx_crypto::hkdf` (HKDF with SHA-224, SHA-256, SHA-384 and SHA-512) against outside
+// vectors.
+// Sources: RFC 5869 Appendix A.1 to A.3, golang.org/x/crypto at commit 9fdfd382df7f
+// (BSD-3-Clause, Copyright The Go Authors) hkdf/hkdf_test.go, and Wycheproof at commit
+// cb2308fa39a7 (Apache-2.0), hkdf_sha256_test.json and hkdf_sha512_test.json.
+//
+// packages/vx_crypto/tests/vectors/hkdf.py builds hkdf.txt from those sources and checks every
+// vector against OpenSSL and Python's standard library HMAC.
+//
+// parity: rfc5869:A.1
+// parity: rfc5869:A.2
+// parity: rfc5869:A.3
+// RFC 5869 Appendix A.4 to A.7 use SHA-1, which `vx_pqc` does not have, so this test runs A.1 to
+// A.3 (SHA-256) and checks both PRK and OKM.
+// parity: go:hkdf/TestHKDF
+// Go's TestHKDF has 8 vectors: 4 for SHA-256 and 4 for SHA-1. `vx_pqc` has no SHA-1, so this test
+// runs the 4 SHA-256 vectors (entries 1 to 4 of source G) and checks `hkdf_extract`, `hkdf`,
+// `hkdf_expand`, `HkdfReader::new` and `HkdfReader::from_prk`.
+// parity: go:hkdf/TestHKDFMultiRead
+// Reads every Go SHA-256 vector (and all vectors up to 512 bytes) 1 byte at a time through
+// `HkdfReader::new`, and reads all valid vectors in mixed chunk sizes across block boundaries.
+// The 4 SHA-1 vectors of Go are skipped because `vx_pqc` has no SHA-1.
+// parity: go:hkdf/TestHKDFLimit
+// Go's TestHKDFLimit uses SHA-1 to test the 255-block limit. `vx_pqc` has no SHA-1, so
+// `check_limit` runs the same property with SHA-256 (and also SHA-224, SHA-384 and SHA-512).
+// parity: wycheproof:hkdf_sha256_test
+// All 86 test cases of Wycheproof hkdf_sha256_test.json (83 valid, 3 invalid SizeTooLarge).
+// parity: wycheproof:hkdf_sha512_test
+// All 83 test cases of Wycheproof hkdf_sha512_test.json (80 valid, 3 invalid SizeTooLarge).
+//
+// CHECK: RFC 5869: 3 vectors, 3 valid and 0 invalid, 3 right and 0 wrong.
+// CHECK: Go: 4 vectors, 4 valid and 0 invalid, 4 right and 0 wrong.
+// CHECK: Wycheproof SHA-256: 86 vectors, 83 valid and 3 invalid, 86 right and 0 wrong.
+// CHECK: Wycheproof SHA-512: 83 vectors, 80 valid and 3 invalid, 83 right and 0 wrong.
+// CHECK: Extra: 28 vectors, 26 valid and 2 invalid, 28 right and 0 wrong.
+// CHECK: PASS: max_output_bytes of the four hashes
+// CHECK: PASS: 255-block limit for one-shot and reader
+// CHECK: PASS: empty salt matches hash-length zero bytes
+// CHECK: PASS: zero and negative lengths
+// CHECK: PASS: input changes alter derived keys
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::hkdf;
+import vx_crypto::hmac;
+
+const SPACE : u8 = 32u8;
+const NEWLINE : u8 = 10u8;
+const DASH : u8 = 45u8;
+
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SPACE && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn letter(self : &mut Records) -> u8 {
+    let (start, _end) = self.word();
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i32 {
+    let (start, end) = self.word();
+    let mut value = 0;
+    for i in start..end {
+      value = value * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    if end - start == 1 && self.text[start] == DASH {
+      return out;
+    }
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn public_bytes(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_too_long(r : Result<SecretBytes, HkdfError>) -> bool {
+  match r {
+    Result<SecretBytes, HkdfError>::Ok(_v) => {
+      return false;
+    }
+    Result<SecretBytes, HkdfError>::Err(e) => {
+      return e == HkdfError::TooLong;
+    }
+  }
+}
+
+fn kind_of(bits : i32) -> HashKind {
+  if bits == 224 {
+    return HashKind::Sha224;
+  }
+  if bits == 256 {
+    return HashKind::Sha256;
+  }
+  if bits == 384 {
+    return HashKind::Sha384;
+  }
+  return HashKind::Sha512;
+}
+
+// Reads `total` bytes from `reader` in chunks of `step` bytes (plus an empty read in the middle)
+// and checks `remaining` after each read.
+fn read_in_steps(reader : &mut HkdfReader, total : i32, step : i32) -> (Vec<u8>, bool) {
+  let mut out = Vec<u8>::with_capacity(total);
+  let mut expected_rem = reader.remaining();
+  let mut rem_ok = true;
+  let mut at = 0;
+  while at < total {
+    let mut chunk = step;
+    if at + chunk > total {
+      chunk = total - at;
+    }
+    let part = reader.read(chunk);
+    if part.is_err() {
+      return (out, false);
+    }
+    let plain = public_bytes(&part.unwrap());
+    if plain.len() != chunk {
+      rem_ok = false;
+    }
+    for i in 0..plain.len() {
+      out.push(plain[i]);
+    }
+    expected_rem = expected_rem - chunk;
+    if reader.remaining() != expected_rem {
+      rem_ok = false;
+    }
+    at = at + chunk;
+  }
+  return (out, rem_ok);
+}
+
+// Checks one vector from hkdf.txt and returns the number of failed checks.
+fn check_vector(source : u8, number : i32, bits : i32, ikm : &Vec<u8>, salt : &Vec<u8>, info : &Vec<u8>, size : i32, expected_prk : &Vec<u8>, expected_okm : &Vec<u8>, valid : bool) -> i32 {
+  let kind = kind_of(bits);
+  let out_len = output_bytes(kind);
+  let max_len = max_output_bytes(kind);
+  let ikm_s = secret_bytes(ikm);
+  let ikm_slice = ikm_s.slice(0, ikm_s.len());
+  let salt_slice = all(salt);
+  let info_slice = all(info);
+  let mut bad = 0;
+
+  let prk = hkdf_extract(kind, &salt_slice, &ikm_slice);
+  let prk_plain = public_bytes(&prk);
+  if prk_plain.len() != out_len {
+    println!("FAIL: vector {} of source {}: PRK length {} != {}", number, source, prk_plain.len(), out_len);
+    bad = bad + 1;
+  }
+  if expected_prk.len() > 0 && !same(&prk_plain, expected_prk) {
+    println!("FAIL: vector {} of source {}: PRK mismatch", number, source);
+    bad = bad + 1;
+  }
+  let prk_slice = prk.slice(0, prk.len());
+
+  if !valid {
+    if !is_too_long(hkdf(kind, &salt_slice, &ikm_slice, &info_slice, size)) {
+      println!("FAIL: vector {} of source {}: hkdf accepted invalid size {}", number, source, size);
+      bad = bad + 1;
+    }
+    if !is_too_long(hkdf_expand(kind, &prk_slice, &info_slice, size)) {
+      println!("FAIL: vector {} of source {}: hkdf_expand accepted invalid size {}", number, source, size);
+      bad = bad + 1;
+    }
+    let mut reader = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+    if !is_too_long(reader.read(size)) || reader.remaining() != max_len {
+      println!("FAIL: vector {} of source {}: HkdfReader accepted invalid size {}", number, source, size);
+      bad = bad + 1;
+    }
+    return bad;
+  }
+
+  // Valid vector: check one-shot `hkdf` and `hkdf_expand`.
+  let got_hkdf = hkdf(kind, &salt_slice, &ikm_slice, &info_slice, size);
+  if got_hkdf.is_err() || !same(&public_bytes(&got_hkdf.unwrap()), expected_okm) {
+    println!("FAIL: vector {} of source {}: hkdf mismatch", number, source);
+    bad = bad + 1;
+  }
+  let got_expand = hkdf_expand(kind, &prk_slice, &info_slice, size);
+  if got_expand.is_err() || !same(&public_bytes(&got_expand.unwrap()), expected_okm) {
+    println!("FAIL: vector {} of source {}: hkdf_expand mismatch", number, source);
+    bad = bad + 1;
+  }
+
+  // Reader in one call via `new` and `from_prk`.
+  let mut r_new = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+  let got_r_new = r_new.read(size);
+  if got_r_new.is_err() || !same(&public_bytes(&got_r_new.unwrap()), expected_okm) || r_new.remaining() != max_len - size {
+    println!("FAIL: vector {} of source {}: HkdfReader::new one-shot mismatch", number, source);
+    bad = bad + 1;
+  }
+  let mut r_prk = HkdfReader::from_prk(kind, &prk_slice, &info_slice);
+  let got_r_prk = r_prk.read(size);
+  if got_r_prk.is_err() || !same(&public_bytes(&got_r_prk.unwrap()), expected_okm) || r_prk.remaining() != max_len - size {
+    println!("FAIL: vector {} of source {}: HkdfReader::from_prk one-shot mismatch", number, source);
+    bad = bad + 1;
+  }
+
+  // Multi-read byte-by-byte (Go's TestHKDFMultiRead) for all vectors up to 512 bytes.
+  if size <= 512 {
+    let mut r_byte = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+    let (got_byte, rem_ok) = read_in_steps(&mut r_byte, size, 1);
+    if !rem_ok || !same(&got_byte, expected_okm) {
+      println!("FAIL: vector {} of source {}: byte-by-byte read mismatch", number, source);
+      bad = bad + 1;
+    }
+  }
+
+  // Multi-read in pieces that cross block boundaries on every valid vector.
+  let mut r_step1 = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+  let (got_s1, ok_s1) = read_in_steps(&mut r_step1, size, out_len - 1);
+  if !ok_s1 || !same(&got_s1, expected_okm) {
+    println!("FAIL: vector {} of source {}: (out_len - 1) step read mismatch", number, source);
+    bad = bad + 1;
+  }
+
+  let mut r_step2 = HkdfReader::from_prk(kind, &prk_slice, &info_slice);
+  let (got_s2, ok_s2) = read_in_steps(&mut r_step2, size, out_len + 1);
+  if !ok_s2 || !same(&got_s2, expected_okm) {
+    println!("FAIL: vector {} of source {}: (out_len + 1) step read mismatch", number, source);
+    bad = bad + 1;
+  }
+
+  return bad;
+}
+
+// Ports Go's TestHKDFLimit to SHA-256 and also runs it on SHA-224, SHA-384 and SHA-512.
+fn check_limit_for(kind : HashKind) -> bool {
+  let limit = 255 * output_bytes(kind);
+  let mut master = Vec<u8>::new();
+  master.push(0u8);
+  master.push(1u8);
+  master.push(2u8);
+  master.push(3u8);
+  let empty = Vec<u8>::new();
+  let ikm = secret_bytes(&master);
+  let ikm_slice = ikm.slice(0, ikm.len());
+  let salt_slice = all(&empty);
+  let info_slice = all(&empty);
+
+  // One-shot at limit and at limit + 1.
+  let full_res = hkdf(kind, &salt_slice, &ikm_slice, &info_slice, limit);
+  if full_res.is_err() {
+    return false;
+  }
+  let full = public_bytes(&full_res.unwrap());
+  if full.len() != limit {
+    return false;
+  }
+  if !is_too_long(hkdf(kind, &salt_slice, &ikm_slice, &info_slice, limit + 1)) {
+    return false;
+  }
+
+  // Reader: reject limit + 1 without changing state, read limit, then reject 1 more byte.
+  let mut reader = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+  if reader.remaining() != limit {
+    return false;
+  }
+  if !is_too_long(reader.read(limit + 1)) || reader.remaining() != limit {
+    return false;
+  }
+  let got_res = reader.read(limit);
+  if got_res.is_err() {
+    return false;
+  }
+  let got = public_bytes(&got_res.unwrap());
+  if !same(&got, &full) || reader.remaining() != 0 {
+    return false;
+  }
+  // A zero-length read at EOF still succeeds, and a 1-byte read fails.
+  let zero_eof = reader.read(0);
+  if zero_eof.is_err() || zero_eof.unwrap().len() != 0 {
+    return false;
+  }
+  if !is_too_long(reader.read(1)) {
+    return false;
+  }
+
+  // Split reads across the limit, starting mid-block to test `buffered` in `remaining()`.
+  let mut r2 = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+  let head_len = 5;
+  let mid_len = limit - 15;
+  let tail_len = 10;
+  let head = public_bytes(&r2.read(head_len).unwrap());
+  if r2.remaining() != limit - head_len {
+    return false;
+  }
+  if !is_too_long(r2.read(limit - head_len + 1)) || r2.remaining() != limit - head_len {
+    return false;
+  }
+  let mid = public_bytes(&r2.read(mid_len).unwrap());
+  if r2.remaining() != tail_len {
+    return false;
+  }
+  if !is_too_long(r2.read(tail_len + 1)) || r2.remaining() != tail_len {
+    return false;
+  }
+  let tail = public_bytes(&r2.read(tail_len).unwrap());
+  if r2.remaining() != 0 || !is_too_long(r2.read(1)) {
+    return false;
+  }
+  let mut combined = Vec<u8>::with_capacity(limit);
+  for i in 0..head.len() {
+    combined.push(head[i]);
+  }
+  for i in 0..mid.len() {
+    combined.push(mid[i]);
+  }
+  for i in 0..tail.len() {
+    combined.push(tail[i]);
+  }
+  return same(&combined, &full);
+}
+
+fn check_empty_salt_equivalence() -> bool {
+  let mut ikm_plain = Vec<u8>::new();
+  for i in 0..22 {
+    ikm_plain.push(11u8);
+  }
+  let ikm = secret_bytes(&ikm_plain);
+  let ikm_slice = ikm.slice(0, ikm.len());
+  let empty = Vec<u8>::new();
+  let mut info = Vec<u8>::new();
+  info.push(1u8);
+  info.push(2u8);
+  let mut one_salt = Vec<u8>::new();
+  one_salt.push(1u8);
+
+  let mut bits_list = Vec<i32>::new();
+  bits_list.push(224);
+  bits_list.push(256);
+  bits_list.push(384);
+  bits_list.push(512);
+
+  for idx in 0..4 {
+    let kind = kind_of(bits_list[idx]);
+    let hlen = output_bytes(kind);
+    let mut zero_salt = Vec<u8>::with_capacity(hlen);
+    for _i in 0..hlen {
+      zero_salt.push(0u8);
+    }
+    let prk_empty = public_bytes(&hkdf_extract(kind, &all(&empty), &ikm_slice));
+    let prk_zeros = public_bytes(&hkdf_extract(kind, &all(&zero_salt), &ikm_slice));
+    let prk_one = public_bytes(&hkdf_extract(kind, &all(&one_salt), &ikm_slice));
+    if !same(&prk_empty, &prk_zeros) || same(&prk_empty, &prk_one) {
+      return false;
+    }
+    let okm_empty = public_bytes(&hkdf(kind, &all(&empty), &ikm_slice, &all(&info), 64).unwrap());
+    let okm_zeros = public_bytes(&hkdf(kind, &all(&zero_salt), &ikm_slice, &all(&info), 64).unwrap());
+    if !same(&okm_empty, &okm_zeros) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_zero_and_negative() -> bool {
+  let mut ikm_plain = Vec<u8>::new();
+  for i in 0..16 {
+    ikm_plain.push((i + 1) as u8);
+  }
+  let ikm = secret_bytes(&ikm_plain);
+  let ikm_slice = ikm.slice(0, ikm.len());
+  let mut salt = Vec<u8>::new();
+  salt.push(42u8);
+  let mut info = Vec<u8>::new();
+  info.push(99u8);
+
+  let mut bits_list = Vec<i32>::new();
+  bits_list.push(224);
+  bits_list.push(256);
+  bits_list.push(384);
+  bits_list.push(512);
+
+  for idx in 0..4 {
+    let kind = kind_of(bits_list[idx]);
+    let prk = hkdf_extract(kind, &all(&salt), &ikm_slice);
+    let prk_slice = prk.slice(0, prk.len());
+
+    let z1 = hkdf(kind, &all(&salt), &ikm_slice, &all(&info), 0);
+    let z2 = hkdf_expand(kind, &prk_slice, &all(&info), 0);
+    if z1.is_err() || z1.unwrap().len() != 0 || z2.is_err() || z2.unwrap().len() != 0 {
+      return false;
+    }
+    if !is_too_long(hkdf(kind, &all(&salt), &ikm_slice, &all(&info), -1)) {
+      return false;
+    }
+    if !is_too_long(hkdf_expand(kind, &prk_slice, &all(&info), -1)) {
+      return false;
+    }
+
+    // Interleave zero and negative reads with normal reads on HkdfReader.
+    let expected = public_bytes(&hkdf(kind, &all(&salt), &ikm_slice, &all(&info), 80).unwrap());
+    let mut reader = HkdfReader::new(kind, &all(&salt), &ikm_slice, &all(&info));
+    let start_rem = reader.remaining();
+    if !is_too_long(reader.read(-1)) || reader.remaining() != start_rem {
+      return false;
+    }
+    let z_start = reader.read(0);
+    if z_start.is_err() || z_start.unwrap().len() != 0 || reader.remaining() != start_rem {
+      return false;
+    }
+    let p1 = public_bytes(&reader.read(17).unwrap());
+    if !is_too_long(reader.read(-5)) || reader.remaining() != start_rem - 17 {
+      return false;
+    }
+    let z_mid = reader.read(0);
+    if z_mid.is_err() || z_mid.unwrap().len() != 0 || reader.remaining() != start_rem - 17 {
+      return false;
+    }
+    let p2 = public_bytes(&reader.read(63).unwrap());
+    let mut joined = Vec<u8>::with_capacity(80);
+    for i in 0..p1.len() {
+      joined.push(p1[i]);
+    }
+    for i in 0..p2.len() {
+      joined.push(p2[i]);
+    }
+    if !same(&joined, &expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_domain_separation() -> bool {
+  let mut ikm_a = Vec<u8>::new();
+  let mut ikm_b = Vec<u8>::new();
+  for i in 0..16 {
+    ikm_a.push((i + 1) as u8);
+    ikm_b.push((i + 1) as u8);
+  }
+  ikm_b[0] = ikm_b[0] ^ 1u8;
+
+  let mut salt_a = Vec<u8>::new();
+  let mut salt_b = Vec<u8>::new();
+  salt_a.push(10u8);
+  salt_b.push(11u8);
+
+  let mut info_a = Vec<u8>::new();
+  let mut info_b = Vec<u8>::new();
+  info_a.push(20u8);
+  info_b.push(21u8);
+
+  let s_ikm_a = secret_bytes(&ikm_a);
+  let s_ikm_b = secret_bytes(&ikm_b);
+  let base = public_bytes(&hkdf(HashKind::Sha256, &all(&salt_a), &s_ikm_a.slice(0, s_ikm_a.len()), &all(&info_a), 64).unwrap());
+  let diff_ikm = public_bytes(&hkdf(HashKind::Sha256, &all(&salt_a), &s_ikm_b.slice(0, s_ikm_b.len()), &all(&info_a), 64).unwrap());
+  let diff_salt = public_bytes(&hkdf(HashKind::Sha256, &all(&salt_b), &s_ikm_a.slice(0, s_ikm_a.len()), &all(&info_a), 64).unwrap());
+  let diff_info = public_bytes(&hkdf(HashKind::Sha256, &all(&salt_a), &s_ikm_a.slice(0, s_ikm_a.len()), &all(&info_b), 64).unwrap());
+
+  return !same(&base, &diff_ikm) && !same(&base, &diff_salt) && !same(&base, &diff_info);
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut failed = 0;
+
+  // Index 0 is RFC 5869, 1 is Go, 2 is Wycheproof SHA-256, 3 is Wycheproof SHA-512, 4 is Extra.
+  let mut total = Vec<i32>::new();
+  let mut valid_count = Vec<i32>::new();
+  let mut right = Vec<i32>::new();
+  for _i in 0..5 {
+    total.push(0);
+    valid_count.push(0);
+    right.push(0);
+  }
+
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == 35u8 {
+      r.next_line();
+    } else {
+      let source = r.letter();
+      let number = r.number();
+      let bits = r.number();
+      let ikm = r.bytes();
+      let salt = r.bytes();
+      let info = r.bytes();
+      let size = r.number();
+      let expected_prk = r.bytes();
+      let expected_okm = r.bytes();
+      let result = r.letter();
+      r.next_line();
+
+      let mut which = 0;
+      if source == 71u8 {
+        which = 1;
+      }
+      if source == 65u8 {
+        which = 2;
+      }
+      if source == 66u8 {
+        which = 3;
+      }
+      if source == 88u8 {
+        which = 4;
+      }
+      let valid = result == 118u8;
+      total[which] = total[which] + 1;
+      if valid {
+        valid_count[which] = valid_count[which] + 1;
+      }
+      let bad = check_vector(source, number, bits, &ikm, &salt, &info, size, &expected_prk, &expected_okm, valid);
+      if bad == 0 {
+        right[which] = right[which] + 1;
+      } else {
+        failed = failed + 1;
+      }
+    }
+  }
+
+  println!("RFC 5869: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[0], valid_count[0], total[0] - valid_count[0], right[0], total[0] - right[0]);
+  println!("Go: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
+  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
+  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
+  println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
+
+  if MAX_BLOCKS == 255 && max_output_bytes(HashKind::Sha224) == 7140 && max_output_bytes(HashKind::Sha256) == 8160 && max_output_bytes(HashKind::Sha384) == 12240 && max_output_bytes(HashKind::Sha512) == 16320 {
+    println!("PASS: max_output_bytes of the four hashes");
+  } else {
+    println!("FAIL: max_output_bytes of the four hashes");
+    failed = failed + 1;
+  }
+
+  if check_limit_for(HashKind::Sha224) && check_limit_for(HashKind::Sha256) && check_limit_for(HashKind::Sha384) && check_limit_for(HashKind::Sha512) {
+    println!("PASS: 255-block limit for one-shot and reader");
+  } else {
+    println!("FAIL: 255-block limit for one-shot and reader");
+    failed = failed + 1;
+  }
+
+  if check_empty_salt_equivalence() {
+    println!("PASS: empty salt matches hash-length zero bytes");
+  } else {
+    println!("FAIL: empty salt matches hash-length zero bytes");
+    failed = failed + 1;
+  }
+
+  if check_zero_and_negative() {
+    println!("PASS: zero and negative lengths");
+  } else {
+    println!("FAIL: zero and negative lengths");
+    failed = failed + 1;
+  }
+
+  if check_domain_separation() {
+    println!("PASS: input changes alter derived keys");
+  } else {
+    println!("FAIL: input changes alter derived keys");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}
