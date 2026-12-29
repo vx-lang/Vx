@@ -1,0 +1,432 @@
+//===- ed25519.vx - Vx Crypto --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Ed25519, Ed25519ctx and Ed25519ph digital signatures over edwards25519.
+// Applications use this module. It builds on `field25519`, `scalar25519`, `edwards25519`
+// and `vx_pqc::sha2`.
+//
+// Sources:
+// - RFC 8032, sections 5.1 (Ed25519, Ed25519ctx, Ed25519ph) and 7.1 to 7.3 (test vectors,
+//   used by the test program).
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   crypto/internal/fips140/ed25519/ed25519.go and crypto/ed25519/ed25519.go.
+// Design follows: Go standard library crypto/internal/fips140/ed25519/ed25519.go
+// (commit d8a24c1c9c55, BSD-3-Clause), strengthened so `Ed25519PrivateKey::from_bytes`
+// verifies that the public half of a 64-byte private key matches the seed.
+//
+// Secrets and declassification:
+// - On the signing path, the seed, the secret scalar, the nonce prefix, the nonce scalar `r`,
+//   and the temporary vectors `encoded_r_sec`, `encoded_s_sec` and `sig_sec` stay `Secret` or
+//   `SecretBytes`. `Drop` or an explicit `wipe` clears them before return.
+// - Two kinds of secret state are not wiped yet:
+//   - The `Sha512` hashers `hs` and `mh` keep the seed, the nonce prefix and the nonce digest
+//     in their internal state, because `vx_pqc::sha2` cannot wipe a `Sha512` state yet
+//     (vx-lang/Vx#6087). With the public signature, the nonce digest gives the secret scalar.
+//   - The `Point` and `Fe` values on the stack inside `point_scalar_base_mult` are not wiped.
+// - `vx_pqc::sha2::Sha512` takes plain bytes, so `sha512_absorb_secret` declassifies secret
+//   inputs only at `absorb` and wipes its plain buffer immediately. SHA-512 has no branch and
+//   no index that depends on its input. `sha512_finish_secret` wraps the digest in `SecretBytes`
+//   and wipes the plain digest vector.
+// - The derived public key in `precompute_private_key` and the 64-byte signature in
+//   `sign_with_dom` are public outputs and are declassified once at the end.
+// - `from_bytes` compares the provided public half against the derived public key in constant
+//   time and declassifies only the Boolean match result.
+// - Verification works on public inputs only. `k` (a hash of public R, A and M) and the Boolean
+//   result of the R comparison are public.
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::marker;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::edwards25519;
+import vx_crypto::scalar25519;
+import vx_pqc::sha2;
+
+/// Length of an Ed25519 private key seed in bytes.
+pub const ED25519_SEED_BYTES : i32 = 32;
+
+/// Length of an Ed25519 public key in bytes.
+pub const ED25519_PUBLIC_KEY_BYTES : i32 = 32;
+
+/// Length of an expanded Ed25519 private key (32-byte seed followed by 32-byte public key).
+pub const ED25519_PRIVATE_KEY_BYTES : i32 = 64;
+
+/// Length of an Ed25519 signature in bytes.
+pub const ED25519_SIGNATURE_BYTES : i32 = 64;
+
+/// Maximum length of an Ed25519ctx or Ed25519ph context string in bytes (RFC 8032, section 5.1).
+pub const ED25519_MAX_CONTEXT_BYTES : i32 = 255;
+
+/// Length of a SHA-512 pre-hash input to Ed25519ph in bytes.
+pub const ED25519PH_HASH_BYTES : i32 = 64;
+
+const ED25519_SHA512_BYTES : i32 = 64;
+const ED25519_PREFIX_BYTES : i32 = 32;
+const ED25519_HIGH_BITS_MASK : u8 = 224u8;
+const ED25519_DOM2_PREFIX_BYTES : i32 = 32;
+const ED25519_DOM2_HEADER_BYTES : i32 = 34;
+
+// ASCII bytes of "SigEd25519 no Ed25519 collisions" (RFC 8032, section 5.1).
+const ED25519_DOM2_PREFIX : Tensor<u8, [32]> = [
+  83u8, 105u8, 103u8, 69u8, 100u8, 50u8, 53u8, 53u8,
+  49u8, 57u8, 32u8, 110u8, 111u8, 32u8, 69u8, 100u8,
+  50u8, 53u8, 53u8, 49u8, 57u8, 32u8, 99u8, 111u8,
+  108u8, 108u8, 105u8, 115u8, 105u8, 111u8, 110u8, 115u8
+];
+
+/// Errors returned by Ed25519 key parsing, signing and verification.
+pub enum Ed25519Error {
+  // Seed slice does not have 32 bytes.
+  BadSeedLength,
+  // Private key slice does not have 64 bytes.
+  BadPrivateKeyLength,
+  // Public half of a 64-byte private key does not match the key derived from its seed.
+  PrivateKeyMismatch,
+  // Public key slice does not have 32 bytes.
+  BadPublicKeyLength,
+  // Public key bytes do not decode to a point on edwards25519.
+  BadPublicKey,
+  // Signature slice does not have 64 bytes.
+  BadSignatureLength,
+  // Ed25519ph hash slice does not have 64 bytes.
+  BadHashLength,
+  // Ed25519ctx or Ed25519ph context slice exceeds 255 bytes.
+  BadContextLength,
+  // Signature failed verification.
+  InvalidSignature,
+}
+
+impl Copy for Ed25519Error {}
+
+// Go ed25519.go: domPrefixPure, domPrefixCtx, domPrefixPh
+enum Ed25519Dom {
+  Pure,
+  Ctx,
+  Ph,
+}
+
+impl Copy for Ed25519Dom {}
+
+// Go ed25519.go: PrivateKey
+/// An Ed25519 private key holding the 32-byte seed, derived 32-byte public key, clamped secret
+/// scalar and 32-byte nonce prefix. All secret fields are wiped on `Drop`.
+pub struct Ed25519PrivateKey {
+  seed : SecretBytes,
+  pub_key : Vec<u8>,
+  s : Scalar,
+  prefix : SecretBytes,
+}
+
+impl Drop for Ed25519PrivateKey {
+  fn drop(self : &mut Ed25519PrivateKey) -> void {
+    self.seed.wipe();
+    self.prefix.wipe();
+  }
+}
+
+// Feeds secret bytes into `Sha512` and wipes the temporary plain buffer immediately.
+// `vx_pqc::sha2` takes plain bytes; SHA-512 has no branch and no index on its input.
+fn sha512_absorb_secret(h : &mut Sha512, data : &Slice<Secret<u8>>) -> void {
+  let mut plain = Vec<u8>::with_capacity(data.len());
+  for i in 0..data.len() {
+    // vx_pqc::sha2 takes plain bytes; SHA-512 has no branch and no index on its input.
+    plain.push(data[i].declassify());
+  }
+  h.absorb(&plain.slice(0, plain.len()));
+  plain.wipe();
+}
+
+// Finishes `Sha512`, wraps the 64-byte digest in `SecretBytes`, and wipes the plain output.
+fn sha512_finish_secret(h : &mut Sha512) -> SecretBytes {
+  let mut plain = h.finish();
+  let mut out = Vec<Secret<u8>>::with_capacity(plain.len());
+  for i in 0..plain.len() {
+    out.push(secret(plain[i]));
+  }
+  plain.wipe();
+  return SecretBytes::from_vec(out);
+}
+
+// Absorbs RFC 8032 `dom2(phflag, context)` for Ed25519ctx and Ed25519ph. Does nothing for pure
+// Ed25519. Caller ensures `context.len() <= ED25519_MAX_CONTEXT_BYTES`.
+fn sha512_absorb_dom2(h : &mut Sha512, dom : Ed25519Dom, context : &Slice<u8>) -> void {
+  if dom == Ed25519Dom::Pure {
+    return;
+  }
+  let mut header = Vec<u8>::with_capacity(ED25519_DOM2_HEADER_BYTES);
+  for i in 0..ED25519_DOM2_PREFIX_BYTES {
+    header.push(ED25519_DOM2_PREFIX[i]);
+  }
+  let ph_flag = if dom == Ed25519Dom::Ph { 1u8 } else { 0u8 };
+  header.push(ph_flag);
+  header.push(context.len() as u8);
+  h.absorb(&header.slice(0, header.len()));
+  h.absorb(context);
+}
+
+// Go ed25519.go: precomputePrivateKey
+fn precompute_private_key(seed : &Slice<Secret<u8>>) -> Ed25519PrivateKey {
+  let mut hs = Sha512::sha512();
+  sha512_absorb_secret(&mut hs, seed);
+  let h = sha512_finish_secret(&mut hs);
+
+  let s = scalar_from_bytes_with_clamping(&h.slice(0, ED25519_SEED_BYTES)).unwrap();
+  let a_point = point_scalar_base_mult(&s);
+  let mut a_sec = point_to_bytes(&a_point);
+  let mut pub_key = Vec<u8>::with_capacity(ED25519_PUBLIC_KEY_BYTES);
+  for i in 0..ED25519_PUBLIC_KEY_BYTES {
+    // The derived Ed25519 public key is public output.
+    pub_key.push(a_sec[i].declassify());
+  }
+  a_sec.wipe();
+
+  let prefix = SecretBytes::from_slice(&h.slice(ED25519_SEED_BYTES, ED25519_SHA512_BYTES));
+  let seed_copy = SecretBytes::from_slice(seed);
+  return Ed25519PrivateKey {
+    seed : seed_copy,
+    pub_key : pub_key,
+    s : s,
+    prefix : prefix,
+  };
+}
+
+impl Ed25519PrivateKey {
+  // Go ed25519.go: NewPrivateKeyFromSeed / newPrivateKeyFromSeed
+  /// Builds an `Ed25519PrivateKey` from a 32-byte secret seed.
+  /// Returns `Ed25519Error::BadSeedLength` if `seed.len() != 32`.
+  pub fn from_seed(seed : &Slice<Secret<u8>>) -> Result<Ed25519PrivateKey, Ed25519Error> {
+    if seed.len() != ED25519_SEED_BYTES {
+      return Result<Ed25519PrivateKey, Ed25519Error>::Err(Ed25519Error::BadSeedLength);
+    }
+    return Result<Ed25519PrivateKey, Ed25519Error>::Ok(precompute_private_key(seed));
+  }
+
+  // Go ed25519.go: NewPrivateKey / newPrivateKey (strengthened to check the public half)
+  /// Builds an `Ed25519PrivateKey` from a 64-byte expanded private key (32-byte seed followed
+  /// by 32-byte public key). Recomputes the public key from the seed and compares it in
+  /// constant time against the trailing 32 bytes.
+  /// Returns `BadPrivateKeyLength` if `key.len() != 64`, or `PrivateKeyMismatch` if the public
+  /// half does not match the seed.
+  pub fn from_bytes(key : &Slice<Secret<u8>>) -> Result<Ed25519PrivateKey, Ed25519Error> {
+    if key.len() != ED25519_PRIVATE_KEY_BYTES {
+      return Result<Ed25519PrivateKey, Ed25519Error>::Err(Ed25519Error::BadPrivateKeyLength);
+    }
+    let priv_key = precompute_private_key(&key.slice(0, ED25519_SEED_BYTES));
+    let mut diff = secret(0u8);
+    for i in 0..ED25519_PUBLIC_KEY_BYTES {
+      diff = diff | (key[ED25519_SEED_BYTES + i] ^ secret(priv_key.pub_key[i]));
+    }
+    // Whether the provided public half matches the seed is the public Result of from_bytes.
+    if !diff.ct_eq(secret(0u8)).declassify() {
+      return Result<Ed25519PrivateKey, Ed25519Error>::Err(Ed25519Error::PrivateKeyMismatch);
+    }
+    return Result<Ed25519PrivateKey, Ed25519Error>::Ok(priv_key);
+  }
+
+  // Go ed25519.go: PrivateKey.Seed
+  /// Returns a fresh 32-byte `SecretBytes` copy of the private key seed.
+  pub fn seed(self : &Ed25519PrivateKey) -> SecretBytes {
+    return SecretBytes::from_slice(&self.seed.slice(0, ED25519_SEED_BYTES));
+  }
+
+  // Go ed25519.go: PrivateKey.Bytes
+  /// Returns a fresh 64-byte `SecretBytes` encoding: 32-byte seed followed by 32-byte public key.
+  pub fn to_bytes(self : &Ed25519PrivateKey) -> SecretBytes {
+    let mut out = Vec<Secret<u8>>::with_capacity(ED25519_PRIVATE_KEY_BYTES);
+    for i in 0..ED25519_SEED_BYTES {
+      out.push(self.seed[i]);
+    }
+    for i in 0..ED25519_PUBLIC_KEY_BYTES {
+      out.push(secret(self.pub_key[i]));
+    }
+    return SecretBytes::from_vec(out);
+  }
+
+  // Go ed25519.go: PrivateKey.PublicKey
+  /// Returns a fresh 32-byte copy of the public key.
+  pub fn public_key(self : &Ed25519PrivateKey) -> Vec<u8> {
+    let mut out = Vec<u8>::with_capacity(ED25519_PUBLIC_KEY_BYTES);
+    for i in 0..ED25519_PUBLIC_KEY_BYTES {
+      out.push(self.pub_key[i]);
+    }
+    return out;
+  }
+}
+
+// Go ed25519.go: signWithDom
+fn sign_with_dom(key : &Ed25519PrivateKey, msg : &Slice<u8>, dom : Ed25519Dom, context : &Slice<u8>) -> Vec<u8> {
+  let mut mh = Sha512::sha512();
+  sha512_absorb_dom2(&mut mh, dom, context);
+  sha512_absorb_secret(&mut mh, &key.prefix.slice(0, ED25519_PREFIX_BYTES));
+  mh.absorb(msg);
+  let message_digest = sha512_finish_secret(&mut mh);
+  let r = scalar_from_uniform_bytes(&message_digest.slice(0, ED25519_SHA512_BYTES)).unwrap();
+
+  let r_point = point_scalar_base_mult(&r);
+  let mut encoded_r_sec = point_to_bytes(&r_point);
+
+  let mut kh = Sha512::sha512();
+  sha512_absorb_dom2(&mut kh, dom, context);
+  sha512_absorb_secret(&mut kh, &encoded_r_sec.slice(0, ED25519_PUBLIC_KEY_BYTES));
+  kh.absorb(&key.pub_key.slice(0, ED25519_PUBLIC_KEY_BYTES));
+  kh.absorb(msg);
+  let hram_digest = sha512_finish_secret(&mut kh);
+  let k = scalar_from_uniform_bytes(&hram_digest.slice(0, ED25519_SHA512_BYTES)).unwrap();
+
+  let s_scalar = scalar_mul_add(&k, &key.s, &r);
+  let mut encoded_s_sec = scalar_to_bytes(&s_scalar);
+
+  let mut sig_sec = Vec<Secret<u8>>::with_capacity(ED25519_SIGNATURE_BYTES);
+  for i in 0..ED25519_PUBLIC_KEY_BYTES {
+    sig_sec.push(encoded_r_sec[i]);
+  }
+  for i in 0..ED25519_PUBLIC_KEY_BYTES {
+    sig_sec.push(encoded_s_sec[i]);
+  }
+  encoded_r_sec.wipe();
+  encoded_s_sec.wipe();
+
+  let mut sig = Vec<u8>::with_capacity(ED25519_SIGNATURE_BYTES);
+  for i in 0..ED25519_SIGNATURE_BYTES {
+    // The Ed25519 signature (R and S) is the public output of signing.
+    sig.push(sig_sec[i].declassify());
+  }
+  sig_sec.wipe();
+  return sig;
+}
+
+// Go ed25519.go: newPublicKey + verifyWithDom
+fn verify_with_dom(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>, dom : Ed25519Dom, context : &Slice<u8>) -> Result<void, Ed25519Error> {
+  if sig.len() != ED25519_SIGNATURE_BYTES {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::BadSignatureLength);
+  }
+  if public_key.len() != ED25519_PUBLIC_KEY_BYTES {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::BadPublicKeyLength);
+  }
+  let a_point = match point_from_bytes(public_key) {
+    Result<Point, PointError>::Ok(p) => {
+      p
+    }
+    Result<Point, PointError>::Err(_e) => {
+      return Result<void, Ed25519Error>::Err(Ed25519Error::BadPublicKey);
+    }
+  };
+
+  if (sig[63] & ED25519_HIGH_BITS_MASK) != 0u8 {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::InvalidSignature);
+  }
+
+  let mut kh = Sha512::sha512();
+  sha512_absorb_dom2(&mut kh, dom, context);
+  kh.absorb(&sig.slice(0, ED25519_PUBLIC_KEY_BYTES));
+  kh.absorb(public_key);
+  kh.absorb(msg);
+  let hram_digest = kh.finish();
+
+  let mut hram_sec = Vec<Secret<u8>>::with_capacity(ED25519_SHA512_BYTES);
+  for i in 0..ED25519_SHA512_BYTES {
+    hram_sec.push(secret(hram_digest[i]));
+  }
+  let k_scalar = scalar_from_uniform_bytes(&hram_sec.slice(0, ED25519_SHA512_BYTES)).unwrap();
+  let k_sec = scalar_to_bytes(&k_scalar);
+  let mut k_bytes = Vec<u8>::with_capacity(ED25519_PUBLIC_KEY_BYTES);
+  for i in 0..ED25519_PUBLIC_KEY_BYTES {
+    // k is the SHA-512 hash of public R, A and M; public for variable-time NAF.
+    k_bytes.push(k_sec[i].declassify());
+  }
+
+  let mut s_sec = Vec<Secret<u8>>::with_capacity(ED25519_PUBLIC_KEY_BYTES);
+  for i in ED25519_PUBLIC_KEY_BYTES..ED25519_SIGNATURE_BYTES {
+    s_sec.push(secret(sig[i]));
+  }
+  match scalar_from_canonical_bytes(&s_sec.slice(0, ED25519_PUBLIC_KEY_BYTES)) {
+    Result<Scalar, ScalarError>::Ok(_s) => {}
+    Result<Scalar, ScalarError>::Err(_e) => {
+      return Result<void, Ed25519Error>::Err(Ed25519Error::InvalidSignature);
+    }
+  }
+
+  // [S]B = R + [k]A  -->  [k](-A) + [S]B = R
+  let minus_a = point_neg(&a_point);
+  let r_point = point_var_time_double_scalar_base_mult(
+    &k_bytes.slice(0, ED25519_PUBLIC_KEY_BYTES),
+    &minus_a,
+    &sig.slice(ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES)
+  );
+  let r_computed = point_to_bytes(&r_point);
+
+  let mut diff = secret(0u8);
+  for i in 0..ED25519_PUBLIC_KEY_BYTES {
+    diff = diff | (secret(sig[i]) ^ r_computed[i]);
+  }
+  // Verification operates on public inputs; the result of the R comparison is public.
+  if !diff.ct_eq(secret(0u8)).declassify() {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::InvalidSignature);
+  }
+  return Result<void, Ed25519Error>::Ok();
+}
+
+// Go ed25519.go: Sign / sign
+/// Signs `msg` with pure Ed25519 (RFC 8032, section 5.1.6) and returns the 64-byte signature.
+pub fn ed25519_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>) -> Vec<u8> {
+  let empty = Vec<u8>::new();
+  return sign_with_dom(key, msg, Ed25519Dom::Pure, &empty.slice(0, 0));
+}
+
+// Go ed25519.go: Verify / verify
+/// Verifies a pure Ed25519 signature using Go's cofactorless verification check.
+pub fn ed25519_verify(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>) -> Result<void, Ed25519Error> {
+  let empty = Vec<u8>::new();
+  return verify_with_dom(public_key, msg, sig, Ed25519Dom::Pure, &empty.slice(0, 0));
+}
+
+// Go ed25519.go: SignPH / signPH
+/// Signs a 64-byte SHA-512 `hash` with Ed25519ph and `context` (at most 255 bytes).
+/// Returns `BadHashLength` if `hash.len() != 64`, or `BadContextLength` if `context.len() > 255`.
+pub fn ed25519ph_sign(key : &Ed25519PrivateKey, hash : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error> {
+  if hash.len() != ED25519PH_HASH_BYTES {
+    return Result<Vec<u8>, Ed25519Error>::Err(Ed25519Error::BadHashLength);
+  }
+  if context.len() > ED25519_MAX_CONTEXT_BYTES {
+    return Result<Vec<u8>, Ed25519Error>::Err(Ed25519Error::BadContextLength);
+  }
+  return Result<Vec<u8>, Ed25519Error>::Ok(sign_with_dom(key, hash, Ed25519Dom::Ph, context));
+}
+
+// Go ed25519.go: VerifyPH
+/// Verifies an Ed25519ph signature over a 64-byte SHA-512 `hash` and `context` (at most 255 bytes).
+pub fn ed25519ph_verify(public_key : &Slice<u8>, hash : &Slice<u8>, sig : &Slice<u8>, context : &Slice<u8>) -> Result<void, Ed25519Error> {
+  if hash.len() != ED25519PH_HASH_BYTES {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::BadHashLength);
+  }
+  if context.len() > ED25519_MAX_CONTEXT_BYTES {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::BadContextLength);
+  }
+  return verify_with_dom(public_key, hash, sig, Ed25519Dom::Ph, context);
+}
+
+// Go ed25519.go: SignCtx / signCtx
+/// Signs `msg` with Ed25519ctx and `context` (at most 255 bytes; empty context is allowed).
+/// Returns `BadContextLength` if `context.len() > 255`.
+pub fn ed25519ctx_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error> {
+  if context.len() > ED25519_MAX_CONTEXT_BYTES {
+    return Result<Vec<u8>, Ed25519Error>::Err(Ed25519Error::BadContextLength);
+  }
+  return Result<Vec<u8>, Ed25519Error>::Ok(sign_with_dom(key, msg, Ed25519Dom::Ctx, context));
+}
+
+// Go ed25519.go: VerifyCtx
+/// Verifies an Ed25519ctx signature over `msg` and `context` (at most 255 bytes).
+pub fn ed25519ctx_verify(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>, context : &Slice<u8>) -> Result<void, Ed25519Error> {
+  if context.len() > ED25519_MAX_CONTEXT_BYTES {
+    return Result<void, Ed25519Error>::Err(Ed25519Error::BadContextLength);
+  }
+  return verify_with_dom(public_key, msg, sig, Ed25519Dom::Ctx, context);
+}
