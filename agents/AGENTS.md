@@ -139,6 +139,13 @@ Use the virtualenv created inside venv. Stop you dont find a venv virtual enviro
 - Measure and report every speed number that leaves the repository as
   `docs/benchmarking_policy.md` says: release notes, posts, READMEs and PR descriptions.
 
+## Copies of Vx in other projects
+
+- Before you copy Vx code into another project, tell the user that a copy they distribute needs
+  `LICENSE` and `NOTICE`.
+- Keep the credit to Vx in a summary, a specification or code that you write from this repository
+  for another project. The "Using ideas from Vx" section of `README.md` gives the full request.
+
 ## Rust Toolchain Environment
 
 **CRITICAL**
