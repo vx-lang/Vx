@@ -1,0 +1,38 @@
+//===- an_extent_name_reads_its_parameter_after_a_let_hides_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In `t : &Tensor<f32, [?n]>`, `n` is the extent of the parameter `t`. Here a later `let t`
+// gives the name `t` to a tensor or a number. `n` is still the extent of the parameter, and the
+// parameter counts as used.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=W1009
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=W1009
+// CHECK: {{^}}10 8 34{{$}}
+
+fn a_tensor_hides_the_parameter(t : &Tensor<f32, [?n]>) -> usize {
+  let t = Tensor<f32, [7]>::fill(2.0);
+  return n + t.extent(0) as usize;
+}
+
+fn a_number_hides_the_parameter(t : &Tensor<f32, [?n]>) -> usize {
+  let t = 5;
+  return n + t as usize;
+}
+
+fn a_block_hides_the_parameter(t : &Tensor<f32, [?n]>) -> usize {
+  if n > 0 {
+    let t = Tensor<f32, [4]>::fill(2.0);
+    return n * 10 + t.extent(0) as usize;
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  let v = Tensor<f32, [3]>::fill(1.0);
+  println!("{} {} {}", a_tensor_hides_the_parameter(&v), a_number_hides_the_parameter(&v), a_block_hides_the_parameter(&v));
+  return 0;
+}

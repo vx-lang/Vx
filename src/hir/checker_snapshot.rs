@@ -381,7 +381,7 @@ pub(crate) struct CheckerSnapshot {
     indexed_name: Option<crate::symbol::Symbol>,
     value_unused: bool,
     cancel_loops: Vec<Option<Vec<String>>>,
-    extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    extent_homes: HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     in_drop: bool,
     in_wait_limit: bool,
     within_depth: usize,
@@ -404,7 +404,6 @@ pub(crate) struct CheckerSnapshot {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    declared_names: TrackedSetSnapshot<crate::symbol::Symbol>,
     proof_cache: Option<super::stmt::ProofCache>,
     declared_mut_vars: ListSnapshot<(
         crate::symbol::Symbol,
@@ -472,6 +471,9 @@ impl<'a> TypeChecker<'a> {
             current_let_local: _,
             // So a copy that a probe made keeps its entry, and the entry names no other variable.
             task_copies: _,
+            // A probe gives a variable the type of its binder, by an ID that no other variable
+            // has, so an entry that a probe made is still right.
+            local_types: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -519,7 +521,6 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target,
             used_vars,
             declared_vars,
-            declared_names,
             proof_cache,
             declared_mut_vars,
             literal_typed_lets,
@@ -612,7 +613,6 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target: current_assignment_target.clone(),
             used_vars: used_vars.snapshot(before.map(|b| &b.used_vars)),
             declared_vars: ListSnapshot::capture(declared_vars, before.map(|b| &b.declared_vars)),
-            declared_names: declared_names.snapshot(before.map(|b| &b.declared_names)),
             proof_cache: proof_cache.clone(),
             declared_mut_vars: ListSnapshot::capture(
                 declared_mut_vars,
@@ -700,7 +700,6 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target,
             used_vars,
             declared_vars,
-            declared_names,
             proof_cache,
             declared_mut_vars,
             literal_typed_lets,
@@ -781,7 +780,6 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = current_assignment_target;
         self.used_vars.restore(used_vars);
         declared_vars.restore(&mut self.declared_vars);
-        self.declared_names.restore(declared_names);
         self.proof_cache = proof_cache;
         declared_mut_vars.restore(&mut self.declared_mut_vars);
         self.literal_typed_lets = literal_typed_lets;
@@ -996,7 +994,6 @@ mod tests {
         let outer_s = insert(&mut c, "s", i32_ty.clone());
         c.declared_vars
             .push(("outer".into(), Span::default(), outer_id));
-        c.declared_names.insert("outer".into());
         c.used_vars.insert(outer_id);
         Rc::make_mut(&mut c.literal_typed_lets[outer]).insert(outer_id);
         Rc::make_mut(&mut c.string_literal_lets[outer]).insert(outer_s, 2);
@@ -1040,7 +1037,6 @@ mod tests {
             .push(("first".into(), Span::default(), first_id));
         c.declared_mut_vars
             .push(("first".into(), Span::default(), first_id));
-        c.declared_names.insert("first".into());
         c.used_vars.insert(first_id);
         Rc::make_mut(&mut c.literal_typed_lets[inner]).insert(first_id);
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert(first_s, 5);
@@ -1063,7 +1059,6 @@ mod tests {
         assert!(!c.scopes[inner].contains_key("first"));
         assert_eq!(c.declared_vars.len(), 1);
         assert!(c.declared_mut_vars.is_empty());
-        assert!(!c.declared_names.contains("first"));
         assert!(!c.used_vars.contains(&first_id));
         assert!(c.used_vars.contains(&outer_id));
         assert!(c.literal_typed_lets[inner].is_empty());
@@ -1089,7 +1084,6 @@ mod tests {
                 hides: Vec::new(),
             },
         );
-        c.declared_names.insert("second".into());
         let second_s = insert(&mut c, "s", i32_ty.clone());
         Rc::make_mut(&mut c.string_literal_lets[inner]).insert(second_s, 9);
         assert!(!before.borrow.mutable_vars.contains(&second));
@@ -1115,8 +1109,6 @@ mod tests {
             ["outer", "first"]
         );
         assert_eq!(c.declared_mut_vars.len(), 1);
-        assert!(c.declared_names.contains("first"));
-        assert!(!c.declared_names.contains("second"));
         assert!(c.used_vars.contains(&first_id));
         assert!(c.literal_typed_lets[inner].contains(&first_id));
         assert!(c

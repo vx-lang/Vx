@@ -1,0 +1,28 @@
+//===- transfer_link_bandwidth_is_positive.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A link with a bandwidth of 0 never finishes a transfer, so a machine cannot declare one. The
+// compiler reports an error at the declaration.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="Internal Error"
+// CHECK: Error at {{.*}}transfer_link_bandwidth_is_positive.vx:[[# @LINE + 9]]:
+// CHECK-SAME: transfer link bandwidth must be positive
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM,
+  transfer Memory::CPU_DRAM -> Memory::HBM : 0 GB/s
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [1024]>::fill(1.0);
+  let _on_gpu = transfer(t, Memory::HBM);
+  return 0;
+}

@@ -236,6 +236,33 @@ fn the_clauses_of_an_mlir_block_read_its_variables() {
     assert_eq!(clauses, [u("out", 0), u("b", 1), u("b", 1)]);
 }
 
+#[test]
+fn the_topologies_of_a_reachable_predicate_read_their_variables() {
+    let f = numbered(
+        "fn f() -> i32 {
+           let mut p = 0i32;
+           let q = 1i32;
+           let _r = Reachable<Topology::NPU[q], Topology::NPU[touch(&mut p)]>;
+           return 0i32;
+         }",
+    );
+    let mut found = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::TransferPredicate(t) = e {
+            for top in [&t.from, &t.to] {
+                if let Topology::NPU(index) = top {
+                    visit_expr(index, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+                        }
+                    });
+                }
+            }
+        }
+    });
+    assert_eq!(found, [u("q", 1), u("p", 0)]);
+}
+
 /// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
 fn with_a_new_let(src: &str) -> Function {
     let mut f = numbered(src);
@@ -652,4 +679,43 @@ fn a_use_in_the_index_of_a_device_gets_its_id() {
         }
     });
     assert_eq!(found, [u("i", 0), u("k", 1)]);
+}
+
+#[test]
+fn the_device_of_a_transfer_and_the_lane_count_of_a_loop_read_their_variables() {
+    let f = numbered(
+        "fn f(i : i32, n : i32) -> void {
+           let a = 1;
+           let _b = transfer(a, Topology::Gpu[i]);
+           for _t in 0..4 across lanes(n) {
+           }
+         }",
+    );
+    let mut found = Vec::new();
+    let mut add = |e: &Expr| {
+        visit_expr(e, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                found.push((id.name.to_string(), id.local.map(|l| l.0)));
+            }
+        })
+    };
+    let Statement::LetDecl(b) = &f.body[1] else {
+        panic!("the second statement is a `let`");
+    };
+    let Expr::Transfer(t) = &b.expr else {
+        panic!("the value of `_b` is a transfer");
+    };
+    match t.device.as_ref().expect("the transfer names a device") {
+        Topology::GPU(index) | Topology::Custom(_, Some(index)) => add(index),
+        other => panic!("the device has an index: {other:?}"),
+    }
+    let Statement::ForLoop(l) = &f.body[2] else {
+        panic!("the third statement is a `for` loop");
+    };
+    add(l
+        .across
+        .as_ref()
+        .and_then(|a| a.share.as_ref())
+        .expect("the loop names a count"));
+    assert_eq!(found, [u("i", 0), u("n", 1)]);
 }

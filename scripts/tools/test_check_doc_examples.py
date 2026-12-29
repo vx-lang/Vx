@@ -305,6 +305,75 @@ class Packages(DocExamplesTest):
         self.assertEqual(package, expected)
 
 
+def as_doc_comment(markdown, indent=""):
+    """The markdown as `///` lines. An empty line becomes a bare `///`."""
+    return "".join(f"{indent}/// {line}".rstrip() + "\n" for line in markdown.splitlines())
+
+
+class DocComments(DocExamplesTest):
+    def test_a_failing_example_is_reported_at_its_line_in_the_vx_file(self):
+        # The comment starts on line 2 and is indented, as on a method. Its fence is on line 4.
+        comment = as_doc_comment(parsed_example("name: method", "fail"), indent="  ")
+        self.write_pages({"list.vx": "impl List {\n" + comment + "  fn len() -> i32 {}\n}\n"})
+        result = self.check("list.vx")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stdout,
+            "list.vx:4: error: method failed in list.vx:4\n"
+            "\n1 documentation examples compiled, 0 skipped, 1 failed\n",
+        )
+
+    def test_vxc_gets_the_example_without_the_slashes_and_with_its_indentation(self):
+        page = "/// ```vx\n/// fn main() {\n///   f();\n///\n/// }\n/// ```\nfn f() {}\n"
+        self.write_pages({"a.vx": page})
+        copy = self.root / "copy"
+        vxc = self.root / "copying-vxc"
+        vxc.write_text(
+            f"#!{sys.executable}\nimport shutil, sys\nshutil.copy(sys.argv[-1], {str(copy)!r})\n"
+        )
+        vxc.chmod(0o755)
+        result = self.check("a.vx", vxc=vxc)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(copy.read_text(), "fn main() {\n  f();\n\n}\n")
+
+    def test_skip_and_run_markers_work_in_a_doc_comment(self):
+        self.write_pages(
+            {"a.vx": as_doc_comment(SKIPPED_ONLY + "\n" + run_example("name: greet")) + "fn f() {}\n"}
+        )
+        result = self.check("a.vx")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 documentation examples compiled, 2 skipped, 0 failed", result.stdout)
+        self.assertEqual([(mode, name) for mode, name, _ in self.vxc_log()], [("run", "greet")])
+
+    def test_a_fence_with_no_end_does_not_hide_the_example_of_the_next_function(self):
+        open_fence = as_doc_comment("```vx\nfn main() {}\n") + "fn f() {}\n\n"
+        # The file ends inside the second comment, with no newline.
+        last = as_doc_comment(parsed_example("name: next")).rstrip("\n")
+        self.write_pages({"a.vx": open_fence + last})
+        result = self.check("a.vx")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([name for _, name, _ in self.vxc_log()], ["next"])
+
+    def test_code_and_ordinary_comments_are_not_examples(self):
+        ordinary = as_doc_comment(parsed_example("name: ordinary")).replace("///", "//")
+        self.write_pages({"a.vx": ordinary + "fn f() {}\n"})
+        result = self.check("a.vx")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.vxc_log(), [])
+
+    def test_with_no_files_given_only_the_vx_files_of_stdlib_are_checked(self):
+        for name in ("stdlib/std/deep/a.vx", "stdlib/top.vx", "tests/b.vx"):
+            path = self.pages / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(as_doc_comment(parsed_example(f"name: {path.stem}")) + "fn f() {}\n")
+        self.write_pages({"guide.md": parsed_example("name: guide")})
+        for command in (["init", "-q"], ["add", "."]):
+            subprocess.run(["git", *command], cwd=self.pages, check=True)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertCountEqual([name for _, name, _ in self.vxc_log()], ["a", "top", "guide"])
+
+
 class CommandLine(DocExamplesTest):
     def test_a_bad_jobs_value_is_an_error_and_checks_nothing(self):
         self.write_pages({"a.md": parsed_example("name: a")})

@@ -454,9 +454,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The pass that numbered the locals found that `name` at `span` is the local `local`. The
-    /// scopes here must find the same variable.
+    /// scopes here must find the same variable. Only the read of an extent can name its parameter
+    /// while a later `let` hides the name: the parameter must still be in an open scope.
     fn assert_same_local(&self, name: &str, local: crate::syntax::LocalId, span: Span) {
         let found = self.scopes.iter().rev().find_map(|s| s.get(name));
+        let extent_read = (self.extent_homes.values())
+            .any(|home| home.tensor.local == Some(local) && home.tensor.name.as_ref() == name);
+        let in_scope = || {
+            (self.scopes.iter()).any(|s| s.get(name).is_some_and(|v| v.of_local(local).is_some()))
+        };
+        if extent_read && in_scope() {
+            return;
+        }
         match found.map(|v| v.local) {
             Some(have) => assert_eq!(
                 have, local,
@@ -484,8 +493,9 @@ impl<'a> TypeChecker<'a> {
                 if self.kept_from_probe.is_none() {
                     match id.local {
                         Some(local) => self.assert_same_local(&name, local, span),
-                        // A use that the checker added gets the local that the scopes find.
-                        None => id.local = self.local_of(&name),
+                        // A use with no ID is a function or a constant. Each pass that adds a
+                        // use of a variable gives it the variable's ID.
+                        None => crate::hir::env::assert_names_no_variable(&self.scopes, id),
                     }
                 }
 
@@ -580,7 +590,7 @@ impl<'a> TypeChecker<'a> {
                     (&lookup_res, self.speculating)
                 {
                     if let Some(moved) = self.mono.closures_that_run_once.get(closure).cloned() {
-                        if !self.is_moved(name.as_ref()) {
+                        if !self.is_moved_use(id) {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4017,
                                 format!(
@@ -593,7 +603,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
-                if self.is_moved(name.as_ref()) {
+                if self.is_moved_use(id) {
                     if !self.speculating {
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E4001,
@@ -1131,7 +1141,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         if matches!(
-            self.lookup(&root).map(|(t, _)| t),
+            self.lookup_local(root_use).map(|(t, _)| t),
             Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
         ) {
             self.errors.error_with_code(
@@ -1166,9 +1176,9 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
-        self.refuse_a_move_of_a_borrowed_field(&root, &path, &place, &access.span);
+        self.refuse_a_move_of_a_borrowed_field(root_use, &path, &place, &access.span);
         self.check_field_move(expr);
-        self.consume_field(&root, &path, has_drop_glue);
+        self.consume_field(root_use, &path, has_drop_glue);
     }
 
     /// E4007 when a field moves while a borrow of it, or of a value that holds it, is still
@@ -1177,7 +1187,7 @@ impl<'a> TypeChecker<'a> {
     /// that check reports it.
     fn refuse_a_move_of_a_borrowed_field(
         &mut self,
-        root: &str,
+        root_use: &IdentifierExpr,
         path: &[String],
         place: &str,
         at: &crate::syntax::Span,
@@ -1185,7 +1195,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let local = self.local_of(root);
+        let root = root_use.name.as_ref();
+        let local = self.local_of_use(root_use);
         // The receiver check does not run while `skip_borrow_check` is set, and it finds the
         // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
         let moved = Self::field_place(root, path);
@@ -1197,7 +1208,7 @@ impl<'a> TypeChecker<'a> {
                         && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
                 })
             });
-        let base = self.borrowed_var(root);
+        let base = self.borrowed_var_of_use(root_use);
         let live = self.borrow.live_borrows(&base).to_vec();
         let borrowed = live.iter().any(|b| self.places_may_alias(path, &b.path));
         if moves_a_receiver || !borrowed {
@@ -1255,7 +1266,9 @@ impl<'a> TypeChecker<'a> {
                         // NLL: `live_borrows` sweeps dead borrows of the base before testing path overlap,
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
-                        let base = self.borrowed_var(&name);
+                        let root = crate::hir::places::root_use(obj).expect("a place has a root");
+                        assert_eq!(root.name.as_ref(), name.as_str());
+                        let base = self.borrowed_var_of_use(root);
                         for b in &self.borrow.live_borrows(&base).to_vec() {
                             // As for a variable.
                             let read_of_a_reserved_place = !self.checking_assign_lhs
@@ -1866,10 +1879,15 @@ impl<'a> TypeChecker<'a> {
     ) -> impl Iterator<Item = &'s RelationalOpExpr> + 's {
         // A fact about a variable that `idx` hides says nothing about `idx`.
         let var = match idx {
-            Expr::Identifier(id) => Some(crate::hir::prover::Var {
-                name: id.name.clone(),
-                local: id.local.or_else(|| self.local_of(&id.name)),
-            }),
+            Expr::Identifier(id) => {
+                if id.local.is_none() {
+                    crate::hir::env::assert_names_no_variable(&self.scopes, id);
+                }
+                Some(crate::hir::prover::Var {
+                    name: id.name.clone(),
+                    local: id.local,
+                })
+            }
             _ => None,
         };
         self.consteval.constraints.iter().filter_map(move |c| match &**c {
@@ -2003,6 +2021,12 @@ impl<'a> TypeChecker<'a> {
                 // it is checked, and the indexed place is tested against live borrows below,
                 // as a field access does.
                 let place = Self::extract_base_and_path(obj);
+                // Found before the check too, which can rewrite `v[i]` into a call.
+                let place_root = place.as_ref().map(|_| {
+                    crate::hir::places::root_use(obj)
+                        .expect("a place has a root")
+                        .clone()
+                });
                 let used_place = Self::place_used_after_arguments(obj);
                 let old_skip = self.borrow.skip_borrow_check;
                 if place.is_some() {
@@ -2016,7 +2040,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
                         crate::hir::places::push_index(&mut path, idx);
-                        let base = self.borrowed_var(&name);
+                        let root = place_root.as_ref().expect("found with the place");
+                        assert_eq!(root.name.as_ref(), name.as_str());
+                        let base = self.borrowed_var_of_use(root);
                         let live = self.borrow.live_borrows(&base).to_vec();
                         // As for a variable.
                         let conflict = live.iter().find(|b| {
@@ -2081,15 +2107,15 @@ impl<'a> TypeChecker<'a> {
                         // `h.t` of a struct or the reference `r`, was not named by the check on
                         // the variable, so name it here with the transfer that fixes it.
                         let through_ref = !std::ptr::eq(read_ty, &obj_ty);
+                        let root_ty = crate::hir::places::root_use(obj)
+                            .and_then(|root| self.lookup_local(root))
+                            .map(|(t, _)| t);
                         let unnamed_place =
-                            crate::hir::places::base_and_path(obj).filter(|(root, path)| {
+                            crate::hir::places::base_and_path(obj).filter(|(_, path)| {
                                 (through_ref || !path.is_empty())
-                                    && self.lookup_with_depth(root.as_ref()).is_some_and(
-                                        |(t, _, _)| {
-                                            t.placement().is_none()
-                                                && !matches!(t, Type::Pinned(..))
-                                        },
-                                    )
+                                    && root_ty.is_some_and(|t| {
+                                        t.placement().is_none() && !matches!(t, Type::Pinned(..))
+                                    })
                             });
                         let reach = self.transfer_cost_graph.reachable(
                             &self.active_topology,
@@ -2397,7 +2423,7 @@ impl<'a> TypeChecker<'a> {
             },
         );
         // A write through the holder changes what `from` points at, as after `&mut *from`.
-        self.note_a_change_behind(from.name.to_string());
+        self.note_a_change_behind(from);
     }
 
     /// E4003 when the `&mut` in `from` goes to a place of type `to` while a shared borrow of
@@ -2504,7 +2530,9 @@ impl<'a> TypeChecker<'a> {
                 if *is_mut && !self.speculating {
                     self.index_through_index_mut(inner);
                     if let Expr::Identifier(v) = &**inner {
-                        if let Some(target) = self.borrow.store_target_vars.get_mut(&v.name) {
+                        let key = self.local_of_use(v);
+                        let target = key.and_then(|k| self.borrow.store_target_vars.get_mut(&k));
+                        if let Some(target) = target {
                             target.field_holders = None;
                         }
                     }
@@ -2562,7 +2590,7 @@ impl<'a> TypeChecker<'a> {
                                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                             );
                         }
-                    } else if let Some(root) = self.read_only_root(inner) {
+                    } else if let Some(root) = self.read_only_root(inner).cloned() {
                         self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
                     }
                     self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
@@ -2571,25 +2599,37 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let direct = Self::extract_base_and_path(inner);
+                // The variable at the root of the place, as `v` in `&v[1]` and `rq` in `&*rq`.
+                let root = crate::hir::places::root_use(inner);
+                let is_a_reference = |c: &Self| {
+                    let ty = root.and_then(|root| c.lookup_local(root));
+                    matches!(ty, Some((Type::Borrow { .. }, _)))
+                };
                 // `&t.v` with `t : &S` borrows through `t`, as `&*rq` does.
-                let through_ref = direct.as_ref().is_some_and(|(name, path)| {
-                    !path.is_empty() && matches!(self.lookup(name), Some((Type::Borrow { .. }, _)))
-                });
+                let through_ref = direct
+                    .as_ref()
+                    .is_some_and(|(_, path)| !path.is_empty() && is_a_reference(self));
                 let is_reborrow = direct.is_none() || through_ref;
-                let place = direct.or_else(|| self.reborrow_base_and_path(inner));
+                let place =
+                    (direct.or_else(|| self.reborrow_base_and_path(inner))).map(|(name, path)| {
+                        let root = root.expect("a place with a name has a root variable");
+                        assert_eq!(root.name.as_ref(), name.as_str());
+                        (root, path)
+                    });
                 // `&p.b` is valid as long as `p`, so it gets the block of `p`, not the block where
                 // it is written. Through a reference `p`, what `p` points at outlives `p`.
-                let region = place.as_ref().map_or(self.scopes.len(), |(name, _)| {
-                    (self.scope_depth_of(name) + 1).min(self.scopes.len())
+                let region = place.as_ref().map_or(self.scopes.len(), |(root, _)| {
+                    (self.scope_depth_of_use(root) + 1).min(self.scopes.len())
                 });
-                if let Some((name, mut path)) = place {
-                    if self.is_broadcast_root(&name) {
+                if let Some((root, mut path)) = place {
+                    if self.is_broadcast_root_use(root) {
                         crate::hir::places::collapse_indices(&mut path);
                     }
                     if *is_mut {
-                        self.check_two_mut_element_borrows(&name, &path, span);
+                        self.check_two_mut_element_borrows(root, &path, span);
                     }
-                    self.check_borrow_conflicts(&name, &path, *is_mut, operand_of, span);
+                    let base = self.borrowed_var_of_use(root);
+                    self.check_borrow_conflicts_of(&base, &path, *is_mut, operand_of, span);
                     if !self.speculating {
                         // `&*rq` points at what `rq` points at, and keeps it borrowed after
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
@@ -2598,7 +2638,7 @@ impl<'a> TypeChecker<'a> {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
                             for (owner, mut owner_path, owner_mut) in self
                                 .borrow
-                                .borrowed_by_with_mutability(&self.visible_holder(&name))
+                                .borrowed_by_with_mutability(&self.holder_of_use(root))
                             {
                                 if !path.is_empty() {
                                     crate::hir::places::push_whole(&mut owner_path);
@@ -2614,9 +2654,7 @@ impl<'a> TypeChecker<'a> {
                         // `&v[1]` with `v` a view points into what `v` views, and keeps it
                         // borrowed after the last use of `v`. Conflicts are checked on `v`,
                         // which holds its own borrow of it.
-                        let root = crate::hir::places::root_use(inner)
-                            .filter(|root| root.name.as_ref() == name.as_str());
-                        if let Some(root) = root.filter(|root| self.view_for_use(root).is_some()) {
+                        if self.view_for_use(root).is_some() {
                             let view = self.view_into(root, path.clone());
                             for (owner, owner_path) in view.owners.iter().chain(&view.behind) {
                                 self.record_result_borrow(
@@ -2627,15 +2665,13 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
-                        let through_reference = is_reborrow
-                            && matches!(self.lookup(&name), Some((Type::Borrow { .. }, _)));
-                        let base = self.borrowed_var(&name);
+                        let through_reference = is_reborrow && is_a_reference(self);
                         self.record_result_borrow(&base, path, *is_mut, through_reference);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a
                         // compile-time value rather than keeping the one it had.
                         if *is_mut {
-                            self.consteval_forget(&name);
+                            self.consteval_forget(root);
                         }
                     }
                 }
@@ -2692,13 +2728,14 @@ impl<'a> TypeChecker<'a> {
     /// Borrows of different fields, `&mut p.x` and `&mut p.y`, are fine.
     fn check_two_mut_element_borrows(
         &mut self,
-        name: &str,
+        root: &IdentifierExpr,
         path: &[String],
         span: &crate::syntax::Span,
     ) {
         if self.speculating {
             return;
         }
+        let name = &root.name;
         // A token of a lane copy holds its borrow with no reference that the code generators
         // keep.
         let copy_tokens: Vec<crate::hir::env::Holder> = (self.tokens.iter())
@@ -2711,10 +2748,10 @@ impl<'a> TypeChecker<'a> {
                 local: t.local,
             })
             .collect();
-        let base = self.borrowed_var(name);
+        let base = self.borrowed_var_of_use(root);
         let live = self.borrow.live_borrows(&base).to_vec();
         let other_element = live.iter().any(|b| {
-            // Overlapping borrows are refused by `check_borrow_conflicts` already.
+            // Overlapping borrows are refused by `check_borrow_conflicts_of` already.
             b.is_mut
                 && !self.borrow.held_by_pending_let(b)
                 && !copy_tokens.iter().any(|t| b.is_held_by(t))
@@ -2766,24 +2803,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A new borrow of `name`'s `path` must not overlap a live one unless both are shared:
+    /// A new borrow of the `path` of `var` must not overlap a live one unless both are shared:
     /// E4004 under a mutable borrow, E4003 for a mutable borrow under a shared one.
     /// `operand_of` is the call or literal of which the borrow is an operand, as
     /// [`crate::hir::borrow_cx::BorrowCx::direct_operand_of`] gives it.
-    pub(crate) fn check_borrow_conflicts(
-        &mut self,
-        name: &str,
-        path: &[String],
-        is_mut: bool,
-        operand_of: Option<usize>,
-        span: &crate::syntax::Span,
-    ) {
-        let var = self.borrowed_var(name);
-        self.check_borrow_conflicts_of(&var, path, is_mut, operand_of, span);
-    }
-
-    /// [`Self::check_borrow_conflicts`] for the variable `var`, also when a later `let` hid its
-    /// name.
     pub(crate) fn check_borrow_conflicts_of(
         &mut self,
         var: &crate::hir::borrow_cx::BorrowedVar,
@@ -3001,8 +3024,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some(p) = Self::foreign_view_pointer(place) {
                     return self.ref_provenance_of(p);
                 }
-                if let Some((base, path)) = Self::extract_base_and_path(&b.expr) {
-                    if let Some(provenance) = self.foreign_view_provenance(&base) {
+                if let Some((_, path)) = Self::extract_base_and_path(&b.expr) {
+                    let base = crate::hir::places::root_use(&b.expr).expect("a place has a root");
+                    if let Some(provenance) = self.foreign_view_provenance_of_use(base) {
                         return provenance;
                     }
                     // `&m.slot` reaches the caller's memory through `m`. `&m` is the address
@@ -3010,11 +3034,11 @@ impl<'a> TypeChecker<'a> {
                     let through_the_parameter = if path.is_empty() {
                         None
                     } else {
-                        self.ref_param_provenance(&base)
+                        self.ref_param_provenance(base)
                     };
                     Some(
                         through_the_parameter
-                            .unwrap_or_else(|| RefProvenance::Local(self.frame_depth_of(&base))),
+                            .unwrap_or_else(|| RefProvenance::Local(self.frame_depth_of(base))),
                     )
                 } else if self.drops_frees_borrowed_temporary(place) {
                     // `&make()` of a struct that is dropped at the end of the statement.
@@ -3027,7 +3051,7 @@ impl<'a> TypeChecker<'a> {
             // A bare reference variable: a reference parameter is external; a local binding carries
             // whatever provenance we recorded at its `let`. An untracked reference identifier is
             // left unresolved (`None`) rather than guessed, to avoid false escapes.
-            Expr::Identifier(id) => self.binding_ref_provenance(&id.name),
+            Expr::Identifier(id) => self.binding_ref_provenance_of_use(id),
             // A call yielding a reference reborrows from its reference arguments: local iff any
             // reference argument is local (e.g. `identity(&x)` for a local `x`).
             Expr::FunctionCall(fc) => {
@@ -3157,10 +3181,10 @@ impl<'a> TypeChecker<'a> {
         Self::join_provenances(parts.map(|e| self.ref_provenance_of(e)).collect())
     }
 
-    /// [`Self::scope_depth_of`], except that in a closure body a variable from outside the
+    /// [`Self::scope_depth_of_use`], except that in a closure body a variable from outside the
     /// closure is at the closure's depth: each call copies it into the call's own frame.
-    fn frame_depth_of(&self, name: &str) -> usize {
-        let depth = self.scope_depth_of(name);
+    fn frame_depth_of(&self, id: &IdentifierExpr) -> usize {
+        let depth = self.scope_depth_of_use(id);
         match self.mono.closure_depths.last() {
             Some(&closure) if depth < closure => closure,
             _ => depth,
@@ -3198,19 +3222,18 @@ impl<'a> TypeChecker<'a> {
         self.scopes.len().saturating_sub(1)
     }
 
-    /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
-    /// not open any more was declared in a block that has already ended, deeper than here.
     /// Whether no variable named `name` hides another one. The borrow table names variables, so
     /// two variables of one name share their records.
     pub(crate) fn declared_once(&self, name: &str) -> bool {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
 
-    pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
-        self.scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .unwrap_or(self.current_scope_depth() + 1)
+    /// The depth of the scope that declares the variable of the use `id`. Vx has no globals, so
+    /// a variable that is not open any more was declared in a block that has already ended,
+    /// deeper than here.
+    pub(crate) fn scope_depth_of_use(&self, id: &IdentifierExpr) -> usize {
+        self.local_with_depth(id)
+            .map_or(self.current_scope_depth() + 1, |(_, _, depth)| depth)
     }
 
     fn join_provenances(
@@ -3548,11 +3571,12 @@ impl<'a> TypeChecker<'a> {
     /// The variable that changing `place` would change: `x` for `x`, `x.f` or `x[i]`. A place
     /// reached through a reference variable, `r.f` or `r[i]`, changes what `r` points at rather
     /// than `r`; `None` then.
-    pub(crate) fn changed_root(&self, place: &Expr) -> Option<String> {
-        let (root, _) = Self::extract_base_and_path(place)?;
+    pub(crate) fn changed_root<'e>(&self, place: &'e Expr) -> Option<&'e IdentifierExpr> {
+        Self::extract_base_and_path(place)?;
+        let root = crate::hir::places::root_use(place).expect("a place with a name has a root");
         let through_reference = !matches!(place, Expr::Identifier(_))
             && matches!(
-                self.lookup(&root).map(|(t, _)| t),
+                self.lookup_local(root).map(|(t, _)| t),
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             );
         (!through_reference).then_some(root)
@@ -4054,28 +4078,39 @@ impl<'a> TypeChecker<'a> {
     /// is checked: checking can rewrite `v[i]` into a call, which has no variable to record.
     pub(crate) fn record_change(&mut self, place: &Expr) {
         if let Some(root) = self.changed_root(place) {
-            self.warn_write_to_closure_copy(&root, &place.span());
-            self.note_changed(&root);
+            self.warn_write_to_closure_copy(root, &place.span());
+            self.note_changed(root);
         }
     }
 
     /// The read-only variable that changing `place` would change, as [`Self::changed_root`]
     /// finds it; `None` for a variable declared `mut`.
-    pub(crate) fn read_only_root(&self, place: &Expr) -> Option<String> {
+    pub(crate) fn read_only_root<'e>(&self, place: &'e Expr) -> Option<&'e IdentifierExpr> {
         let root = self.changed_root(place)?;
-        let is_const = self.lookup(&root).is_none() && self.env.consts.contains_key(root.as_str());
-        (is_const || !self.is_mutable(&root)).then_some(root)
+        let is_const = self.is_a_const(root);
+        (is_const || !self.is_mutable_use(root)).then_some(root)
     }
 
-    /// E4010: `name` was declared without `mut` and `what` would change it.
-    pub(crate) fn report_read_only(&mut self, name: &str, what: &str, span: &crate::syntax::Span) {
+    /// Whether the use `id` names a `const` and no variable.
+    fn is_a_const(&self, id: &IdentifierExpr) -> bool {
+        self.lookup_local(id).is_none() && self.env.consts.contains_key(id.name.as_ref())
+    }
+
+    /// E4010: the variable of `root` was declared without `mut` and `what` would change it.
+    pub(crate) fn report_read_only(
+        &mut self,
+        root: &IdentifierExpr,
+        what: &str,
+        span: &crate::syntax::Span,
+    ) {
         if self.speculating {
             return;
         }
+        let name = root.name.as_ref();
         if self.extent_homes.contains_key(name) {
             return self.refuse_an_assignment_to_an_extent_name(name, span);
         }
-        if self.lookup(name).is_none() && self.env.consts.contains_key(name) {
+        if self.is_a_const(root) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4010,
                 format!("`{name}` is a `const`, so {what}"),
@@ -4084,7 +4119,10 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // `let mut` does not help a view through a shared reference: it only allows reading.
-        if let Some(shared) = self.view_for(name).and_then(|v| v.through_shared.clone()) {
+        if let Some(shared) = self
+            .view_for_use(root)
+            .and_then(|v| v.through_shared.clone())
+        {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4006,
                 format!(
@@ -4095,7 +4133,7 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
-        let fix = if self.current_param(name).is_some() {
+        let fix = if self.current_param_use(root).is_some() {
             format!("write the parameter as `mut {name}`")
         } else {
             format!("declare it `let mut {name}`")
@@ -4132,7 +4170,7 @@ impl<'a> TypeChecker<'a> {
         }
         // NLL: `live_borrows` drops records whose borrower is no longer used past this point (the same
         // sweep the access checks run, #276) before the shared-XOR-mutable conflict check.
-        // One error, as in `check_borrow_conflicts`.
+        // One error, as in `check_borrow_conflicts_of`.
         let mut report: Option<(crate::diagnostic::DiagnosticCode, String)> = None;
         let base = &var.name;
         for b in &self.borrow.live_borrows(var).to_vec() {
@@ -4144,7 +4182,7 @@ impl<'a> TypeChecker<'a> {
             if self.tasks.atomic_operand && crate::hir::check::tasks::is_atomic_hold(b) {
                 continue;
             }
-            // As in `check_borrow_conflicts`.
+            // As in `check_borrow_conflicts_of`.
             if !access_is_mut
                 && self.borrow.held_by_pending_let(b)
                 && (!b.is_mut || self.borrow.made_by_an_open_operand(var, b))

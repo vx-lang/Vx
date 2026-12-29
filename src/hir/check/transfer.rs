@@ -73,6 +73,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The variable of the transferred operand, as [`Self::buffer_label`] names it.
+    pub(crate) fn buffer_use(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+        match e {
+            Expr::Identifier(id) => Some(id),
+            Expr::Transfer(t) => Self::buffer_use(&t.expr),
+            Expr::Borrow(b) => Self::buffer_use(&b.expr),
+            _ => None,
+        }
+    }
+
     /// Source span of the transferred operand. The parser leaves transfer/method-call
     /// nodes with a default span, but the operand identifier carries a real one — using
     /// it lets each seam in a multi-stage pipeline be localized to its own statement.
@@ -379,12 +389,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// If `name` holds a statically-known non-negative integer (tracked by the
-    /// constant evaluator) that fits the seam obligation's value field, return it.
+    /// If the variable of the use `id` holds a statically-known non-negative integer (tracked
+    /// by the constant evaluator) that fits the seam obligation's value field, return it.
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
-    pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        match self.known_value(name)? {
+    pub(crate) fn const_value_of(&self, id: &crate::syntax::IdentifierExpr) -> Option<u64> {
+        match self.known_value_of(id)? {
             // An integer is already exact, so it pins the value field directly.
             crate::hir::env::Value::Int(i) => {
                 if *i >= 0 {
@@ -2581,7 +2591,8 @@ impl<'a> TypeChecker<'a> {
             .current_assignment_target
             .name()
             .and_then(|tgt| self.seam.contracts.get(tgt).copied());
-        let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
+        let known_val = asserted_val
+            .or_else(|| Self::buffer_use(&t.expr).and_then(|id| self.const_value_of(id)));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's
         // `*_relaxed` intrinsic escape hatch: route it through the same seam obligation so a
         // declared relaxed transfer gets the per-buffer E6004 at the use site, not only the
@@ -3099,9 +3110,10 @@ impl<'a> TypeChecker<'a> {
                     });
                     if made_here {
                         kept_inside = true;
+                        let local = self.new_local("$value", crate::syntax::LocalKind::Let);
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3112,7 +3124,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 span,
                             },

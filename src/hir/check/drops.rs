@@ -1121,10 +1121,16 @@ impl<'a> TypeChecker<'a> {
             local: *local,
         };
         let is_mut = crate::hir::check::raw::body_reassigns(body, &user_var);
-        let mut user_let = let_stmt(&user, is_mut, item_ty.clone(), ident(&item));
-        // The program's loop variable is now this `let`.
+        let item_local = self.new_local(&item, crate::syntax::LocalKind::For);
+        let mut user_let = let_stmt(
+            &user,
+            is_mut,
+            item_ty.clone(),
+            ident_of(&item, Some(item_local)),
+        );
+        // The program's loop variable is now this `let`, and the loop binds the hidden name.
         if let Statement::LetDecl(l) = &mut user_let {
-            l.local = local.take();
+            l.local = local.replace(item_local);
         }
         body.insert(0, user_let);
     }
@@ -1219,7 +1225,9 @@ impl<'a> TypeChecker<'a> {
         let FrameKind::Block(block) = &frames[k] else {
             unreachable!("a moved owner is in the block of its frame");
         };
-        let ty = block.owners[idx].ty.clone();
+        // The owner is the variable that the task body uses: the checker declares a task's copy
+        // of a moved variable before the task.
+        let (ty, local) = (block.owners[idx].ty.clone(), block.owners[idx].local);
         let mut paths = Vec::new();
         self.drops_channel_end_paths(&ty, &mut Vec::new(), &mut paths, 0);
         let frames = &mut self.borrow.drops.frames;
@@ -1231,7 +1239,7 @@ impl<'a> TypeChecker<'a> {
         }
         holds.push(name.to_string());
         calls.extend(paths.into_iter().map(|(path, end_ty, sender)| {
-            let mut place = ident(name);
+            let mut place = ident_of(name, Some(local));
             for (field, struct_ty) in path {
                 let mut access = MemberAccessExpr::new(Box::new(place), field, Span::default());
                 access.struct_ty = Some(struct_ty);
@@ -2258,7 +2266,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.view_for(root.as_str()) {
+        if let Some(view) = self.view_for_use(root_use) {
             names.extend(
                 view.owners
                     .iter()

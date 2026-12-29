@@ -579,8 +579,11 @@ impl<'a> GlobalAstEnv<'a> {
         // "the per-compilation, lock-free carrier the parallel pipeline shares by `&`".
         env.transfer_cost_graph = {
             let mut g = crate::arch::TransferCostGraph::default();
-            let decls: Vec<crate::arch::TopologyDecl> =
+            let mut decls: Vec<crate::arch::TopologyDecl> =
                 env.topologies.values().map(|&d| d.clone()).collect();
+            // A `HashMap` gives a different order in each run, and the order of the edges decides
+            // which of two equally cheap routes a transfer takes.
+            decls.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
             // Edges only. `resolve_derived_route_costs` below rewrites edge costs and then runs
             // the shortest-path sweep itself, so a sweep here would be computed and immediately
             // overwritten -- O(spaces^2) searches thrown away, on the serial spine.
@@ -782,8 +785,7 @@ impl Holder {
 }
 
 /// A use of a name in the program, with the variable that it names. `local` is `None` for a
-/// name with no variable, such as a function, and for a call by name, which can call a closure
-/// variable.
+/// name with no variable, such as a function that a call names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Use {
     pub(crate) name: crate::symbol::Symbol,
@@ -1075,7 +1077,8 @@ pub struct TypeChecker<'a> {
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
     /// The names that `?n` gives the run-time extents of the parameters of the function being
     /// checked: for each, the parameter whose extent it is first, and the axis.
-    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    pub(crate) extent_homes:
+        HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.
@@ -1128,8 +1131,6 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// Names of all `let` bindings in this function, including bindings outside the current scope.
-    pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
     pub(crate) declared_mut_vars: Vec<(
@@ -1153,6 +1154,10 @@ pub struct TypeChecker<'a> {
     /// The copy gets no W1004, and a change of the copy is a change of that variable.
     pub(crate) task_copies:
         std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
+    /// The type of each variable of this function that `insert_local` declared, by its ID. It
+    /// stays after the scope of the variable ends, so a probe of the value of a block can read
+    /// a variable of the block after the block.
+    pub(crate) local_types: std::collections::HashMap<crate::syntax::LocalId, Type>,
     /// One frame for each call being checked: the variables that the call can change, by ID.
     /// Their prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
@@ -1329,13 +1334,13 @@ impl<'a> TypeChecker<'a> {
             current_let_local: None,
             used_vars: Default::default(),
             declared_vars: Vec::new(),
-            declared_names: Default::default(),
             proof_cache: None,
             declared_mut_vars: Vec::new(),
             literal_typed_lets: vec![Rc::default()],
             string_literal_lets: vec![Rc::default()],
             changed_vars: std::collections::HashSet::new(),
             task_copies: std::collections::HashMap::new(),
+            local_types: std::collections::HashMap::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
             places_behind_references: Default::default(),
@@ -1508,16 +1513,12 @@ impl<'a> TypeChecker<'a> {
         Some((index, var.local, values[index].get(var.local)))
     }
 
-    /// The compile-time value of `name`, if the checker knows it.
-    pub(crate) fn known_value(&self, name: &str) -> Option<&Value> {
-        Self::consteval_lookup(&self.consteval.env, &self.scopes, name)?.2
-    }
-
     /// The compile-time value of the variable that `id` names: its local, also when a nearer
-    /// variable of its name hides it, or the variable of its name here when it has no ID.
+    /// variable of its name hides it. A use with no ID names no variable.
     pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
         let Some(local) = id.local else {
-            return self.known_value(&id.name);
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         (self.consteval.env.iter().zip(&self.scopes)).find_map(|(values, names)| {
             let declares = names.get(&id.name)?.locals().any(|(l, _)| l == local);
@@ -1695,7 +1696,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
         let previous = self.lookup(name).map(|_| self.store_holder(name));
         let var = self.borrowed_var(name);
-        self.borrow.shadow(name, var, self.scopes.len(), previous);
+        self.borrow.shadow(var, self.scopes.len(), previous);
     }
 
     /// A new local of the function being checked, for a variable that the checker adds.
@@ -1721,19 +1722,6 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
-    }
-
-    /// The holder of a borrow that `name` names here. The variable of a `let` whose value the
-    /// checker checks now is not in scope yet, so it gets the ID of that `let`. A task has no ID.
-    pub(crate) fn holder_of(&self, name: &str) -> Holder {
-        let local = match &self.current_let_local {
-            Some((n, local)) if n.as_ref() == name => Some(*local),
-            _ => self.local_of(name),
-        };
-        Holder {
-            name: name.to_string(),
-            local,
-        }
     }
 
     /// The variable of the use `id`. When the name finds a task's copy of that variable here, the
@@ -1841,8 +1829,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Record that the code changes the variable `name`. A name that is not a local is not
     /// recorded.
-    pub(crate) fn note_changed(&mut self, name: &str) {
-        if let Some(local) = self.local_of(name) {
+    pub(crate) fn note_changed(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
             self.changed_vars.insert(local);
         }
     }
@@ -1898,14 +1886,6 @@ impl<'a> TypeChecker<'a> {
         depth: usize,
     ) -> bool {
         (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
-    }
-
-    /// The variable `name` here, for the prover.
-    pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
-        crate::hir::prover::Var {
-            name: name.clone(),
-            local: self.local_of(name),
-        }
     }
 
     /// The variable of the use `id`, for the prover. This finds the variable by its ID.
@@ -1975,6 +1955,7 @@ impl<'a> TypeChecker<'a> {
     /// Declares `name` as the local `local`, which a binder in the body holds.
     pub fn insert_local(&mut self, name: String, ty: Type, local: crate::syntax::LocalId) {
         self.refuse_a_variable_with_an_extent_name(&name);
+        self.local_types.insert(local, ty.clone());
         // A second check of a binder, as in a loop body, starts its variable with no facts. A
         // variable that this one hides keeps its entries.
         self.borrow.ref_provenance.remove(&local);
@@ -2385,15 +2366,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the variable of `name` in scope was declared `mut`. A name with no variable here
-    /// is not this check's business, so it answers yes.
-    pub(crate) fn is_mutable(&self, name: &str) -> bool {
-        match self.local_of(name) {
-            Some(local) => self.borrow.mutable_vars.contains(&local),
-            None => true,
-        }
-    }
-
     /// Whether the program declares the variable of the use `id` with `mut`. This finds the
     /// variable by its ID.
     pub(crate) fn is_mutable_use(&self, id: &IdentifierExpr) -> bool {
@@ -2415,14 +2387,6 @@ impl<'a> TypeChecker<'a> {
             .is_some_and(|local| self.borrow.bound_behind_ref.contains(&local))
     }
 
-    /// The innermost scope binding `name`. The tables that keep one entry per scope use the same
-    /// index.
-    pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
-        self.scopes
-            .iter()
-            .rposition(|scope| scope.contains_key(name))
-    }
-
     /// Records the parameter `local` of the function or closure whose scope is open now.
     pub(crate) fn record_param(&mut self, local: crate::syntax::LocalId, ty: Type) {
         self.borrow.current_params.insert(local, ty);
@@ -2440,10 +2404,17 @@ impl<'a> TypeChecker<'a> {
         self.borrow.current_params.get(&self.local_of_use(id)?)
     }
 
-    /// Where the reference in the variable that `name` names here points. A reference
-    /// parameter points at memory of the caller until an assignment gives it a new value.
-    pub(crate) fn binding_ref_provenance(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+    /// Where the reference in the variable of the use `id` points, also when a nearer variable
+    /// of its name hides it. A reference parameter points at memory of the caller until an
+    /// assignment gives it a new value. `None` when no open scope has that variable.
+    pub(crate) fn binding_ref_provenance_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<RefProvenance> {
+        self.ref_provenance_of_local(self.local_with_depth(id)?.0)
+    }
+
+    fn ref_provenance_of_local(&self, local: crate::syntax::LocalId) -> Option<RefProvenance> {
         if let Some(provenance) = self.borrow.ref_provenance.get(&local) {
             return Some(*provenance);
         }
@@ -2452,10 +2423,10 @@ impl<'a> TypeChecker<'a> {
             .map(|_| RefProvenance::External)
     }
 
-    /// Where the reference parameter that `name` names here points. `None` when `name` names a
-    /// local variable or a parameter that is not a reference.
-    pub(crate) fn ref_param_provenance(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+    /// Where the reference parameter of the use `id` points. `None` when `id` names a local
+    /// variable or a parameter that is not a reference.
+    pub(crate) fn ref_param_provenance(&self, id: &IdentifierExpr) -> Option<RefProvenance> {
+        let (local, _, _) = self.local_with_depth(id)?;
         let ty = self.borrow.current_params.get(&local)?;
         Self::is_ref_type(ty).then(|| {
             let assigned = self.borrow.ref_provenance.get(&local);
@@ -2463,14 +2434,14 @@ impl<'a> TypeChecker<'a> {
         })
     }
 
-    /// Sets where the variable that `name` names here points. `None` forgets it.
+    /// Sets where the variable of the use `id` points. `None` forgets it.
     pub(crate) fn set_binding_ref_provenance(
         &mut self,
-        name: &crate::symbol::Symbol,
+        id: &IdentifierExpr,
         provenance: Option<RefProvenance>,
     ) {
         // An assignment to an undeclared name reaches this with a name in no scope.
-        if let Some(local) = self.local_of(name) {
+        if let Some((local, _, _)) = self.local_with_depth(id) {
             self.set_ref_provenance_of(local, provenance);
         }
     }
@@ -2487,22 +2458,23 @@ impl<'a> TypeChecker<'a> {
         };
     }
 
-    /// Where a write through the `&mut` that the variable `name` names here holds lands. See
+    /// Where a write through the `&mut` that the variable of the use `id` holds lands, also when
+    /// a nearer variable of its name hides it. `None` when no open scope has that variable. See
     /// `BorrowCx::store_targets`.
-    pub(crate) fn binding_store_target(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+    pub(crate) fn binding_store_target_of_use(&self, id: &IdentifierExpr) -> Option<RefProvenance> {
+        let (local, _, _) = self.local_with_depth(id)?;
         self.borrow.store_targets.get(&local).copied()
     }
 
-    /// Sets where a write through the variable that `name` names here lands. `None` forgets it.
+    /// Sets where a write through the variable of the use `id` lands. `None` forgets it.
     pub(crate) fn set_binding_store_target(
         &mut self,
-        name: &crate::symbol::Symbol,
+        id: &IdentifierExpr,
         target: Option<RefProvenance>,
     ) {
         // An assignment or `&mut` call argument naming an undeclared variable reaches this with
         // a name in no scope.
-        if let Some(local) = self.local_of(name) {
+        if let Some((local, _, _)) = self.local_with_depth(id) {
             self.set_store_target_of(local, target);
         }
     }
@@ -2519,16 +2491,14 @@ impl<'a> TypeChecker<'a> {
         };
     }
 
-    /// Where the pointer points that the view `name` names here was made from, when `name` is a
-    /// view of memory from a raw pointer. See `BorrowCx::foreign_views`.
-    pub(crate) fn foreign_view_provenance(&self, name: &str) -> Option<Option<RefProvenance>> {
-        let local = self.local_of(name)?;
+    /// Where the pointer points that the view of the use `id` was made from, when that variable
+    /// is a view of memory from a raw pointer. See `BorrowCx::foreign_views`.
+    pub(crate) fn foreign_view_provenance_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<Option<RefProvenance>> {
+        let (local, _, _) = self.local_with_depth(id)?;
         self.borrow.foreign_views.get(&local).copied()
-    }
-
-    /// Whether the variable that `name` names here is a view of memory from a raw pointer.
-    pub(crate) fn is_foreign_view_var(&self, name: &str) -> bool {
-        self.foreign_view_provenance(name).is_some()
     }
 
     /// Whether the variable of the use `id` is a view of memory from a raw pointer. This finds
@@ -2578,10 +2548,17 @@ impl<'a> TypeChecker<'a> {
             .cloned()
     }
 
-    /// `root.path` was moved out: `let x = p.a`. A field with nothing to drop needs no note to
-    /// the drop bookkeeping: `notes_drops` is false for it.
-    pub(crate) fn consume_field(&mut self, root: &str, path: &[String], notes_drops: bool) {
-        let Some(local) = self.local_of(root) else {
+    /// `root.path` was moved out: `let x = p.a`. `root_use` is the use of the variable at the
+    /// root of the place. A field with nothing to drop needs no note to the drop bookkeeping:
+    /// `notes_drops` is false for it.
+    pub(crate) fn consume_field(
+        &mut self,
+        root_use: &IdentifierExpr,
+        path: &[String],
+        notes_drops: bool,
+    ) {
+        let root = root_use.name.as_ref();
+        let Some(local) = self.local_of_use(root_use) else {
             return;
         };
         let place = Self::field_place(root, path);
@@ -3410,7 +3387,6 @@ impl<'a> TypeChecker<'a> {
         // changes that the caller's calls wait to apply.
         let prev_constraints = std::mem::take(&mut self.consteval.constraints);
         let prev_proof_cache = self.proof_cache.take();
-        let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_references_from_raw_pointers =
             std::mem::take(&mut self.references_from_raw_pointers);
@@ -3459,6 +3435,7 @@ impl<'a> TypeChecker<'a> {
         self.assert_scope_tables_in_step();
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
         let prev_task_copies = std::mem::take(&mut self.task_copies);
+        let prev_local_types = std::mem::take(&mut self.local_types);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
         let prev_in_unsafe = std::mem::take(&mut self.in_unsafe_block);
@@ -3823,7 +3800,6 @@ impl<'a> TypeChecker<'a> {
         self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
         self.proof_cache = prev_proof_cache;
-        self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
         self.references_from_raw_pointers = prev_references_from_raw_pointers;
         self.places_behind_references = prev_places_behind_references;
@@ -3871,6 +3847,7 @@ impl<'a> TypeChecker<'a> {
         self.declared_mut_vars = prev_declared_mut_vars;
         self.changed_vars = prev_changed_vars;
         self.task_copies = prev_task_copies;
+        self.local_types = prev_local_types;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
         self.in_unsafe_fn = prev_in_unsafe_fn;
@@ -4139,6 +4116,30 @@ mod build_cost_tests {
             "the one real sweep must cover every declared space, saw {} for {MACHINES} machines",
             over_declared[0]
         );
+    }
+
+    /// Two topologies each declare a route from SRC to DST, and the routes cost the same. Every
+    /// compile must pick the same one: the route of the topology whose name comes first.
+    #[test]
+    fn equal_routes_of_two_topologies_give_the_same_choice_in_every_compile() {
+        let route = |topology: &str, relay: &str| {
+            format!(
+                "Topology {topology} {{ memory: Memory::{relay}, \
+                 transfer Memory::SRC -> Memory::{relay} : 10 GB/s, \
+                 transfer Memory::{relay} -> Memory::DST : 10 GB/s }}\n"
+            )
+        };
+        let space = crate::syntax::MemorySpace::from_name;
+        // The first name is written second, so the order in the file cannot give the answer.
+        let programs = vec![parse(&(route("Beta", "MB") + &route("Alpha", "MA")))];
+        for _ in 0..32 {
+            let env = GlobalAstEnv::build(&programs);
+            let (_, path) = env
+                .transfer_cost_graph
+                .transfer_path(&space("SRC"), &space("DST"))
+                .unwrap();
+            assert_eq!(path, [space("SRC"), space("MA"), space("DST")]);
+        }
     }
 
     /// The interning strategy is a per-compilation fact carried on the frozen session, not a

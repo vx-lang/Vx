@@ -936,7 +936,7 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
                 let mut direct_path = path.clone();
-                if self.is_broadcast_root(&base.name) {
+                if self.is_broadcast_root_use(&base.as_use()) {
                     crate::hir::places::collapse_indices(&mut direct_path);
                 }
                 let mut places = vec![(base.clone(), direct_path, *is_mut)];
@@ -4992,7 +4992,7 @@ impl<'a> TypeChecker<'a> {
                 if !obj_is_ref {
                     // Through a shared reference, a `mut` variable would not help.
                     let read_only = (!through_shared)
-                        .then(|| self.read_only_root(obj))
+                        .then(|| self.read_only_root(obj).cloned())
                         .flatten();
                     if let Some(root) = read_only {
                         let what = format!("`{method}`, which takes `&mut self`, cannot change it");
@@ -5165,7 +5165,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 // Found before the check rewrites `v[i]` into a call: the variable that
                 // changes if the method changes its receiver.
-                let receiver_root = self.changed_root(obj);
+                let receiver_root = self.changed_root(obj).cloned();
                 // A call that gives the receiver runs as in a `let`, so it moves what it takes:
                 // `r.unwrap().len()` moves `r`.
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
