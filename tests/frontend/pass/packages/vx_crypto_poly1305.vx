@@ -29,7 +29,7 @@
 // multiple of 4. A Vx slice has no such difference for this code: it reads single bytes. The
 // program checks parts of 1 and 15 bytes, which start at other offsets.
 //
-// CHECK: RFC 8439: 10 vectors gave the right tag, and 0 did not.
+// CHECK: RFC 8439: 12 vectors gave the right tag, and 0 did not.
 // CHECK: Go: 72 vectors, 4 skipped, 68 gave the right tag, and 0 did not.
 // CHECK: Extra: 1 vectors gave the right tag, and 0 did not.
 // CHECK: parts: 0 tags were wrong.

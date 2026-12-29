@@ -115,10 +115,9 @@ fn new_state(key : &Slice<Secret<u8>>) -> Poly1305 {
   };
 }
 
-// The product of the 5 limbs `a` and the number r, as 5 limbs, with the carries done. A limb
-// above limb 4 is folded in with the factor 5, which is why `s1` to `s4` are 5 times the limbs
-// of r.
-fn multiply(a : &Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> Vec<Secret<i64>> {
+// Sets the 5 limbs `h` to their product with the number r, with the carries done. A limb above
+// limb 4 is folded in with the factor 5, which is why `s1` to `s4` are 5 times the limbs of r.
+fn multiply(h : &mut Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> void {
   let five = secret(5i64);
   let r0 = r[0];
   let r1 = r[1];
@@ -129,11 +128,11 @@ fn multiply(a : &Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> Vec<Secret<i64>> {
   let s2 = five * r2;
   let s3 = five * r3;
   let s4 = five * r4;
-  let h0 = a[0];
-  let h1 = a[1];
-  let h2 = a[2];
-  let h3 = a[3];
-  let h4 = a[4];
+  let h0 = h[0];
+  let h1 = h[1];
+  let h2 = h[2];
+  let h3 = h[3];
+  let h4 = h[4];
   let mask = secret(LIMB_MASK);
   let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
   let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
@@ -159,13 +158,11 @@ fn multiply(a : &Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> Vec<Secret<i64>> {
   // The carry of limb 4 is 2^130 times c4, which is 5 times c4 in limb 0.
   let f0 = o0 + five * c4;
   let c5 = f0.shift_right(26u32);
-  let mut out : Vec<Secret<i64>> = Vec::with_capacity(5);
-  out.push(f0 & mask);
-  out.push(o1 + c5);
-  out.push(o2);
-  out.push(o3);
-  out.push(o4);
-  return out;
+  h[0] = f0 & mask;
+  h[1] = o1 + c5;
+  h[2] = o2;
+  h[3] = o3;
+  h[4] = o4;
 }
 
 impl Poly1305 {
@@ -186,17 +183,12 @@ impl Poly1305 {
     let m2 = (load_public(block, at + 6) >> 4i64) & LIMB_MASK;
     let m3 = (load_public(block, at + 9) >> 6i64) & LIMB_MASK;
     let m4 = (load_public(block, at + 12) >> 8i64) | high;
-    let mut sum : Vec<Secret<i64>> = Vec::with_capacity(5);
-    sum.push(self.h[0] + secret(m0));
-    sum.push(self.h[1] + secret(m1));
-    sum.push(self.h[2] + secret(m2));
-    sum.push(self.h[3] + secret(m3));
-    sum.push(self.h[4] + secret(m4));
-    let product = multiply(&sum, &self.r);
-    for i in 0..5 {
-      self.h[i] = product[i];
-    }
-    sum.wipe();
+    self.h[0] = self.h[0] + secret(m0);
+    self.h[1] = self.h[1] + secret(m1);
+    self.h[2] = self.h[2] + secret(m2);
+    self.h[3] = self.h[3] + secret(m3);
+    self.h[4] = self.h[4] + secret(m4);
+    multiply(&mut self.h, &self.r);
   }
 
   /// Adds `msg` to the message. It gives `Finished` after `finish`.
@@ -220,7 +212,7 @@ impl Poly1305 {
       self.absorb(&block, 0, 1i64 << 24i64);
       self.used = 0;
     }
-    while at + BLOCK_BYTES <= n {
+    while n - at >= BLOCK_BYTES {
       self.absorb(msg, at, 1i64 << 24i64);
       at = at + BLOCK_BYTES;
     }

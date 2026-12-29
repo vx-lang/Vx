@@ -10,7 +10,7 @@ Usage: poly1305.py <go-crypto folder> > poly1305.txt
 The folder is golang.org/x/crypto at commit 9fdfd382df7f. The script reads
 internal/poly1305/vectors_test.go in it.
 
-The records start with the vectors of RFC 8439: section 2.5.2 and some of Appendix A.3. The vectors
+The records start with the vectors of RFC 8439: section 2.5.2 and all of Appendix A.3. The vectors
 of the Go package follow. Each record is one line, and bytes are hex, lowest byte first:
 
   V <source> <number> <key> <message> <tag> <state>
@@ -70,7 +70,23 @@ RFC_8439 = [
     ("01" + "00" * 31, "ff" * 16 + "fb" + "fe" * 15 + "01" * 16, "00" * 16),
     # Test vector 9.
     ("02" + "00" * 31, "fd" + "ff" * 15, "fa" + "ff" * 15),
+    # Test vector 10: the sum has 131 bits before the reduction.
+    ("01" + "00" * 7 + "04" + "00" * 23,
+     "e33594d7505e43b9" + "00" * 8 + "3394d7505e4379cd01" + "00" * 7 + "00" * 16 + "01" + "00" * 15,
+     "14" + "00" * 7 + "55" + "00" * 7),
+    # Test vector 11: the final reduction of a 131-bit sum.
+    ("01" + "00" * 7 + "04" + "00" * 23,
+     "e33594d7505e43b9" + "00" * 8 + "3394d7505e4379cd01" + "00" * 7 + "00" * 16,
+     "13" + "00" * 15),
 ]
+
+HEADER = """# Test vectors for Poly1305. packages/vx_crypto/tests/vectors/poly1305.py made this file.
+# Source 1, records R: RFC 8439, section 2.5.2 and Appendix A.3 (vectors 1 to 11).
+# Source 2, records G: golang.org/x/crypto at commit 9fdfd382df7f, internal/poly1305/vectors_test.go.
+#   Copyright 2018 The Go Authors (BSD-3-Clause). Four of its vectors set the start value of h.
+# Source 3, records X: vectors that this project added. The Python code in poly1305.py gave the tags.
+# Format: V <source> <number> <key> <message> <tag> <state>. Bytes are hex. "-" is an empty message
+# or no state. The record "B <rounds> <tag>" is the burn-in test of Go with fewer rounds."""
 
 
 def poly1305(key, msg, h=0):
@@ -131,6 +147,7 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     text = open(sys.argv[1] + "/internal/poly1305/vectors_test.go").read()
+    print(HEADER)
     for number, (key, msg, tag) in enumerate(RFC_8439, 1):
         print(record("R", number, key, msg, tag))
     vectors = go_vectors(text)
