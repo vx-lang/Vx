@@ -8,6 +8,8 @@
 // Each `get` function returns the `&mut` that a field holds. The program calls it two times and
 // uses both results, so two `&mut` to one variable are live. That is an error when the type of
 // the field is `&mut i32`, and also when it is a type parameter `T` that stands for `&mut i32`.
+// Rebinding a local `&mut` copied from a generic field through `&mut r` keeps the new source
+// borrowed too.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -49,7 +51,26 @@ fn generic_field() -> i32 {
   return *p;
 }
 
-fn main() -> i32 {
-  return concrete_field() + generic_field();
+fn pick_rebound(b : Slot<&mut i32>, y : &mut i32) -> &mut i32 {
+  let mut r = b.v;
+  let out = &mut r;
+  *out = y;
+  return r;
 }
-// CHECK: 2 error(s) emitted
+
+fn rebound_local_mut_ref() -> i32 {
+  let mut x = 1;
+  let mut y = 2;
+  let s = Slot<&mut i32> { v : &mut x };
+  let p = pick_rebound(s, &mut y);
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'y' because it is already borrowed as mutable.
+  let q = &mut y;
+  *p = 5;
+  *q = 6;
+  return *p;
+}
+
+fn main() -> i32 {
+  return concrete_field() + generic_field() + rebound_local_mut_ref();
+}
+// CHECK: 3 error(s) emitted

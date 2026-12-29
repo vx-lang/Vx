@@ -783,15 +783,16 @@ impl<'a> ProvWalk<'a> {
         Some((v, ty))
     }
 
-    /// `&mut x.f`, or `x.m()` with a method that may take `&mut self`, lets a call change `x`.
-    /// Through a reference variable it takes the address of what the variable points at.
-    fn note_borrowed(&mut self, e: &Expr) {
+    /// `&mut x` takes the address of `x`. `&mut x.f` or `x.m()` takes the address of `x` too,
+    /// except through a reference variable, where it takes the address of what `x` points at.
+    fn note_borrowed(&mut self, e: &Expr, through_ref: bool) {
         let Some(root) = root_var(e) else {
             return;
         };
-        let is_ref = self
-            .var(&root)
-            .is_some_and(|(_, ty)| ty.as_ref().is_some_and(type_is_ref));
+        let is_ref = through_ref
+            && self
+                .var(&root)
+                .is_some_and(|(_, ty)| ty.as_ref().is_some_and(type_is_ref));
         if !is_ref && self.borrowed.insert(root) {
             self.changed = true;
         }
@@ -936,7 +937,7 @@ impl<'a> ProvWalk<'a> {
             Expr::Borrow(b) => {
                 // A `&x` cannot change `x`.
                 if b.is_mut {
-                    self.note_borrowed(&b.expr);
+                    self.note_borrowed(&b.expr, !matches!(&*b.expr, Expr::Identifier(_)));
                 }
                 match self.place(&b.expr) {
                     Some((place, ty)) => (
@@ -973,7 +974,7 @@ impl<'a> ProvWalk<'a> {
             Expr::VecMacro(v) => (self.join_all(&v.elements), None),
             Expr::FunctionCall(fc) => (self.call(fc), None),
             Expr::MethodCall(m) => {
-                self.note_borrowed(&m.base);
+                self.note_borrowed(&m.base, true);
                 let v = self.value(&m.base).0.join(self.join_all(&m.args));
                 self.store_somewhere(v);
                 (Prov::ANY, None)
@@ -1721,11 +1722,29 @@ mod tests {
 
     #[test]
     fn a_raw_pointer_in_a_generic_field_keeps_the_struct_borrowed() {
-        let concrete = "struct Slot { v : *mut i32 } fn get(b : &Slot) -> *mut i32 { return b.v; }";
+        let concrete =
+            "struct Slot { v : *mut i32 } fn get(b : &mut Slot) -> *mut i32 { return b.v; }";
         let generic =
-            "struct Slot<T> { v : T } fn get(b : &Slot<*mut i32>) -> *mut i32 { return b.v; }";
+            "struct Slot<T> { v : T } fn get(b : &mut Slot<*mut i32>) -> *mut i32 { return b.v; }";
         assert_eq!(summarize(concrete, "get"), from(0b1, 0));
         assert_eq!(summarize(generic, "get"), from(0b1, 0));
+    }
+
+    #[test]
+    fn a_mut_borrow_of_a_local_reference_variable_can_rebind_it() {
+        let src = "struct Slot<T> { v : T } \
+                   fn pick(b : Slot<&mut i32>, y : &mut i32) -> &mut i32 { \
+                     let mut r = b.v; let out = &mut r; *out = y; return r; } \
+                   fn replace(p : &mut &i32, q : &i32) -> void { *p = q; } \
+                   fn tricky(b : Slot<&i32>, c : &i32) -> &i32 { \
+                     let mut r = b.v; replace(&mut r, c); return r; } \
+                   struct Pair { r : &i32, y : i32 } \
+                   fn keep_field(a : &mut Pair, c : &i32) -> &mut i32 { \
+                     let p = &mut a.r; *p = c; return &mut a.y; }";
+        assert_eq!(summarize(src, "pick"), ReturnProvenance::AnyParam);
+        assert_eq!(summarize(src, "tricky"), ReturnProvenance::AnyParam);
+        // `&mut a.r` borrows a field of `*a`, not the reference variable `a` itself.
+        assert_eq!(summarize(src, "keep_field"), from(0b01, 0));
     }
 
     #[test]
