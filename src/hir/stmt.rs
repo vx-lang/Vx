@@ -3534,7 +3534,7 @@ impl<'a> TypeChecker<'a> {
         self.record_change(lhs);
         // Through a shared reference, E4006 below says why, and a `mut` variable would not help.
         if self.shared_reference_in_place(lhs).is_none() {
-            if let Some(root) = self.read_only_root(lhs) {
+            if let Some(root) = self.read_only_root(lhs).cloned() {
                 self.report_read_only(&root, "it cannot be assigned", &lhs.span());
             }
         }

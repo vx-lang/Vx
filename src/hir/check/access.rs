@@ -2562,7 +2562,7 @@ impl<'a> TypeChecker<'a> {
                                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                             );
                         }
-                    } else if let Some(root) = self.read_only_root(inner) {
+                    } else if let Some(root) = self.read_only_root(inner).cloned() {
                         self.report_read_only(&root, "it cannot be borrowed `&mut`", span);
                     }
                     self.check_broadcast_not_written(inner, "this makes a `&mut` borrow of", span);
@@ -3549,11 +3549,12 @@ impl<'a> TypeChecker<'a> {
     /// The variable that changing `place` would change: `x` for `x`, `x.f` or `x[i]`. A place
     /// reached through a reference variable, `r.f` or `r[i]`, changes what `r` points at rather
     /// than `r`; `None` then.
-    pub(crate) fn changed_root(&self, place: &Expr) -> Option<String> {
-        let (root, _) = Self::extract_base_and_path(place)?;
+    pub(crate) fn changed_root<'e>(&self, place: &'e Expr) -> Option<&'e IdentifierExpr> {
+        Self::extract_base_and_path(place)?;
+        let root = crate::hir::places::root_use(place).expect("a place with a name has a root");
         let through_reference = !matches!(place, Expr::Identifier(_))
             && matches!(
-                self.lookup(&root).map(|(t, _)| t),
+                self.lookup_local(root).map(|(t, _)| t),
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             );
         (!through_reference).then_some(root)
@@ -4055,28 +4056,39 @@ impl<'a> TypeChecker<'a> {
     /// is checked: checking can rewrite `v[i]` into a call, which has no variable to record.
     pub(crate) fn record_change(&mut self, place: &Expr) {
         if let Some(root) = self.changed_root(place) {
-            self.warn_write_to_closure_copy(&root, &place.span());
-            self.note_changed(&root);
+            self.warn_write_to_closure_copy(&root.name, &place.span());
+            self.note_changed(root);
         }
     }
 
     /// The read-only variable that changing `place` would change, as [`Self::changed_root`]
     /// finds it; `None` for a variable declared `mut`.
-    pub(crate) fn read_only_root(&self, place: &Expr) -> Option<String> {
+    pub(crate) fn read_only_root<'e>(&self, place: &'e Expr) -> Option<&'e IdentifierExpr> {
         let root = self.changed_root(place)?;
-        let is_const = self.lookup(&root).is_none() && self.env.consts.contains_key(root.as_str());
-        (is_const || !self.is_mutable(&root)).then_some(root)
+        let is_const = self.is_a_const(root);
+        (is_const || !self.is_mutable_use(root)).then_some(root)
     }
 
-    /// E4010: `name` was declared without `mut` and `what` would change it.
-    pub(crate) fn report_read_only(&mut self, name: &str, what: &str, span: &crate::syntax::Span) {
+    /// Whether the use `id` names a `const` and no variable.
+    fn is_a_const(&self, id: &IdentifierExpr) -> bool {
+        self.lookup_local(id).is_none() && self.env.consts.contains_key(id.name.as_ref())
+    }
+
+    /// E4010: the variable of `root` was declared without `mut` and `what` would change it.
+    pub(crate) fn report_read_only(
+        &mut self,
+        root: &IdentifierExpr,
+        what: &str,
+        span: &crate::syntax::Span,
+    ) {
         if self.speculating {
             return;
         }
+        let name = root.name.as_ref();
         if self.extent_homes.contains_key(name) {
             return self.refuse_an_assignment_to_an_extent_name(name, span);
         }
-        if self.lookup(name).is_none() && self.env.consts.contains_key(name) {
+        if self.is_a_const(root) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4010,
                 format!("`{name}` is a `const`, so {what}"),
@@ -4085,7 +4097,10 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // `let mut` does not help a view through a shared reference: it only allows reading.
-        if let Some(shared) = self.view_for(name).and_then(|v| v.through_shared.clone()) {
+        if let Some(shared) = self
+            .view_for_use(root)
+            .and_then(|v| v.through_shared.clone())
+        {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4006,
                 format!(
@@ -4096,7 +4111,7 @@ impl<'a> TypeChecker<'a> {
             );
             return;
         }
-        let fix = if self.current_param(name).is_some() {
+        let fix = if self.current_param_use(root).is_some() {
             format!("write the parameter as `mut {name}`")
         } else {
             format!("declare it `let mut {name}`")
