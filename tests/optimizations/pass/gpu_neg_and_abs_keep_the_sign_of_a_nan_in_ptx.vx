@@ -104,11 +104,7 @@ import core::simd;
 pub fn arithmetic(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f32, [?], Memory::HBM>, b : &Tensor<f32, [?], Memory::HBM>, s : f32, n : i32) -> void {
   spawn on(Topology::Device) {
     for i in 0..n {
-      let picked = if i > 5 {
-        -b[i]
-      } else {
-        s
-      };
+      let picked = if i > 5 { -b[i] } else { s };
       out[i] = (-a[i]).mul_add(s, b[i]) + a[i].abs().mul_add(s, b[i]) + picked;
     }
   }
@@ -185,11 +181,7 @@ pub fn arithmetic_loop(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32
 pub fn compare(out : &mut Tensor<i32, [?], Memory::HBM>, a : &Tensor<f32, [?], Memory::HBM>, eps : f32, n : i32) -> void {
   spawn on(Topology::Device) {
     for i in 0..n {
-      out[i] = if a[i].abs() < eps {
-        1
-      } else {
-        0
-      };
+      out[i] = if a[i].abs() < eps { 1 } else { 0 };
     }
   }
   return;
@@ -278,11 +270,7 @@ pub fn four_f16(neg : &mut Tensor<f16, [?, 4], Memory::HBM>, abs : &mut Tensor<f
 pub fn is_negative(out : &mut Tensor<i32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
     for i in 0..4 {
-      out[i] = if (-x[i]).is_sign_negative() {
-        1
-      } else {
-        0
-      };
+      out[i] = if (-x[i]).is_sign_negative() { 1 } else { 0 };
     }
   }
   return;
@@ -322,11 +310,7 @@ pub fn pick(out : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memo
   spawn on(Topology::Device) {
     for i in 0..n {
       let negated = -x[i];
-      out[i] = if i > 1 {
-        negated
-      } else {
-        y
-      };
+      out[i] = if i > 1 { negated } else { y };
     }
   }
   return;

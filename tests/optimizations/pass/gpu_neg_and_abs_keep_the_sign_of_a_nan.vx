@@ -148,11 +148,7 @@ pub fn pick(x : &Tensor<f64, [12], Memory::HBM>, out : &mut Tensor<f64, [12], Me
     for i in 0..n {
       let negated = -x[i];
       let positive = x[i].abs();
-      out[i] = if i % 2 == 0 {
-        negated
-      } else {
-        positive
-      };
+      out[i] = if i % 2 == 0 { negated } else { positive };
     }
   }
   return;
