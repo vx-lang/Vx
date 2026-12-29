@@ -36,7 +36,7 @@ pub const POLY1305_KEY_BYTES : i32 = 32;
 /// The bytes of a Poly1305 tag.
 pub const TAG_BYTES : i32 = 16;
 
-const BLOCK_BYTES : i32 = 16;
+const POLY1305_BLOCK_BYTES : i32 = 16;
 const LIMB_MASK : i64 = 0x3FFFFFFi64;
 
 /// What can go wrong with a Poly1305 key or a Poly1305 state.
@@ -101,8 +101,8 @@ fn new_state(key : &Slice<Secret<u8>>) -> Poly1305 {
   for _i in 0..5 {
     h.push(secret(0i64));
   }
-  let mut buffer : Vec<u8> = Vec::with_capacity(BLOCK_BYTES);
-  for _i in 0..BLOCK_BYTES {
+  let mut buffer : Vec<u8> = Vec::with_capacity(POLY1305_BLOCK_BYTES);
+  for _i in 0..POLY1305_BLOCK_BYTES {
     buffer.push(0u8);
   }
   return Poly1305 {
@@ -207,20 +207,20 @@ impl Poly1305 {
     let n = msg.len();
     let mut at = 0;
     // First fill the block that earlier calls started. With no such block, this fills a new one.
-    while at < n && self.used < BLOCK_BYTES {
+    while at < n && self.used < POLY1305_BLOCK_BYTES {
       self.buffer[self.used] = msg[at];
       self.used = self.used + 1;
       at = at + 1;
     }
-    if self.used < BLOCK_BYTES {
+    if self.used < POLY1305_BLOCK_BYTES {
       return Result<void, Poly1305Error>::Ok();
     }
-    let block = self.buffer.slice(0, BLOCK_BYTES);
+    let block = self.buffer.slice(0, POLY1305_BLOCK_BYTES);
     self.absorb(&block, 0, 1i64 << 24i64);
     self.used = 0;
-    while n - at >= BLOCK_BYTES {
+    while n - at >= POLY1305_BLOCK_BYTES {
       self.absorb(msg, at, 1i64 << 24i64);
-      at = at + BLOCK_BYTES;
+      at = at + POLY1305_BLOCK_BYTES;
     }
     while at < n {
       self.buffer[self.used] = msg[at];
@@ -239,10 +239,10 @@ impl Poly1305 {
     if self.used > 0 {
       // The last block gets the byte 1 after the message, and then zeros. It has no high bit.
       self.buffer[self.used] = 1u8;
-      for i in (self.used + 1)..BLOCK_BYTES {
+      for i in (self.used + 1)..POLY1305_BLOCK_BYTES {
         self.buffer[i] = 0u8;
       }
-      let block = self.buffer.slice(0, BLOCK_BYTES);
+      let block = self.buffer.slice(0, POLY1305_BLOCK_BYTES);
       self.absorb(&block, 0, 0i64);
       self.used = 0;
     }
