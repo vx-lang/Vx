@@ -3629,7 +3629,7 @@ impl<'a> TypeChecker<'a> {
                     name.map(AssignmentTarget::ValueOnly).unwrap_or_default();
             } else {
                 if !self.speculating && op.is_none() {
-                    holders = self.store_holders_through(base, &root);
+                    holders = self.store_holders_through(base, root_use);
                 }
                 self.current_assignment_target = self.borrow_holder_target(root_use);
             }
@@ -7853,7 +7853,14 @@ fn main() -> i32 { return f(9); }";
         );
         assert_eq!(checker.current_param_use(&use_of("p", Some(later))), None);
         assert_eq!(checker.binding_ref_provenance("p"), None);
-        assert_eq!(checker.binding_store_target("p"), None);
+        assert_eq!(
+            checker.binding_store_target_of_use(&use_of("p", Some(later))),
+            None
+        );
+        assert_eq!(
+            checker.binding_store_target_of_use(&use_of("p", Some(param))),
+            Some(RefProvenance::External)
+        );
         assert!(!checker.is_foreign_view_var("p"));
         let b = &checker.borrow;
         assert!(b.current_params.contains_key(&param));
@@ -7865,7 +7872,10 @@ fn main() -> i32 { return f(9); }";
         assert!(checker.is_foreign_view_var("p"));
         checker.insert_local("p".into(), i32_ty, later);
         assert_eq!(checker.binding_ref_provenance("p"), None);
-        assert_eq!(checker.binding_store_target("p"), None);
+        assert_eq!(
+            checker.binding_store_target_of_use(&use_of("p", Some(later))),
+            None
+        );
         assert!(!checker.is_foreign_view_var("p"));
     }
 

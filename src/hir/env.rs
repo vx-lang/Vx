@@ -2441,7 +2441,19 @@ impl<'a> TypeChecker<'a> {
     /// Where the reference in the variable that `name` names here points. A reference
     /// parameter points at memory of the caller until an assignment gives it a new value.
     pub(crate) fn binding_ref_provenance(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+        self.ref_provenance_of_local(self.local_of(name)?)
+    }
+
+    /// [`Self::binding_ref_provenance`] for the variable of the use `id`, also when a nearer
+    /// variable of its name hides it. `None` when no open scope has that variable.
+    pub(crate) fn binding_ref_provenance_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<RefProvenance> {
+        self.ref_provenance_of_local(self.local_with_depth(id)?.0)
+    }
+
+    fn ref_provenance_of_local(&self, local: crate::syntax::LocalId) -> Option<RefProvenance> {
         if let Some(provenance) = self.borrow.ref_provenance.get(&local) {
             return Some(*provenance);
         }
@@ -2450,10 +2462,10 @@ impl<'a> TypeChecker<'a> {
             .map(|_| RefProvenance::External)
     }
 
-    /// Where the reference parameter that `name` names here points. `None` when `name` names a
-    /// local variable or a parameter that is not a reference.
-    pub(crate) fn ref_param_provenance(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+    /// Where the reference parameter of the use `id` points. `None` when `id` names a local
+    /// variable or a parameter that is not a reference.
+    pub(crate) fn ref_param_provenance(&self, id: &IdentifierExpr) -> Option<RefProvenance> {
+        let (local, _, _) = self.local_with_depth(id)?;
         let ty = self.borrow.current_params.get(&local)?;
         Self::is_ref_type(ty).then(|| {
             let assigned = self.borrow.ref_provenance.get(&local);
@@ -2461,14 +2473,14 @@ impl<'a> TypeChecker<'a> {
         })
     }
 
-    /// Sets where the variable that `name` names here points. `None` forgets it.
+    /// Sets where the variable of the use `id` points. `None` forgets it.
     pub(crate) fn set_binding_ref_provenance(
         &mut self,
-        name: &crate::symbol::Symbol,
+        id: &IdentifierExpr,
         provenance: Option<RefProvenance>,
     ) {
         // An assignment to an undeclared name reaches this with a name in no scope.
-        if let Some(local) = self.local_of(name) {
+        if let Some((local, _, _)) = self.local_with_depth(id) {
             self.set_ref_provenance_of(local, provenance);
         }
     }
@@ -2485,22 +2497,23 @@ impl<'a> TypeChecker<'a> {
         };
     }
 
-    /// Where a write through the `&mut` that the variable `name` names here holds lands. See
+    /// Where a write through the `&mut` that the variable of the use `id` holds lands, also when
+    /// a nearer variable of its name hides it. `None` when no open scope has that variable. See
     /// `BorrowCx::store_targets`.
-    pub(crate) fn binding_store_target(&self, name: &str) -> Option<RefProvenance> {
-        let local = self.local_of(name)?;
+    pub(crate) fn binding_store_target_of_use(&self, id: &IdentifierExpr) -> Option<RefProvenance> {
+        let (local, _, _) = self.local_with_depth(id)?;
         self.borrow.store_targets.get(&local).copied()
     }
 
-    /// Sets where a write through the variable that `name` names here lands. `None` forgets it.
+    /// Sets where a write through the variable of the use `id` lands. `None` forgets it.
     pub(crate) fn set_binding_store_target(
         &mut self,
-        name: &crate::symbol::Symbol,
+        id: &IdentifierExpr,
         target: Option<RefProvenance>,
     ) {
         // An assignment or `&mut` call argument naming an undeclared variable reaches this with
         // a name in no scope.
-        if let Some(local) = self.local_of(name) {
+        if let Some((local, _, _)) = self.local_with_depth(id) {
             self.set_store_target_of(local, target);
         }
     }
@@ -2521,6 +2534,15 @@ impl<'a> TypeChecker<'a> {
     /// view of memory from a raw pointer. See `BorrowCx::foreign_views`.
     pub(crate) fn foreign_view_provenance(&self, name: &str) -> Option<Option<RefProvenance>> {
         let local = self.local_of(name)?;
+        self.borrow.foreign_views.get(&local).copied()
+    }
+
+    /// [`Self::foreign_view_provenance`] for the variable of the use `id`.
+    pub(crate) fn foreign_view_provenance_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> Option<Option<RefProvenance>> {
+        let (local, _, _) = self.local_with_depth(id)?;
         self.borrow.foreign_views.get(&local).copied()
     }
 

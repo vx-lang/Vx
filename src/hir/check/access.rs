@@ -3019,8 +3019,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some(p) = Self::foreign_view_pointer(place) {
                     return self.ref_provenance_of(p);
                 }
-                if let Some((base, path)) = Self::extract_base_and_path(&b.expr) {
-                    if let Some(provenance) = self.foreign_view_provenance(&base) {
+                if let Some((_, path)) = Self::extract_base_and_path(&b.expr) {
+                    let base = crate::hir::places::root_use(&b.expr).expect("a place has a root");
+                    if let Some(provenance) = self.foreign_view_provenance_of_use(base) {
                         return provenance;
                     }
                     // `&m.slot` reaches the caller's memory through `m`. `&m` is the address
@@ -3028,11 +3029,11 @@ impl<'a> TypeChecker<'a> {
                     let through_the_parameter = if path.is_empty() {
                         None
                     } else {
-                        self.ref_param_provenance(&base)
+                        self.ref_param_provenance(base)
                     };
                     Some(
                         through_the_parameter
-                            .unwrap_or_else(|| RefProvenance::Local(self.frame_depth_of(&base))),
+                            .unwrap_or_else(|| RefProvenance::Local(self.frame_depth_of(base))),
                     )
                 } else if self.drops_frees_borrowed_temporary(place) {
                     // `&make()` of a struct that is dropped at the end of the statement.
@@ -3045,7 +3046,7 @@ impl<'a> TypeChecker<'a> {
             // A bare reference variable: a reference parameter is external; a local binding carries
             // whatever provenance we recorded at its `let`. An untracked reference identifier is
             // left unresolved (`None`) rather than guessed, to avoid false escapes.
-            Expr::Identifier(id) => self.binding_ref_provenance(&id.name),
+            Expr::Identifier(id) => self.binding_ref_provenance_of_use(id),
             // A call yielding a reference reborrows from its reference arguments: local iff any
             // reference argument is local (e.g. `identity(&x)` for a local `x`).
             Expr::FunctionCall(fc) => {
@@ -3175,10 +3176,10 @@ impl<'a> TypeChecker<'a> {
         Self::join_provenances(parts.map(|e| self.ref_provenance_of(e)).collect())
     }
 
-    /// [`Self::scope_depth_of`], except that in a closure body a variable from outside the
+    /// [`Self::scope_depth_of_use`], except that in a closure body a variable from outside the
     /// closure is at the closure's depth: each call copies it into the call's own frame.
-    fn frame_depth_of(&self, name: &str) -> usize {
-        let depth = self.scope_depth_of(name);
+    fn frame_depth_of(&self, id: &IdentifierExpr) -> usize {
+        let depth = self.scope_depth_of_use(id);
         match self.mono.closure_depths.last() {
             Some(&closure) if depth < closure => closure,
             _ => depth,
