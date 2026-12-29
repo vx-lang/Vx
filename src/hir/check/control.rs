@@ -2245,8 +2245,7 @@ impl<'a> TypeChecker<'a> {
                         let mut bound = Vec::new();
                         pattern_binders(&arm.pattern, &mut bound);
                         for binder in &bound {
-                            let local = self.local_of_use(binder);
-                            self.note_a_reference_from_a_raw_pointer(&binder.name, local, true);
+                            self.note_a_reference_from_a_raw_pointer(binder, true);
                         }
                     }
                     if !*binds_references {
