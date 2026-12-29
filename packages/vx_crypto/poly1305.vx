@@ -206,20 +206,18 @@ impl Poly1305 {
     }
     let n = msg.len();
     let mut at = 0;
-    // First fill a block that earlier calls started.
-    if self.used > 0 {
-      while at < n && self.used < BLOCK_BYTES {
-        self.buffer[self.used] = msg[at];
-        self.used = self.used + 1;
-        at = at + 1;
-      }
-      if self.used < BLOCK_BYTES {
-        return Result<void, Poly1305Error>::Ok();
-      }
-      let block = self.buffer.slice(0, BLOCK_BYTES);
-      self.absorb(&block, 0, 1i64 << 24i64);
-      self.used = 0;
+    // First fill the block that earlier calls started. With no such block, this fills a new one.
+    while at < n && self.used < BLOCK_BYTES {
+      self.buffer[self.used] = msg[at];
+      self.used = self.used + 1;
+      at = at + 1;
     }
+    if self.used < BLOCK_BYTES {
+      return Result<void, Poly1305Error>::Ok();
+    }
+    let block = self.buffer.slice(0, BLOCK_BYTES);
+    self.absorb(&block, 0, 1i64 << 24i64);
+    self.used = 0;
     while n - at >= BLOCK_BYTES {
       self.absorb(msg, at, 1i64 << 24i64);
       at = at + BLOCK_BYTES;
