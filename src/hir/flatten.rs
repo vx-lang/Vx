@@ -661,7 +661,7 @@ struct Lowerer<'r> {
     region_cancels_on_err: Option<Type>,
     /// The variables that the next task region moves or copies. The region starts with a
     /// `TaskTakes` for each one that is in a slot.
-    region_takes: Vec<Symbol>,
+    region_takes: Vec<IdentifierExpr>,
     /// Tensor-type side table `GID -> (element, shape)`, recorded as tensor-typed values are emitted.
     /// Tensor GIDs are content hashes, so codegen recovers a tensor's memref shape from here rather
     /// than by inverting the GID (which is impossible). Committed onto the worker.
@@ -5379,8 +5379,15 @@ impl<'r> Lowerer<'r> {
             Register(0),
             imm,
         );
-        for name in &takes {
-            match self.binding_named(name) {
+        for taken in &takes {
+            // The numbering pass gives a take the ID that its name finds at the `spawn`.
+            assert_eq!(
+                self.names.get(&taken.name),
+                taken.local.as_ref(),
+                "the task takes '{}' by an ID that its name does not find at its `spawn`",
+                taken.name
+            );
+            match self.binding_of(taken) {
                 Some(Binding::Slot { reg, .. }) => {
                     let reg = *reg;
                     self.emit_effect(Opcode::TaskTakes, reg, Register(0), 0);
@@ -5393,7 +5400,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // A reference that has no address in memory: the task reads what it names.
                 Some(Binding::Place { .. }) => {}
-                None => panic!("the task takes '{name}', which has no binding"),
+                None => panic!("the task takes '{}', which has no binding", taken.name),
             }
         }
         if launch.across {
