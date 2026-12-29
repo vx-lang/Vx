@@ -21,11 +21,7 @@ impl Drop for Noisy {
 }
 
 fn make() -> Option<((Noisy, Noisy), i32)> {
-  return Option<((Noisy, Noisy), i32)>::Some(((Noisy {
-    id: 1
-  }, Noisy {
-    id: 2
-  }), 0));
+  return Option<((Noisy, Noisy), i32)>::Some(((Noisy { id: 1 }, Noisy { id: 2 }), 0));
 }
 
 fn main() -> i32 {

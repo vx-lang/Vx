@@ -46,9 +46,7 @@ fn read_borrowed_enum(value : &Pair) -> i32 {
 }
 
 fn keep_owner_alive() -> void {
-  let pair = (Noisy {
-    id: 1
-  }, 7);
+  let pair = (Noisy { id: 1 }, 7);
   match OwnedField::Shared(&pair) {
     OwnedField::Shared((_, number)) => {
       print!("{} ", *number);
