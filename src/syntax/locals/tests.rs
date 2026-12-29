@@ -199,6 +199,70 @@ fn a_name_that_is_not_a_local_gets_no_id() {
     assert_eq!(uses(&f), [("LIMIT".to_string(), None), u("y", 0)]);
 }
 
+#[test]
+fn the_clauses_of_an_mlir_block_read_its_variables() {
+    // An `mlir!` block is a macro call until the macros expand.
+    let src = "fn f(out : &mut Tensor<i32, [?]>) -> void {
+                 let b = 1i32;
+                 let _w = unsafe { mlir!( inputs : (%o = out : memref<?xi32>), returns : i32,
+                     dialects : [\"arith\"], ensures : [writes_only(out[b..b + 1])]) {
+                   %c = arith.constant 0 : i32
+                   macro.yield %c : i32
+                 } };
+               }";
+    let tokens = crate::lexer::Lexer::new(src).tokenize();
+    let mut program = crate::parser::Parser::new(&tokens, src)
+        .parse()
+        .expect("parses");
+    let macros = crate::parser::MacroTable::new(std::iter::once(&program));
+    let defaults = crate::resolver::collect_trait_defaults(std::iter::once(&program));
+    (crate::parser::MacroExpander::new(&macros, &defaults))
+        .expand_module(&mut program)
+        .expect("macros expand");
+    let mut f = program.functions.remove(0);
+    number_locals(&mut f);
+    let mut clauses = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::InlineMlir(m) = e {
+            m.ensures.iter().for_each(|c| {
+                visit_expr(c, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        clauses.push((id.name.to_string(), id.local.map(|l| l.0)));
+                    }
+                })
+            });
+        }
+    });
+    assert_eq!(clauses, [u("out", 0), u("b", 1), u("b", 1)]);
+}
+
+#[test]
+fn the_topologies_of_a_reachable_predicate_read_their_variables() {
+    let f = numbered(
+        "fn f() -> i32 {
+           let mut p = 0i32;
+           let q = 1i32;
+           let _r = Reachable<Topology::NPU[q], Topology::NPU[touch(&mut p)]>;
+           return 0i32;
+         }",
+    );
+    let mut found = Vec::new();
+    visit_exprs(&f.body, &mut |e| {
+        if let Expr::TransferPredicate(t) = e {
+            for top in [&t.from, &t.to] {
+                if let Topology::NPU(index) = top {
+                    visit_expr(index, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+                        }
+                    });
+                }
+            }
+        }
+    });
+    assert_eq!(found, [u("q", 1), u("p", 0)]);
+}
+
 /// `f` after the checker added `let t = x;` at its start: a binder and a use with no ID.
 fn with_a_new_let(src: &str) -> Function {
     let mut f = numbered(src);
@@ -586,4 +650,72 @@ fn a_tensor_type_names_the_variable_in_scope_as_a_dimension() {
         Some(LocalId(1)),
         "the type of `let a` names the first `n`"
     );
+}
+
+#[test]
+fn a_use_in_the_index_of_a_device_gets_its_id() {
+    let f = numbered(
+        "fn f(i : i64) -> i64 {
+           let k = 2;
+           let _s = spawn on(Topology::NPU[i + k]) {
+             let _x = 1;
+           };
+           return 0;
+         }",
+    );
+    let Statement::LetDecl(s) = &f.body[1] else {
+        panic!("the second statement is `let _s`");
+    };
+    let Expr::SpawnOn(spawn) = &s.expr else {
+        panic!("the value of `let _s` is a `spawn on`");
+    };
+    let Topology::NPU(index) = &spawn.top else {
+        panic!("the region runs on `Topology::NPU[i + k]`");
+    };
+    let mut found = Vec::new();
+    visit_expr(index, &mut |e| {
+        if let Expr::Identifier(id) = e {
+            found.push((id.name.to_string(), id.local.map(|l| l.0)));
+        }
+    });
+    assert_eq!(found, [u("i", 0), u("k", 1)]);
+}
+
+#[test]
+fn the_device_of_a_transfer_and_the_lane_count_of_a_loop_read_their_variables() {
+    let f = numbered(
+        "fn f(i : i32, n : i32) -> void {
+           let a = 1;
+           let _b = transfer(a, Topology::Gpu[i]);
+           for _t in 0..4 across lanes(n) {
+           }
+         }",
+    );
+    let mut found = Vec::new();
+    let mut add = |e: &Expr| {
+        visit_expr(e, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                found.push((id.name.to_string(), id.local.map(|l| l.0)));
+            }
+        })
+    };
+    let Statement::LetDecl(b) = &f.body[1] else {
+        panic!("the second statement is a `let`");
+    };
+    let Expr::Transfer(t) = &b.expr else {
+        panic!("the value of `_b` is a transfer");
+    };
+    match t.device.as_ref().expect("the transfer names a device") {
+        Topology::GPU(index) | Topology::Custom(_, Some(index)) => add(index),
+        other => panic!("the device has an index: {other:?}"),
+    }
+    let Statement::ForLoop(l) = &f.body[2] else {
+        panic!("the third statement is a `for` loop");
+    };
+    add(l
+        .across
+        .as_ref()
+        .and_then(|a| a.share.as_ref())
+        .expect("the loop names a count"));
+    assert_eq!(found, [u("i", 0), u("n", 1)]);
 }

@@ -1,0 +1,62 @@
+//===- a_call_of_a_closure_after_a_condition_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A closure that changes `x` holds `x` until its last use. Here a branch or a loop calls the
+// closure after a condition that reads `x`, so the condition cannot read `x`.
+
+// CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+7]]:6: Cannot access 'x' because it is mutably borrowed. The closure 'f' changes it, so it holds it until the last use of 'f'.
+fn in_an_if() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  if x > 0 {
+    f();
+  }
+  return 0;
+}
+
+// CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+7]]:17: Cannot access 'x' because it is mutably borrowed. The closure 'f' changes it, so it holds it until the last use of 'f'.
+fn in_a_match() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  let y = match x {
+    2 => {
+      f();
+      1
+    }
+    _ => {
+      0
+    }
+  };
+  return y;
+}
+
+// CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+7]]:9: Cannot access 'x' because it is mutably borrowed. The closure 'f' changes it, so it holds it until the last use of 'f'.
+fn in_a_while_loop() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  while x < 3 {
+    f();
+  }
+  return 0;
+}
+
+// CHECK: 3 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

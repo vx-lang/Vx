@@ -91,8 +91,8 @@ pub fn give_new_ids(f: &mut Function) {
 
 /// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
 /// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
-/// its name. Only a drop can name a local that a nearer binder hides. A use with no ID is not
-/// checked yet.
+/// its name. Only a drop and the read of an extent (`t.$extent`) can name a local that a nearer
+/// binder hides. A use with no ID is not checked yet.
 pub fn check_locals(f: &mut Function) {
     let mut n = Numbering::new(Mode::Check, f);
     n.parameters(f);
@@ -407,6 +407,10 @@ impl Numbering {
             Statement::ExprStmt(e) => self.expr(&mut e.expr),
             Statement::ForLoop(l) => {
                 self.expr(&mut l.iterable);
+                // The count of `across lanes(n)` is read before the loop starts.
+                if let Some(n) = l.across.as_mut().and_then(|a| a.share.as_mut()) {
+                    self.expr(n);
+                }
                 self.open();
                 self.bind(&l.iter.as_str().into(), LocalKind::For, &mut l.local);
                 l.invariants.iter_mut().for_each(|e| self.expr(e));
@@ -496,15 +500,38 @@ impl Numbering {
         }
     }
 
+    /// The uses in the index of a device, such as `x` in `Topology::NPU[x]`.
+    fn topology(&mut self, t: &mut Topology) {
+        match t {
+            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => self.expr(e),
+            Topology::Slice(inner, start, end) => {
+                self.topology(inner);
+                self.expr(start);
+                self.expr(end);
+            }
+            Topology::Custom(_, Some(e)) => self.expr(e),
+            Topology::Custom(_, None)
+            | Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Current => {}
+        }
+    }
+
     fn expr(&mut self, e: &mut Expr) {
         match e {
             Expr::Identifier(id) => self.use_of(id),
             Expr::Number(_)
             | Expr::StringLiteral(_)
-            | Expr::TransferPredicate(_)
             | Expr::MemorySpace(_)
-            | Expr::Topology(_)
             | Expr::MacroCall(_) => {}
+            Expr::Topology(t) => self.topology(&mut t.top),
+            Expr::TransferPredicate(p) => {
+                self.topology(&mut p.from);
+                self.topology(&mut p.to);
+            }
             Expr::SizeOf(s) => self.ty(&mut s.target_ty),
             Expr::EnumVariant(v) => {
                 self.types(v.type_args.iter_mut().flatten());
@@ -512,7 +539,12 @@ impl Numbering {
                     self.expr(e);
                 }
             }
-            Expr::Transfer(t) => self.expr(&mut t.expr),
+            Expr::Transfer(t) => {
+                self.expr(&mut t.expr);
+                if let Some(device) = &mut t.device {
+                    self.topology(device);
+                }
+            }
             Expr::FunctionCall(c) => {
                 // A call that the compiler wrote with no ID calls a function.
                 if !(self.mode == Mode::GiveNew && c.local.is_none()) {
@@ -527,7 +559,16 @@ impl Numbering {
                 c.args.iter_mut().for_each(|e| self.expr(e));
             }
             Expr::Array(a) => a.elements.iter_mut().for_each(|e| self.expr(e)),
-            Expr::MemberAccess(m) => self.expr(&mut m.base),
+            Expr::MemberAccess(m) => {
+                // The read of an extent reads its parameter, also when a later `let` hides it.
+                let hidden_extent_read = self.mode == Mode::Check
+                    && m.member.as_ref() == "$extent"
+                    && matches!(&*m.base, Expr::Identifier(id)
+                        if id.local.is_some_and(|l| self.in_scope(l)));
+                if !hidden_extent_read {
+                    self.expr(&mut m.base);
+                }
+            }
             Expr::IndexAccess(i) => {
                 self.expr(&mut i.base);
                 self.expr(&mut i.index);
@@ -554,7 +595,10 @@ impl Numbering {
             Expr::Dereference(d) => self.expr(&mut d.expr),
             Expr::UnsafeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::ComptimeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
-            Expr::SpawnOn(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
+            Expr::SpawnOn(b) => {
+                self.topology(&mut b.top);
+                self.block_and_value(&mut b.stmts, b.ret.as_mut());
+            }
             Expr::TaskBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::StructInit(s) => {
                 self.types(s.type_args.iter_mut());
@@ -616,6 +660,7 @@ impl Numbering {
             Expr::InlineMlir(m) => {
                 m.inputs.iter_mut().for_each(|(_, e, _)| self.expr(e));
                 m.clobbers.iter_mut().for_each(|e| self.expr(e));
+                m.ensures.iter_mut().for_each(|e| self.expr(e));
             }
         }
     }

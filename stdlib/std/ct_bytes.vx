@@ -9,11 +9,15 @@
 // the strings only, never on their bytes. `core::ct` has the operations on one value. The
 // decapsulation of ML-KEM uses both: it compares a ciphertext with the one that it makes again,
 // and it picks the shared secret with the result. The two marks for Valgrind let a test check such
-// code for branches and memory addresses that depend on a secret.
+// code for branches and memory addresses that depend on a secret. `SecretBytes` holds a key or a
+// shared secret, and sets its bytes to 0 when the program frees it.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
+import core::ops;
+import core::reset;
 import core::slice;
+import std::entropy;
 import std::vec;
 
 /// A `Choice` that is true when `a` and `b` hold the same bytes. Strings of different lengths
@@ -44,6 +48,98 @@ pub fn ct_select_bytes(choice : Choice, a : &Slice<Secret<u8>>, b : &Slice<Secre
     out.push(choice.select(a[i], b[i]));
   }
   return out;
+}
+
+/// Secret bytes that are set to 0 when the program frees them, such as a key, a seed or a shared
+/// secret. `Drop` calls `wipe`, which writes the zeros with `core::reset`, so the optimizer keeps
+/// the write. A type with a `SecretBytes` field gets the wipe too, and it cannot be `Copy` (E3031).
+///
+/// It has no `push`: a vector that grows frees its old buffer, and nothing wipes that buffer.
+/// Give `from_vec` a vector made with the capacity that it needs. The limits of `core::reset`
+/// hold too: a register can keep a secret, and a program that stops with a panic runs no `Drop`.
+pub struct SecretBytes {
+  bytes : Vec<Secret<u8>>,
+}
+
+impl SecretBytes {
+  /// The bytes of `v`. The wipe covers all of the buffer of `v`, also past its length.
+  pub fn from_vec(v : Vec<Secret<u8>>) -> SecretBytes {
+    return SecretBytes { bytes : v };
+  }
+
+  /// A copy of the bytes of `s`.
+  pub fn from_slice(s : &Slice<Secret<u8>>) -> SecretBytes {
+    let mut v = Vec<Secret<u8>>::with_capacity(s.len());
+    for i in 0..s.len() {
+      v.push(s[i]);
+    }
+    return SecretBytes { bytes : v };
+  }
+
+  /// `n` random bytes from the operating system, for a key or a seed. The function wipes its plain
+  /// copy of the bytes before it returns.
+  pub fn random(entropy : &Entropy, n : i32) -> SecretBytes {
+    let mut plain = entropy.bytes(n);
+    let mut v = Vec<Secret<u8>>::with_capacity(n);
+    for i in 0..n {
+      v.push(secret(plain[i]));
+    }
+    plain.wipe();
+    return SecretBytes { bytes : v };
+  }
+
+  /// The number of bytes.
+  pub fn len(self : &SecretBytes) -> i32 {
+    return self.bytes.len();
+  }
+
+  /// The bytes from `from` to `to`, without `to`.
+  ///
+  /// # Panics
+  ///
+  /// When `from` is negative, `from` is past `to`, or `to` is past `len`.
+  pub fn slice(self : &SecretBytes, from : i32, to : i32) -> Slice<Secret<u8>> {
+    return self.bytes.slice(from, to);
+  }
+
+  /// Sets byte `index` to `value`.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is negative or not below `len`.
+  pub fn set(self : &mut SecretBytes, index : i32, value : Secret<u8>) -> void {
+    self.bytes.set(index, value);
+  }
+
+  /// Sets each byte of the buffer to 0, also past the length, with a write that the optimizer
+  /// keeps. The length stays.
+  pub fn wipe(self : &mut SecretBytes) -> void {
+    let p : *mut Secret<u8> = self.bytes.data;
+    unsafe { reset(p, self.bytes.capacity as usize); }
+  }
+}
+
+impl Index for SecretBytes {
+  type Output = Secret<u8>;
+
+  /// A reference to the byte at `index`. `k[i]` reads through this.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is negative or not below `len`.
+  fn index(self : &SecretBytes, index : i32) -> &Secret<u8> {
+    if index < 0 || index >= self.bytes.len {
+      panic("SecretBytes: index out of bounds");
+    }
+    return unsafe { &self.bytes.data[index] };
+  }
+}
+
+impl Drop for SecretBytes {
+  /// Wipes the bytes. Then the vector frees its buffer.
+  fn drop(self : &mut SecretBytes) -> void {
+    self.wipe();
+  }
 }
 
 extern {

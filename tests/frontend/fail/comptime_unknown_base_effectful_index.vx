@@ -12,7 +12,7 @@ fn touch(value : &mut i32) -> i32 {
   return 0i32;
 }
 
-fn main(values : Tensor<i32, [1]>) -> i32 {
+fn run(values : Tensor<i32, [1]>) -> i32 {
   let mut index_outer : i32 = 0i32;
   // CHECK: Error[E3033]{{.*}}writes to 'index_outer'
   let value = comptime {
@@ -21,4 +21,8 @@ fn main(values : Tensor<i32, [1]>) -> i32 {
     7i32
   };
   return value;
+}
+
+fn main() -> i32 {
+  return 0;
 }

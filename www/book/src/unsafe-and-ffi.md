@@ -326,6 +326,11 @@ pointer and a length would not qualify, because passing a mismatched pair breaks
 Use `safe` sparingly. It is a promise the compiler cannot verify, and it is the one place in an
 `extern` block where a mistake is silent.
 
+A `safe` function cannot let C code make or change a value that its own file cannot make. Such a
+value has a type with an invariant, or a field that the file cannot set, such as the private
+field of `Files`. So a `safe` function cannot return such a value, or take a `&mut` or a `*mut` to
+one (E8015).
+
 ## Calling Vx from C
 
 An object file exports only the functions marked `extern`. Every other function the program

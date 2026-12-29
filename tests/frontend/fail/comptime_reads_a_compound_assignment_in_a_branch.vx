@@ -11,7 +11,7 @@
 // cannot be worked out (E3033). The compiler used to fold it to 10: it took 5 as the value of
 // `x` after the `+=`, and kept the value that the branch wrote.
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let mut x : i32 = 10i32;
   if argc > 1i32 {
     x += 5i32;
@@ -22,4 +22,9 @@ fn main(argc : i32) -> i32 {
   };
   print(y);
   return 0;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

@@ -478,7 +478,7 @@ impl<'a> TypeChecker<'a> {
         let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
         let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
-            let lt = self.check_expr_type_flag(lhs, consume);
+            let lt = self.check_left_operand(lhs, rhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
             (lt, rt)
         } else if lhs_untyped_lit && !rhs_untyped_lit {
@@ -486,10 +486,22 @@ impl<'a> TypeChecker<'a> {
             let lt = self.check_expr_expecting(lhs, Some(rt.clone()), consume);
             (lt, rt)
         } else {
-            let lt = self.check_expr_type_flag(lhs, consume);
+            let lt = self.check_left_operand(lhs, rhs, consume);
             let rt = self.check_expr_type_flag(rhs, consume);
             (lt, rt)
         }
+    }
+
+    /// Checks `lhs`, the left operand. The right operand `rhs` runs after it (E1 in
+    /// `borrow_check_sequence_points_for_calls.md`), so each variable that `rhs` uses keeps its
+    /// borrows while `lhs` runs.
+    fn check_left_operand(&mut self, lhs: &mut Expr, rhs: &Expr, consume: bool) -> Type {
+        let mut later = std::collections::HashSet::new();
+        Self::extract_uses_expr(rhs, &mut later);
+        let started = self.start_the_operands(later);
+        let ty = self.check_expr_type_flag(lhs, consume);
+        self.end_the_operands(started);
+        ty
     }
 
     /// A number beside a vector applies to each lane: `v * 2.0` is `v * splat(2.0)`. When

@@ -1801,7 +1801,9 @@ pub fn is_modelled(e: &Expr) -> bool {
 
 /// `e` with each name in `names` replaced by its expression: a callee's `requires` with the call's
 /// arguments in place of the parameters. The kinds of expression `is_modelled` accepts are
-/// walked, and so are method calls such as `v.len()`. Anything else is left as it is.
+/// walked, and so are method calls such as `v.len()` and reads such as `*r`. The checker reads
+/// `*r` as the place behind `r`, so an `r` of the callee must not stay. Anything else is left as
+/// it is.
 pub fn substitute_names(
     e: &Expr,
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
@@ -1923,6 +1925,11 @@ fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Ex
             type_args: m.type_args.clone(),
             args: m.args.iter().map(|a| *sub(a)).collect(),
             span: m.span,
+        }),
+        Expr::Dereference(d) => Expr::Dereference(DereferenceExpr {
+            expr: sub(&d.expr),
+            ty: d.ty.clone(),
+            span: d.span,
         }),
         _ => e.clone(),
     }

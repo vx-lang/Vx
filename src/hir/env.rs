@@ -736,7 +736,7 @@ impl<'a> GlobalAstEnv<'a> {
             // Whatever this one calls can be reached from a compile-time context too.
             let mut uses = std::collections::HashSet::new();
             for stmt in &func.body {
-                TypeChecker::extract_uses_stmt(stmt, &mut uses);
+                TypeChecker::extract_use_names_stmt(stmt, &mut uses);
             }
             pending.extend(uses);
             self.comptime_bodies
@@ -765,11 +765,51 @@ impl<'a> GlobalAstEnv<'a> {
     }
 }
 
+/// What holds a borrow: a variable, a task, or the hold of a task on what it copied
+/// (`task/suffix`). A variable of the function has its ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Holder {
+    pub name: String,
+    pub local: Option<crate::syntax::LocalId>,
+}
+
+impl Holder {
+    /// Whether a use of `name` with the ID `local` can be a use of this holder: the same name,
+    /// and the same ID when both have one.
+    pub(crate) fn may_be_used_as(&self, name: &str, local: Option<crate::syntax::LocalId>) -> bool {
+        self.name == name && (local.is_none() || self.local.is_none() || local == self.local)
+    }
+}
+
+/// A use of a name in the program, with the variable that it names. `local` is `None` for a
+/// name with no variable, such as a function that a call names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Use {
+    pub(crate) name: crate::symbol::Symbol,
+    pub(crate) local: Option<crate::syntax::LocalId>,
+}
+
+impl Use {
+    pub(crate) fn of(id: &IdentifierExpr) -> Self {
+        Self {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
+    pub(crate) fn by_name(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            local: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BorrowRecord {
     pub is_mut: bool,
     pub scope_depth: usize,
-    pub borrower_name: Option<String>,
+    pub borrower: Option<Holder>,
     pub path: Vec<String>,
     /// A borrow that the previous pass of a loop may have left: the block of that loop's body
     /// in the borrow context. `None` for a borrow the checker saw being made.
@@ -780,9 +820,19 @@ pub struct BorrowRecord {
 }
 
 impl BorrowRecord {
+    /// The name of what holds the borrow.
+    pub fn holder_name(&self) -> Option<&str> {
+        self.borrower.as_ref().map(|h| h.name.as_str())
+    }
+
+    /// Whether `holder` holds the borrow.
+    pub fn is_held_by(&self, holder: &Holder) -> bool {
+        self.borrower.as_ref() == Some(holder)
+    }
+
     /// Whether the two records are the same borrow, made at any scope depth or pass.
     pub fn same_borrow(&self, other: &BorrowRecord) -> bool {
-        self.borrower_name == other.borrower_name
+        self.borrower == other.borrower
             && self.path == other.path
             && self.is_mut == other.is_mut
             && self.through_reference == other.through_reference
@@ -796,9 +846,11 @@ pub(crate) enum AssignmentTarget {
     /// Not stored into a binding or match scrutinee (for example, a standalone expression).
     #[default]
     None,
-    /// A binding or place root that can hold a reference, with the scope depth of that holder.
+    /// A binding or place root that can hold a reference, with its ID and the scope depth of that
+    /// holder.
     BorrowHolder {
         name: crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
         depth: usize,
     },
     /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
@@ -817,9 +869,13 @@ impl AssignmentTarget {
         }
     }
 
-    pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
+    /// The variable that holds the borrows of the value.
+    pub(crate) fn holder(&self) -> Option<Holder> {
         match self {
-            Self::BorrowHolder { name, .. } => Some(name.clone()),
+            Self::BorrowHolder { name, local, .. } => Some(Holder {
+                name: name.to_string(),
+                local: *local,
+            }),
             _ => None,
         }
     }
@@ -835,9 +891,13 @@ impl AssignmentTarget {
         }
     }
 
-    pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
+    pub(crate) fn depth_for(&self, holder: &Holder) -> Option<usize> {
         match self {
-            Self::BorrowHolder { name, depth } if name.as_ref() == holder => Some(*depth),
+            Self::BorrowHolder { name, local, depth }
+                if name.as_ref() == holder.name && *local == holder.local =>
+            {
+                Some(*depth)
+            }
             _ => None,
         }
     }
@@ -942,13 +1002,18 @@ pub struct TypeChecker<'a> {
     pub(crate) borrow_clause_errors: std::collections::HashSet<(Span, String)>,
     pub errors: crate::diagnostic::DiagnosticsVec,
     pub(crate) in_unsafe_block: bool,
-    /// The variables that hold a token of `transfer_async`, with the place of their `let` and
-    /// the depth of their scope. Each one must be waited before its scope ends (E6036).
-    pub(crate) tokens: Vec<(crate::symbol::Symbol, Span, usize)>,
+    /// The variables that hold a token of `transfer_async`, each as a use at its `let`, with
+    /// the depth of its scope. Each one must be waited before its scope ends (E6036).
+    pub(crate) tokens: Vec<(IdentifierExpr, usize)>,
     /// The next block with a separate value is the body of a closure. Its value then gets the
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
     pub(crate) closure_body_next: bool,
+    /// The next block keeps the type of its last statement in `last_statement_type`. The body
+    /// of a task that is a statement asks for it: the last value of the body is a statement
+    /// there, and E3060 needs its type.
+    pub(crate) last_statement_type_next: bool,
+    pub(crate) last_statement_type: Option<Type>,
     /// Whether a statement of the block that the checker finished last has the type `!`, as a
     /// call of a `-> !` method has. No path reaches the end of such a block.
     pub(crate) last_block_has_a_never_statement: bool,
@@ -1009,7 +1074,8 @@ pub struct TypeChecker<'a> {
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
     /// The names that `?n` gives the run-time extents of the parameters of the function being
     /// checked: for each, the parameter whose extent it is first, and the axis.
-    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    pub(crate) extent_homes:
+        HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.
@@ -1062,8 +1128,6 @@ pub struct TypeChecker<'a> {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    /// Names of all `let` bindings in this function, including bindings outside the current scope.
-    pub(crate) declared_names: crate::hir::check_state::TrackedSet<crate::symbol::Symbol>,
     pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
     pub(crate) declared_mut_vars: Vec<(
@@ -1087,13 +1151,16 @@ pub struct TypeChecker<'a> {
     /// The copy gets no W1004, and a change of the copy is a change of that variable.
     pub(crate) task_copies:
         std::collections::HashMap<crate::syntax::LocalId, crate::syntax::LocalId>,
-    /// One frame for each call being checked: the variables that the call can change. Their
-    /// prover facts end after the call, because its `requires` is proved before it runs.
+    /// One frame for each call being checked: the variables that the call can change, by ID.
+    /// Their prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
-    pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
+    pub(crate) fact_change_frames: Vec<Vec<(crate::hir::prover::Var, bool)>>,
     /// The locals that hold a `&mut` made from a raw pointer, as `r` after
     /// `let r = unsafe { &mut *p }`. A write through one ends the facts about elements.
     pub(crate) references_from_raw_pointers: std::collections::HashSet<crate::syntax::LocalId>,
+    /// The place behind each local that holds a reference to it, as `x` for `r` after
+    /// `let r = &x;`. The prover reads `*r` as `x`.
+    pub(crate) places_behind_references: crate::hir::check::reference_places::ReferencePlaces,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
     /// The values that the function must give back with their invariant, at each `return`.
@@ -1107,7 +1174,7 @@ pub struct TypeChecker<'a> {
     /// The types whose invariants the compiler did not prove, because no solver can run.
     pub invariants_not_proved: std::collections::BTreeSet<String>,
     /// The variables whose invariant the last loop that the checker started keeps.
-    pub(crate) invariants_a_loop_keeps: Vec<String>,
+    pub(crate) invariants_a_loop_keeps: Vec<crate::hir::prover::Var>,
     /// `--prove-library-invariants`: prove the invariants of the types of `core` and `std` too.
     pub prove_library_invariants: bool,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
@@ -1217,6 +1284,8 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: false,
             tokens: Vec::new(),
             closure_body_next: false,
+            last_statement_type_next: false,
+            last_statement_type: None,
             last_block_has_a_never_statement: false,
             in_unsafe_fn: false,
             in_written_unsafe_block: false,
@@ -1258,7 +1327,6 @@ impl<'a> TypeChecker<'a> {
             current_let_local: None,
             used_vars: Default::default(),
             declared_vars: Vec::new(),
-            declared_names: Default::default(),
             proof_cache: None,
             declared_mut_vars: Vec::new(),
             literal_typed_lets: vec![Rc::default()],
@@ -1267,6 +1335,7 @@ impl<'a> TypeChecker<'a> {
             task_copies: std::collections::HashMap::new(),
             fact_change_frames: Vec::new(),
             references_from_raw_pointers: std::collections::HashSet::new(),
+            places_behind_references: Default::default(),
             old_values: crate::hir::check::old_values::OldValues::default(),
             invariant_goals: Vec::new(),
             secret_reads: std::collections::HashSet::new(),
@@ -1350,6 +1419,7 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets.pop();
         self.assert_scope_tables_in_step();
         let mut declared_here = std::collections::HashSet::new();
+        let mut declared_locals = std::collections::HashSet::new();
         if let Some(vars) = popped {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable. The value of an
@@ -1374,6 +1444,9 @@ impl<'a> TypeChecker<'a> {
                 let ending: Vec<_> = locals().map(|(var, _)| var).collect();
                 self.forget_value_facts_about_vars(&ending);
             }
+            declared_locals = (vars.values())
+                .flat_map(|v| v.locals().map(|(local, _)| local))
+                .collect();
             declared_here = Rc::try_unwrap(vars).map_or_else(
                 |vars| vars.keys().cloned().collect(),
                 |vars| vars.into_keys().collect(),
@@ -1383,15 +1456,19 @@ impl<'a> TypeChecker<'a> {
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
-        // even when an outer variable has the same name.
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it.
+        // A borrow that an outer variable of the same name holds stays.
         let pending = self.borrow.pending_lets.clone();
         let scopes = &self.scopes;
-        self.borrow.retain_scope(depth, |name| {
-            if declared_here.contains(name) {
+        self.borrow.retain_scope(depth, |holder| {
+            let of_this_scope = match holder.local {
+                Some(local) => declared_locals.contains(&local),
+                None => declared_here.contains(holder.name.as_str()),
+            };
+            if of_this_scope {
                 return None;
             }
-            Self::holder_depth(scopes, &pending, name)
+            Self::holder_depth(scopes, &pending, holder)
         });
     }
 
@@ -1434,10 +1511,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The compile-time value of the variable that `id` names: its local, also when a nearer
-    /// variable of its name hides it, or the variable of its name here when it has no ID.
+    /// variable of its name hides it. A use with no ID names no variable.
     pub(crate) fn known_value_of(&self, id: &IdentifierExpr) -> Option<&Value> {
         let Some(local) = id.local else {
-            return self.known_value(&id.name);
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         (self.consteval.env.iter().zip(&self.scopes)).find_map(|(values, names)| {
             let declares = names.get(&id.name)?.locals().any(|(l, _)| l == local);
@@ -1474,43 +1552,56 @@ impl<'a> TypeChecker<'a> {
         out
     }
 
-    /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
-    /// declares `name`, or the depth of a `let` that declares it once its value is checked.
+    /// The depth to which a borrow that `holder` holds lasts: one past the innermost scope that
+    /// declares its variable, also when a later variable of its name hides it, or the depth of
+    /// its `let` once the value of that `let` is checked.
     pub(crate) fn holder_depth(
         scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
-        pending_lets: &[(String, usize)],
-        name: &str,
+        pending_lets: &[(Holder, usize)],
+        holder: &Holder,
     ) -> Option<usize> {
-        let declared = scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1);
-        let pending = pending_lets
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
+        let pending = (pending_lets.iter().rev())
+            .find(|(p, _)| p.may_be_used_as(&holder.name, holder.local))
             .map(|(_, d)| *d);
-        declared.max(pending)
+        Self::declared_depth(scopes, holder).max(pending)
     }
 
-    pub(crate) fn declared_holder_depth(&self, name: &str) -> Option<usize> {
-        self.scopes
-            .iter()
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1)
+    /// [`Self::holder_depth`] in the scopes of now.
+    pub(crate) fn holder_depth_of(&self, holder: &Holder) -> Option<usize> {
+        Self::holder_depth(&self.scopes, &self.borrow.pending_lets, holder)
     }
 
-    pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
-        if let Some(depth) = self.current_assignment_target.depth_for(name) {
+    /// One past the innermost scope that declares the variable of `holder`, also when a later
+    /// variable of its name hides it.
+    pub(crate) fn declared_holder_depth(&self, holder: &Holder) -> Option<usize> {
+        Self::declared_depth(&self.scopes, holder)
+    }
+
+    fn declared_depth(
+        scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+        holder: &Holder,
+    ) -> Option<usize> {
+        let declares = |s: &HashMap<crate::symbol::Symbol, ScopeVar>| {
+            let var = s.get(holder.name.as_str());
+            match holder.local {
+                Some(l) => var.is_some_and(|v| v.of_local(l).is_some()),
+                None => var.is_some(),
+            }
+        };
+        scopes.iter().rposition(|s| declares(s)).map(|i| i + 1)
+    }
+
+    pub(crate) fn borrow_holder_depth(&self, holder: &Holder) -> usize {
+        if let Some(depth) = self.current_assignment_target.depth_for(holder) {
             return depth;
         }
-        self.declared_holder_depth(name)
+        self.declared_holder_depth(holder)
             .unwrap_or(self.scopes.len())
     }
 
-    pub(crate) fn target_borrow_depth(&self, holder: Option<&str>) -> usize {
-        if let Some(name) = holder {
-            return self.borrow_holder_depth(name);
+    pub(crate) fn target_borrow_depth(&self, holder: Option<&Holder>) -> usize {
+        if let Some(holder) = holder {
+            return self.borrow_holder_depth(holder);
         }
         self.current_assignment_target
             .borrow_depth()
@@ -1547,14 +1638,13 @@ impl<'a> TypeChecker<'a> {
         for (base, mut record) in added {
             // A task's borrows last until its join, past the statement that starts it.
             if record
-                .borrower_name
-                .as_deref()
+                .holder_name()
                 .is_some_and(|n| self.borrow.is_running_task(n))
             {
                 self.borrow.record_again(&base, record);
                 continue;
             }
-            if record.borrower_name.is_none()
+            if record.borrower.is_none()
                 && matches!(
                     self.current_assignment_target,
                     AssignmentTarget::Scrutinee(scrutinee_depth)
@@ -1564,10 +1654,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.record_again(&base, record);
                 continue;
             }
-            let Some(held_at) = record
-                .borrower_name
-                .as_deref()
-                .and_then(|n| Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n))
+            let Some(held_at) = (record.borrower.as_ref()).and_then(|h| self.holder_depth_of(h))
             else {
                 continue;
             };
@@ -1586,18 +1673,17 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_borrows_since(
         &mut self,
         before: &crate::hir::borrow_cx::BorrowTable,
-        holder: Option<&str>,
+        holder: Option<&Holder>,
     ) {
-        let held = |n: &str| {
-            holder != Some(n)
-                && (self.borrow.is_running_task(n)
-                    || Self::holder_depth(&self.scopes, &self.borrow.pending_lets, n).is_some())
+        let held = |h: &Holder| {
+            holder != Some(h)
+                && (self.borrow.is_running_task(&h.name) || self.holder_depth_of(h).is_some())
         };
         let unheld: Vec<_> = self
             .borrow
             .added_copies_since(before)
             .into_iter()
-            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .filter(|(_, r)| !r.borrower.as_ref().is_some_and(held))
             .collect();
         self.borrow.forget_one_copy_each(unheld);
     }
@@ -1633,6 +1719,80 @@ impl<'a> TypeChecker<'a> {
     /// The local that `name` is in the innermost scope that declares it.
     pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
+    }
+
+    /// The holder of a borrow that `name` names here. The variable of a `let` whose value the
+    /// checker checks now is not in scope yet, so it gets the ID of that `let`. A task has no ID.
+    pub(crate) fn holder_of(&self, name: &str) -> Holder {
+        let local = match &self.current_let_local {
+            Some((n, local)) if n.as_ref() == name => Some(*local),
+            _ => self.local_of(name),
+        };
+        Holder {
+            name: name.to_string(),
+            local,
+        }
+    }
+
+    /// The variable of the use `id`. When the name finds a task's copy of that variable here, the
+    /// copy. After `let r = r.f` declares the new `r`, the use `r` in the value is still the
+    /// outer `r`.
+    fn local_of_this_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
+        let found = self.local_of(&id.name);
+        match id.local {
+            Some(used)
+                if found.is_some_and(|f| self.copied_local(f) == self.copied_local(used)) =>
+            {
+                found
+            }
+            Some(used) => Some(used),
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
+        }
+    }
+
+    /// The use `id` as a holder of borrows, as [`Self::local_of_this_use`] finds its variable.
+    pub(crate) fn holder_of_use(&self, id: &IdentifierExpr) -> Holder {
+        Holder {
+            name: id.name.to_string(),
+            local: self.local_of_this_use(id),
+        }
+    }
+
+    /// The variable of the use `id` as the target of a store, which holds the borrows of the
+    /// value until the scope of that variable ends.
+    pub(crate) fn borrow_holder_target(&self, id: &IdentifierExpr) -> AssignmentTarget {
+        let holder = self.holder_of_use(id);
+        AssignmentTarget::BorrowHolder {
+            depth: self
+                .declared_holder_depth(&holder)
+                .unwrap_or(self.scopes.len()),
+            name: id.name.clone(),
+            local: holder.local,
+        }
+    }
+
+    /// The use `id` as a key of the borrow table, as [`Self::local_of_this_use`] finds its
+    /// variable.
+    pub(crate) fn borrowed_var_of_use(
+        &self,
+        id: &IdentifierExpr,
+    ) -> crate::hir::borrow_cx::BorrowedVar {
+        crate::hir::borrow_cx::BorrowedVar {
+            name: id.name.clone(),
+            local: self.local_of_this_use(id),
+        }
+    }
+
+    /// The variable that `name` finds here, as a holder: the source of a copy, or a holder whose
+    /// borrows the checker looks up. In the value of `let r = r.f`, `r` is the outer `r`.
+    pub(crate) fn visible_holder(&self, name: &str) -> Holder {
+        Holder {
+            name: name.to_string(),
+            local: self.local_of(name),
+        }
     }
 
     /// What `name` finds here, as a key of the borrow table.
@@ -1679,8 +1839,8 @@ impl<'a> TypeChecker<'a> {
 
     /// Record that the code changes the variable `name`. A name that is not a local is not
     /// recorded.
-    pub(crate) fn note_changed(&mut self, name: &str) {
-        if let Some(local) = self.local_of(name) {
+    pub(crate) fn note_changed(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
             self.changed_vars.insert(local);
         }
     }
@@ -1699,7 +1859,8 @@ impl<'a> TypeChecker<'a> {
     /// this stops the compiler.
     pub(crate) fn lookup_local(&self, id: &IdentifierExpr) -> Option<&(Type, Topology)> {
         let Some(l) = id.local else {
-            return self.lookup(id.name.as_ref());
+            assert_names_no_variable(&self.scopes, id);
+            return None;
         };
         let found = (self.scopes.iter().rev()).find_map(|s| s.get(&id.name)?.of_local(l));
         assert!(
@@ -1715,17 +1876,13 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn local_of_use(&self, id: &IdentifierExpr) -> Option<crate::syntax::LocalId> {
         match id.local {
             Some(l) => self.lookup_local(id).map(|_| l),
-            None => self.local_of(id.name.as_ref()),
+            None => {
+                assert_names_no_variable(&self.scopes, id);
+                None
+            }
         }
     }
 
-    /// Whether `fact` names a local that a nearer variable of its name hides here.
-    pub(crate) fn names_a_hidden_local(&self, fact: &crate::hir::check_state::Fact) -> bool {
-        (fact.vars().into_iter().flatten())
-            .any(|v| v.local.is_some() && self.local_of(&v.name) != v.local)
-    }
-
-    /// The variable `name` here, for the prover.
     /// Whether the local `l` is a variable of an open scope, also a hidden one.
     pub(crate) fn is_a_local_in_scope(&self, l: crate::syntax::LocalId) -> bool {
         self.is_a_local_of_the_first_scopes(l, self.scopes.len())
@@ -1741,6 +1898,7 @@ impl<'a> TypeChecker<'a> {
         (self.scopes[..depth].iter()).any(|s| s.values().any(|v| v.locals().any(|(x, _)| x == l)))
     }
 
+    /// The variable `name` here, for the prover.
     pub(crate) fn var(&self, name: &crate::symbol::Symbol) -> crate::hir::prover::Var {
         crate::hir::prover::Var {
             name: name.clone(),
@@ -1756,11 +1914,29 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// As `var_of_use`, but a use whose local no open scope declares keeps that local, with no
+    /// assert. A probe can check an expression before the scope of its variables opens, as
+    /// `check_spawn` does for the last value of a task. Such a variable has no facts here.
+    pub(crate) fn var_of_use_without_assert(&self, id: &IdentifierExpr) -> crate::hir::prover::Var {
+        crate::hir::prover::Var {
+            name: id.name.clone(),
+            local: id.local,
+        }
+    }
+
     /// `e` for the prover: each name in it with no ID gets the local that the name is here. A
     /// name that a closure in `e` declares gets none.
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
         self.give_local_ids(&mut e, &[]);
+        self.read_through_references(&mut e);
         e
+    }
+
+    /// `e` as `with_local_ids` gives it, or `None` when the prover cannot model it. The check
+    /// comes after the read, so a condition such as `*r > 0` counts when `*r` reads as `x`.
+    pub(crate) fn with_local_ids_if_modelled(&self, e: &Expr) -> Option<Expr> {
+        let read = self.with_local_ids(e.clone());
+        crate::hir::prover::is_modelled(&read).then_some(read)
     }
 
     fn give_local_ids(&self, e: &mut Expr, declared: &[crate::symbol::Symbol]) {
@@ -1831,35 +2007,60 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The names of [`Self::extract_uses_block`].
+    pub fn extract_use_names_block(
+        stmts: &[Statement],
+        tail: Option<&Expr>,
+        names: &mut HashSet<String>,
+    ) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_block(stmts, tail, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
+    /// The names of [`Self::extract_uses_stmt`].
+    pub fn extract_use_names_stmt(stmt: &Statement, names: &mut HashSet<String>) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_stmt(stmt, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
+    /// The names of [`Self::extract_uses_expr`].
+    pub fn extract_use_names_expr(expr: &Expr, names: &mut HashSet<String>) {
+        let mut uses = HashSet::new();
+        Self::extract_uses_expr(expr, &mut uses);
+        names.extend(uses.into_iter().map(|u| u.name.to_string()));
+    }
+
     /// The uses in a block's statements and the value it ends with. After a `let` in the
     /// block, its name is the new variable, so a later use of the name is not a use of a
     /// variable from outside the block.
-    pub fn extract_uses_block(
+    pub(crate) fn extract_uses_block(
         stmts: &[Statement],
         tail: Option<&Expr>,
-        uses: &mut std::collections::HashSet<String>,
+        uses: &mut HashSet<Use>,
     ) {
-        let mut declared = std::collections::HashSet::new();
-        let mut add = |found: std::collections::HashSet<String>,
-                       declared: &std::collections::HashSet<String>| {
-            uses.extend(found.into_iter().filter(|name| !declared.contains(name)));
+        let mut declared = HashSet::new();
+        let mut add = |found: HashSet<Use>, declared: &HashSet<crate::symbol::Symbol>| {
+            uses.extend(found.into_iter().filter(|u| !declared.contains(&u.name)));
         };
         for stmt in stmts {
-            let mut found = std::collections::HashSet::new();
+            let mut found = HashSet::new();
             Self::extract_uses_stmt(stmt, &mut found);
             add(found, &declared);
             if let Statement::LetDecl(l) = stmt {
-                declared.insert(l.name.to_string());
+                declared.insert(l.name.clone());
             }
         }
         if let Some(tail) = tail {
-            let mut found = std::collections::HashSet::new();
+            let mut found = HashSet::new();
             Self::extract_uses_expr(tail, &mut found);
             add(found, &declared);
         }
     }
 
-    pub fn extract_uses_stmt(stmt: &Statement, uses: &mut std::collections::HashSet<String>) {
+    /// The uses in `stmt`, each with the variable that it names.
+    pub(crate) fn extract_uses_stmt(stmt: &Statement, uses: &mut HashSet<Use>) {
         match stmt {
             Statement::ExprStmt(e) => Self::extract_uses_expr(&e.expr, uses),
             Statement::Return(r) => {
@@ -1892,15 +2093,19 @@ impl<'a> TypeChecker<'a> {
             Statement::Assert(a) => Self::extract_uses_expr(&a.expr, uses),
             // A drop uses what it frees, and leaves a mark a body already rewritten is known by.
             Statement::Drop(d) => {
-                uses.insert(d.name.to_string());
-                uses.insert(crate::hir::check::drops::DROP_MARK.to_string());
+                uses.insert(Use {
+                    name: d.name.clone(),
+                    local: d.local,
+                });
+                uses.insert(Use::by_name(crate::hir::check::drops::DROP_MARK));
             }
             _ => {}
         }
     }
 
-    pub fn extract_uses_expr(expr: &Expr, uses: &mut std::collections::HashSet<String>) {
-        fn topology(value: &Topology, uses: &mut std::collections::HashSet<String>) {
+    /// The uses in `expr`, each with the variable that it names.
+    pub(crate) fn extract_uses_expr(expr: &Expr, uses: &mut HashSet<Use>) {
+        fn topology(value: &Topology, uses: &mut HashSet<Use>) {
             match value {
                 Topology::NPU(index)
                 | Topology::AccCore(index)
@@ -1925,7 +2130,7 @@ impl<'a> TypeChecker<'a> {
 
         match expr {
             Expr::Identifier(id) => {
-                uses.insert(id.name.to_string());
+                uses.insert(Use::of(id));
             }
             Expr::MemberAccess(m) => Self::extract_uses_expr(&m.base, uses),
             Expr::MethodCall(m) => {
@@ -1935,7 +2140,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::FunctionCall(f) => {
-                uses.insert(f.name.to_string());
+                uses.insert(Use {
+                    name: f.name.clone(),
+                    local: f.local,
+                });
                 for a in &f.args {
                     Self::extract_uses_expr(a, uses);
                 }
@@ -2006,7 +2214,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::If(i) => {
-                let walk = |uses: &mut std::collections::HashSet<String>| {
+                let walk = |uses: &mut HashSet<Use>| {
                     crate::hir::check::else_if_uses::count_a_walk();
                     Self::extract_uses_expr(&i.cond, uses);
                     Self::extract_uses_block(&i.then_block, None, uses);
@@ -2463,12 +2671,13 @@ impl<'a> TypeChecker<'a> {
         &self,
         id: &IdentifierExpr,
     ) -> Option<(crate::syntax::LocalId, &Type, usize)> {
+        let Some(l) = id.local else {
+            assert_names_no_variable(&self.scopes, id);
+            return None;
+        };
         (self.scopes.iter().enumerate().rev()).find_map(|(i, scope)| {
             let var = scope.get(&id.name)?;
-            match id.local {
-                None => Some((var.local, &var.ty.0, i)),
-                Some(l) => var.of_local(l).map(|(ty, _)| (l, ty, i)),
-            }
+            var.of_local(l).map(|(ty, _)| (l, ty, i))
         })
     }
 
@@ -2521,16 +2730,32 @@ impl<'a> TypeChecker<'a> {
         dim: &Expr,
         id: &crate::syntax::IdentifierExpr,
     ) -> Option<Type> {
-        let Some(local) = self.local_of(&id.name) else {
+        if self.local_of(&id.name).is_none() {
             return Some(Type::Generic(id.name.clone(), None));
-        };
-        if id.local != Some(local) || self.is_mutable_use(id) {
-            return None;
         }
-        match self.eval_with_known_values(dim) {
+        match self.fixed_extent_value(dim) {
             Some(Value::Int(v)) => Some(Type::Generic(v.to_string().into(), None)),
             _ => None,
         }
+    }
+
+    /// The value of an extent that names variables, when each of them keeps its value: it is not
+    /// `mut`, no later `let` hid it, and the checker knows its value. Then `[k]` after
+    /// `let k = 4` is `[4]`. A use with no ID gives nothing. A name that is not a variable, such
+    /// as a module `const`, is left to the evaluation.
+    pub(crate) fn fixed_extent_value(&self, dim: &Expr) -> Option<Value> {
+        let mut fixed = true;
+        crate::syntax::visit_expr(dim, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                if let Some(local) = self.local_of(&id.name) {
+                    fixed &= id.local == Some(local) && !self.is_mutable_use(id);
+                }
+            }
+        });
+        if !fixed {
+            return None;
+        }
+        self.eval_with_known_values(dim)
     }
 
     /// Bind a dimension name in a pattern (the `N` of `Tensor<f32, [N]>`) to the extent the
@@ -3183,10 +3408,13 @@ impl<'a> TypeChecker<'a> {
         // changes that the caller's calls wait to apply.
         let prev_constraints = std::mem::take(&mut self.consteval.constraints);
         let prev_proof_cache = self.proof_cache.take();
-        let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_references_from_raw_pointers =
             std::mem::take(&mut self.references_from_raw_pointers);
+        let prev_places_behind_references = std::mem::replace(
+            &mut self.places_behind_references,
+            crate::hir::check::reference_places::ReferencePlaces::of_a_body(&func.body),
+        );
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
         self.check_atomic_clause_needed(func);
@@ -3347,9 +3575,15 @@ impl<'a> TypeChecker<'a> {
             param_locals.push(local);
             self.insert_local(name.to_string(), ty.clone(), local);
             // A token that the caller passes must be waited by the function.
-            self.note_token_let(name, func.span);
+            self.note_token_let(name, Some(local), func.span);
             self.record_param(local, ty.clone());
             self.set_mutable(local, func.mut_params.contains(name));
+            self.note_the_number_behind_a_parameter(
+                name,
+                local,
+                func.mut_params.contains(name),
+                ty,
+            );
         }
         self.declare_extent_names(func);
         // A variable that the checker adds to the body gets its ID from this list.
@@ -3586,9 +3820,9 @@ impl<'a> TypeChecker<'a> {
         self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
         self.proof_cache = prev_proof_cache;
-        self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
         self.references_from_raw_pointers = prev_references_from_raw_pointers;
+        self.places_behind_references = prev_places_behind_references;
         self.pointer_facts_leave_body(prev_pointer_state);
         self.set_active_topology(prev_top);
         self.borrow.block_value_provenances = prev_block_values;
@@ -3819,13 +4053,13 @@ fn seeds_in_expr(expr: &Expr, out: &mut Vec<String>) {
 
 fn push_uses_expr(expr: &Expr, out: &mut Vec<String>) {
     let mut uses = std::collections::HashSet::new();
-    TypeChecker::extract_uses_expr(expr, &mut uses);
+    TypeChecker::extract_use_names_expr(expr, &mut uses);
     out.extend(uses);
 }
 
 fn push_uses_stmt(stmt: &Statement, out: &mut Vec<String>) {
     let mut uses = std::collections::HashSet::new();
-    TypeChecker::extract_uses_stmt(stmt, &mut uses);
+    TypeChecker::extract_use_names_stmt(stmt, &mut uses);
     out.extend(uses);
 }
 
@@ -4193,11 +4427,27 @@ pub(crate) fn type_of_local_in<'s>(
     scopes: &'s [Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
     id: &IdentifierExpr,
 ) -> Option<&'s Type> {
+    let Some(l) = id.local else {
+        assert_names_no_variable(scopes, id);
+        return None;
+    };
     scopes.iter().rev().find_map(|s| {
         let v = s.get(&id.name)?;
-        match id.local {
-            None => Some(&v.ty.0),
-            Some(l) => v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty),
-        }
+        v.locals().find(|(local, _)| *local == l).map(|(_, ty)| ty)
     })
+}
+
+/// A use with no ID names no variable. The numbering pass gives an ID to each use of a variable,
+/// and the checker gives one to each variable that it adds. So a use with no ID is a function or
+/// another name that no open scope declares, and a variable of its name here is a bug in the pass
+/// that made the use.
+pub(crate) fn assert_names_no_variable(
+    scopes: &[Rc<HashMap<crate::symbol::Symbol, ScopeVar>>],
+    id: &IdentifierExpr,
+) {
+    assert!(
+        !scopes.iter().any(|s| s.contains_key(&id.name)),
+        "the use of `{}` has no variable ID, but a variable of that name is in scope",
+        id.name
+    );
 }

@@ -24,7 +24,7 @@ fn secret_seed(n : i32, start : i32) -> Vec<Secret<u8>> {
 }
 
 // A public copy of secret bytes. The copy does not branch on them.
-fn made_public(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn made_public(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(v[i].declassify());

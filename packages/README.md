@@ -17,7 +17,7 @@ plan against them yet.
 | **`vx_optim`** | Optimizers (Adam, SGD, RMSProp) and learning-rate schedulers | Placeholder, no implementation |
 | **`vx_vision`** | Image loading, pre-processing and augmentation | Placeholder, no implementation |
 | **`vx_models`** | Reference architectures | Placeholder, no implementation |
-| **`vx_pqc`** | Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA), with proofs that vxc checks | Early implementation: `field.vx`, `pack.vx`, `poly.vx`, `sha2.vx`, `sha3.vx`, `shake_x4.vx` and `slh_dsa.vx` |
+| **[`vx_pqc`](vx_pqc/README.md)** | Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA), with proofs that vxc checks | Early implementation: ML-KEM, X25519MLKEM768, X25519, SLH-DSA, the FN-DSA signature check, SHA-3 and SHA-2. No ML-DSA yet |
 
 For a model that actually runs, see [`examples/llama.vx`](../examples/llama.vx) — a Llama 2
 inference port.

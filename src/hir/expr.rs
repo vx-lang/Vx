@@ -157,8 +157,9 @@ impl<'a> TypeChecker<'a> {
         let has_value = value.is_some();
         // Taken here, so that a block inside this one does not see it.
         let closure_body = std::mem::take(&mut self.closure_body_next);
+        let keeps_last_type = std::mem::take(&mut self.last_statement_type_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
-        Self::name_loop_literals(stmts);
+        self.name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
         let block_unused = std::mem::replace(&mut self.value_unused, false);
         let mut ret_ty = Type::Struct("void".into(), None);
@@ -220,8 +221,11 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                if keeps_last_type && i == last {
+                    self.last_statement_type = Some(ty.clone());
+                }
                 if is_value && target.collects_borrows() {
-                    self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
+                    self.hold_borrows_of_stored_value_to(target.holder().as_ref(), expr, &ty);
                 }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
@@ -237,7 +241,11 @@ impl<'a> TypeChecker<'a> {
                 // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
                 // for the variable that takes the value.
                 let given = if !*has_semi && i == last && tail.is_none() {
-                    self.borrows_held_by(&Self::value_variables(expr))
+                    let holders: Vec<_> = Self::value_variables(expr)
+                        .iter()
+                        .map(|id| self.holder_of_use(id))
+                        .collect();
+                    self.borrows_held_by(&holders)
                 } else {
                     Vec::new()
                 };
@@ -283,8 +291,8 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_flag(value, consume);
             if !unused && self.current_assignment_target.collects_borrows() {
-                let holder = self.current_assignment_target.borrower();
-                self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
+                let holder = self.current_assignment_target.holder();
+                self.hold_borrows_of_stored_value_to(holder.as_ref(), value, &ty);
             }
             self.expected_type = outer;
             self.check_frame_escape_of_a_block_value(value, &ty);
@@ -852,8 +860,13 @@ impl<'a> TypeChecker<'a> {
                     let Some(es) = ds.as_static() else {
                         return false;
                     };
-                    let vt = self.eval_expr(et, &empty_env);
-                    let vs = self.eval_expr(es, &empty_env);
+                    // A variable that keeps its value gives that value.
+                    let vt = self
+                        .eval_expr(et, &empty_env)
+                        .or_else(|| self.fixed_extent_value(et));
+                    let vs = self
+                        .eval_expr(es, &empty_env)
+                        .or_else(|| self.fixed_extent_value(es));
                     if vt.is_some() && vs.is_some() {
                         if vt != vs {
                             return false;
