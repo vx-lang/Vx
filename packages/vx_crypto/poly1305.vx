@@ -165,6 +165,14 @@ fn multiply(h : &mut Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> void {
   h[4] = o4;
 }
 
+// Adds the lowest 4 bytes of `f` to `out`, lowest byte first.
+fn push_word(out : &mut Vec<Secret<u8>>, f : Secret<i64>) -> void {
+  out.push(f.to_u8());
+  out.push(f.shift_right(8u32).to_u8());
+  out.push(f.shift_right(16u32).to_u8());
+  out.push(f.shift_right(24u32).to_u8());
+}
+
 impl Poly1305 {
   /// A new state for the 32-byte one-time `key`.
   pub fn new(key : &Slice<Secret<u8>>) -> Result<Poly1305, Poly1305Error> {
@@ -241,24 +249,20 @@ impl Poly1305 {
       self.used = 0;
     }
     let mask = secret(LIMB_MASK);
-    // Carry all the limbs once. After `multiply`, only limb 1 can be 2^26 or more, and by a small
-    // amount. A carry out of limb 4 would need a value near 2^130 + 2^52, which `multiply` cannot
-    // give. So one pass leaves each limb below 2^26.
-    let mut h0 = self.h[0];
+    // Carry the limbs once. After `multiply`, limb 0 is below 2^26, and limb 1 may be 2^26 or more
+    // by a small amount. A carry out of limb 4 would need a value near 2^130 + 2^52, which
+    // `multiply` cannot give. So limb 0 needs no carry, and each limb is below 2^26 at the end.
+    let h0 = self.h[0];
     let mut h1 = self.h[1];
     let mut h2 = self.h[2];
     let mut h3 = self.h[3];
-    let mut h4 = self.h[4];
-    h1 = h1 + h0.shift_right(26u32);
-    h0 = h0 & mask;
+    let h4_in = self.h[4];
     h2 = h2 + h1.shift_right(26u32);
     h1 = h1 & mask;
     h3 = h3 + h2.shift_right(26u32);
     h2 = h2 & mask;
-    h4 = h4 + h3.shift_right(26u32);
+    let h4 = h4_in + h3.shift_right(26u32);
     h3 = h3 & mask;
-    h0 = h0 + secret(5i64) * h4.shift_right(26u32);
-    h4 = h4 & mask;
     // g is h + 5 - 2^130. It is not below 0 exactly when h is at least 2^130 - 5.
     let g0 = h0 + secret(5i64);
     let g1 = h1 + g0.shift_right(26u32);
@@ -284,20 +288,11 @@ impl Poly1305 {
     let f1 = t1 + self.s[1] + f0.shift_right(32u32);
     let f2 = t2 + self.s[2] + f1.shift_right(32u32);
     let f3 = t3 + self.s[3] + f2.shift_right(32u32);
-    let mut words : Vec<Secret<i64>> = Vec::with_capacity(4);
-    words.push(f0);
-    words.push(f1);
-    words.push(f2);
-    words.push(f3);
     let mut out : Vec<Secret<u8>> = Vec::with_capacity(TAG_BYTES);
-    for i in 0..4 {
-      let f = words[i];
-      out.push(f.to_u8());
-      out.push(f.shift_right(8u32).to_u8());
-      out.push(f.shift_right(16u32).to_u8());
-      out.push(f.shift_right(24u32).to_u8());
-    }
-    words.wipe();
+    push_word(&mut out, f0);
+    push_word(&mut out, f1);
+    push_word(&mut out, f2);
+    push_word(&mut out, f3);
     self.h.wipe();
     return Result<SecretBytes, Poly1305Error>::Ok(SecretBytes::from_vec(out));
   }
