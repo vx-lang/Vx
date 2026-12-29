@@ -774,8 +774,29 @@ impl<'g, 'p> Walk<'g, 'p> {
             Expr::Match(m) => {
                 self.expr(&m.expr, ctx);
                 let inner = Self::inner(ctx);
+                // A name of a pattern is a name of the region. L8: it is uniform only when the
+                // value that the `match` reads is uniform, as for a `let`.
+                let uniform = Self::stretch_level(ctx)
+                    && across_lanes::not_uniform(&m.expr, &|n| Self::is_uniform(ctx, n), &|n| {
+                        Self::is_fixed(ctx, n)
+                    })
+                    .is_none();
                 for arm in &m.arms {
-                    self.stmts(&arm.body, &inner);
+                    let mut arm_ctx = inner.clone();
+                    let mut names = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
+                    for name in names {
+                        let name = name.to_string();
+                        if uniform {
+                            arm_ctx.uniform.insert(name.clone());
+                        } else {
+                            arm_ctx.uniform.remove(&name);
+                        }
+                        if let Some(r) = arm_ctx.region.as_mut() {
+                            r.locals.insert(name);
+                        }
+                    }
+                    self.stmts(&arm.body, &arm_ctx);
                 }
             }
             Expr::UnsafeBlock(b) => {

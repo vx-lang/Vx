@@ -1,0 +1,24 @@
+// `r = if c { r } else { .. }` gives `r` a new value in the `else` branch, so the borrow of `x`
+// that `r` held ends there, and the branch can write `x`. The `else` branch declares another
+// `r`. That `r` is a number, not the reference.
+//
+// RUST: accepts
+// VX: accepts
+fn pick(c : bool) -> i32 {
+  let mut x = 1;
+  let mut y = 2;
+  let mut r = &mut x;
+  r = if c {
+    r
+  } else {
+    let r = 4;
+    x = r;
+    &mut y
+  };
+  *r = 9;
+  return x + y;
+}
+
+fn main() -> i32 {
+  return pick(false);
+}

@@ -5,8 +5,8 @@
 // After `let mut r = t;` and the writes to `r[0]` up to `r[7]`, the prover has the fact
 // `r[k] == t[k]` for each other `k`. The proof needs it only for `r[8]`. For each written
 // element the fact is true, so the query to the solver has no fact about `t[0]` up to `t[7]`.
-// QUERY: (= |r[8]| |t[8]|)
-// WRITTEN-NOT: |t[{{[0-7]}}]|
+// QUERY: (= |r@{{[0-9]+}}[8]| |t@{{[0-9]+}}[8]|)
+// WRITTEN-NOT: |t@{{[0-9]+}}[{{[0-7]}}]|
 
 fn _a_read_after_eight_writes(t : Tensor<i64, [16]>) -> i64
 requires t[8] == 2

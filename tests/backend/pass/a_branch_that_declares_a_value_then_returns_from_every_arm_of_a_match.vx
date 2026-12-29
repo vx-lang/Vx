@@ -50,15 +50,11 @@ fn pick(o : Option<Noisy>, c : bool) -> i32 {
 }
 
 fn main() -> i32 {
-  print(pick(Option<Noisy>::Some(Noisy {
-    id: 4
-  }), true));
+  print(pick(Option<Noisy>::Some(Noisy { id: 4 }), true));
   println!("");
   print(pick(Option<Noisy>::None, true));
   println!("");
-  print(pick(Option<Noisy>::Some(Noisy {
-    id: 5
-  }), false));
+  print(pick(Option<Noisy>::Some(Noisy { id: 5 }), false));
   println!("");
   return 0;
 }

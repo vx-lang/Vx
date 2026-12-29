@@ -25,6 +25,7 @@ import core::ct;
 import core::option;
 import core::result;
 import core::slice;
+import std::ct_bytes;
 import std::entropy;
 import std::io;
 import std::root;
@@ -147,21 +148,21 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
-fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
   return v.slice(0, v.len());
 }
 
 // Each byte as a secret, for the inputs of the functions that take secrets.
-fn secrets(v : &Vec<u8>) -> Vec<Secret<u8>> {
+fn secrets(v : &Vec<u8>) -> SecretBytes {
   let mut out = Vec<Secret<u8>>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(secret(v[i]));
   }
-  return out;
+  return SecretBytes::from_vec(out);
 }
 
 // The values of secret bytes, to compare them with the vectors.
-fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn values(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(v[i].declassify());
@@ -172,10 +173,10 @@ fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
 // The secret of a decapsulation, or no bytes if `decaps` refused its inputs.
 fn decapsulate(p : &MlKem, dk : &Vec<u8>, c : &Vec<u8>) -> Vec<u8> {
   match p.decaps(&all_secret(&secrets(dk)), &all(c)) {
-    Option<Vec<Secret<u8>>>::Some(key) => {
+    Option<SecretBytes>::Some(key) => {
       return values(&key);
     }
-    Option<Vec<Secret<u8>>>::None => {
+    Option<SecretBytes>::None => {
       return Vec<u8>::new();
     }
   }
@@ -216,10 +217,10 @@ fn unlucky_vector(p : &MlKem, r : &mut Records) -> bool {
 // Whether `encaps` accepts the key. A key passes the check of section 7.2 when it does.
 fn accepted(p : &MlKem, entropy : &Entropy, ek : &Vec<u8>) -> bool {
   match p.encaps(entropy, &all(ek)) {
-    Option<(Vec<Secret<u8>>, Vec<u8>)>::Some(_) => {
+    Option<(SecretBytes, Vec<u8>)>::Some(_) => {
       return true;
     }
-    Option<(Vec<Secret<u8>>, Vec<u8>)>::None => {
+    Option<(SecretBytes, Vec<u8>)>::None => {
       return false;
     }
   }
@@ -378,11 +379,10 @@ fn main(root : Root, args : Vec<String>) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i32, [12]>::new(), failed : Tensor<i32, [12]>::new()
+    passed : Tensor<i32, [12]>::new(),
+    failed : Tensor<i32, [12]>::new()
   };
   let mut base = Vec<u8>::new();
   let mut line = 1;

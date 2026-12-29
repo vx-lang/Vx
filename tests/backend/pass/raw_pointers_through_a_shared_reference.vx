@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `ptr_of` reads a `*mut f32` out of a struct behind a `&`. The result keeps a borrow of `w`,
-// but only a shared one, because nothing mutable comes through a `&`. So `views` can call
-// `ptr_of(w)` twice in one struct literal.
+// `ptr_of` reads a `*mut f32` field of a struct behind a `&`, so it gets a `*const f32`. The
+// result keeps a borrow of `w`, but only a shared one, because nothing mutable comes through a
+// `&`. So `views` can call `ptr_of(w)` twice in one struct literal.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -18,11 +18,11 @@ struct Weights {
 }
 
 struct Views {
-  a : *mut f32,
-  b : *mut f32
+  a : *const f32,
+  b : *const f32
 }
 
-fn ptr_of(w : &Weights) -> *mut f32 {
+fn ptr_of(w : &Weights) -> *const f32 {
   return w.dev;
 }
 

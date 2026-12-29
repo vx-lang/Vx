@@ -8,10 +8,12 @@
 /-
 The command line of `vxlc` and `vxlc-fixture`:
 
-    vxlc [-O<n>] [-j <n>] [--vxc PATH] INPUT -o PROGRAM
-    vxlc --emit-vx [--vxc PATH] INPUT -o DIR
+    vxlc [-O<n>] [-j <n>] [--vxc PATH] [--count-allocations] INPUT -o PROGRAM
+    vxlc --emit-vx [--vxc PATH] [--count-allocations] INPUT -o DIR
 
-The first form builds a program. The second writes the Vx source to `DIR`, and stops.
+The first form builds a program. The second writes the Vx source to `DIR`, and stops. With
+`--count-allocations`, the program prints `vxlc allocations: N` to standard error at the end of
+`main`, where N is the number of cells that it allocated.
 -/
 import Vxlc.Build
 
@@ -20,6 +22,9 @@ open System (FilePath)
 
 structure Config where
   emitVx : Bool := false
+  /-- `--count-allocations`: `main` prints the number of allocated cells to standard error at its
+  end. The test runner reads it. -/
+  countAllocations : Bool := false
   input : Option String := none
   output : Option FilePath := none
   vxc : Option FilePath := none
@@ -37,6 +42,7 @@ partial def parse (args : List String) (cfg : Config := {}) : Except String Conf
   | [] => .ok cfg
   | "--help" :: rest | "-h" :: rest => parse rest { cfg with help := true }
   | "--emit-vx" :: rest => parse rest { cfg with emitVx := true }
+  | "--count-allocations" :: rest => parse rest { cfg with countAllocations := true }
   | "-o" :: path :: rest => parse rest { cfg with output := some path }
   | "--vxc" :: path :: rest => parse rest { cfg with vxc := some path }
   | "-j" :: n :: rest => do

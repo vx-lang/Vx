@@ -1,0 +1,82 @@
+//===- a_copy_in_the_same_gpu_memory_is_a_device_copy.vx --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `transfer` can copy a GPU tensor into the memory that already holds it.
+// The CPU cannot read the tensor, so the program must call the copy from
+// device to device, `vx_plugin_transfer_peer`. A copy from the CPU to the GPU
+// still calls `vx_plugin_alloc_and_transfer`, or its `_async` form.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-llvm 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>/dev/null | FileCheck %s
+//
+// CHECK-LABEL: llvm.func internal @copy_in_declared_memory(
+// CHECK: llvm.call @vx_plugin_transfer_peer(
+//
+// CHECK-LABEL: llvm.func internal @copy_in_builtin_memory(
+// CHECK: llvm.call @vx_plugin_transfer_peer(
+//
+// The second call makes the CPU tensor that the last `transfer` fills.
+// CHECK-LABEL: llvm.func internal @copy_from_the_cpu(
+// CHECK-NOT: llvm.call @vx_plugin_transfer_peer(
+// CHECK-COUNT-2: llvm.call @vx_plugin_alloc_and_transfer(
+//
+// CHECK-LABEL: llvm.func internal @async_copy_in_declared_memory(
+// CHECK: llvm.call @vx_plugin_transfer_peer(
+//
+// CHECK-LABEL: llvm.func internal @async_copy_from_the_cpu(
+// CHECK-NOT: llvm.call @vx_plugin_transfer_peer(
+// CHECK: llvm.call @vx_plugin_alloc_and_transfer_async(
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 64 GB/s
+}
+
+fn copy_in_declared_memory() -> f32 {
+  let a = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let b = transfer(a, Memory::HBM);
+  let home = transfer(b, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn copy_in_builtin_memory() -> f32 {
+  let a = transfer(Tensor<f32, [4]>::fill(2.0), Memory::GPU_HBM);
+  let b = transfer(a, Memory::GPU_HBM);
+  let home = transfer(b, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn copy_from_the_cpu() -> f32 {
+  let a = transfer(Tensor<f32, [4]>::fill(4.0), Memory::HBM);
+  let home = transfer(a, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn async_copy_in_declared_memory() -> f32 {
+  let a = transfer(Tensor<f32, [4]>::fill(3.0), Memory::HBM);
+  let b = transfer_async(a, Memory::HBM).wait();
+  let home = transfer(b, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn async_copy_from_the_cpu() -> f32 {
+  let a = transfer_async(Tensor<f32, [4]>::fill(5.0), Memory::HBM).wait();
+  let home = transfer(a, Memory::CPU_DRAM);
+  return home[0];
+}
+
+fn main() -> i32 {
+  print(copy_in_declared_memory() + copy_in_builtin_memory() + async_copy_in_declared_memory());
+  print(copy_from_the_cpu() + async_copy_from_the_cpu());
+  return 0;
+}

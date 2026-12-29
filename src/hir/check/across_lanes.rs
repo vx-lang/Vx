@@ -167,10 +167,10 @@ impl LaneOwn {
 /// the block has it. The indices between them may be anything.
 pub(crate) fn lane_own_access(
     ix: &crate::syntax::expr::IndexAccessExpr,
-    lane: &str,
+    lane: crate::syntax::LocalId,
     own: impl Fn(&Expr) -> Option<LaneOwn>,
 ) -> Option<LaneOwn> {
-    if !matches!(&*ix.index, Expr::Identifier(id) if id.name.as_ref() == lane) {
+    if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(lane)) {
         return None;
     }
     let mut e = &*ix.base;

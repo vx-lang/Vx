@@ -12,7 +12,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
@@ -53,21 +52,8 @@ impl<T: Eq + Hash + Clone> SharedSet<T> {
         !self.0.contains(&value) && Rc::make_mut(&mut self.0).insert(value)
     }
 
-    /// [`Self::insert`] for a borrowed value, which is copied only when the set does not have it.
-    pub fn insert_ref<Q>(&mut self, value: &Q) -> bool
-    where
-        T: Borrow<Q>,
-        Q: ?Sized + Eq + Hash + ToOwned<Owned = T>,
-    {
-        !self.0.contains(value) && Rc::make_mut(&mut self.0).insert(value.to_owned())
-    }
-
     /// Removes `value`. Returns whether the set had it.
-    pub fn remove<Q>(&mut self, value: &Q) -> bool
-    where
-        T: Borrow<Q>,
-        Q: ?Sized + Eq + Hash,
-    {
+    pub fn remove(&mut self, value: &T) -> bool {
         self.0.contains(value) && Rc::make_mut(&mut self.0).remove(value)
     }
 
@@ -128,30 +114,6 @@ impl<K: Eq + Hash + Clone, V: Clone> SharedMap<K, V> {
         if self.0.get(&key) != Some(&value) {
             Rc::make_mut(&mut self.0).insert(key, value);
         }
-    }
-
-    /// [`Self::insert`] for a borrowed key, which is copied only when the map changes.
-    pub fn insert_ref<Q>(&mut self, key: &Q, value: V)
-    where
-        K: Borrow<Q>,
-        Q: ?Sized + Eq + Hash + ToOwned<Owned = K>,
-        V: PartialEq,
-    {
-        if self.0.get(key) != Some(&value) {
-            Rc::make_mut(&mut self.0).insert(key.to_owned(), value);
-        }
-    }
-
-    /// Removes `key`. Returns the value that it had.
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: ?Sized + Eq + Hash,
-    {
-        if !self.0.contains_key(key) {
-            return None;
-        }
-        Rc::make_mut(&mut self.0).remove(key)
     }
 
     /// The map itself when no copy shares it, or else the shared map again.
@@ -218,15 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn set_insert_ref_copies_only_for_a_new_value() {
-        check_set(&["a"], &["a"], |s| assert!(!s.insert_ref("a")));
-        check_set(&["a"], &["a", "b"], |s| assert!(s.insert_ref("b")));
-    }
-
-    #[test]
     fn set_remove_copies_only_when_the_set_has_the_value() {
-        check_set(&["a"], &["a"], |s| assert!(!s.remove("b")));
-        check_set(&["a", "b"], &["a"], |s| assert!(s.remove("b")));
+        check_set(&["a"], &["a"], |s| assert!(!s.remove(&"b".to_string())));
+        check_set(&["a", "b"], &["a"], |s| assert!(s.remove(&"b".to_string())));
     }
 
     #[test]
@@ -325,23 +281,6 @@ mod tests {
         check_map(&[("a", 1)], &[("a", 2)], |m| m.insert("a".into(), 2));
         check_map(&[("a", 1)], &[("a", 1), ("b", 1)], |m| {
             m.insert("b".into(), 1)
-        });
-    }
-
-    #[test]
-    fn map_insert_ref_copies_only_for_a_new_key_or_value() {
-        check_map(&[("a", 1)], &[("a", 1)], |m| m.insert_ref("a", 1));
-        check_map(&[("a", 1)], &[("a", 2)], |m| m.insert_ref("a", 2));
-        check_map(&[("a", 1)], &[("a", 1), ("b", 1)], |m| m.insert_ref("b", 1));
-    }
-
-    #[test]
-    fn map_remove_copies_only_when_the_map_has_the_key() {
-        check_map(&[("a", 1)], &[("a", 1)], |m| {
-            assert_eq!(m.remove("b"), None)
-        });
-        check_map(&[("a", 1), ("b", 2)], &[("a", 1)], |m| {
-            assert_eq!(m.remove("b"), Some(2))
         });
     }
 

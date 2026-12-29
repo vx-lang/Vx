@@ -13,6 +13,7 @@ import core::marker;
 import core::mem;
 import core::ops;
 import core::ptr;
+import core::reset;
 import core::slice;
 import std::alloc;
 
@@ -141,9 +142,7 @@ Vec<T> {
   ensures return.len == 0i32
   {
     let ptr : *mut T = vec_alloc(sizeof<T>(), 2, heap_align<T>());
-    return Vec<T> {
-      data : ptr, len : 0, capacity : 2
-    };
+    return Vec<T> { data : ptr, len : 0, capacity : 2 };
   }
 
   /// An empty vector with room for `capacity` elements before it has to grow.
@@ -214,7 +213,7 @@ Vec<T> {
   pub fn as_slice(self : &Vec<T>) -> &T
   ensures !frees(self)
   {
-    let ptr : *mut T = self.data;
+    let ptr : *const T = self.data;
     return unsafe { &*ptr };
   }
 
@@ -427,6 +426,14 @@ Vec<T> {
       }
     }
     self.len = 0;
+  }
+
+  /// Drops each element, leaves the vector empty, and sets each byte of the buffer to 0, also past
+  /// the length. The write uses `core::reset`, so the optimizer keeps it. Wipe a vector that held
+  /// a secret before the program frees it. A vector that grew freed its old buffers with no wipe.
+  pub fn wipe(self : &mut Vec<T>) -> void {
+    self.clear();
+    unsafe { reset(self.data, self.capacity as usize); }
   }
 
   /// An iterator over references to the elements, borrowing the vector rather than
