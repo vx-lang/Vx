@@ -1,0 +1,350 @@
+//===- aead.vx - Vx Crypto ------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// ChaCha20-Poly1305 and XChaCha20-Poly1305 authenticated encryption with associated data.
+//
+// Sources:
+// - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.6 and 2.8.
+// - draft-irtf-cfrg-xchacha-03, section 2.3.
+// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause),
+// chacha20poly1305/chacha20poly1305_generic.go and chacha20poly1305/xchacha20poly1305.go.
+//
+// Keys, XChaCha20 subkeys, Poly1305 one-time keys, and computed tags stay in `Secret` values so
+// vxc forbids branches and indexes that depend on them. `seal` declassifies only the 16 tag bytes
+// appended to the public output. `open` verifies the tag in constant time before it decrypts any
+// byte, and declassifies only the final comparison bit.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::chacha20;
+import vx_crypto::poly1305;
+
+/// Length of an AEAD key in bytes.
+pub const AEAD_KEY_BYTES : i32 = 32;
+
+/// Length of an AEAD authentication tag in bytes.
+pub const AEAD_TAG_BYTES : i32 = 16;
+
+/// Maximum plaintext length in bytes for ChaCha20-Poly1305: (2^32 - 1) * 64 (RFC 8439 section 2.8).
+pub const MAX_PLAINTEXT_BYTES : i64 = 274877906880;
+
+// Alignment of Poly1305 padding blocks in RFC 8439 section 2.8.
+const PAD_BLOCK_BYTES : i32 = 16;
+
+// Number of nonce bytes passed to HChaCha20 in XChaCha20-Poly1305.
+const XNONCE_PREFIX_BYTES : i32 = 16;
+
+// Number of leading zero bytes in the derived 12-byte nonce of XChaCha20-Poly1305.
+const XNONCE_ZERO_BYTES : i32 = 4;
+
+// Largest plaintext length whose ciphertext plus tag fits in a `Vec<u8>`.
+const MAX_VEC_PLAINTEXT_BYTES : i32 = 2147483631;
+
+/// Errors returned by `seal` and `open`.
+pub enum AeadError {
+  BadKeyLength,
+  BadNonceLength,
+  TooLong,
+  Authentication,
+}
+
+impl Copy for AeadError {}
+
+fn map_chacha_err(e : ChaChaError) -> AeadError {
+  match e {
+    ChaChaError::BadKeyLength => {
+      return AeadError::BadKeyLength;
+    }
+    ChaChaError::BadNonceLength => {
+      return AeadError::BadNonceLength;
+    }
+    ChaChaError::CounterOverflow => {
+      return AeadError::TooLong;
+    }
+    ChaChaError::CounterDecrease => {
+      return AeadError::TooLong;
+    }
+  }
+}
+
+fn map_poly_err(e : Poly1305Error) -> AeadError {
+  match e {
+    Poly1305Error::BadKeyLength => {
+      return AeadError::BadKeyLength;
+    }
+    Poly1305Error::Finished => {
+      return AeadError::Authentication;
+    }
+  }
+}
+
+// Appends `len` as an 8-byte little-endian unsigned integer (RFC 8439 section 2.8).
+fn push_le64_len(out : &mut Vec<u8>, len : i32) -> void {
+  let mut v = len as u64;
+  for _i in 0..8 {
+    out.push(v as u8);
+    v = v >> 8u64;
+  }
+}
+
+// Feeds `data` into `mac` followed by 0 to 15 zero bytes to reach a multiple of 16 bytes.
+fn update_padded(mac : &mut Poly1305, data : &Slice<u8>) -> Result<void, AeadError> {
+  match mac.update(data) {
+    Result<void, Poly1305Error>::Ok() => {}
+    Result<void, Poly1305Error>::Err(e) => {
+      return Result<void, AeadError>::Err(map_poly_err(e));
+    }
+  }
+  let rem = data.len() % PAD_BLOCK_BYTES;
+  if rem != 0 {
+    let pad_len = PAD_BLOCK_BYTES - rem;
+    let mut pad = Vec<u8>::with_capacity(pad_len);
+    for _i in 0..pad_len {
+      pad.push(0u8);
+    }
+    match mac.update(&pad.slice(0, pad_len)) {
+      Result<void, Poly1305Error>::Ok() => {}
+      Result<void, Poly1305Error>::Err(e) => {
+        return Result<void, AeadError>::Err(map_poly_err(e));
+      }
+    }
+  }
+  return Result<void, AeadError>::Ok();
+}
+
+// Computes the 16-byte Poly1305 tag over `ad`, padding, `ct`, padding, and both 64-bit lengths.
+fn compute_tag(
+  otk : &Slice<Secret<u8>>,
+  ad : &Slice<u8>,
+  ct : &Slice<u8>
+) -> Result<SecretBytes, AeadError> {
+  let mut mac = match Poly1305::new(otk) {
+    Result<Poly1305, Poly1305Error>::Ok(m) => {
+      m
+    }
+    Result<Poly1305, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  };
+  update_padded(&mut mac, ad)?;
+  update_padded(&mut mac, ct)?;
+  let mut lens = Vec<u8>::with_capacity(PAD_BLOCK_BYTES);
+  push_le64_len(&mut lens, ad.len());
+  push_le64_len(&mut lens, ct.len());
+  match mac.update(&lens.slice(0, PAD_BLOCK_BYTES)) {
+    Result<void, Poly1305Error>::Ok() => {}
+    Result<void, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  }
+  match mac.finish() {
+    Result<SecretBytes, Poly1305Error>::Ok(tag) => {
+      return Result<SecretBytes, AeadError>::Ok(tag);
+    }
+    Result<SecretBytes, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  }
+}
+
+// Builds the 12-byte IETF ChaCha20 nonce `[0, 0, 0, 0] || nonce[16..24]` for XChaCha20-Poly1305.
+fn xchacha_subnonce(nonce : &Slice<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(NONCE_BYTES);
+  for _i in 0..XNONCE_ZERO_BYTES {
+    out.push(0u8);
+  }
+  for i in XNONCE_PREFIX_BYTES..XNONCE_BYTES {
+    out.push(nonce[i]);
+  }
+  return out;
+}
+
+// Encrypts and authenticates with a validated 32-byte key and 12-byte nonce (RFC 8439 section 2.8).
+fn seal_ietf(
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  plaintext : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  // RFC 8439 section 2.6: block 0 produces the 32-byte one-time Poly1305 key.
+  let otk_block = match block(key, nonce, 0u32) {
+    Result<SecretBytes, ChaChaError>::Ok(b) => {
+      b
+    }
+    Result<SecretBytes, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  let otk = otk_block.slice(0, POLY1305_KEY_BYTES);
+
+  let mut cipher = match ChaCha20::new(key, nonce) {
+    Result<ChaCha20, ChaChaError>::Ok(c) => {
+      c
+    }
+    Result<ChaCha20, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  match cipher.set_counter(1u32) {
+    Result<void, ChaChaError>::Ok() => {}
+    Result<void, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  }
+
+  let pt_len = plaintext.len();
+  let mut out = Vec<u8>::with_capacity(pt_len + AEAD_TAG_BYTES);
+  match cipher.xor_key_stream(plaintext, &mut out) {
+    Result<void, ChaChaError>::Ok() => {}
+    Result<void, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  }
+
+  let tag = compute_tag(&otk, ad, &out.slice(0, pt_len))?;
+  for i in 0..AEAD_TAG_BYTES {
+    // The authentication tag is public output of `seal`, appended to the ciphertext.
+    out.push(tag[i].declassify());
+  }
+  return Result<Vec<u8>, AeadError>::Ok(out);
+}
+
+// Verifies the tag in constant time and decrypts with a validated 32-byte key and 12-byte nonce.
+fn open_ietf(
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  ciphertext : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  let total = ciphertext.len();
+  let ct_len = total - AEAD_TAG_BYTES;
+  let ct = ciphertext.slice(0, ct_len);
+  let given_tag = ciphertext.slice(ct_len, total);
+
+  // RFC 8439 section 2.6: block 0 produces the 32-byte one-time Poly1305 key.
+  let otk_block = match block(key, nonce, 0u32) {
+    Result<SecretBytes, ChaChaError>::Ok(b) => {
+      b
+    }
+    Result<SecretBytes, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  let otk = otk_block.slice(0, POLY1305_KEY_BYTES);
+
+  let expected_tag = compute_tag(&otk, ad, &ct)?;
+  let mut diff = secret(0u8);
+  for i in 0..AEAD_TAG_BYTES {
+    diff = diff | (expected_tag[i] ^ secret(given_tag[i]));
+  }
+  let valid = diff.ct_eq(secret(0u8));
+  // Authentication returns a public `Result`. Declassify only the single constant-time
+  // comparison bit before decrypting any byte.
+  if !valid.declassify() {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::Authentication);
+  }
+
+  let mut cipher = match ChaCha20::new(key, nonce) {
+    Result<ChaCha20, ChaChaError>::Ok(c) => {
+      c
+    }
+    Result<ChaCha20, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  match cipher.set_counter(1u32) {
+    Result<void, ChaChaError>::Ok() => {}
+    Result<void, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  }
+
+  let mut plaintext = Vec<u8>::with_capacity(ct_len);
+  match cipher.xor_key_stream(&ct, &mut plaintext) {
+    Result<void, ChaChaError>::Ok() => {}
+    Result<void, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  }
+  return Result<Vec<u8>, AeadError>::Ok(plaintext);
+}
+
+/// Encrypts `plaintext` and authenticates `ad` and the ciphertext, returning ciphertext followed
+/// by the 16-byte Poly1305 tag.
+///
+/// A 12-byte nonce selects ChaCha20-Poly1305 (RFC 8439 section 2.8). A 24-byte nonce selects
+/// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03 section 2.3).
+pub fn seal(
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  plaintext : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  if key.len() != AEAD_KEY_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::BadKeyLength);
+  }
+  if nonce.len() != NONCE_BYTES && nonce.len() != XNONCE_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::BadNonceLength);
+  }
+  if i64::from(plaintext.len()) > MAX_PLAINTEXT_BYTES || plaintext.len() > MAX_VEC_PLAINTEXT_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::TooLong);
+  }
+  if nonce.len() == NONCE_BYTES {
+    return seal_ietf(key, nonce, plaintext, ad);
+  }
+  let subkey = match hchacha20(key, &nonce.slice(0, XNONCE_PREFIX_BYTES)) {
+    Result<SecretBytes, ChaChaError>::Ok(k) => {
+      k
+    }
+    Result<SecretBytes, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  let subnonce = xchacha_subnonce(nonce);
+  return seal_ietf(&subkey.slice(0, AEAD_KEY_BYTES), &subnonce.slice(0, NONCE_BYTES), plaintext, ad);
+}
+
+/// Authenticates `ad` and `ciphertext` (ciphertext followed by its 16-byte tag) in constant time
+/// and returns the decrypted plaintext on success.
+///
+/// Returns `Authentication` without decrypting any byte if the tag does not match or if
+/// `ciphertext` is shorter than 16 bytes.
+pub fn open(
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  ciphertext : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  if key.len() != AEAD_KEY_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::BadKeyLength);
+  }
+  if nonce.len() != NONCE_BYTES && nonce.len() != XNONCE_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::BadNonceLength);
+  }
+  if ciphertext.len() < AEAD_TAG_BYTES {
+    return Result<Vec<u8>, AeadError>::Err(AeadError::Authentication);
+  }
+  if nonce.len() == NONCE_BYTES {
+    return open_ietf(key, nonce, ciphertext, ad);
+  }
+  let subkey = match hchacha20(key, &nonce.slice(0, XNONCE_PREFIX_BYTES)) {
+    Result<SecretBytes, ChaChaError>::Ok(k) => {
+      k
+    }
+    Result<SecretBytes, ChaChaError>::Err(e) => {
+      return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
+    }
+  };
+  let subnonce = xchacha_subnonce(nonce);
+  return open_ietf(&subkey.slice(0, AEAD_KEY_BYTES), &subnonce.slice(0, NONCE_BYTES), ciphertext, ad);
+}
