@@ -1,0 +1,25 @@
+//===- an_extent_of_a_moved_parameter_hidden_by_a_let.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// In `t : Tensor<f32, [?n]>`, `n` is the extent of the parameter `t`, so `n` cannot be read after
+// a move of `t` (E4001). Here a later `let t` gives the name `t` to a new tensor. The parameter
+// is still moved.
+
+fn read_after_a_move(t : Tensor<f32, [?n]>) -> usize {
+  let u = t;
+  let t = Tensor<f32, [7]>::fill(2.0);
+  // CHECK: Error[E4001] at {{.*}}.vx:[[@LINE+1]]:10: `n` is an extent of `t`, and `t` was moved before this read. Read `n` into a variable before the move
+  return n + u.extent(0) as usize + t.extent(0) as usize;
+}
+
+// CHECK: 1 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

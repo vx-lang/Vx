@@ -381,7 +381,7 @@ pub(crate) struct CheckerSnapshot {
     indexed_name: Option<crate::symbol::Symbol>,
     value_unused: bool,
     cancel_loops: Vec<Option<Vec<String>>>,
-    extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
+    extent_homes: HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     in_drop: bool,
     in_wait_limit: bool,
     within_depth: usize,
@@ -471,6 +471,9 @@ impl<'a> TypeChecker<'a> {
             current_let_local: _,
             // So a copy that a probe made keeps its entry, and the entry names no other variable.
             task_copies: _,
+            // A probe gives a variable the type of its binder, by an ID that no other variable
+            // has, so an entry that a probe made is still right.
+            local_types: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,

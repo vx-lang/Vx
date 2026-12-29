@@ -1,0 +1,153 @@
+//===- sat_proof_checker_refuses_wrong_steps.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The tests of the SAT solver check its proofs with `step_holds` and `proof_holds` of
+// `tests::modules::sat_formulas_and_proof_checker`. A solver with no bugs gives only correct
+// proofs, so those tests cannot show that the checker refuses a wrong one. This test gives the
+// checker correct and wrong proofs. It prints true for each one that the checker accepts.
+//
+// A proof step is a clause, an id and a list of hints. The checker makes each literal of the step
+// false. Then each hint, the id of an older clause, must force one more literal. The step is
+// correct when a hint has only false literals. `Formula::holds` must also refuse a wrong model.
+//
+// EXPECT: correct_step: true;
+// EXPECT: wrong_step_after_it: false;
+// EXPECT: literal_and_its_negation: true;
+// EXPECT: same_literal_in_step: false;
+// EXPECT: same_literal_twice: true;
+// EXPECT: no_false_clause: false;
+// EXPECT: two_open_literals: false;
+// EXPECT: hint_already_true: false;
+// EXPECT: hint_of_an_older_clause: true;
+// EXPECT: hint_of_the_step_itself: false;
+// EXPECT: hint_after_the_step: false;
+// EXPECT: hint_0: false;
+// EXPECT: hint_below_0: false;
+// EXPECT: correct_proof: true;
+// EXPECT: one_clause_more: false;
+// EXPECT: another_clause: false;
+// EXPECT: proof_of_a_step: true;
+// EXPECT: last_step_not_empty: false;
+// EXPECT: no_steps: false;
+// EXPECT: model: true;
+// EXPECT: wrong_model_negative: false;
+// EXPECT: wrong_model_positive: false;
+import std::algo::sat;
+import std::vec;
+import tests::modules::sat_formulas_and_proof_checker;
+
+// The value 0 (neither true nor false) for each variable from 1 to 3.
+fn no_values() -> Vec<i8> {
+  let mut value = Vec<i8>::new();
+  for _v in 0..4 {
+    value.push(0i8);
+  }
+  return value;
+}
+
+// Whether the checker accepts the step `lits` with the id `id` and the hints `hints`.
+fn accepts(f : &Formula, lits : &Vec<i32>, hints : &Vec<i32>, id : i32) -> bool {
+  let mut value = no_values();
+  return step_holds(&f.clauses, lits, hints, &mut value, id);
+}
+
+fn main() -> i32 {
+  // The clause that no assignment makes true. It is also the empty list of hints.
+  let empty = Vec<i32>::new();
+
+  // With x2 false, clause 1 forces x1, and then clause 2 has only false literals. So x2 follows.
+  // Then the empty clause does not follow from clause 2 alone. The two calls share `value`, so the
+  // first call must clear its values: with x1 true and x2 false, clause 2 is false.
+  let mut f = Formula::new();
+  f.add(clause2(1, 2));
+  f.add(clause2(-1, 2));
+  let mut value = no_values();
+  println!("correct_step: {};", step_holds(&f.clauses, &clause1(2), &clause2(1, 2), &mut value, 3));
+  println!("wrong_step_after_it: {};", step_holds(&f.clauses, &empty, &clause1(2), &mut value, 3));
+
+  // (x1 or not x1) is always true, so it needs no hints. (x1 or x1) is not always true.
+  println!("literal_and_its_negation: {};", accepts(&f, &clause2(1, -1), &empty, 3));
+  println!("same_literal_in_step: {};", accepts(&f, &clause2(1, 1), &empty, 3));
+
+  // (x1 or x1) forces x1, and then (not x1 or not x1) has only false literals.
+  let mut twice = Formula::new();
+  twice.add(clause2(1, 1));
+  twice.add(clause2(-1, -1));
+  println!("same_literal_twice: {};", accepts(&twice, &empty, &clause2(1, 2), 3));
+
+  // Clause 1 forces x1, but no hint has only false literals.
+  println!("no_false_clause: {};", accepts(&f, &clause1(2), &clause1(1), 3));
+
+  // (x1 or x2) forces nothing while x1 and x2 have no value. The checker must stop at that bad
+  // hint, even when later hints contradict each other.
+  let mut open = Formula::new();
+  open.add(clause2(1, 2));
+  open.add(clause1(-2));
+  open.add(clause1(2));
+  println!("two_open_literals: {};", accepts(&open, &empty, &clause3(1, 2, 3), 4));
+
+  // Clauses 1 and 2 contradict each other. For the step (not x1), x1 is true, so clause 1 is
+  // already true and the checker must stop before clause 2. The empty clause with id 3 follows
+  // from clauses 1 and 2. A step with id 2 can use only clause 1, and a step with id 1 cannot use
+  // clause 2.
+  let mut both = Formula::new();
+  both.add(clause1(1));
+  both.add(clause1(-1));
+  println!("hint_already_true: {};", accepts(&both, &clause1(-1), &clause2(1, 2), 3));
+  println!("hint_of_an_older_clause: {};", accepts(&both, &empty, &clause2(1, 2), 3));
+  println!("hint_of_the_step_itself: {};", accepts(&both, &empty, &clause2(1, 2), 2));
+  println!("hint_after_the_step: {};", accepts(&both, &clause1(-1), &clause1(2), 1));
+
+  // The ids start at 1. A wrong hint makes the step wrong, also when correct hints come after it.
+  println!("hint_0: {};", accepts(&both, &empty, &clause3(0, 1, 2), 3));
+  println!("hint_below_0: {};", accepts(&both, &empty, &clause3(-1, 1, 2), 3));
+
+  // The solver proves that (x1) and (not x1) have no solution. With one more clause in the formula,
+  // the ids of the steps are wrong. For (x1) and (x1), the step is wrong.
+  let mut s = both.solver_with_proof();
+  s.solve();
+  println!("correct_proof: {};", proof_holds(&both, &s, true));
+  let mut more = Formula::new();
+  more.add(clause1(1));
+  more.add(clause1(-1));
+  more.add(clause1(2));
+  println!("one_clause_more: {};", proof_holds(&more, &s, true));
+  let mut other = Formula::new();
+  other.add(clause1(1));
+  other.add(clause1(1));
+  println!("another_clause: {};", proof_holds(&other, &s, true));
+
+  // x1 forces x2 and x3, which contradict each other. So the solver proves (not x1), and that step
+  // is correct. But the formula has a solution, so the proof does not end with the empty clause.
+  let mut not_x1 = Formula::new();
+  not_x1.add(clause2(-1, 2));
+  not_x1.add(clause2(-1, 3));
+  not_x1.add(clause2(-2, -3));
+  let mut t = not_x1.solver_with_proof();
+  t.probe_all();
+  println!("proof_of_a_step: {};", t.proof_len() > 0 && proof_holds(&not_x1, &t, false));
+  println!("last_step_not_empty: {};", proof_holds(&not_x1, &t, true));
+
+  // A solver that did not search has a proof with no steps.
+  let mut x1 = Formula::new();
+  x1.add(clause1(1));
+  let u = x1.solver_with_proof();
+  println!("no_steps: {};", proof_holds(&x1, &u, true));
+
+  // The model of (x1) makes x1 true, so it fails on (not x1). The model of (not x1) makes x1
+  // false, so it fails on (x1).
+  let mut v = x1.solver_with_proof();
+  v.solve();
+  let mut not_1 = Formula::new();
+  not_1.add(clause1(-1));
+  let mut v_false = not_1.solver_with_proof();
+  v_false.solve();
+  println!("model: {};", x1.holds(&v));
+  println!("wrong_model_negative: {};", both.holds(&v));
+  println!("wrong_model_positive: {};", x1.holds(&v_false));
+  return 0;
+}
