@@ -710,33 +710,32 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn block_uses(body: &[Statement], tail: Option<&Expr>) -> BlockUses {
         use crate::hir::borrow_cx::uses_by_name;
         let mut uses = BlockUses::default();
-        // A use with no ID, of a name that an earlier `let` of the block declares, is a use of
-        // that variable.
-        let mut lets: HashMap<crate::symbol::Symbol, crate::syntax::LocalId> = HashMap::new();
-        let resolve = |found: HashSet<crate::hir::env::Use>, lets: &HashMap<_, _>| {
+        // A use with no ID names no variable, so no earlier `let` of the block declares its name.
+        let mut lets: HashSet<crate::symbol::Symbol> = HashSet::new();
+        let checked = |found: HashSet<crate::hir::env::Use>, lets: &HashSet<_>| {
+            for u in found.iter().filter(|u| u.local.is_none()) {
+                assert!(
+                    !lets.contains(&u.name),
+                    "the use of `{}` has no variable ID, but an earlier `let` of its block \
+                     declares it",
+                    u.name
+                );
+            }
             found
-                .into_iter()
-                .map(|mut u| {
-                    if u.local.is_none() {
-                        u.local = lets.get(&u.name).copied();
-                    }
-                    u
-                })
-                .collect::<HashSet<_>>()
         };
         let (mut reads, mut assigns) = (Vec::new(), Vec::new());
         for (i, stmt) in body.iter().enumerate() {
             let mut found = HashSet::new();
             Self::extract_uses_stmt(stmt, &mut found);
-            for u in resolve(found, &lets) {
+            for u in checked(found, &lets) {
                 uses.note_use(u, i);
             }
             let (read, assign) = Self::reads_and_assigns(stmt);
-            reads.push(uses_by_name(resolve(read, &lets)));
+            reads.push(uses_by_name(checked(read, &lets)));
             assigns.push(assign);
             if let Statement::LetDecl(l) = stmt {
                 if let Some(local) = l.local {
-                    lets.insert(l.name.clone(), local);
+                    lets.insert(l.name.clone());
                     uses.declares.insert(local);
                 }
             }
@@ -744,7 +743,7 @@ impl<'a> TypeChecker<'a> {
         let mut tail_uses = HashSet::new();
         if let Some(tail) = tail {
             Self::extract_uses_expr(tail, &mut tail_uses);
-            for u in resolve(tail_uses.clone(), &lets) {
+            for u in checked(tail_uses.clone(), &lets) {
                 uses.note_use(u, body.len());
             }
         }
@@ -763,7 +762,7 @@ impl<'a> TypeChecker<'a> {
             .map(|s| syntax::expr::holds_a_return(one(s)))
             .collect();
         if let Some(tail) = tail {
-            reads.push(uses_by_name(resolve(tail_uses, &lets)));
+            reads.push(uses_by_name(checked(tail_uses, &lets)));
             assigns.push(None);
             breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
             continues.push(syntax::expr::expr_continues_loop(tail));
