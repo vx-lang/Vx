@@ -156,9 +156,7 @@ fn main() -> i32 {
   put_cpu(&mut c, Tensor<f32, [4]>::fill(2.0));
   box_holding_a_gpu_tensor();
   in_a_region(&mut d, on_gpu(3.0));
-  let mut h = Holder {
-    t : on_gpu(1.0)
-  };
+  let mut h = Holder { t : on_gpu(1.0) };
   whole_field(&mut h);
   return 0;
 }
