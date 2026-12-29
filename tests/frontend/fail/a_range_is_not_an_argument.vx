@@ -42,9 +42,7 @@ fn as_a_method_argument(h : &Holder) -> i32 {
 
 fn as_a_field() -> i32 {
   // CHECK-DAG: a_range_is_not_an_argument.vx:[[@LINE+1]]:3: a range (`a..b`) cannot be a value
-  let h = Holder {
-    n : 0..1
-  };
+  let h = Holder { n : 0..1 };
   return h.n;
 }
 

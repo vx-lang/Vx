@@ -57,11 +57,7 @@ ensures c.n >= 0i32 {
 fn through_an_if(c : &mut Counter, d : &mut Counter, k : bool) -> void
 requires c.n >= 0i32
 ensures c.n >= 0i32 {
-  let r = if k {
-    c
-  } else {
-    d
-  };
+  let r = if k { c } else { d };
   r.n = -1i32;
 }
 
@@ -69,9 +65,7 @@ ensures c.n >= 0i32 {
 fn through_a_struct(c : &mut Counter) -> void
 requires c.n >= 0i32
 ensures c.n >= 0i32 {
-  let mut h = Holder {
-    r : c
-  };
+  let mut h = Holder { r : c };
   h.r.n = -1i32;
 }
 
@@ -92,12 +86,8 @@ ensures c.n >= 0i32 {
 }
 
 fn main() -> i32 {
-  let mut c = Counter {
-    n : 0i32, m : 0i32
-  };
-  let mut d = Counter {
-    n : 0i32, m : 0i32
-  };
+  let mut c = Counter { n : 0i32, m : 0i32 };
+  let mut d = Counter { n : 0i32, m : 0i32 };
   a_write_to_another_field(&mut d);
   a_write_to_another_counter(&mut c, &mut d);
   println!("{}", c.n);

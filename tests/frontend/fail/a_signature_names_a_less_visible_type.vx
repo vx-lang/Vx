@@ -26,9 +26,7 @@ trait Secret {
 
 impl Point {
   pub fn new(x : i64) -> Point {
-    return Point {
-      x : x
-    };
+    return Point { x : x };
   }
 }
 
@@ -39,9 +37,7 @@ pub fn origin() -> Point {
 
 // CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `line` is `pub`, so its signature cannot name `Line`, which is `pkg`. Write `pub struct Line`, or give `line` a lower level
 pub fn line() -> Line {
-  return Line {
-    length : 1
-  };
+  return Line { length : 1 };
 }
 
 // CHECK: Error[E5006] at {{.*}}.vx:[[@LINE+1]]:8: `point_of` is `pkg`, so its signature cannot name `Point`, which is private. Write `pkg struct Point`, or give `point_of` a lower level

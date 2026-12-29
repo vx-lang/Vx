@@ -1,0 +1,66 @@
+//===- tuple_match_errors_point_at_the_pattern.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Errors in the patterns of a `match` on a tuple point at the pattern. A literal of the wrong
+// type points at the literal. In `borrowed`, the pattern `(Option<String>::Some(s), 0)` moves the
+// `String` out of `t._0` into `s`, but `r` still borrows `t._0`, and the code after the `match`
+// reads `r`. That error points at the arm.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import core::option;
+import std::string;
+
+fn wrong_element(t : (Option<i32>, i32)) -> i32 {
+  match t {
+    // CHECK: Error[E3005] at {{.*}}.vx:[[@LINE+1]]:28: Type mismatch in relational operation: i32 vs bool
+    (Option<i32>::Some(x), true) => {
+      return x;
+    }
+    _ => {
+      return 0;
+    }
+  }
+}
+
+fn wrong_payload(t : (Option<i32>, i32)) -> i32 {
+  match t {
+    // CHECK: Error[E3005] at {{.*}}.vx:[[@LINE+1]]:24: Type mismatch in relational operation: i32 vs bool
+    (Option<i32>::Some(true), n) => {
+      return n;
+    }
+    _ => {
+      return 0;
+    }
+  }
+}
+
+fn borrowed(t : (Option<String>, i32)) -> i32 {
+  let r = &t._0;
+  let n : i32 = match t {
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:5: `t._0` is moved while it is borrowed, and the borrow is used after the move
+    (Option<String>::Some(s), 0) => {
+      s.len()
+    }
+    _ => {
+      0
+    }
+  };
+  match r {
+    Option<String>::Some(x) => {
+      return n + x.len();
+    }
+    _ => {
+      return n;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let a = wrong_element((Option<i32>::None, 0));
+  let b = wrong_payload((Option<i32>::None, 0));
+  return a + b + borrowed((Option<String>::None, 0));
+}

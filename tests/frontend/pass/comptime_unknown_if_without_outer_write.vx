@@ -6,18 +6,19 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
-// CHECK-LABEL: func.func @main(%arg0: i32) -> i32
+// CHECK-LABEL: func.func @run(%arg0: i32) -> i32
 // CHECK: [[VALUE:%.+]] = arith.constant 7 : i32
 // CHECK-NEXT: return [[VALUE]] : i32
 
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   let value = comptime {
-    let _unused = if n > 0i32 {
-      1i32
-    } else {
-      2i32
-    };
+    let _unused = if n > 0i32 { 1i32 } else { 2i32 };
     7i32
   };
   return value;
+}
+
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
 }

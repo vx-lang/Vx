@@ -72,11 +72,7 @@ ensures return == 3 {
   let mut q = Tensor<i64, [4]>::fill(0);
   let mut s = Tensor<i64, [4]>::fill(0);
   q[0] = 3;
-  let mut part = if k {
-    q[0..2]
-  } else {
-    s[0..2]
-  };
+  let mut part = if k { q[0..2] } else { s[0..2] };
   part[0] = 7;
   return q[0];
 }

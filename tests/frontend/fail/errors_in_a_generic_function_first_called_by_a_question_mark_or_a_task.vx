@@ -56,9 +56,7 @@ fn in_a_task() -> i32 {
 // CHECK: 3 error(s) emitted
 
 fn main() -> i32 {
-  let mut h = Holder {
-    items : Vec<i32>::new()
-  };
+  let mut h = Holder { items : Vec<i32>::new() };
   let _r = step(&mut h);
   return in_a_task();
 }

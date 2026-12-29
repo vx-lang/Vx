@@ -439,7 +439,7 @@ impl<'a> TypeChecker<'a> {
         match e {
             Expr::FunctionCall(fc) if fc.name.as_ref() == "raw::extent" && fc.args.len() == 1 => {
                 if let Expr::Identifier(id) = &fc.args[0] {
-                    if let Some((ty, _)) = self.lookup(id.name.as_ref()) {
+                    if let Some((ty, _)) = self.lookup_local(id) {
                         if let Some((_, dims, _)) = Self::as_tensor_operand(ty) {
                             if let Some(n) = Self::static_extent_of_dims(dims) {
                                 return Self::number_expr(n as i64);
@@ -1345,40 +1345,38 @@ fn scan_expr(e: &Expr, in_closure: bool, out: &mut RawScan) {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// Overwrite every recorded prover fact that mentions `name` with `0 == 0`.
-    /// Called when `name` is rebound (a shadowing `let`, a loop induction variable, an assignment):
-    /// facts are keyed by bare symbol name, so a fact about the OUTER binding would
-    /// otherwise keep "proving" things about the inner one -- reviewed and reproduced
-    /// as a forged out-of-bounds proof. Overwritten in place rather than removed so
-    /// the scope-exit truncation (`constraints.truncate(prev_len)`) keeps its meaning.
-    pub(crate) fn neutralize_facts_mentioning(&mut self, name: &str) {
-        self.pointer_facts.forget(name);
-        self.forget_value_facts_about(name);
+    /// Ends each prover fact and each pointer fact about `var`. A prover fact becomes `0 == 0` in
+    /// its place, so the truncation of the facts at the end of a scope keeps its meaning.
+    pub(crate) fn neutralize_facts_of(&mut self, var: &crate::hir::prover::Var) {
+        self.pointer_facts.forget_var(var);
+        self.forget_value_facts_about(var);
     }
 
-    /// Overwrite each prover fact that names `name`, as `neutralize_facts_mentioning` does, but
+    /// Overwrite each prover fact that names `var`, as `neutralize_facts_of` does, but
     /// keep the pointer facts.
-    pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
+    pub(crate) fn forget_value_facts_about(&mut self, var: &crate::hir::prover::Var) {
         // In `0 <= n && n <= v.len()`, a change of `v` leaves `0 <= n` true.
-        self.end_the_parts_of_facts_about(name, &|part| !expr_mentions(part, name));
+        self.end_the_parts_of_facts_about(var, &|part| !expr_can_name(part, var));
     }
 
-    /// Ends each part of an `&&` of a fact about `name` for which `stays` is false.
+    /// Ends each part of an `&&` of a fact about `var` for which `stays` is false.
     pub(crate) fn end_the_parts_of_facts_about(
         &mut self,
-        name: &str,
+        var: &crate::hir::prover::Var,
         stays: &dyn Fn(&Expr) -> bool,
     ) {
         let mut ended = None;
-        self.consteval.constraints.rewrite_naming(name, |fact| {
-            if !fact.mentions(name) {
-                return None;
-            }
-            Some(match parts_that_stay(fact, stays) {
-                Some(kept) => Fact::new(kept),
-                None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
-            })
-        });
+        self.consteval
+            .constraints
+            .rewrite_naming(&var.name, |fact| {
+                if !fact.can_name_var(var) {
+                    return None;
+                }
+                Some(match parts_that_stay(fact, stays) {
+                    Some(kept) => Fact::new(kept),
+                    None => ended.get_or_insert_with(|| Fact::new(no_fact())).clone(),
+                })
+            });
     }
 
     /// At the end of a scope, before its variables end. Each fact that the prover models about an
@@ -1490,7 +1488,7 @@ impl<'a> TypeChecker<'a> {
         // A change inside a call ends the facts after the call, and a raw pointer keeps no facts.
         if !self.fact_change_frames.is_empty()
             || matches!(
-                self.lookup(root.name.as_ref()),
+                self.lookup_local(&root.as_use()),
                 Some((Type::Pointer(..), _))
             )
         {
@@ -1507,7 +1505,7 @@ impl<'a> TypeChecker<'a> {
                 false => renamed,
             })
         });
-        self.pointer_facts.forget(root.name.as_ref());
+        self.pointer_facts.forget_var(&root);
         let fact = crate::hir::prover::is_modelled(value).then(|| {
             Expr::RelationalOp(RelationalOpExpr {
                 lhs: Box::new(place.clone()),
@@ -1530,19 +1528,20 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(d) => (&*d.expr, true),
             place => (place, false),
         };
-        let Some((root, path)) =
-            field_path_through_derefs(field).filter(|(_, path)| !path.is_empty())
+        let Some((_, path)) = field_path_through_derefs(field).filter(|(_, path)| !path.is_empty())
         else {
             return false;
         };
+        let root = crate::hir::places::root_use(field).expect("a field has a root");
         if !self.fact_change_frames.is_empty()
-            || matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+            || matches!(self.lookup_local(root), Some((Type::Pointer(..), _)))
         {
             return false;
         }
-        self.end_the_facts_that_read(&self.var(&root), &path);
+        let var = self.var_of_use(root);
+        self.end_the_facts_that_read(&var, &path);
         if !behind {
-            self.pointer_facts.forget(root.as_ref());
+            self.pointer_facts.forget_var(&var);
         }
         true
     }
@@ -1587,8 +1586,9 @@ impl<'a> TypeChecker<'a> {
     /// keeps its value, as at a write outside a loop. A loop that changes a `Vec` only by writes
     /// `v[i] = x` keeps the facts about `v.len`.
     pub(crate) fn neutralize_facts_a_loop_writes(&mut self, body: &[Statement]) {
-        let is_pointer =
-            |this: &Self, name: &str| matches!(this.lookup(name), Some((Type::Pointer(..), _)));
+        let is_pointer = |this: &Self, var: &crate::hir::prover::Var| {
+            matches!(this.type_of_local(&var.as_use()), Some(Type::Pointer(..)))
+        };
         let mut changed = std::collections::HashSet::new();
         let mut behind = std::collections::HashSet::new();
         let mut direct = std::collections::HashSet::new();
@@ -1598,54 +1598,66 @@ impl<'a> TypeChecker<'a> {
         crate::syntax::visit_exprs(body, &mut |e| {
             through_a_raw_pointer |= self.a_call_can_write_through_a_raw_pointer(e, &locals);
         });
-        for (name, through, place) in writes_in_a_body(body) {
+        for BodyWrite {
+            root,
+            through,
+            place,
+        } in body_writes(body).list
+        {
             through_a_raw_pointer |=
                 place.is_some_and(|p| self.a_write_through_a_pointer(p, &locals));
-            if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
-                not_only_elements.insert(name.clone());
+            // A write through `r` after `let r = &mut x;` writes `x`.
+            let root = self.var_behind_a_reference(&root).unwrap_or(root);
+            // A variable that the body declares gets its facts in the body, so a write to it ends
+            // no fact from before the loop.
+            if root.local.is_some_and(|l| !self.is_a_local_in_scope(l)) {
+                continue;
             }
-            direct.insert(name.clone());
-            if through && is_pointer(self, &name) {
-                behind.insert(name);
+            if !place.is_some_and(|p| self.is_an_element_of_a_vec(p)) {
+                not_only_elements.insert(root.clone());
+            }
+            direct.insert(root.clone());
+            if through && is_pointer(self, &root) {
+                behind.insert(root);
             } else {
-                changed.insert(name);
+                changed.insert(root);
             }
         }
         let (calls_change, calls_write_behind, calls_change_otherwise) =
-            self.names_calls_in_a_body_can_change(body);
+            self.variables_calls_in_a_body_can_change(body);
         not_only_elements.extend(calls_change_otherwise);
         not_only_elements.extend(calls_write_behind.iter().cloned());
         // A variable that only calls change keeps its invariant at each pass, when the invariant
         // holds where the loop starts: each call gives it back.
-        let only_calls: std::collections::BTreeSet<String> = calls_change
+        let only_calls: std::collections::BTreeSet<crate::hir::prover::Var> = calls_change
             .iter()
             .chain(&calls_write_behind)
-            .filter(|n| !direct.contains(*n))
+            .filter(|v| !direct.contains(*v))
             .cloned()
             .collect();
         let keeps_none = self.file_has_a_function_without_invariant();
-        let keep: Vec<String> = only_calls
+        let keep: Vec<crate::hir::prover::Var> = only_calls
             .into_iter()
             .filter(|_| !keeps_none)
-            .filter(|n| self.invariants_of_hold(n))
+            .filter(|v| self.invariants_of_hold(v))
             .collect();
         changed.extend(calls_change);
         behind.extend(calls_write_behind);
-        for name in behind.difference(&changed) {
-            self.neutralize_facts_behind(name);
+        for var in behind.difference(&changed) {
+            self.neutralize_facts_behind(var.clone());
         }
-        for name in changed {
-            if not_only_elements.contains(&name) {
-                self.neutralize_facts_mentioning(&name);
+        for var in changed {
+            if not_only_elements.contains(&var) {
+                self.neutralize_facts_of(&var);
             } else {
-                self.end_the_element_facts_of(&name);
+                self.end_the_element_facts_of(&var);
             }
         }
         if through_a_raw_pointer {
             self.end_the_facts_that_a_raw_pointer_can_change();
         }
-        for name in &keep {
-            self.assume_invariants_of(name);
+        for var in &keep {
+            self.assume_invariants_of_var(var);
         }
         // The loop gives the invariants back after it, too.
         self.invariants_a_loop_keeps = keep;
@@ -1655,15 +1667,21 @@ impl<'a> TypeChecker<'a> {
     /// of a receiver whose method takes `&mut self`. A method that the checker cannot find counts
     /// as one that takes `&mut self`. Then the root of each argument that the callee can write
     /// through, which keeps its value. Then the receivers of a call other than `v.set(i, x)` on a
-    /// `Vec`, which writes only an element.
-    fn names_calls_in_a_body_can_change(
+    /// `Vec`, which writes only an element. A variable that the body declares has no facts yet,
+    /// so it is not in the lists.
+    fn variables_calls_in_a_body_can_change(
         &mut self,
         body: &[Statement],
     ) -> (
-        std::collections::HashSet<String>,
-        std::collections::HashSet<String>,
-        std::collections::HashSet<String>,
+        std::collections::HashSet<crate::hir::prover::Var>,
+        std::collections::HashSet<crate::hir::prover::Var>,
+        std::collections::HashSet<crate::hir::prover::Var>,
     ) {
+        // The body is not checked yet, so the scope of a variable that it declares is not open.
+        let root_of = |this: &Self, e: &Expr| {
+            crate::hir::places::reborrow_base_use(e)
+                .map(|root| this.var_of_use_without_assert(root))
+        };
         // Collect candidate roots first: skip arguments a callee cannot write through, then look
         // up all remaining candidate roots against the fact list in one batched pass.
         let mut behind_candidates = std::collections::HashSet::new();
@@ -1677,7 +1695,7 @@ impl<'a> TypeChecker<'a> {
                 _ => &[],
             };
             for arg in args {
-                if let Some((root, _)) = Self::arg_reborrow_base(arg) {
+                if let Some(root) = root_of(self, arg) {
                     if !behind_candidates.contains(&root)
                         && self.callee_can_write_through(arg, None)
                     {
@@ -1687,13 +1705,13 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if let Expr::MethodCall(m) = e {
-                if let Some((root, _)) = Self::arg_reborrow_base(&m.base) {
+                if let Some(root) = root_of(self, &m.base) {
                     candidates.insert(root.clone());
                     receivers.push((e, &m.base, &m.method_name, root));
                 }
             }
         });
-        let in_facts = self.consteval.constraints.names_present(&candidates);
+        let in_facts = self.consteval.constraints.vars_present(&candidates);
         let behind = behind_candidates
             .into_iter()
             .filter(|root| in_facts.contains(root))
@@ -1741,26 +1759,27 @@ impl<'a> TypeChecker<'a> {
     /// later write through a reference needs no rule: the `&mut` that made the reference ended
     /// the facts, and the borrow checker refuses a read that could start a new one.
     pub(crate) fn note_a_change_to(&mut self, place: &Expr) {
-        if let Some((root, _)) = Self::arg_reborrow_base(place) {
-            self.note_a_change_to_variable(root);
-        } else if let Some((root, true)) = Self::place_root_through(place) {
+        if let Some(root) = crate::hir::places::reborrow_base_use(place) {
+            self.note_a_change_to_var(self.var_of_use_without_assert(root));
+        } else if let Some((root, true)) = crate::hir::places::root_use_through(place) {
             // `&mut *c` and `&mut (*c).n` change what `c` points at.
-            self.note_a_change_behind(root.to_string());
+            self.note_a_change_behind_var(self.var_of_use_without_assert(root));
         }
     }
 
-    /// The callee can change the memory behind the argument `name`, but not the argument: the
-    /// facts about `name` end, and its pointer value stays.
-    fn neutralize_facts_behind(&mut self, name: &str) {
-        let value = self.pointer_facts.entry_of(name);
-        self.neutralize_facts_mentioning(name);
-        self.note_pointer_value(name, value);
+    /// The callee can change the memory behind the argument `var`, but not the argument: the
+    /// facts about `var` end, and its pointer value stays.
+    fn neutralize_facts_behind(&mut self, var: crate::hir::prover::Var) {
+        let value = self.pointer_facts.entry_of(&var);
+        self.neutralize_facts_of(&var);
+        self.note_pointer_value(var, value);
     }
 
     /// A write through a raw pointer can change an element of any tensor or `Vec`, because
-    /// `as_mut_ptr` gives the address of the elements and keeps no borrow. So each part of a fact
-    /// that reads an element ends. A part with a call that gets more than numbers ends too,
-    /// because the next proof reads the elements again through the call. `v.len` stays.
+    /// `as_mut_ptr` gives the address of the elements and keeps no borrow. It can also change
+    /// `*r` of a parameter `r : &i64`. So each part of a fact that reads one of them ends. A part
+    /// with a call that gets more than numbers ends too, because the next proof reads the
+    /// elements again through the call. `v.len` stays.
     pub(crate) fn end_the_facts_that_a_raw_pointer_can_change(&mut self) {
         let ended = Fact::new(no_fact());
         for at in 0..self.consteval.constraints.len() {
@@ -1778,8 +1797,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether `e` reads an element, reads through a pointer, names a whole tensor or `Vec`, as
-    /// `u == t` does, or calls a function with an argument that is not a number. A name that the
-    /// prover made, such as the old value `$tensor_N`, does not change.
+    /// `u == t` does, names `*r` of a parameter, or calls a function with an argument that is not
+    /// a number. A name that the prover made, such as the old value `$tensor_N`, does not change.
     fn reads_what_a_raw_pointer_can_change(&self, e: &Expr) -> bool {
         let whole = |e: &Expr| {
             let mut ty = self.check_expr_type_probe(e);
@@ -1794,7 +1813,12 @@ impl<'a> TypeChecker<'a> {
             | Expr::Dereference(_)
             | Expr::MethodCall(_)
             | Expr::IndirectCall(_) => true,
-            Expr::Identifier(id) => !id.name.starts_with('$') && whole(e),
+            Expr::Identifier(id) => {
+                let behind = self
+                    .type_of_the_number_behind_a_parameter(&id.name)
+                    .is_some();
+                !id.name.starts_with('$') && (behind || whole(e))
+            }
             // A field of a variable, such as `v.len` or `self.vec.len`, is not an element.
             Expr::MemberAccess(m) => whole(e) || (field_path(&m.base).is_none() && reads(&m.base)),
             // `$all` and the other calls that the prover makes hold their parts as arguments.
@@ -1873,16 +1897,20 @@ impl<'a> TypeChecker<'a> {
         if self.may_give_a_reference_from_a_raw_pointer(e, locals) {
             return true;
         }
-        // `&x` and `&*x` give what `x` holds.
+        let holds = |ty: &Type| self.type_holds_a_raw_pointer(ty, &mut Default::default());
+        let may = |e: &Expr| self.may_give_a_raw_pointer(e, locals);
+        // `&x` and `&*x` give what `x` holds. For a raw pointer `p`, `&*p` is a `&T`, so it holds
+        // what a `T` holds. The check above finds `&mut *p`.
         let mut e = e;
         while let Expr::Borrow(b) = e {
             e = match &*b.expr {
-                Expr::Dereference(d) => &d.expr,
+                Expr::Dereference(d) => match self.type_of_a_value(&d.expr) {
+                    Type::Pointer(inner, ..) if !b.is_mut => return holds(&inner),
+                    _ => &d.expr,
+                },
                 inner => inner,
             };
         }
-        let holds = |ty: &Type| self.type_holds_a_raw_pointer(ty, &mut Default::default());
-        let may = |e: &Expr| self.may_give_a_raw_pointer(e, locals);
         // A loop reads the body of a closure where the closure is written, and a checked call
         // gets the closure as a struct of what it captures.
         if let Expr::Closure(_) = e {
@@ -1890,11 +1918,9 @@ impl<'a> TypeChecker<'a> {
         }
         if let Expr::Identifier(id) = e {
             if let Some(local) = locals.get(&id.name) {
-                // A variable of the body can hide one outside the loop.
-                return *local
-                    || self
-                        .lookup(id.name.as_ref())
-                        .is_some_and(|(ty, _)| holds(ty));
+                // A variable of the body can hide one outside the loop. The walk reads the body
+                // before its check, so a variable of the body is in no scope yet.
+                return *local || self.type_of_local(id).is_some_and(holds);
             }
         }
         match self.type_of_a_value(e) {
@@ -1909,6 +1935,15 @@ impl<'a> TypeChecker<'a> {
             Expr::BinaryOp(b) => may(&b.lhs) || may(&b.rhs),
             Expr::UnaryOp(u) => may(&u.expr),
             Expr::AsCast(c) => holds(&c.target_ty),
+            // The checker finds the type of an `unsafe` block only when it checks the block. A
+            // block with only a value has the type of that value.
+            Expr::UnsafeBlock(UnsafeBlockExpr {
+                stmts,
+                ret: Some(r),
+                ..
+            }) if stmts.is_empty() => may(r),
+            // `*x` holds no more than `x` holds, as `*r` of a variable of a loop body.
+            Expr::Dereference(d) => may(&d.expr),
             // A function that the checker cannot find, such as `i64::from`, gets its pointers
             // from its arguments.
             Expr::FunctionCall(c) => match self.declared_result(c.name.as_ref()) {
@@ -1934,7 +1969,9 @@ impl<'a> TypeChecker<'a> {
     /// The type of `e`, also of a module `const` that no local hides.
     fn type_of_a_value(&self, e: &Expr) -> Type {
         match (self.check_expr_type_probe(e), e) {
-            (Type::Unknown, Expr::Identifier(id)) if self.lookup(id.name.as_ref()).is_none() => {
+            // A walk of a loop body reads it before its check, so a variable of the body is in no
+            // scope yet.
+            (Type::Unknown, Expr::Identifier(id)) if self.type_of_local(id).is_none() => {
                 (self.env.consts.get(&id.name)).map_or(Type::Unknown, |c| c.ty.clone())
             }
             (ty, _) => ty,
@@ -2032,7 +2069,7 @@ impl<'a> TypeChecker<'a> {
         match call {
             Expr::FunctionCall(fc) => {
                 locals.get(&fc.name).copied().unwrap_or(false)
-                    || self.lookup(fc.name.as_ref()).is_some_and(|(ty, _)| {
+                    || self.type_of_local(&fc.callee()).is_some_and(|ty| {
                         self.type_holds_a_raw_pointer(ty, &mut Default::default())
                     })
             }
@@ -2109,8 +2146,7 @@ impl<'a> TypeChecker<'a> {
         if self.references_from_raw_pointers.is_empty() {
             return false;
         }
-        let local = id.local.or_else(|| self.local_of(id.name.as_ref()));
-        local.is_some_and(|l| self.references_from_raw_pointers.contains(&l))
+        (id.local).is_some_and(|l| self.references_from_raw_pointers.contains(&l))
     }
 
     /// After `let name = value`, `name = value`, `for name in value`, a `match` arm that binds
@@ -2173,19 +2209,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A write through the raw pointer `root`, such as `root[i] = v`: the facts about the memory
-    /// end, and the pointer keeps its value.
+    /// A write through the raw pointer that `root` finds here, such as `root[i] = v`, as
+    /// `note_a_change_behind_var` notes it.
     pub(crate) fn note_a_change_behind(&mut self, root: String) {
+        self.note_a_change_behind_var(self.var(&root.as_str().into()));
+    }
+
+    /// A write through the raw pointer `var`: the facts about the memory end, and the pointer
+    /// keeps its value.
+    pub(crate) fn note_a_change_behind_var(&mut self, var: crate::hir::prover::Var) {
         match self.fact_change_frames.last_mut() {
-            Some(frame) => frame.push((root, true)),
-            None => self.neutralize_facts_behind(&root),
+            Some(frame) => frame.push((var, true)),
+            None => self.neutralize_facts_behind(var),
         }
     }
 
-    pub(crate) fn note_a_change_to_variable(&mut self, root: String) {
+    /// A change of `var`: its facts end, after the call when a call is being checked. The call
+    /// keeps `var` by its ID, so a variable of the same name in a closure argument does not
+    /// end the facts of `var`.
+    pub(crate) fn note_a_change_to_var(&mut self, var: crate::hir::prover::Var) {
         match self.fact_change_frames.last_mut() {
-            Some(frame) => frame.push((root, false)),
-            None => self.neutralize_facts_mentioning(&root),
+            Some(frame) => frame.push((var, false)),
+            None => self.neutralize_facts_of(&var),
         }
     }
 
@@ -2237,27 +2282,32 @@ impl<'a> TypeChecker<'a> {
                 .partition(|arg| this.is_a_pointer_field(arg));
             let written = written
                 .into_iter()
-                .filter_map(|arg| Self::arg_reborrow_base(arg).map(|(root, _)| (root, true)))
+                .filter_map(crate::hir::places::reborrow_base_use)
+                .map(|root| (this.var_of_use_without_assert(root), true))
                 .collect::<Vec<_>>();
             // The callee writes behind the pointer that the field holds, not the other fields.
             for field in pointer_fields {
-                if let Some((root, path)) = field_path(field) {
-                    this.end_the_facts_that_read(&this.var(&root), &path);
+                if let Some((_, path)) = field_path(field) {
+                    let root = crate::hir::places::root_use(field).expect("a field has a root");
+                    this.end_the_facts_that_read(&this.var_of_use(root), &path);
                 }
             }
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
             changes.extend(written);
             let gives_back = !this.calls_a_function_without_invariant(expr);
             // `v.set(i, x)` writes one element of a `Vec`, as `a[i] = x` writes one element of a
-            // tensor, and `v.push(x)` and `v.pop()` change `v.len`. The other facts about `v`
-            // stay. `v.as_mut_ptr()` changes nothing. A call can note `v` more than once.
+            // tensor, and `v.swap(i, j)` writes two. `v.push(x)`, `v.pop()`, `v.truncate(n)` and
+            // `v.clear()` change `v.len`. The other facts about `v` stay. `v.as_mut_ptr()`
+            // changes nothing. A call can note `v` more than once.
             let mut vec_change = this.vec_change(expr);
             let mut changed_vec = None;
-            for (name, behind) in changes {
-                if changed_vec.as_ref() == Some(&name) {
+            for (var, behind) in changes {
+                if changed_vec.as_ref() == Some(&var) {
                     continue;
                 }
-                if let Some(change) = vec_change.take_if(|c| c.vec().as_ref() == name.as_str()) {
+                if let Some(change) =
+                    vec_change.take_if(|c| this.var_of_use_without_assert(c.vec()) == var)
+                {
                     let kept = match &change {
                         VecChange::Set(v, index, value) => {
                             let known = !this.a_call_that_changes_an_argument(value);
@@ -2269,25 +2319,30 @@ impl<'a> TypeChecker<'a> {
                             this.keep_facts_over_a_vec_push(v, value, known)
                         }
                         VecChange::Pop(v) => this.keep_facts_over_a_vec_pop(v),
+                        VecChange::Truncate(v, n) => {
+                            let known = !this.a_call_that_changes_an_argument(n);
+                            this.keep_facts_over_a_vec_truncate(v, n, known)
+                        }
+                        VecChange::Swap(v, i, j) => this.keep_facts_over_a_vec_swap(v, i, j),
                         VecChange::Address(_) => Some(Vec::new()),
                     };
                     if let Some(facts) = kept {
                         this.add_facts(facts);
                         if gives_back {
-                            this.assume_invariants_of(&name);
+                            this.assume_invariants_of_var(&var);
                         }
-                        changed_vec = Some(name);
+                        changed_vec = Some(var);
                         continue;
                     }
                 }
                 if behind {
-                    this.neutralize_facts_behind(&name);
+                    this.neutralize_facts_behind(var.clone());
                 } else {
-                    this.neutralize_facts_mentioning(&name);
+                    this.neutralize_facts_of(&var);
                 }
                 // The callee gives the invariant back.
                 if gives_back {
-                    this.assume_invariants_of(&name);
+                    this.assume_invariants_of_var(&var);
                 }
             }
         });
@@ -2337,9 +2392,10 @@ impl<'a> TypeChecker<'a> {
     /// Whether `arg` is a field, such as `v.data`, that holds a raw pointer, of a variable that
     /// is not a raw pointer.
     fn is_a_pointer_field(&self, arg: &Expr) -> bool {
-        field_path(arg).is_some_and(|(root, path)| {
+        field_path(arg).is_some_and(|(_, path)| {
+            let root = crate::hir::places::root_use(arg).expect("a field has a root");
             !path.is_empty()
-                && !matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+                && !matches!(self.lookup_local(root), Some((Type::Pointer(..), _)))
                 && matches!(self.check_expr_type_probe(arg), Type::Pointer(..))
         })
     }
@@ -2544,11 +2600,35 @@ fn names_more_than_other_fields(
     }
 }
 
+/// Whether `e` can name the local `var`. A name with no ID, or a part that `expr_mentions` cannot
+/// look into, can be `var`.
+pub(crate) fn expr_can_name(e: &Expr, var: &crate::hir::prover::Var) -> bool {
+    if !expr_mentions(e, &var.name) {
+        return false;
+    }
+    if var.local.is_none() || !names_are_visible_in(e) {
+        return true;
+    }
+    let mut found = false;
+    crate::syntax::visit_expr(e, &mut |x| {
+        if let Expr::Identifier(id) = x {
+            found |= id.name == var.name && id.local.is_none_or(|l| Some(l) == var.local);
+        }
+    });
+    found
+}
+
 /// Does the expression mention identifier `name` anywhere? Conservative: an expression
 /// shape the walk does not enumerate counts as mentioning it, so an unknown container
 /// neutralizes rather than preserves.
 pub(crate) fn expr_mentions(e: &Expr, name: &str) -> bool {
     expr_mentions_by(e, &|id| id.name.as_ref() == name)
+}
+
+/// Whether `expr_mentions` sees each name in `e`: `e` has no block, `if`, `match`, closure or
+/// other value that it cannot look into.
+pub(crate) fn names_are_visible_in(e: &Expr) -> bool {
+    !expr_mentions_by(e, &|_| false)
 }
 
 /// As `expr_mentions`, for the variable `v`.
@@ -2670,131 +2750,27 @@ fn stmt_span(s: &Statement) -> crate::syntax::Span {
     }
 }
 
-/// Does `body` (or anything nested in it) assign to `name`? Conservative in the safe
-/// direction: an assignment through an index or member of `name` counts, and anything
-/// the walk cannot classify counts. Used by the for-loop range facts -- a reassigned
-/// induction variable must not keep its range facts, because the checker does not
-/// version mutated symbols.
-pub(crate) fn body_reassigns(body: &[Statement], name: &str) -> bool {
-    fn base_is(e: &Expr, name: &str) -> bool {
-        match e {
-            Expr::Identifier(id) => id.name.as_ref() == name,
-            Expr::IndexAccess(ix) => base_is(&ix.base, name),
-            Expr::MemberAccess(m) => base_is(&m.base, name),
-            Expr::Dereference(d) => base_is(&d.expr, name),
-            _ => false,
-        }
-    }
-    // Assignments are statements, so a statement-level walk sees them all; expressions
-    // are entered only where they can carry statement blocks.
-    fn walk(stmts: &[Statement], name: &str) -> bool {
-        for s in stmts {
-            match s {
-                Statement::Assign(a) if base_is(&a.lhs, name) => return true,
-                Statement::CompoundAssign(c) if base_is(&c.lhs, name) => return true,
-                Statement::ForLoop(fl) => {
-                    if walk(&fl.body, name) {
-                        return true;
-                    }
-                }
-                Statement::Loop(lp) => {
-                    if walk(&lp.body, name) {
-                        return true;
-                    }
-                }
-                Statement::LetDecl(l) => {
-                    if expr_blocks_reassign(&l.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::ExprStmt(e) => {
-                    if expr_blocks_reassign(&e.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::Return(r) => {
-                    if r.expr
-                        .as_ref()
-                        .is_some_and(|e| expr_blocks_reassign(e, name))
-                    {
-                        return true;
-                    }
-                }
-                Statement::Assign(a) => {
-                    if expr_blocks_reassign(&a.rhs, name) {
-                        return true;
-                    }
-                }
-                Statement::CompoundAssign(c) => {
-                    if expr_blocks_reassign(&c.rhs, name) {
-                        return true;
-                    }
-                }
-                Statement::Assert(a) => {
-                    if expr_blocks_reassign(&a.expr, name) {
-                        return true;
-                    }
-                }
-                Statement::Break(_) | Statement::Continue(_) | Statement::Drop(_) => {}
-                Statement::MacroCall(_) => return true, // Cannot see inside: conservative.
-                Statement::Error(_) => return true,
-            }
-        }
-        false
-    }
-    fn expr_blocks_reassign(e: &Expr, name: &str) -> bool {
-        match e {
-            Expr::If(ifx) => {
-                walk(&ifx.then_block, name)
-                    || ifx.else_block.as_ref().is_some_and(|eb| walk(eb, name))
-                    || expr_blocks_reassign(&ifx.cond, name)
-            }
-            Expr::Match(m) => {
-                m.arms.iter().any(|arm| walk(&arm.body, name))
-                    || expr_blocks_reassign(&m.expr, name)
-            }
-            Expr::UnsafeBlock(u) => {
-                walk(&u.stmts, name)
-                    || u.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::ComptimeBlock(c) => {
-                walk(&c.stmts, name)
-                    || c.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::TaskBlock(u) => {
-                walk(&u.stmts, name)
-                    || u.ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::SpawnOn(sp) => {
-                walk(&sp.stmts, name)
-                    || sp
-                        .ret
-                        .as_ref()
-                        .is_some_and(|r| expr_blocks_reassign(r, name))
-            }
-            Expr::Closure(cl) => expr_blocks_reassign(&cl.body, name),
-            // Leaf and operator shapes cannot contain a statement block on any path the
-            // parser produces; if one grows a block later, the exhaustive scan_expr above
-            // is the walker that must learn it first.
-            _ => false,
-        }
-    }
-    walk(body, name)
+/// Whether `body` assigns to `var` at any depth, as [`body_writes`] finds the assignments. A
+/// statement that the walk cannot read counts too. A `let` in the body that hides `var` declares
+/// another local, so an assignment to that local does not count. The for-loop range facts use
+/// it: a loop variable that the body changes must not keep its range facts.
+pub(crate) fn body_reassigns(body: &[Statement], var: &crate::hir::prover::Var) -> bool {
+    let writes = body_writes(body);
+    // A variable with no ID, the compiler's own, may be any variable of its name.
+    let may_be = |w: &BodyWrite| {
+        w.place.is_some()
+            && w.root.name == var.name
+            && (w.root.local.is_none() || var.local.is_none() || w.root.local == var.local)
+    };
+    writes.unreadable || writes.list.iter().any(may_be)
 }
 
 /// The variables that `body` writes at any depth: the root of each assignment, such as `x` in
-/// `x.f[i] = ..`, each variable that an `mlir!` block clobbers, and the root of each `&mut`.
-pub(crate) fn names_a_body_writes(body: &[Statement]) -> std::collections::HashSet<String> {
-    writes_in_a_body(body)
-        .into_iter()
-        .map(|(name, ..)| name)
-        .collect()
+/// `x.f[i] = ..`, each variable that an `mlir!` block clobbers, and the root of each `&mut`. A
+/// write of a variable that the body declares holds the local of that variable, not of an outer
+/// variable of its name.
+pub(crate) fn vars_a_body_writes(body: &[Statement]) -> Vec<crate::hir::prover::Var> {
+    body_writes(body).list.into_iter().map(|w| w.root).collect()
 }
 
 /// How a variable of a loop body gets its value.
@@ -2850,34 +2826,64 @@ fn variables_of_a_body<'a>(
     });
 }
 
-/// The roots of `names_a_body_writes`, each with whether the write goes through its root first
-/// with an index or a `*`, as in `p[i] = ..` and `(*p).f = ..`, and the place of an assignment.
-fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool, Option<&Expr>)> {
-    fn root(e: &Expr) -> Option<(String, bool)> {
+/// A write that [`body_writes`] finds.
+struct BodyWrite<'a> {
+    /// The variable at the root of the place: `x` in `x.f[i] = ..`.
+    root: crate::hir::prover::Var,
+    /// Whether the write goes through the root first with an index or a `*`.
+    through: bool,
+    /// The place of an assignment. A clobber of an `mlir!` block and a `&mut` have none.
+    place: Option<&'a Expr>,
+}
+
+/// The writes in a body, and whether it holds a statement that the walk cannot read.
+struct BodyWrites<'a> {
+    list: Vec<BodyWrite<'a>>,
+    unreadable: bool,
+}
+
+/// The writes in `body` at any depth: assignments, clobbers of `mlir!` blocks, and `&mut`.
+fn body_writes(body: &[Statement]) -> BodyWrites<'_> {
+    fn root(e: &Expr) -> Option<(crate::hir::prover::Var, bool)> {
         let through = |base: &Expr| matches!(base, Expr::Identifier(_));
         match e {
-            Expr::Identifier(id) => Some((id.name.to_string(), false)),
-            Expr::IndexAccess(ix) => root(&ix.base).map(|(n, t)| (n, t || through(&ix.base))),
+            Expr::Identifier(id) => Some((crate::hir::prover::Var::of(id), false)),
+            Expr::IndexAccess(ix) => root(&ix.base).map(|(v, t)| (v, t || through(&ix.base))),
             Expr::MemberAccess(m) => root(&m.base),
-            Expr::Dereference(d) => root(&d.expr).map(|(n, t)| (n, t || through(&d.expr))),
+            Expr::Dereference(d) => root(&d.expr).map(|(v, t)| (v, t || through(&d.expr))),
             _ => None,
         }
     }
     // The statements of one block and of the loops in it. `visit_exprs` finds the blocks that
     // are inside expressions.
-    fn own<'a>(stmts: &'a [Statement], out: &mut Vec<(String, bool, Option<&'a Expr>)>) {
-        let assigned = |lhs: &'a Expr| root(lhs).map(|(name, through)| (name, through, Some(lhs)));
+    fn own<'a>(stmts: &'a [Statement], out: &mut BodyWrites<'a>) {
+        let assigned = |lhs: &'a Expr| {
+            root(lhs).map(|(root, through)| BodyWrite {
+                root,
+                through,
+                place: Some(lhs),
+            })
+        };
         for s in stmts {
             match s {
-                Statement::Assign(a) => out.extend(assigned(&a.lhs)),
-                Statement::CompoundAssign(c) => out.extend(assigned(&c.lhs)),
+                Statement::Assign(a) => out.list.extend(assigned(&a.lhs)),
+                Statement::CompoundAssign(c) => out.list.extend(assigned(&c.lhs)),
                 Statement::ForLoop(l) => own(&l.body, out),
                 Statement::Loop(l) => own(&l.body, out),
+                Statement::MacroCall(_) | Statement::Error(_) => out.unreadable = true,
                 _ => {}
             }
         }
     }
-    let mut out = Vec::new();
+    let unplaced = |(root, _): (crate::hir::prover::Var, bool)| BodyWrite {
+        root,
+        through: false,
+        place: None,
+    };
+    let mut out = BodyWrites {
+        list: Vec::new(),
+        unreadable: false,
+    };
     own(body, &mut out);
     crate::syntax::visit_exprs(body, &mut |e| match e {
         Expr::If(i) => {
@@ -2891,15 +2897,10 @@ fn writes_in_a_body(body: &[Statement]) -> Vec<(String, bool, Option<&Expr>)> {
         Expr::ComptimeBlock(c) => own(&c.stmts, &mut out),
         Expr::TaskBlock(t) => own(&t.stmts, &mut out),
         Expr::SpawnOn(s) => own(&s.stmts, &mut out),
-        Expr::InlineMlir(m) => out.extend(
-            m.clobbers
-                .iter()
-                .filter_map(root)
-                .map(|(name, _)| (name, false, None)),
-        ),
-        Expr::Borrow(b) if b.is_mut => {
-            out.extend(root(&b.expr).map(|(name, _)| (name, false, None)))
-        }
+        Expr::InlineMlir(m) => out
+            .list
+            .extend(m.clobbers.iter().filter_map(root).map(unplaced)),
+        Expr::Borrow(b) if b.is_mut => out.list.extend(root(&b.expr).map(unplaced)),
         _ => {}
     });
     out
@@ -3342,12 +3343,91 @@ impl<'a> TypeChecker<'a> {
 }
 
 #[cfg(test)]
+mod loop_write_tests {
+    use super::*;
+    use crate::hir::prover::Var;
+
+    fn parse_fn(src: &str) -> crate::syntax::Function {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        let prog = parser.parse().expect("parse failed");
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        f
+    }
+
+    /// The loop `for i` and the `i` that a block of its body declares are two variables.
+    #[test]
+    fn an_assignment_to_a_variable_that_the_body_declares_is_not_one_to_the_loop_variable() {
+        let f = parse_fn(
+            "fn f(v : i32) -> i32 { for i in 0..10 { if v > 0 { let mut i = v; i = i + 1; } } return 0; }",
+        );
+        let Statement::ForLoop(l) = &f.body[0] else {
+            panic!("the body starts with the loop")
+        };
+        let loop_var = Var {
+            name: "i".into(),
+            local: l.local,
+        };
+        assert!(
+            !body_reassigns(&l.body, &loop_var),
+            "only the inner `i` changes"
+        );
+        let any_i = Var {
+            name: "i".into(),
+            local: None,
+        };
+        assert!(
+            body_reassigns(&l.body, &any_i),
+            "a variable with no ID is each `i`"
+        );
+        let writes = vars_a_body_writes(&l.body);
+        assert_eq!(writes.len(), 1, "one write: {writes:?}");
+        assert!(writes[0].local.is_some() && writes[0].local != l.local);
+    }
+
+    /// A write of the outer variable before the body declares its own keeps the outer ID.
+    #[test]
+    fn a_write_before_the_body_declares_its_own_variable_is_one_to_the_outer_variable() {
+        let f = parse_fn(
+            "fn f(v : i32) -> i32 { let mut n = 5; for k in 0..2 { n = n + k; let mut n = v; n = n + 1; } return n; }",
+        );
+        let Statement::LetDecl(outer) = &f.body[0] else {
+            panic!("the body starts with the `let`")
+        };
+        let Statement::ForLoop(l) = &f.body[1] else {
+            panic!("the loop is second")
+        };
+        let outer_n = Var {
+            name: "n".into(),
+            local: outer.local,
+        };
+        assert!(body_reassigns(&l.body, &outer_n));
+        let locals: Vec<_> = vars_a_body_writes(&l.body)
+            .into_iter()
+            .map(|v| v.local)
+            .collect();
+        assert_eq!(locals.len(), 2, "two writes: {locals:?}");
+        assert_eq!(
+            locals[0], outer.local,
+            "the first write is of the outer `n`"
+        );
+        assert!(
+            locals[1].is_some() && locals[1] != outer.local,
+            "the second is of the inner one"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hir::env::GlobalAstEnv;
+    use crate::hir::prover::Var;
     use crate::syntax::{
-        ArrayExpr, ExprStmtStmt, FunctionCallExpr, IdentifierExpr, MethodCallExpr, NumberExpr,
-        RelationalOp, RelationalOpExpr,
+        ArrayExpr, ExprStmtStmt, FunctionCallExpr, IdentifierExpr, LocalId, MethodCallExpr,
+        NumberExpr, RelationalOp, RelationalOpExpr,
     };
     use std::collections::HashSet;
 
@@ -3359,13 +3439,27 @@ mod tests {
         test(&mut TypeChecker::new(&env, &mut worker));
     }
 
-    fn ident(name: &str) -> Expr {
-        Expr::Identifier(IdentifierExpr::new(name.into(), Span::default()))
+    fn ident_of(name: &str, local: LocalId) -> Expr {
+        Expr::Identifier(IdentifierExpr {
+            local: Some(local),
+            name: name.into(),
+            span: Span::default(),
+        })
+    }
+
+    fn var_of(name: &str, local: LocalId) -> Var {
+        Var {
+            name: name.into(),
+            local: Some(local),
+        }
     }
 
     fn gt_zero(name: &str) -> Expr {
         Expr::RelationalOp(RelationalOpExpr::new(
-            Box::new(ident(name)),
+            Box::new(Expr::Identifier(IdentifierExpr::new(
+                name.into(),
+                Span::default(),
+            ))),
             RelationalOp::Gt,
             Box::new(Expr::Number(NumberExpr::new(
                 "0".into(),
@@ -3376,36 +3470,50 @@ mod tests {
         ))
     }
 
-    fn insert_var(checker: &mut TypeChecker<'_>, name: &str, ty: Type) {
+    fn insert_var(checker: &mut TypeChecker<'_>, name: &str, ty: Type) -> LocalId {
         let local = checker.new_local(name, crate::syntax::LocalKind::Let);
         checker.insert_local(name.into(), ty, local);
+        local
     }
 
     /// Loop-entry call analysis skips scalar arguments, batches fact lookups across many
-    /// unrelated facts and distinct roots, and keeps writable arguments and method receivers
-    /// named in facts (including facts without a cached name list).
+    /// unrelated facts and distinct roots, ignores an inner variable that shares a name with an
+    /// outer variable in facts, and keeps writable arguments and method receivers named in facts
+    /// (including facts without a cached variable list).
     #[test]
-    fn names_calls_in_a_body_can_change_skips_scalars_and_batches_fact_checks() {
+    fn variables_calls_in_a_body_can_change_skips_scalars_and_batches_fact_checks() {
         with_checker(|checker| {
             checker.push_scope();
             let mut call_args = Vec::new();
             for i in 0..256 {
                 let name = format!("s_{i}");
-                insert_var(checker, &name, Type::Scalar(ElementType::I32));
-                call_args.push(ident(&name));
+                let local = insert_var(checker, &name, Type::Scalar(ElementType::I32));
+                call_args.push(ident_of(&name, local));
             }
             // Scalar that IS in facts must still not be added to `behind`.
-            insert_var(checker, "f_0", Type::Scalar(ElementType::I32));
-            call_args.push(ident("f_0"));
+            let f_0 = insert_var(checker, "f_0", Type::Scalar(ElementType::I32));
+            call_args.push(ident_of("f_0", f_0));
 
             let mut_ptr = Type::Pointer(Box::new(Type::Scalar(ElementType::I32)), None, true);
-            for name in ["p_in_facts", "p_not_in_facts", "p_in_unnamed_fact"] {
-                insert_var(checker, name, mut_ptr.clone());
-                call_args.push(ident(name));
+            let p_in_facts = insert_var(checker, "p_in_facts", mut_ptr.clone());
+            let p_not_in_facts = insert_var(checker, "p_not_in_facts", mut_ptr.clone());
+            let p_in_unnamed_fact = insert_var(checker, "p_in_unnamed_fact", mut_ptr);
+            for (name, local) in [
+                ("p_in_facts", p_in_facts),
+                ("p_not_in_facts", p_not_in_facts),
+                ("p_in_unnamed_fact", p_in_unnamed_fact),
+            ] {
+                call_args.push(ident_of(name, local));
             }
-            for name in ["recv_in_facts", "recv_not_in_facts"] {
-                insert_var(checker, name, Type::Struct("Box".into(), None));
-            }
+            let recv_in_facts =
+                insert_var(checker, "recv_in_facts", Type::Struct("Box".into(), None));
+            let recv_not_in_facts = insert_var(
+                checker,
+                "recv_not_in_facts",
+                Type::Struct("Box".into(), None),
+            );
+            // An inner local sharing the name `recv_in_facts` is not in facts.
+            let inner_recv = checker.new_local("recv_in_facts", crate::syntax::LocalKind::Let);
 
             for i in 0..1024 {
                 checker.add_fact(gt_zero(&format!("f_{i}")));
@@ -3413,7 +3521,7 @@ mod tests {
             checker.add_fact(gt_zero("p_in_facts"));
             checker.add_fact(gt_zero("recv_in_facts"));
             checker.add_fact(Expr::Array(ArrayExpr::new(
-                vec![ident("p_in_unnamed_fact")],
+                vec![ident_of("p_in_unnamed_fact", p_in_unnamed_fact)],
                 Span::default(),
             )));
 
@@ -3430,7 +3538,7 @@ mod tests {
                 )),
                 Statement::ExprStmt(ExprStmtStmt::new(
                     Expr::MethodCall(MethodCallExpr::new(
-                        Box::new(ident("recv_in_facts")),
+                        Box::new(ident_of("recv_in_facts", recv_in_facts)),
                         "mutate".into(),
                         None,
                         vec![],
@@ -3441,7 +3549,18 @@ mod tests {
                 )),
                 Statement::ExprStmt(ExprStmtStmt::new(
                     Expr::MethodCall(MethodCallExpr::new(
-                        Box::new(ident("recv_not_in_facts")),
+                        Box::new(ident_of("recv_in_facts", inner_recv)),
+                        "mutate".into(),
+                        None,
+                        vec![],
+                        Span::default(),
+                    )),
+                    true,
+                    Span::default(),
+                )),
+                Statement::ExprStmt(ExprStmtStmt::new(
+                    Expr::MethodCall(MethodCallExpr::new(
+                        Box::new(ident_of("recv_not_in_facts", recv_not_in_facts)),
                         "mutate".into(),
                         None,
                         vec![],
@@ -3452,13 +3571,16 @@ mod tests {
                 )),
             ];
 
-            let (changed, behind, otherwise) = checker.names_calls_in_a_body_can_change(&body);
-            let expected_changed: HashSet<String> =
-                ["recv_in_facts"].into_iter().map(String::from).collect();
-            let expected_behind: HashSet<String> = ["p_in_facts", "p_in_unnamed_fact"]
+            let (changed, behind, otherwise) = checker.variables_calls_in_a_body_can_change(&body);
+            let expected_changed: HashSet<Var> = [var_of("recv_in_facts", recv_in_facts)]
                 .into_iter()
-                .map(String::from)
                 .collect();
+            let expected_behind: HashSet<Var> = [
+                var_of("p_in_facts", p_in_facts),
+                var_of("p_in_unnamed_fact", p_in_unnamed_fact),
+            ]
+            .into_iter()
+            .collect();
             assert_eq!(changed, expected_changed);
             assert_eq!(behind, expected_behind);
             assert_eq!(otherwise, expected_changed);
@@ -3488,16 +3610,16 @@ mod tests {
             Box::new(Type::Struct("Vec".into(), None)),
             vec![Type::Scalar(ElementType::I32)],
         );
-        insert_var(&mut checker, "only_set", vec_i32.clone());
-        insert_var(&mut checker, "set_then_push", vec_i32);
+        let only_set = insert_var(&mut checker, "only_set", vec_i32.clone());
+        let set_then_push = insert_var(&mut checker, "set_then_push", vec_i32);
         checker.add_fact(gt_zero("only_set"));
         checker.add_fact(gt_zero("set_then_push"));
 
         let num = |s: &str| Expr::Number(NumberExpr::new(s.into(), None, Span::default()));
-        let call_stmt = |base: &str, method: &str, args: Vec<Expr>| {
+        let call_stmt = |base: &str, local: LocalId, method: &str, args: Vec<Expr>| {
             Statement::ExprStmt(ExprStmtStmt::new(
                 Expr::MethodCall(MethodCallExpr::new(
-                    Box::new(ident(base)),
+                    Box::new(ident_of(base, local)),
                     method.into(),
                     None,
                     args,
@@ -3508,26 +3630,32 @@ mod tests {
             ))
         };
         let body = vec![
-            call_stmt("only_set", "set", vec![num("0"), num("1")]),
-            call_stmt("only_set", "set", vec![num("1"), num("2")]),
-            call_stmt("set_then_push", "set", vec![num("0"), num("1")]),
-            call_stmt("set_then_push", "push", vec![num("2")]),
+            call_stmt("only_set", only_set, "set", vec![num("0"), num("1")]),
+            call_stmt("only_set", only_set, "set", vec![num("1"), num("2")]),
+            call_stmt(
+                "set_then_push",
+                set_then_push,
+                "set",
+                vec![num("0"), num("1")],
+            ),
+            call_stmt("set_then_push", set_then_push, "push", vec![num("2")]),
         ];
 
-        let (changed, behind, otherwise) = checker.names_calls_in_a_body_can_change(&body);
+        let (changed, behind, otherwise) = checker.variables_calls_in_a_body_can_change(&body);
         assert_eq!(
             changed,
-            ["only_set", "set_then_push"]
-                .into_iter()
-                .map(String::from)
-                .collect::<HashSet<_>>()
+            [
+                var_of("only_set", only_set),
+                var_of("set_then_push", set_then_push)
+            ]
+            .into_iter()
+            .collect::<HashSet<_>>()
         );
         assert!(behind.is_empty());
         assert_eq!(
             otherwise,
-            ["set_then_push"]
+            [var_of("set_then_push", set_then_push)]
                 .into_iter()
-                .map(String::from)
                 .collect::<HashSet<_>>()
         );
     }

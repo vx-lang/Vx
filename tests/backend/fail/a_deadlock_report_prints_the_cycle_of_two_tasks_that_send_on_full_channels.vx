@@ -16,8 +16,8 @@
 
 // CHECK: vx: deadlock: each task of the program waits, and nothing can wake one. The program stops.
 // CHECK: {{^}}  the waits form a cycle:{{$}}
-// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:60 waits in `send` at {{.*}}.vx:28 on channel 1, made at {{.*}}.vx:52, which only the task from the `spawn` at {{.*}}.vx:63 can receive from{{$}}
-// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:63 waits in `send` at {{.*}}.vx:28 on channel 2, made at {{.*}}.vx:51, which only the task from the `spawn` at {{.*}}.vx:60 can receive from{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:56 waits in `send` at {{.*}}.vx:28 on channel 1, made at {{.*}}.vx:52, which only the task from the `spawn` at {{.*}}.vx:59 can receive from{{$}}
+// CHECK-NEXT: {{^}}    the task from the `spawn` at {{.*}}.vx:59 waits in `send` at {{.*}}.vx:28 on channel 2, made at {{.*}}.vx:51, which only the task from the `spawn` at {{.*}}.vx:56 can receive from{{$}}
 // CHECK-NEXT: {{^}}  the channels of these waits:{{$}}
 // CHECK-NEXT: {{^}}    channel 1, made at {{.*}}.vx:52: 0 waits in `recv` and 1 in `send`. 1 `Sender` is not dropped.{{$}}
 // CHECK-NEXT: {{^}}    channel 2, made at {{.*}}.vx:51: 0 waits in `recv` and 1 in `send`. 1 `Sender` is not dropped.{{$}}
@@ -50,12 +50,8 @@ fn send_two_then_receive(e : Ends) -> void {
 fn main() -> i32 {
   let (to_a, a_in) = channel<i64>(1);
   let (to_b, b_in) = channel<i64>(1);
-  let a = Ends {
-    tx : to_b, rx : a_in
-  };
-  let b = Ends {
-    tx : to_a, rx : b_in
-  };
+  let a = Ends { tx : to_b, rx : a_in };
+  let b = Ends { tx : to_a, rx : b_in };
   tasks {
     spawn {
       send_two_then_receive(a);

@@ -1,0 +1,89 @@
+//===- a_borrow_copied_while_a_let_hides_its_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A block can declare a variable with the name of a borrowed one. While the new variable hides
+// the old one, a copy or a reborrow of a reference still copies the borrow of the old one. A new
+// value for a reference still ends its borrow of the old one.
+
+import std::vec;
+
+// `s = r` gives `s` the borrow of the outer `x`, so `x` cannot change while `s` is in use.
+// CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+11]]:3: `x` is assigned while it is borrowed
+fn copy_while_hidden() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let r = &x;
+  let mut s = &y;
+  if true {
+    let x = 5;
+    s = r;
+    let _k = x;
+  }
+  x = 7;
+  return *s;
+}
+
+// `s = &*r` borrows what `r` points at, the outer `x`.
+// CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+11]]:3: `x` is assigned while it is borrowed
+fn reborrow_while_hidden() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let r = &x;
+  let mut s = &y;
+  if true {
+    let x = 5;
+    s = &*r;
+    let _k = x;
+  }
+  x = 7;
+  return *s;
+}
+
+// `t` points into the outer `v`. A `push` can move the elements of `v`, so it is an error.
+// CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+14]]:7: Cannot borrow 'v' as mutable
+fn copy_while_hidden_vec() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let mut w = Vec<i64>::new();
+  w.push(9i64);
+  let r = v.get_ref(0);
+  let mut t = w.get_ref(0);
+  if true {
+    let v = 3;
+    t = r;
+    let _k = v;
+  }
+  for _i in 0..1000 {
+    v.push(7i64);
+  }
+  return *t;
+}
+
+// On both paths, `r = &y` ends the borrow of the outer `x`, so the write to `x` is correct.
+fn end_on_both_paths(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  if c {
+    let x = 5;
+    r = &y;
+    let _k = x;
+  } else {
+    r = &y;
+  }
+  x = 7;
+  return *r + x;
+}
+
+fn main() -> i32 {
+  return copy_while_hidden() + reborrow_while_hidden() + end_on_both_paths(true)
+  + copy_while_hidden_vec() as i32;
+}
+
+// CHECK: {{^}}Semantic check failed on {{.*}}: 3 error(s) emitted

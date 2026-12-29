@@ -34,9 +34,7 @@ impl Drop for Failure {
 }
 
 fn fail_now(id : i64, drops : Arc<AtomicI64>) -> Result<i64, Failure> {
-  return Result<i64, Failure>::Err(Failure {
-    id : id, drops : drops
-  });
+  return Result<i64, Failure>::Err(Failure { id : id, drops : drops });
 }
 
 fn round(drops : &Arc<AtomicI64>) -> Result<i64, Failure> {

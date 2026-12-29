@@ -257,49 +257,77 @@ impl FactList {
         self.lineage = src.lineage.clone();
     }
 
-    /// The names in `candidates` that at least one fact names. Uses chunk name tables for facts
-    /// with a name list and walks expressions only for facts without one.
-    pub fn names_present(
+    /// The variables in `candidates` that at least one fact names. Uses chunk name tables to skip
+    /// chunks that do not name any remaining candidate, and walks expressions only for facts
+    /// without a variable list.
+    pub(crate) fn vars_present(
         &self,
-        candidates: &std::collections::HashSet<String>,
-    ) -> std::collections::HashSet<String> {
+        candidates: &std::collections::HashSet<crate::hir::prover::Var>,
+    ) -> std::collections::HashSet<crate::hir::prover::Var> {
         let mut found = std::collections::HashSet::new();
         if candidates.is_empty() || self.chunks.is_empty() {
             return found;
         }
-        let mut remaining_set: rustc_hash::FxHashSet<&str> =
-            candidates.iter().map(String::as_str).collect();
-        let mut remaining_list: Vec<&str> = remaining_set.iter().copied().collect();
+        let mut remaining_set: rustc_hash::FxHashSet<&crate::hir::prover::Var> =
+            candidates.iter().collect();
+        let mut remaining_by_name: rustc_hash::FxHashMap<&str, usize> = Default::default();
+        for var in candidates {
+            *remaining_by_name.entry(var.name.as_ref()).or_default() += 1;
+        }
+        let mut remaining_names: Vec<&str> = remaining_by_name.keys().copied().collect();
+        let mark_found =
+            |var: &crate::hir::prover::Var,
+             remaining_set: &mut rustc_hash::FxHashSet<&crate::hir::prover::Var>,
+             remaining_by_name: &mut rustc_hash::FxHashMap<&str, usize>,
+             found: &mut std::collections::HashSet<crate::hir::prover::Var>| {
+                if let Some(cand) = remaining_set.take(var) {
+                    found.insert(cand.clone());
+                    let count = remaining_by_name
+                        .get_mut(cand.name.as_ref())
+                        .expect("each remaining variable is counted by name");
+                    *count -= 1;
+                    if *count == 0 {
+                        remaining_by_name.remove(cand.name.as_ref());
+                    }
+                }
+            };
         for chunk in &self.chunks {
+            let mut may_match = false;
             if !chunk.names.is_empty() {
-                if remaining_set.len() <= chunk.names.capacity() {
-                    if remaining_list.len() > 2 * remaining_set.len() {
-                        remaining_list.retain(|name| remaining_set.contains(name));
+                if remaining_by_name.len() <= chunk.names.capacity() {
+                    if remaining_names.len() > 2 * remaining_by_name.len() {
+                        remaining_names.retain(|name| remaining_by_name.contains_key(name));
                     }
                     let mut i = 0;
-                    while i < remaining_list.len() {
-                        let name = remaining_list[i];
-                        if !remaining_set.contains(name) {
-                            remaining_list.swap_remove(i);
+                    while i < remaining_names.len() {
+                        let name = remaining_names[i];
+                        if !remaining_by_name.contains_key(name) {
+                            remaining_names.swap_remove(i);
                             continue;
                         }
                         if chunk.names.contains_key(name) {
-                            found.insert(name.to_owned());
-                            remaining_set.remove(name);
-                            remaining_list.swap_remove(i);
-                        } else {
-                            i += 1;
+                            may_match = true;
+                            break;
                         }
+                        i += 1;
                     }
                 } else {
-                    for name in chunk.names.keys() {
-                        if remaining_set.remove(name.as_ref()) {
-                            found.insert(name.to_string());
+                    may_match = chunk
+                        .names
+                        .keys()
+                        .any(|name| remaining_by_name.contains_key(name.as_ref()));
+                }
+            }
+            if may_match {
+                for fact in &chunk.facts {
+                    if let Some(vars) = fact.vars() {
+                        for var in vars {
+                            mark_found(var, &mut remaining_set, &mut remaining_by_name, &mut found);
+                        }
+                        if remaining_set.is_empty() {
+                            return found;
                         }
                     }
-                }
-                if remaining_set.is_empty() {
-                    break;
                 }
             }
             if chunk.naming_every_variable > 0 {
@@ -307,9 +335,13 @@ impl FactList {
                     if fact.vars().is_none() {
                         crate::syntax::visit_expr(fact, &mut |e| {
                             if let crate::syntax::Expr::Identifier(id) = e {
-                                if remaining_set.remove(id.name.as_ref()) {
-                                    found.insert(id.name.to_string());
-                                }
+                                let var = crate::hir::prover::Var::of(id);
+                                mark_found(
+                                    &var,
+                                    &mut remaining_set,
+                                    &mut remaining_by_name,
+                                    &mut found,
+                                );
                             }
                         });
                         if remaining_set.is_empty() {
@@ -762,11 +794,25 @@ mod tests {
         assert!(Rc::ptr_eq(&dst.lineage, &src.lineage));
     }
 
-    /// `names_present` handles empty sets, small candidate sets, large batched candidate sets,
-    /// facts without a name list, and removed facts.
+    /// `vars_present` handles empty sets, small candidate sets, large batched candidate sets,
+    /// distinct locals with one name, facts without a variable list, and removed facts.
     #[test]
-    fn names_present_handles_small_batched_and_unnamed_facts() {
+    fn vars_present_handles_small_batched_shadowed_and_unnamed_facts() {
+        use crate::hir::prover::Var;
+        use crate::syntax::LocalId;
         use std::collections::HashSet;
+
+        let var = |name: &str, local: Option<u32>| Var {
+            name: name.into(),
+            local: local.map(LocalId),
+        };
+        let about_local = |name: &str, local: u32| {
+            Fact::new(Expr::Identifier(IdentifierExpr {
+                local: Some(LocalId(local)),
+                name: name.into(),
+                span: Span::default(),
+            }))
+        };
 
         let mut facts = FactList::default();
         // First chunk has 32 distinct names, so a small query probes `chunk.names` directly.
@@ -779,59 +825,76 @@ mod tests {
                 facts.push(about(&format!("u_{i}")));
             }
         }
-        // A fact whose expression shape has `names() == None` falls back to visiting its AST.
+        // Two locals with one name: only local 10 is in facts.
+        facts.push(about_local("shadow", 10));
+        // A fact whose expression shape has `vars() == None` falls back to visiting its AST.
         let unnamed = Fact::new(Expr::Array(crate::syntax::ArrayExpr::new(
-            vec![Expr::Identifier(IdentifierExpr::new(
-                "in_array".into(),
-                Span::default(),
-            ))],
+            vec![Expr::Identifier(IdentifierExpr {
+                local: Some(LocalId(77)),
+                name: "in_array".into(),
+                span: Span::default(),
+            })],
             Span::default(),
         )));
         assert!(unnamed.vars().is_none());
         facts.push(unnamed);
 
         // Empty query.
-        assert!(facts.names_present(&HashSet::new()).is_empty());
+        assert!(facts.vars_present(&HashSet::new()).is_empty());
 
-        // Small candidate set: exercises the per-candidate probe path (`remaining <= capacity`).
-        let small: HashSet<String> = ["c0_3", "u_40", "in_array", "missing"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let small_expected: HashSet<String> = ["c0_3", "u_40", "in_array"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(facts.names_present(&small), small_expected);
+        // Small candidate set: exercises the per-candidate probe path and distinguishes locals
+        // sharing a name (`shadow@10` present, `shadow@11` absent).
+        let small: HashSet<Var> = [
+            var("c0_3", None),
+            var("u_40", None),
+            var("shadow", Some(10)),
+            var("shadow", Some(11)),
+            var("in_array", Some(77)),
+            var("in_array", Some(78)),
+            var("missing", None),
+        ]
+        .into_iter()
+        .collect();
+        let small_expected: HashSet<Var> = [
+            var("c0_3", None),
+            var("u_40", None),
+            var("shadow", Some(10)),
+            var("in_array", Some(77)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(facts.vars_present(&small), small_expected);
 
         // Large candidate set: stays above per-chunk capacity to exercise the batched
         // `chunk.names.keys()` path across all single-name chunks.
-        let mut large: HashSet<String> = (0..200).map(|i| format!("arg_{i}")).collect();
+        let mut large: HashSet<Var> = (0..200).map(|i| var(&format!("arg_{i}"), None)).collect();
         for i in 0..CHUNK {
-            large.insert(format!("c0_{i}"));
+            large.insert(var(&format!("c0_{i}"), None));
         }
-        large.insert("u_63".to_string());
-        large.insert("in_array".to_string());
-        let mut large_expected: HashSet<String> = (0..CHUNK).map(|i| format!("c0_{i}")).collect();
-        large_expected.insert("u_63".to_string());
-        large_expected.insert("in_array".to_string());
-        assert_eq!(facts.names_present(&large), large_expected);
+        large.insert(var("u_63", None));
+        large.insert(var("in_array", Some(77)));
+        let mut large_expected: HashSet<Var> =
+            (0..CHUNK).map(|i| var(&format!("c0_{i}"), None)).collect();
+        large_expected.insert(var("u_63", None));
+        large_expected.insert(var("in_array", Some(77)));
+        assert_eq!(facts.vars_present(&large), large_expected);
 
         // Candidate set that starts above single-name chunk capacity and shrinks below it,
-        // exercising compaction of `remaining_list` when switching back to the probe path.
-        let mut shrinking: HashSet<String> = (0..16).map(|i| format!("u_{i}")).collect();
-        shrinking.insert("u_63".to_string());
-        shrinking.insert("tail_missing".to_string());
-        let mut shrinking_expected: HashSet<String> = (0..16).map(|i| format!("u_{i}")).collect();
-        shrinking_expected.insert("u_63".to_string());
-        assert_eq!(facts.names_present(&shrinking), shrinking_expected);
+        // exercising compaction of `remaining_names` when switching back to the probe path.
+        let mut shrinking: HashSet<Var> = (0..16).map(|i| var(&format!("u_{i}"), None)).collect();
+        shrinking.insert(var("u_63", None));
+        shrinking.insert(var("tail_missing", None));
+        let mut shrinking_expected: HashSet<Var> =
+            (0..16).map(|i| var(&format!("u_{i}"), None)).collect();
+        shrinking_expected.insert(var("u_63", None));
+        assert_eq!(facts.vars_present(&shrinking), shrinking_expected);
 
-        // Removing a fact drops its name from future queries.
+        // Removing a fact drops its variable from future queries.
         facts.set(3, about("replaced"));
-        let check_removed: HashSet<String> =
-            ["c0_3", "replaced"].into_iter().map(String::from).collect();
-        let removed_expected: HashSet<String> =
-            ["replaced"].into_iter().map(String::from).collect();
-        assert_eq!(facts.names_present(&check_removed), removed_expected);
+        let check_removed: HashSet<Var> = [var("c0_3", None), var("replaced", None)]
+            .into_iter()
+            .collect();
+        let removed_expected: HashSet<Var> = [var("replaced", None)].into_iter().collect();
+        assert_eq!(facts.vars_present(&check_removed), removed_expected);
     }
 }

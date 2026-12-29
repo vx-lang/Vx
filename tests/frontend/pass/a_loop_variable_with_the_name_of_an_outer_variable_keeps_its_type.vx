@@ -1,0 +1,37 @@
+//===- a_loop_variable_with_the_name_of_an_outer_variable_keeps_its_type.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --allow-empty --implicit-check-not=Error
+//
+// Before it checks a loop body, the checker looks for code in the body that can free memory. The
+// body declares an `i64` named `w`, and the parameter `w` is an `f64`. Assigning the `i64` frees
+// nothing, so `valid(p, n)` still holds in the next pass of the loop.
+
+import core::ptr;
+
+fn need_valid(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+{
+  return n;
+}
+
+fn an_outer_w_of_another_type(p : *const i64, n : i64, w : f64) -> i64
+requires valid(p, n)
+{
+  let mut t = 0i64;
+  for _i in 0i64..3i64 {
+    t = t + need_valid(p, n);
+    let mut w = 5i64;
+    w = 6i64;
+    t = t + w;
+  }
+  return t + (w as i64);
+}
+
+fn main() -> i32 {
+  return 0;
+}

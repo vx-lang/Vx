@@ -103,7 +103,9 @@ fn main() -> i32 {
   println!("argument {} {}", is_first(Marker<i32>::Second), is_first(Marker<i32>::First));
   println!("returned {} {}", code_of(flip(Marker<i64>::First)), code_of(flip(Marker<i64>::Second)));
   read_tagged(Tagged {
-    before: 7, marker: Marker<i32>::Second, after: 9
+    before: 7,
+    marker: Marker<i32>::Second,
+    after: 9
   });
   println!("generic {} {}", number_of(Marker<f32>::Second), number_of(Marker<i32>::First));
   let m = Marker<i32>::Second;

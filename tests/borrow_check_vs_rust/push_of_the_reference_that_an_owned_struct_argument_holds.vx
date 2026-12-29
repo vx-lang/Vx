@@ -16,9 +16,7 @@ fn get_p(q : R) -> &i64 {
 fn main() -> i32 {
   let mut x = 1i64;
   let mut v = Vec<&i64>::new();
-  v.push(get_p(R {
-    p : &x
-  }));
+  v.push(get_p(R { p : &x }));
   x = 2i64;
   println!("{}", v.len());
   return 0;

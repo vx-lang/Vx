@@ -32,9 +32,7 @@ ensures return == 100 {
 // The new value is one more than `d.n`, not `d.n`.
 fn off_by_one(d : D) -> i64
 ensures return == d.n {
-  let mut e = D {
-    n : d.n
-  };
+  let mut e = D { n : d.n };
   e.n = inc(e.n);
   // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'off_by_one' cannot prove postcondition
   return e.n;

@@ -374,6 +374,9 @@ pub struct FunctionCallExpr {
     /// Type arguments before `::`, separate from the function's type arguments.
     pub owner_type_args: Option<Vec<Type>>,
     pub name: Symbol,
+    /// The local that `name` is when the call calls a local variable, such as a closure. The
+    /// numbering pass gives it, as it gives the local of an `IdentifierExpr`.
+    pub local: Option<crate::syntax::LocalId>,
     pub type_args: Option<Vec<Type>>,
     pub args: Vec<Expr>,
     pub span: Span,
@@ -387,10 +390,21 @@ impl FunctionCallExpr {
         Self {
             owner_type_args: None,
             name,
+            local: None,
             type_args,
             args,
             span,
             by_the_compiler: false,
+        }
+    }
+
+    /// The callee as a use of a variable: the name, and the local that the call holds when it
+    /// calls a local.
+    pub fn callee(&self) -> IdentifierExpr {
+        IdentifierExpr {
+            local: self.local,
+            name: self.name.clone(),
+            span: self.span,
         }
     }
 
@@ -1764,13 +1778,13 @@ pub fn bare_unsafe_value(e: &Expr) -> &Expr {
 /// `None` for anything else, which is the answer a caller wants: `dst = a @ b` fills `dst` in
 /// place, and that is only correct while `dst` is disjoint from both operands. A name, and the
 /// declared type behind it, is as far as the caller can settle that without alias analysis.
-pub fn matmul_operand_root(e: &Expr) -> Option<&Symbol> {
+pub fn matmul_operand_root(e: &Expr) -> Option<&IdentifierExpr> {
     let e = match e {
         Expr::Borrow(b) => b.expr.as_ref(),
         other => other,
     };
     match e {
-        Expr::Identifier(id) => Some(&id.name),
+        Expr::Identifier(id) => Some(id),
         _ => None,
     }
 }
@@ -2274,6 +2288,7 @@ impl Expr {
                         .as_ref()
                         .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
                     name: new_name,
+                    local: e.local,
                     type_args: substituted_type_args,
                     args: e.args.iter().map(|a| a.substitute(mapping)).collect(),
                     span: e.span,

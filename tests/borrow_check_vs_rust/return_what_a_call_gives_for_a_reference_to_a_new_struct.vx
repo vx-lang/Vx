@@ -14,15 +14,11 @@ fn gimme(x : &T) -> &i64 {
 
 fn foo(x : &T) -> &i64 {
   let v = 22i64;
-  return gimme(&T {
-    n : v
-  });
+  return gimme(&T { n : v });
 }
 
 fn main() -> i32 {
-  let t = T {
-    n : 1i64
-  };
+  let t = T { n : 1i64 };
   println!("{}", *foo(&t));
   return 0;
 }

@@ -782,13 +782,21 @@ A Lean closure becomes a value of a generated enum. Pass 3 runs after pass 2, so
 type is concrete. This is lambda set specialization (Brandon et al., PLDI 2023), as Roc does it.
 
 - For each concrete function type `A -> R` that the program uses, pass 3 generates an enum
-  `Closure1_A_R`. Each variant names one top-level function and holds the arguments that the
-  partial application captured. Do not name a generated enum `Closure1`, because
-  `core::ops::Closure1` exists.
-- `apply_A_R(f, a)` matches on the variant. When one argument is missing, it calls the function.
-  When more are missing, it returns the next variant, which holds one more captured argument.
+  `clo_A_to_R`, such as `clo_UInt64_to_UInt64`. Each variant names one top-level function and
+  holds the arguments that the partial application captured. Do not name a generated enum
+  `Closure1`, because `core::ops::Closure1` exists.
+- `apply_<enum>(f, a)` matches on the variant. When one argument is missing, it calls the
+  function. When more are missing, it returns the next variant, which holds one more captured
+  argument. `make_<enum>_<variant>` builds a variant.
 - A call with k arguments chains k calls of `apply`.
-- A closure over a `DynVal` type uses `ClosureDyn`, whose arguments and result are `DynVal`.
+- A closure over a `DynVal` type is a value of `clo_DynVal_to_DynVal`. The caller converts the
+  argument to `DynVal`, and the result back.
+- A partial application of an operation that Lean writes in C, such as `UInt64.add 5`, names a
+  generated function that calls the operation with all its arguments. Lean turns a constructor
+  with too few arguments into a lambda, so `vxlc` never sees one.
+- `vxlc` cannot translate a call with more arguments than its function takes, such as `f a b`
+  where `f` takes `a` and returns a closure. It stops with an error that says so. Lean
+  eta-expands such an `f` to take `b` too, so no test program has such a call yet.
 - The variants of each enum depend on the whole program. So pass 3 runs once per program, at the
   link step. It sorts the variants by Lean name.
 
@@ -797,11 +805,11 @@ type variables, which needs existential types (Pottier and Gauthier, POPL 2004).
 test of such an enum compiled for `<u64, u64>` and failed with E3003 and E3002 for `<i64, i64>`.
 
 **A closure can hold a closure of its own type.** Example: `compose f g` of type
-`UInt64 → UInt64` captures `f` and `g`, which have the same type. Then a variant of `Closure1_u64_u64`
-holds a `Closure1_u64_u64`. A program that composes functions in a loop makes such chains as long
-as it likes. So the type graph of section 3.1 includes the closure enums. A variant in a cycle
-holds its captured values in a `Shared` struct. A test builds a chain of 100,000 composed
-functions, and calls it.
+`UInt64 → UInt64` captures `f` and `g`, which have the same type. Then a variant of
+`clo_UInt64_to_UInt64` holds a `clo_UInt64_to_UInt64`. A program that composes functions in a loop
+makes such chains as long as it likes. So a variant whose captured values can hold its own enum,
+directly or through other types and closure enums, holds them in a `Shared` struct. A test builds
+a chain of 100,000 composed functions, and calls it.
 
 #### 4.3 Join Points and Tail Calls Become Loops
 

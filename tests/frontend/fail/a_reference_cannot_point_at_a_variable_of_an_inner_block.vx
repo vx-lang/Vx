@@ -15,14 +15,10 @@ struct Pair {
 }
 
 fn main() -> i32 {
-  let p = Pair {
-    a : 1, b : 2
-  };
+  let p = Pair { a : 1, b : 2 };
   let mut r = &p.a;
   if p.a < p.b {
-    let q = Pair {
-      a : 3, b : 4
-    };
+    let q = Pair { a : 3, b : 4 };
     // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:5: Type mismatch in assignment: both sides are &i32, but they are valid in different blocks
     r = &q.b;
   }
