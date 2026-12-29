@@ -1,0 +1,277 @@
+//===- hmac.vx - Vx Compiler -----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// HMAC with SHA-224, SHA-256, SHA-384 and SHA-512, in one call or in parts, and a compare of two
+// byte strings in constant time.
+// Sources: RFC 2104 section 2 (the definition), FIPS 198-1 section 4 (the steps), RFC 4231
+// sections 4.2 to 4.8 (the test vectors, used by the test program).
+// Design follows: the interface of Go's crypto/hmac (BSD-3-Clause, Copyright The Go Authors): a
+// streaming state, `Reset`, and `Equal` as `ct_equal`. The code itself comes from RFC 2104 only.
+// This file does not follow the source code of any other HMAC program.
+//
+// HMAC(K, m) = H((K0 xor opad) || H((K0 xor ipad) || m)). K0 is the key, padded with zero bytes to
+// the block size of H. A key that is longer than the block is hashed first.
+//
+// The hash functions of `vx_pqc::sha2` take plain bytes. So the code gives them the key bytes with
+// `declassify`. SHA-2 has no branch and no index that depends on its input, so the hash takes the
+// same time for each key. Each function that calls `declassify` says so in a comment.
+//
+// The sha2 states in this file hold bytes that come from the key, and `vx_pqc::sha2` has no way
+// to wipe them. The plain buffers that this file makes, and the key block, are wiped.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::ct;
+import core::marker;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_pqc::sha2;
+
+/// The hash function under HMAC.
+pub enum HashKind {
+  Sha224,
+  Sha256,
+  Sha384,
+  Sha512,
+}
+
+impl Copy for HashKind {}
+
+/// What can go wrong with a streaming `Hmac`.
+pub enum HmacError {
+  // `finish` already ran, and the state cannot take more bytes. `reset` makes it usable again.
+  Finished,
+}
+
+/// The shortest tag that `hmac_verify` accepts, in bytes. RFC 2104 section 5 advises at least half
+/// of the hash output and at least 80 bits. The floor of 16 bytes is the choice of this package.
+/// It is not from a test suite: no case of Wycheproof (hmac_sha256_test, hmac_sha512_test) has a
+/// tag that is shorter than 16 bytes.
+pub const MIN_TAG_BYTES : i32 = 16;
+
+// The bytes of RFC 2104 section 2 that make the two keys of HMAC from K0.
+const IPAD_BYTE : u8 = 0x36u8;
+const OPAD_BYTE : u8 = 0x5Cu8;
+
+/// The bytes of the output of the hash: 28, 32, 48 or 64.
+pub fn output_bytes(kind : HashKind) -> i32 {
+  if kind == HashKind::Sha224 {
+    return 28;
+  }
+  if kind == HashKind::Sha256 {
+    return 32;
+  }
+  if kind == HashKind::Sha384 {
+    return 48;
+  }
+  return 64;
+}
+
+/// The bytes of a block of the hash: 64 for SHA-224 and SHA-256, 128 for SHA-384 and SHA-512.
+pub fn block_bytes(kind : HashKind) -> i32 {
+  if kind == HashKind::Sha384 || kind == HashKind::Sha512 {
+    return 128;
+  }
+  return 64;
+}
+
+// One hash of `kind`. The kinds SHA-224 and SHA-256 use `Small`, and the others use `Big`. A value
+// holds the one state that its kind needs.
+enum Digest {
+  Small(Sha256),
+  Big(Sha512),
+}
+
+impl Digest {
+  fn new(kind : HashKind) -> Digest {
+    if kind == HashKind::Sha224 {
+      return Digest::Small(Sha256::sha224());
+    }
+    if kind == HashKind::Sha256 {
+      return Digest::Small(Sha256::sha256());
+    }
+    if kind == HashKind::Sha384 {
+      return Digest::Big(Sha512::sha384());
+    }
+    return Digest::Big(Sha512::sha512());
+  }
+
+  fn absorb(self : &mut Digest, data : &Slice<u8>) -> void {
+    match self {
+      Digest::Small(h) => {
+        h.absorb(data);
+      }
+      Digest::Big(h) => {
+        h.absorb(data);
+      }
+    }
+  }
+
+  fn finish(self : &mut Digest) -> Vec<u8> {
+    match self {
+      Digest::Small(h) => {
+        return h.finish();
+      }
+      Digest::Big(h) => {
+        return h.finish();
+      }
+    }
+  }
+}
+
+// The key block K0: the key, then zero bytes up to the block size. A key that is longer than the
+// block gives its hash instead, as RFC 2104 section 2 says.
+// This function declassifies the key for the hash. SHA-2 has no branch and no index on its input,
+// so the hash takes the same time for each key.
+fn make_key_block(kind : HashKind, key : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  let size = block_bytes(kind);
+  let mut block : Vec<Secret<u8>> = Vec::with_capacity(size);
+  if key.len() > size {
+    let mut plain = Vec<u8>::with_capacity(key.len());
+    for i in 0..key.len() {
+      plain.push(key[i].declassify());
+    }
+    let mut digest = Digest::new(kind);
+    digest.absorb(&plain.slice(0, plain.len()));
+    plain.wipe();
+    let mut hashed = digest.finish();
+    for i in 0..hashed.len() {
+      block.push(secret(hashed[i]));
+    }
+    hashed.wipe();
+  } else {
+    for i in 0..key.len() {
+      block.push(key[i]);
+    }
+  }
+  while block.len() < size {
+    block.push(secret(0u8));
+  }
+  return block;
+}
+
+// K0 xor `pad` as plain bytes, for the hash.
+// This function declassifies the key block for the hash. SHA-2 has no branch and no index on its
+// input, so the hash takes the same time for each key.
+fn padded_key(block : &Vec<Secret<u8>>, pad : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(block.len());
+  for i in 0..block.len() {
+    out.push((block[i] ^ secret(pad)).declassify());
+  }
+  return out;
+}
+
+// A hash that has taken the first part of the inner message: K0 xor ipad.
+fn start_inner(kind : HashKind, block : &Vec<Secret<u8>>) -> Digest {
+  let mut digest = Digest::new(kind);
+  let mut pad = padded_key(block, IPAD_BYTE);
+  digest.absorb(&pad.slice(0, pad.len()));
+  pad.wipe();
+  return digest;
+}
+
+/// An HMAC computation that takes the message in parts. The state holds the key, and the `Drop`
+/// of a state sets the key block to 0.
+pub struct Hmac {
+  kind : HashKind,
+  // K0, the key padded to the block size.
+  key_block : Vec<Secret<u8>>,
+  // The hash of K0 xor ipad, then the message so far.
+  inner : Digest,
+  finished : bool,
+}
+
+impl Drop for Hmac {
+  fn drop(self : &mut Hmac) -> void {
+    self.key_block.wipe();
+  }
+}
+
+impl Hmac {
+  /// A new state for `kind` and `key`. A key can have any length, also 0.
+  pub fn new(kind : HashKind, key : &Slice<Secret<u8>>) -> Hmac {
+    let block = make_key_block(kind, key);
+    let inner = start_inner(kind, &block);
+    return Hmac {
+      kind : kind,
+      key_block : block,
+      inner : inner,
+      finished : false
+    };
+  }
+
+  /// Adds `msg` to the message. It gives `Finished` after `finish`.
+  pub fn update(self : &mut Hmac, msg : &Slice<u8>) -> Result<void, HmacError> {
+    if self.finished {
+      return Result<void, HmacError>::Err(HmacError::Finished);
+    }
+    self.inner.absorb(msg);
+    return Result<void, HmacError>::Ok();
+  }
+
+  /// The tag of the message so far. A second `finish` or an `update` after it gives `Finished`.
+  /// This function has no `declassify` of its own. It calls `padded_key`, which declassifies the
+  /// key block for the outer hash.
+  pub fn finish(self : &mut Hmac) -> Result<SecretBytes, HmacError> {
+    if self.finished {
+      return Result<SecretBytes, HmacError>::Err(HmacError::Finished);
+    }
+    self.finished = true;
+    let mut inner_hash = self.inner.finish();
+    let mut outer = Digest::new(self.kind);
+    let mut pad = padded_key(&self.key_block, OPAD_BYTE);
+    outer.absorb(&pad.slice(0, pad.len()));
+    outer.absorb(&inner_hash.slice(0, inner_hash.len()));
+    pad.wipe();
+    inner_hash.wipe();
+    let mut plain_tag = outer.finish();
+    let mut tag : Vec<Secret<u8>> = Vec::with_capacity(plain_tag.len());
+    for i in 0..plain_tag.len() {
+      tag.push(secret(plain_tag[i]));
+    }
+    plain_tag.wipe();
+    return Result<SecretBytes, HmacError>::Ok(SecretBytes::from_vec(tag));
+  }
+
+  /// Goes back to the state after `new`: the same key and no message. This works also after
+  /// `finish`.
+  pub fn reset(self : &mut Hmac) -> void {
+    self.inner = start_inner(self.kind, &self.key_block);
+    self.finished = false;
+  }
+}
+
+/// The HMAC of `msg` for `key` with the hash `kind`.
+pub fn hmac(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> SecretBytes {
+  let mut state = Hmac::new(kind, key);
+  state.update(msg).unwrap();
+  return state.finish().unwrap();
+}
+
+/// A `Choice` that is true when `tag` is the start of the HMAC of `msg` for `key`. A tag may be
+/// cut short. The comparison covers the bytes that `tag` has, and it takes the same time for each
+/// tag of one length. A tag that is shorter than `MIN_TAG_BYTES` or longer than the output of the
+/// hash is never right. The length of a tag is public.
+pub fn hmac_verify(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Choice {
+  if tag.len() < MIN_TAG_BYTES || tag.len() > output_bytes(kind) {
+    return Choice::from_bool(false);
+  }
+  let expected = hmac(kind, key, msg);
+  // Each bit of `diff` is 1 when that bit differs in some byte.
+  let mut diff = secret(0u8);
+  for i in 0..tag.len() {
+    diff = diff | (expected[i] ^ secret(tag[i]));
+  }
+  return diff.ct_eq(secret(0u8));
+}
+
+/// A `Choice` that is true when `a` and `b` have the same bytes. Strings of different lengths are
+/// never equal. This is `hmac.Equal` of Go. The spec names it `ct_equal`, so it stays as a call of
+/// `std::ct_bytes::ct_eq_bytes`, which does the work.
+pub fn ct_equal(a : &Slice<u8>, b : &Slice<u8>) -> Choice {
+  return ct_eq_bytes(a, b);
+}
