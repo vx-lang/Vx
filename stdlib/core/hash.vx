@@ -10,6 +10,8 @@
 import core::hash::traits;
 import core::marker;
 import core::num;
+import core::ptr;
+import core::slice;
 
 /// rustc's hasher: fast, not resistant to a chosen-key attack.
 pub struct FxHasher {
@@ -162,7 +164,7 @@ pub fn folded_multiply(a : u64, b : u64) -> u64 {
 ///
 /// The last full 8 bytes wait, and `finish` mixes them with the bytes after them in one multiply.
 /// So a `u64` key costs one multiply. Writing a `u64` gives the same hash as writing its 8 bytes,
-/// lowest first.
+/// lowest first, and `write_bytes` gives the same hash as a `write_u8` of each byte.
 pub struct FoldHasher {
   acc : u64,
   fold : u64,
@@ -197,6 +199,45 @@ impl FoldHasher {
     self.word = w;
     self.has_word = true;
   }
+}
+
+// The 8 bytes from `p` on, lowest first. `p` needs no alignment.
+fn fold_load_u64(p : *const u8) -> u64 {
+  return unsafe {
+    mlir!( inputs : (%p = p : !llvm.ptr), returns : u64, dialects : ["llvm"]) {
+      %r = llvm.load %p {
+        alignment = 1 : i64
+      } : !llvm.ptr -> i64
+      macro.yield %r : i64
+    }
+  };
+}
+
+// The 4 bytes from `p` on, lowest first, as the low half of a `u64`. `p` needs no alignment.
+fn fold_load_u32(p : *const u8) -> u64 {
+  let w : u32 = unsafe {
+    mlir!( inputs : (%p = p : !llvm.ptr), returns : u32, dialects : ["llvm"]) {
+      %r = llvm.load %p {
+        alignment = 1 : i64
+      } : !llvm.ptr -> i32
+      macro.yield %r : i32
+    }
+  };
+  return w as u64;
+}
+
+// The `n` bytes from `p` on, lowest first, for `n` from 1 to 7. Each case reads every byte, and
+// only those bytes, with no loop: two 4-byte reads that can overlap, or three byte reads.
+fn fold_short_bytes(p : *const u8, n : i32) -> u64 {
+  if n >= 4 {
+    let low = fold_load_u32(p);
+    let high = fold_load_u32(add(p, (n - 4) as usize)) >> ((8 - n) as u64 * 8u64);
+    return low | (high << 32u64);
+  }
+  let first = unsafe { p[0] } as u64;
+  let middle = unsafe { p[n / 2] } as u64;
+  let last = unsafe { p[n - 1] } as u64;
+  return first | (middle << ((n / 2) as u64 * 8u64)) | (last << ((n - 1) as u64 * 8u64));
 }
 
 impl Hasher for FoldHasher {
@@ -243,6 +284,39 @@ impl Hasher for FoldHasher {
       let _byte = self.write_u8((x & 255u64) as u8);
       x = x >> 8u64;
     }
+    return 0;
+  }
+
+  fn write_bytes(self : &mut FoldHasher, bytes : Slice<u8>) -> i32 {
+    let n = bytes.len();
+    if self.nbuf != 0u64 {
+      for i in 0..n {
+        let _byte = self.write_u8(bytes[i]);
+      }
+      return 0;
+    }
+    // `buf` is empty, so each 8 bytes go to `take_word`, as `write_u64` does.
+    let p = bytes.as_ptr();
+    if n < 8 {
+      if n != 0 {
+        self.buf = fold_short_bytes(p, n);
+        self.nbuf = n as u64;
+        self.count = self.count + (n as u64);
+      }
+      return 0;
+    }
+    let mut i = 0;
+    while i + 8 <= n {
+      self.take_word(fold_load_u64(add(p, i as usize)));
+      i = i + 8;
+    }
+    // The last 1 to 7 bytes are the top bytes of the 8 bytes that end at the last byte.
+    let rest = (n - i) as u64;
+    if rest != 0u64 {
+      self.buf = fold_load_u64(add(p, (n - 8) as usize)) >> ((8u64 - rest) * 8u64);
+      self.nbuf = rest;
+    }
+    self.count = self.count + (n as u64);
     return 0;
   }
 

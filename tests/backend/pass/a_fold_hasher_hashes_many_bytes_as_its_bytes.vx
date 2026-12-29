@@ -1,0 +1,145 @@
+//===- a_fold_hasher_hashes_many_bytes_as_its_bytes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `write_bytes` gives a hasher many bytes in one call. It must hash as a `write_u8` of each byte.
+//
+// - fold: `FoldHasher::write_bytes` of 0 to 24 bytes, after 0 to 16 prior bytes, hashes as the
+//   bytes one at a time. The check is right after the call, and again after one more byte.
+// - sip: `SipHasher13` has no `write_bytes` of its own, and its default hashes the same way.
+// - keys: a `String` hashes as its bytes and then 0xff. A `Vec<u8>` and a slice of all of it hash
+//   as their length as a `u64` and then their bytes.
+// - u16: a `Vec<u16>` hashes as its length and then a `write_u16` of each value.
+//
+// EXPECT: fold true | sip true | keys true true true | u16 true
+
+import core::hash;
+import core::hash::traits;
+import core::slice;
+import std::string;
+import std::vec;
+
+// Byte `i` of the test input. It covers 0, 255 and the values between.
+fn byte_at(i : i32) -> u8 {
+  return ((i * 37 + 11) % 256) as u8;
+}
+
+fn input(n : i32) -> Vec<u8> {
+  let mut v = Vec<u8>::new();
+  for i in 0..n {
+    v.push(byte_at(i));
+  }
+  return v;
+}
+
+fn fold_matches(prefix : i32, n : i32) -> bool {
+  let bytes = input(n);
+  let mut many = FoldHasher::with_seeds(5u64, 7u64);
+  let mut one_by_one = FoldHasher::with_seeds(5u64, 7u64);
+  for b in 0..prefix {
+    let byte : u8 = (200 + b) as u8;
+    let _x = many.write_u8(byte);
+    let _y = one_by_one.write_u8(byte);
+  }
+  let _m = many.write_bytes(bytes.slice(0, n));
+  for i in 0..n {
+    let _b = one_by_one.write_u8(bytes[i]);
+  }
+  let same_now = many.finish() == one_by_one.finish();
+  let _next_many = many.write_u8(99u8);
+  let _next_one = one_by_one.write_u8(99u8);
+  return same_now && many.finish() == one_by_one.finish();
+}
+
+fn sip_matches(n : i32) -> bool {
+  let bytes = input(n);
+  let mut many = SipHasher13::with_keys(5u64, 7u64);
+  let mut one_by_one = SipHasher13::with_keys(5u64, 7u64);
+  let _m = many.write_bytes(bytes.slice(0, n));
+  for i in 0..n {
+    let _b = one_by_one.write_u8(bytes[i]);
+  }
+  return many.finish() == one_by_one.finish();
+}
+
+// The hash of `n` bytes as a `Vec<u8>` hashes them, one `write_u8` for each byte.
+fn bytes_hash(n : i32) -> u64 {
+  let bytes = input(n);
+  let mut h = FoldHasher::with_seeds(5u64, 7u64);
+  let _length = h.write_u64(n as u64);
+  for i in 0..n {
+    let _b = h.write_u8(bytes[i]);
+  }
+  return h.finish();
+}
+
+fn hash_of<K : Hash>(key : &K) -> u64 {
+  let mut h = FoldHasher::with_seeds(5u64, 7u64);
+  let _hashed = key.hash(&mut h);
+  return h.finish();
+}
+
+fn main() -> i32 {
+  let mut fold = true;
+  for prefix in 0..17 {
+    for n in 0..25 {
+      fold = fold && fold_matches(prefix, n);
+    }
+  }
+  let mut sip = true;
+  for n in 0..25 {
+    sip = sip && sip_matches(n);
+  }
+
+  let mut string_ok = true;
+  let mut vec_ok = true;
+  let mut slice_ok = true;
+  for n in 0..25 {
+    // Letters only, so that the bytes are UTF-8.
+    let mut text = String::new();
+    let mut letters = Vec<u8>::new();
+    for i in 0..n {
+      let letter : u8 = 97u8 + byte_at(i) % 26u8;
+      text.push_ascii(letter);
+      letters.push(letter);
+    }
+    let mut by_bytes = FoldHasher::with_seeds(5u64, 7u64);
+    for i in 0..n {
+      let _b = by_bytes.write_u8(letters[i]);
+    }
+    let _end = by_bytes.write_u8(255u8);
+    string_ok = string_ok && hash_of(&text) == by_bytes.finish();
+
+    let bytes = input(n);
+    vec_ok = vec_ok && hash_of(&bytes) == bytes_hash(n);
+    slice_ok = slice_ok && hash_of(&bytes.slice(0, n)) == bytes_hash(n);
+  }
+
+  let mut wide = Vec<u16>::new();
+  let mut by_values = FoldHasher::with_seeds(5u64, 7u64);
+  let _length = by_values.write_u64(5u64);
+  for i in 0..5 {
+    let value : u16 = (i * 1000 + 7) as u16;
+    wide.push(value);
+    let _v = by_values.write_u16(value);
+  }
+  let u16_ok = hash_of(&wide) == by_values.finish();
+
+  print!("fold ");
+  print(fold);
+  print!(" | sip ");
+  print(sip);
+  print!(" | keys ");
+  print(string_ok);
+  print!(" ");
+  print(vec_ok);
+  print!(" ");
+  print(slice_ok);
+  print!(" | u16 ");
+  print(u16_ok);
+  println!("");
+  return 0;
+}

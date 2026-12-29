@@ -11,6 +11,7 @@ import core::ops;
 import core::num;
 import core::ptr;
 import core::result;
+import core::slice;
 import std::vec;
 
 extern {
@@ -238,11 +239,11 @@ impl Eq for String {}
 /// in one hasher do not hash the same.
 impl Hash for String {
   fn hash<H : Hasher>(self : &String, state : &mut H) -> i32 {
-    let n = self.len();
-    let p = unsafe { vx_string_bytes(self.ptr) };
-    for i in 0..n {
-      let _byte = state.write_u8(unsafe { p[i] });
-    }
+    // The slice lives only in this call, and `&self` keeps the bytes unchanged until it returns.
+    let bytes = unsafe {
+      Slice<u8>::from_raw_parts(vx_string_bytes(self.ptr), self.len())
+    };
+    let _bytes = state.write_bytes(bytes);
     return state.write_u8(255u8);
   }
 }

@@ -5,21 +5,31 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `Hash` and `Hasher`, and `Hash` for the integer types, `bool` and `Duration`.
+// `Hash` and `Hasher`, and `Hash` for the integer types, `bool`, `Duration` and `Slice<T>`.
 //
-// A hasher takes one byte at a time: without slices the byte is the only unit every writer
-// can agree on, and the wider writes are defaults over it.
-// Bytes go in little-endian order.
+// A hasher must take one byte at a time, and the wider writes are defaults over it. A hasher
+// that can take many bytes at once also gives its own `write_bytes`. Bytes go in little-endian
+// order.
 //
 // This file does not load `core::num`, so `std::vec` and `std::string` can implement `Hash`
 // without it. The hashers, which need `core::num`, are in `core::hash`.
 import core::marker;
+import core::slice;
 import core::time;
 
 pub trait Hasher {
   fn write_u8(self : &mut Self, b : u8) -> i32;
 
   fn finish(self : &Self) -> u64;
+
+  /// Writes each byte of `bytes`, first to last. It must give the same hash as a `write_u8` of
+  /// each byte.
+  fn write_bytes(self : &mut Self, bytes : Slice<u8>) -> i32 {
+    for i in 0..bytes.len() {
+      let _byte = self.write_u8(bytes[i]);
+    }
+    return 0;
+  }
 
   fn write_u16(self : &mut Self, v : u16) -> i32 {
     let mut x : u16 = v;
@@ -94,6 +104,15 @@ pub trait Hasher {
 
 pub trait Hash {
   fn hash<H : Hasher>(self : &Self, state : &mut H) -> i32;
+
+  /// Hashes each value of `data`, first to last, as `Slice<T>` and `Vec<T>` do. A type can give
+  /// a faster one with the same hash: `u8` writes all its bytes with one `write_bytes`.
+  fn hash_slice<H : Hasher>(data : Slice<Self>, state : &mut H) -> i32 {
+    for i in 0..data.len() {
+      let _value = data[i].hash(state);
+    }
+    return 0;
+  }
 }
 
 /// Stamps `Hash` for one type through the matching `write_` method.
@@ -107,7 +126,16 @@ macro_rules stamp_hash {
   };
 }
 
-stamp_hash!(u8, write_u8);
+impl Hash for u8 {
+  fn hash<H : Hasher>(self : &u8, state : &mut H) -> i32 {
+    return state.write_u8(*self);
+  }
+
+  fn hash_slice<H : Hasher>(data : Slice<u8>, state : &mut H) -> i32 {
+    return state.write_bytes(data);
+  }
+}
+
 stamp_hash!(u16, write_u16);
 stamp_hash!(u32, write_u32);
 stamp_hash!(u64, write_u64);
@@ -124,5 +152,15 @@ extern impl Hash for Duration {
   fn hash<H : Hasher>(self : &Duration, state : &mut H) -> i32 {
     let _secs = state.write_u64(self.secs);
     return state.write_u32(self.nanos);
+  }
+}
+
+/// The length, then each value, as a `Vec` hashes. So a `Vec` and a slice of all of it hash alike.
+/// It is here and not in `core::slice`, so that this file can name `Slice<u8>` without an import
+/// cycle.
+extern impl<T : Hash> Hash for Slice<T> {
+  fn hash<H : Hasher>(self : &Slice<T>, state : &mut H) -> i32 {
+    let _length = state.write_usize(self.len() as usize);
+    return T::hash_slice(self.slice(0, self.len()), state);
   }
 }
