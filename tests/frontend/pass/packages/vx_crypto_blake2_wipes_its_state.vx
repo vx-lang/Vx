@@ -1,0 +1,129 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2B_DROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2S_DROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2B_FINISH
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2S_FINISH
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2XB_DROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2XS_DROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2B_MAC
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2S_MAC
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2XB_USE
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=B2XS_USE
+//
+// Sources: packages/vx_crypto/blake2b.vx, packages/vx_crypto/blake2s.vx.
+//
+// `Blake2b`, `Blake2s`, `Blake2Xb`, and `Blake2Xs` keep their chaining words, input blocks, root
+// digests, and output buffers in heap vectors of secrets. The checks read the LLVM IR with no
+// `-O` option, where each function stays whole. They verify:
+// - `Blake2b::drop` and `Blake2b::finish` call `Vec::wipe` on `h` and `buf`.
+// - `Blake2s::drop` and `Blake2s::finish` call `Vec::wipe` on `h` and `buf`.
+// - `Blake2Xb::drop` and `Blake2Xs::drop` call `Vec::wipe` on `root` and `out_buf`.
+// - `blake2b_mac`, `blake2s_mac`, `xof_b_once`, and `xof_s_once` call the corresponding `drop`.
+//
+// B2B_DROP-LABEL: define hidden void @"Blake2b$drop"(
+// B2B_DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2B_DROP-NEXT: [[H:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// B2B_DROP-NEXT: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[H]])
+// B2B_DROP-NEXT: [[BUF:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2B_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[BUF]])
+// B2B_DROP-NEXT: ret void
+//
+// B2S_DROP-LABEL: define hidden void @"Blake2s$drop"(
+// B2S_DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2S_DROP-NEXT: [[H:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// B2S_DROP-NEXT: call void @"Vec$Secret$u32$wipe$Secret$u32"(ptr [[H]])
+// B2S_DROP-NEXT: [[BUF:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2S_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[BUF]])
+// B2S_DROP-NEXT: ret void
+//
+// B2B_FINISH-LABEL: define hidden {{.*}}@"Blake2b$finish"(
+// B2B_FINISH-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2B_FINISH-NOT: {{^define }}
+// B2B_FINISH: call void @b2b_write_digest(
+// B2B_FINISH-NOT: {{^define }}
+// B2B_FINISH: [[H:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// B2B_FINISH-NEXT: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[H]])
+// B2B_FINISH-NEXT: [[BUF:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2B_FINISH-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[BUF]])
+//
+// B2S_FINISH-LABEL: define hidden {{.*}}@"Blake2s$finish"(
+// B2S_FINISH-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2S_FINISH-NOT: {{^define }}
+// B2S_FINISH: call void @b2s_write_digest(
+// B2S_FINISH-NOT: {{^define }}
+// B2S_FINISH: [[H:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// B2S_FINISH-NEXT: call void @"Vec$Secret$u32$wipe$Secret$u32"(ptr [[H]])
+// B2S_FINISH-NEXT: [[BUF:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2S_FINISH-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[BUF]])
+//
+// B2XB_DROP-LABEL: define hidden void @"Blake2Xb$drop"(
+// B2XB_DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2XB_DROP-NEXT: [[ROOT:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2XB_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[ROOT]])
+// B2XB_DROP-NEXT: [[OUT:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 2
+// B2XB_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[OUT]])
+// B2XB_DROP-NEXT: ret void
+//
+// B2XS_DROP-LABEL: define hidden void @"Blake2Xs$drop"(
+// B2XS_DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
+// B2XS_DROP-NEXT: [[ROOT:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 1
+// B2XS_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[ROOT]])
+// B2XS_DROP-NEXT: [[OUT:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 2
+// B2XS_DROP-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[OUT]])
+// B2XS_DROP-NEXT: ret void
+//
+// B2B_MAC-LABEL: define hidden {{.*}}@blake2b_mac(
+// B2B_MAC-NOT: {{^define }}
+// B2B_MAC: call void @"Blake2b$drop"(
+//
+// B2S_MAC-LABEL: define hidden {{.*}}@blake2s_mac(
+// B2S_MAC-NOT: {{^define }}
+// B2S_MAC: call void @"Blake2s$drop"(
+//
+// B2XB_USE-LABEL: define internal {{.*}}@xof_b_once(
+// B2XB_USE-NOT: {{^define }}
+// B2XB_USE: call void @"Blake2Xb$drop"(
+// B2XB_USE-NOT: {{^define }}
+// B2XB_USE: call void @"Blake2b$drop"(
+//
+// B2XS_USE-LABEL: define internal {{.*}}@xof_s_once(
+// B2XS_USE-NOT: {{^define }}
+// B2XS_USE: call void @"Blake2Xs$drop"(
+// B2XS_USE-NOT: {{^define }}
+// B2XS_USE: call void @"Blake2s$drop"(
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::blake2b;
+import vx_crypto::blake2s;
+
+fn xof_b_once(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> SecretBytes {
+  let mut xof = Blake2Xb::new(64u32, key).unwrap();
+  xof.update(msg).unwrap();
+  return xof.read(64).unwrap();
+}
+
+fn xof_s_once(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> SecretBytes {
+  let mut xof = Blake2Xs::new(32u16, key).unwrap();
+  xof.update(msg).unwrap();
+  return xof.read(32).unwrap();
+}
+
+fn main(root : Root) -> i32 {
+  let key_b = SecretBytes::random(&root.entropy, BLAKE2B_MAX_KEY_BYTES);
+  let key_s = SecretBytes::random(&root.entropy, BLAKE2S_MAX_KEY_BYTES);
+  let msg = root.entropy.bytes(32);
+  let kb = key_b.slice(0, key_b.len());
+  let ks = key_s.slice(0, key_s.len());
+  let ms = msg.slice(0, msg.len());
+
+  let mb = blake2b_mac(BLAKE2B_MAX_BYTES, &kb, &ms).unwrap();
+  let ms_out = blake2s_mac(BLAKE2S_MAX_BYTES, &ks, &ms).unwrap();
+  let xb = xof_b_once(&kb, &ms);
+  let xs = xof_s_once(&ks, &ms);
+  println!("blake2 outputs {} {} {} {} bytes", mb.len(), ms_out.len(), xb.len(), xs.len());
+  return 0;
+}
