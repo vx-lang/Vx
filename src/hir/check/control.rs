@@ -2956,7 +2956,7 @@ impl<'a> TypeChecker<'a> {
                                 },
                             );
                             if is_mut {
-                                self.consteval_forget(cap_name.as_ref());
+                                self.consteval_forget(&capture_at(cap_name));
                             }
                             if holder.is_none() {
                                 self.mono

@@ -936,7 +936,7 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
                 let mut direct_path = path.clone();
-                if self.is_broadcast_root(&base.name) {
+                if self.is_broadcast_root_use(&base.as_use()) {
                     crate::hir::places::collapse_indices(&mut direct_path);
                 }
                 let mut places = vec![(base.clone(), direct_path, *is_mut)];

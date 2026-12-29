@@ -4038,13 +4038,9 @@ impl<'a> TypeChecker<'a> {
         // An assignment the evaluator cannot compute makes the variable unknown rather than
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
-            Expr::Identifier(IdentifierExpr {
-                local: _,
-                name,
-                span: _,
-            }) => {
+            Expr::Identifier(id) => {
                 let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
-                if let Some((scope, local)) = self.consteval_scope_of(name.as_ref()) {
+                if let Some((scope, local)) = self.consteval_scope_of(id) {
                     match new_val {
                         Some(val) => self.consteval.scope_values_mut(scope).insert(local, val),
                         None => self.consteval.forget_value(scope, local),
@@ -4058,7 +4054,7 @@ impl<'a> TypeChecker<'a> {
                 index,
                 span: _,
             }) => {
-                if let Some(root) = Self::place_root(base) {
+                if let Some(root) = Self::place_root_use(base) {
                     // Only a write straight into a variable is carried out. A nested place
                     // like `a[i][j]` is not, so the array it belongs to becomes unknown.
                     // No compiling program reaches this today, because a nested array
@@ -4075,7 +4071,7 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         None
                     };
-                    if let Some((scope, local)) = self.consteval_scope_of(root.as_ref()) {
+                    if let Some((scope, local)) = self.consteval_scope_of(root) {
                         let env = self.consteval.scope_values_mut(scope);
                         let stored = match (index_val, new_val) {
                             (Some(index_val), Some(val)) => match env.get_mut(local) {
@@ -4131,18 +4127,19 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.type_of_local(&use_of).is_some()
             };
-            if var.local.is_some_and(|id| !in_scope(id)) {
+            let Some(written) = var.local else {
+                crate::hir::env::assert_names_no_variable(&self.scopes, &var.as_use());
+                continue;
+            };
+            if !in_scope(written) {
                 continue;
             }
-            // The local of the write, or with no ID each local of its name.
             for (scope, names) in self.scopes.iter().enumerate() {
-                let Some(declared) = names.get(&var.name) else {
-                    continue;
-                };
-                for (local, _) in declared.locals() {
-                    if var.local.is_none_or(|id| id == local) {
-                        self.consteval.env[scope].remove(local);
-                    }
+                let declares = names
+                    .get(&var.name)
+                    .is_some_and(|v| v.locals().any(|(l, _)| l == written));
+                if declares {
+                    self.consteval.env[scope].remove(written);
                 }
             }
         }
@@ -4329,33 +4326,43 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The scope that declares `name` here and its local, when the local has a known value.
-    fn consteval_scope_of(&self, name: &str) -> Option<(usize, crate::syntax::LocalId)> {
-        match Self::consteval_lookup(&self.consteval.env, &self.scopes, name)? {
-            (index, local, Some(_)) => Some((index, local)),
-            (_, _, None) => None,
-        }
+    /// The scope that declares the variable of `id` and its local, when the local has a known
+    /// value. The variable can be one that a later `let` of its name hides.
+    fn consteval_scope_of(&self, id: &IdentifierExpr) -> Option<(usize, crate::syntax::LocalId)> {
+        let Some(local) = id.local else {
+            crate::hir::env::assert_names_no_variable(&self.scopes, id);
+            return None;
+        };
+        let declares = |names: &HashMap<crate::symbol::Symbol, crate::hir::env::ScopeVar>| {
+            names
+                .get(&id.name)
+                .is_some_and(|v| v.locals().any(|(l, _)| l == local))
+        };
+        let scope = self.scopes.iter().rposition(|names| declares(names))?;
+        self.consteval.env[scope].get(local).map(|_| (scope, local))
     }
 
-    /// Drop a variable's compile-time value. Used where something happened that the
-    /// evaluator cannot follow, so that it stops claiming to know what the variable holds.
-    pub(crate) fn consteval_forget(&mut self, name: &str) {
-        if let Some((scope, local)) = self.consteval_scope_of(name) {
+    /// Drop the compile-time value of the variable of `id`. Used where something happened that
+    /// the evaluator cannot follow, so that it stops claiming to know what the variable holds.
+    pub(crate) fn consteval_forget(&mut self, id: &IdentifierExpr) {
+        if let Some((scope, local)) = self.consteval_scope_of(id) {
             self.consteval.forget_value(scope, local);
         }
     }
 
-    /// The variable a place expression writes through: `a` for `a`, `a[i]` and `a[i][j]`.
-    pub(crate) fn place_root(expr: &Expr) -> Option<&crate::symbol::Symbol> {
+    /// The use of the variable a place expression writes through: `a` for `a`, `a[i]` and
+    /// `a[i][j]`.
+    pub(crate) fn place_root_use(expr: &Expr) -> Option<&IdentifierExpr> {
         match expr {
-            Expr::Identifier(IdentifierExpr {
-                local: _,
-                name,
-                span: _,
-            }) => Some(name),
-            Expr::IndexAccess(IndexAccessExpr { base, .. }) => Self::place_root(base),
+            Expr::Identifier(id) => Some(id),
+            Expr::IndexAccess(IndexAccessExpr { base, .. }) => Self::place_root_use(base),
             _ => None,
         }
+    }
+
+    /// The name of the variable a place expression writes through, as [`Self::place_root_use`].
+    pub(crate) fn place_root(expr: &Expr) -> Option<&crate::symbol::Symbol> {
+        Self::place_root_use(expr).map(|id| &id.name)
     }
 
     /// Check a `return`: type the returned expression against the declared return type, run the
@@ -7596,8 +7603,21 @@ fn main() -> i32 { return f(9); }";
         assert_eq!(checker.eval_with_known_values(&n), None);
         assert!(!checker.consteval_snapshot().contains_key("n"));
         assert!(!checker.consteval_scopes().contains_key("n"));
-        assert_eq!(checker.consteval_scope_of("n"), None);
+        let use_of = |local| IdentifierExpr {
+            local: Some(local),
+            name: "n".into(),
+            span: Span::default(),
+        };
+        assert_eq!(checker.consteval_scope_of(&use_of(inner_n)), None);
+        assert_eq!(
+            checker.consteval_scope_of(&use_of(outer_n)),
+            Some((outer, outer_n)),
+            "the hidden `n` keeps its value"
+        );
         assert_eq!(checker.const_value_of("n"), None);
+        // A `&mut` of the hidden `n` ends its value. A lookup by name would find the inner one.
+        checker.consteval_forget(&use_of(outer_n));
+        assert_eq!(checker.consteval_scope_of(&use_of(outer_n)), None);
     }
 
     /// A checker with `let n : i32 = ..; let n : i64 = ..;` in one scope, inside a scope with

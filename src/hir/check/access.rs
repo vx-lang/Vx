@@ -2652,7 +2652,7 @@ impl<'a> TypeChecker<'a> {
                         // evaluator does not follow that. The variable stops having a
                         // compile-time value rather than keeping the one it had.
                         if *is_mut {
-                            self.consteval_forget(&root.name);
+                            self.consteval_forget(root);
                         }
                     }
                 }
