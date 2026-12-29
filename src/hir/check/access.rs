@@ -589,7 +589,7 @@ impl<'a> TypeChecker<'a> {
                     (&lookup_res, self.speculating)
                 {
                     if let Some(moved) = self.mono.closures_that_run_once.get(closure).cloned() {
-                        if !self.is_moved(name.as_ref()) {
+                        if !self.is_moved_use(id) {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4017,
                                 format!(
@@ -602,7 +602,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
-                if self.is_moved(name.as_ref()) {
+                if self.is_moved_use(id) {
                     if !self.speculating {
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E4001,
@@ -1140,7 +1140,7 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         if matches!(
-            self.lookup(&root).map(|(t, _)| t),
+            self.lookup_local(root_use).map(|(t, _)| t),
             Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
         ) {
             self.errors.error_with_code(
@@ -1175,9 +1175,9 @@ impl<'a> TypeChecker<'a> {
                 _ => break,
             }
         }
-        self.refuse_a_move_of_a_borrowed_field(&root, &path, &place, &access.span);
+        self.refuse_a_move_of_a_borrowed_field(root_use, &path, &place, &access.span);
         self.check_field_move(expr);
-        self.consume_field(&root, &path, has_drop_glue);
+        self.consume_field(root_use, &path, has_drop_glue);
     }
 
     /// E4007 when a field moves while a borrow of it, or of a value that holds it, is still
@@ -1186,7 +1186,7 @@ impl<'a> TypeChecker<'a> {
     /// that check reports it.
     fn refuse_a_move_of_a_borrowed_field(
         &mut self,
-        root: &str,
+        root_use: &IdentifierExpr,
         path: &[String],
         place: &str,
         at: &crate::syntax::Span,
@@ -1194,7 +1194,8 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let local = self.local_of(root);
+        let root = root_use.name.as_ref();
+        let local = self.local_of_use(root_use);
         // The receiver check does not run while `skip_borrow_check` is set, and it finds the
         // receiver with `a_move_takes_the_receiver`, so this check uses the same test.
         let moved = Self::field_place(root, path);
@@ -1206,7 +1207,7 @@ impl<'a> TypeChecker<'a> {
                         && Self::a_move_takes_the_receiver(&moved, &Self::field_place(name, p))
                 })
             });
-        let base = self.borrowed_var(root);
+        let base = self.borrowed_var_of_use(root_use);
         let live = self.borrow.live_borrows(&base).to_vec();
         let borrowed = live.iter().any(|b| self.places_may_alias(path, &b.path));
         if moves_a_receiver || !borrowed {
@@ -1264,7 +1265,9 @@ impl<'a> TypeChecker<'a> {
                         // NLL: `live_borrows` sweeps dead borrows of the base before testing path overlap,
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
-                        let base = self.borrowed_var(&name);
+                        let root = crate::hir::places::root_use(obj).expect("a place has a root");
+                        assert_eq!(root.name.as_ref(), name.as_str());
+                        let base = self.borrowed_var_of_use(root);
                         for b in &self.borrow.live_borrows(&base).to_vec() {
                             // As for a variable.
                             let read_of_a_reserved_place = !self.checking_assign_lhs
@@ -2012,6 +2015,12 @@ impl<'a> TypeChecker<'a> {
                 // it is checked, and the indexed place is tested against live borrows below,
                 // as a field access does.
                 let place = Self::extract_base_and_path(obj);
+                // Found before the check too, which can rewrite `v[i]` into a call.
+                let place_root = place.as_ref().map(|_| {
+                    crate::hir::places::root_use(obj)
+                        .expect("a place has a root")
+                        .clone()
+                });
                 let used_place = Self::place_used_after_arguments(obj);
                 let old_skip = self.borrow.skip_borrow_check;
                 if place.is_some() {
@@ -2025,7 +2034,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some((name, mut path)) = place {
                     if !self.borrow.skip_borrow_check && !self.speculating {
                         crate::hir::places::push_index(&mut path, idx);
-                        let base = self.borrowed_var(&name);
+                        let root = place_root.as_ref().expect("found with the place");
+                        assert_eq!(root.name.as_ref(), name.as_str());
+                        let base = self.borrowed_var_of_use(root);
                         let live = self.borrow.live_borrows(&base).to_vec();
                         // As for a variable.
                         let conflict = live.iter().find(|b| {
@@ -2090,15 +2101,15 @@ impl<'a> TypeChecker<'a> {
                         // `h.t` of a struct or the reference `r`, was not named by the check on
                         // the variable, so name it here with the transfer that fixes it.
                         let through_ref = !std::ptr::eq(read_ty, &obj_ty);
+                        let root_ty = crate::hir::places::root_use(obj)
+                            .and_then(|root| self.lookup_local(root))
+                            .map(|(t, _)| t);
                         let unnamed_place =
-                            crate::hir::places::base_and_path(obj).filter(|(root, path)| {
+                            crate::hir::places::base_and_path(obj).filter(|(_, path)| {
                                 (through_ref || !path.is_empty())
-                                    && self.lookup_with_depth(root.as_ref()).is_some_and(
-                                        |(t, _, _)| {
-                                            t.placement().is_none()
-                                                && !matches!(t, Type::Pinned(..))
-                                        },
-                                    )
+                                    && root_ty.is_some_and(|t| {
+                                        t.placement().is_none() && !matches!(t, Type::Pinned(..))
+                                    })
                             });
                         let reach = self.transfer_cost_graph.reachable(
                             &self.active_topology,
