@@ -151,7 +151,12 @@ tracks building these libraries in `scripts/provision/build_llvm.sh`.
 A Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
 `/usr/<triple>`. The sysroot and a QEMU `-L` loader prefix are separate settings. Cross-linking uses
 `-fuse-ld=lld`, so `ld.lld` must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch
-libraries. Programs that use dispatch need target-built versions. `--run` remains native-only.
+libraries. Programs that use dispatch need target-built versions.
+
+`--run` cross-links a declared foreign target and runs the program through the wrapper that
+`VX_RUN_WITH` names, such as `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"`. A foreign run
+without `VX_RUN_WITH` stops with an error naming the variable. `VX_RUN_WITH` also wraps a native
+program when it is set.
 
 ## What `vxc` can be asked to do
 
