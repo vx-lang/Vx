@@ -744,8 +744,9 @@ pub struct UnsafeBlockExpr {
     /// so the code in it cannot do what needs `unsafe`.
     pub closure_body: bool,
     /// A task body: the variables from outside that the task moves or copies (T4), set by the
-    /// checker. The task takes each one at its `spawn`, and then uses a copy of its own.
-    pub takes: Vec<Symbol>,
+    /// checker as uses with their IDs. The task takes each one at its `spawn`, and then uses a
+    /// copy of its own.
+    pub takes: Vec<IdentifierExpr>,
 }
 impl UnsafeBlockExpr {
     pub fn new(stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
