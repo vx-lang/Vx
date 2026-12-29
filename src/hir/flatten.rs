@@ -2455,15 +2455,10 @@ impl<'r> Lowerer<'r> {
                     )),
                 }
             }),
-            // `sizeof<T>()`: a compile-time constant `i64` of `T`'s byte size. Scalars/pointers get
-            // their precise size (as the AST codegen does), and an *aggregate* gets its **real layout
-            // size** from the registry — NOT the oracle's `SizeOfExpr::lower` `_ => 8` fallback, which
-            // is a genuine bug: an element buffer sized by `sizeof<Vec<i32>>()` would under-allocate
-            // (`8` vs the real `16`) and write structs out of bounds (UB that only "works" by heap
-            // slack). So for `Vec<struct>` the flat path is deliberately *more correct* than the
-            // oracle and is validated **standalone** (the oracle can't be a reference for a construct
-            // it mis-sizes). Any other unmodelled non-scalar still falls back to `8`, matching the
-            // oracle where it isn't demonstrably broken. (#242)
+            // `sizeof<T>()` is a constant `i64` that holds the byte size of `T`. `sizeof_bytes` gives
+            // the size of scalars, pointers, tensors and vectors. A struct or an enum with a payload
+            // takes the size of its layout. An enum without a payload lowers to a scalar and takes
+            // that scalar's size. Any other type, such as `void` or a function type, gives 8.
             Expr::SizeOf(s) => {
                 // The checker refuses a call that leaves a type parameter unbound, so one here
                 // is an instance that slipped through; its size has no right answer.
@@ -2478,6 +2473,12 @@ impl<'r> Lowerer<'r> {
                     .or_else(|| match self.lower_ty_synth(&s.target_ty) {
                         Some(LoweredTy::Aggregate(g)) => {
                             self.layout_of(&g).map(|d| d.size_bytes as u64)
+                        }
+                        Some(LoweredTy::Scalar(e))
+                            if base_nominal_layout_id(&s.target_ty, self.registry)
+                                .is_some_and(|id| self.registry.is_payload_free_enum(id)) =>
+                        {
+                            sizeof_bytes(&Type::Scalar(e))
                         }
                         _ => None,
                     })
@@ -10248,7 +10249,12 @@ fn agg_gid_of_ty(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<TypeId
             }
         }
     }
-    let nominal = match pointee {
+    base_nominal_layout_id(pointee, registry)
+}
+
+/// The registry layout ID of `ty`, or of `base` for `GenericInstance(base, _)`.
+fn base_nominal_layout_id(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<TypeId> {
+    let nominal = match ty {
         Type::GenericInstance(base, _) => base.as_ref(),
         other => other,
     };
