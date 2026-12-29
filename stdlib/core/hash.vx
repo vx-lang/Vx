@@ -279,17 +279,20 @@ impl Hasher for FoldHasher {
       self.count = self.count + 8u64;
       return 0;
     }
-    let mut x : u64 = v;
-    for _i in 0..8 {
-      let _byte = self.write_u8((x & 255u64) as u8);
-      x = x >> 8u64;
-    }
+    // `buf` holds 1 to 7 bytes. The low bytes of `v` fill it to 8, and the rest stay in `buf`.
+    // This keeps `write_u64` short, which lets the optimizer inline the `Hash` of a `Vec<u8>`.
+    let shift = self.nbuf * 8u64;
+    self.take_word(self.buf | (v << shift));
+    self.buf = v >> (64u64 - shift);
+    self.count = self.count + 8u64;
     return 0;
   }
 
   fn write_bytes(self : &mut FoldHasher, bytes : Slice<u8>) -> i32 {
     let n = bytes.len();
     if self.nbuf != 0u64 {
+      // Bytes wait in `buf`. `String`, `Vec<u8>` and `Slice<u8>` never get here, so this path
+      // stays short: a bigger body here stops the optimizer from inlining `write_bytes`.
       for i in 0..n {
         let _byte = self.write_u8(bytes[i]);
       }

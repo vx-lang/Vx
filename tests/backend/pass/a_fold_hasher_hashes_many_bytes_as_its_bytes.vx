@@ -9,12 +9,13 @@
 //
 // - fold: `FoldHasher::write_bytes` of 0 to 24 bytes, after 0 to 16 prior bytes, hashes as the
 //   bytes one at a time. The check is right after the call, and again after one more byte.
+// - word: `FoldHasher::write_u64` after 0 to 7 prior bytes hashes as its 8 bytes, lowest first.
 // - sip: `SipHasher13` has no `write_bytes` of its own, and its default hashes the same way.
 // - keys: a `String` hashes as its bytes and then 0xff. A `Vec<u8>` and a slice of all of it hash
 //   as their length as a `u64` and then their bytes.
 // - u16: a `Vec<u16>` hashes as its length and then a `write_u16` of each value.
 //
-// EXPECT: fold true | sip true | keys true true true | u16 true
+// EXPECT: fold true | word true | sip true | keys true true true | u16 true
 
 import core::hash;
 import core::hash::traits;
@@ -54,6 +55,28 @@ fn fold_matches(prefix : i32, n : i32) -> bool {
   return same_now && many.finish() == one_by_one.finish();
 }
 
+fn word_matches(prefix : i32) -> bool {
+  // 0xf807060504030201 is the bytes 1 to 7 and 248, lowest first.
+  let word : u64 = 17872260264855011841u64;
+  let mut by_word = FoldHasher::with_seeds(5u64, 7u64);
+  let mut by_bytes = FoldHasher::with_seeds(5u64, 7u64);
+  for b in 0..prefix {
+    let byte : u8 = (200 + b) as u8;
+    let _x = by_word.write_u8(byte);
+    let _y = by_bytes.write_u8(byte);
+  }
+  let _w = by_word.write_u64(word);
+  let mut x = word;
+  for _i in 0..8 {
+    let _b = by_bytes.write_u8((x & 255u64) as u8);
+    x = x >> 8u64;
+  }
+  let same_now = by_word.finish() == by_bytes.finish();
+  let _next_word = by_word.write_u8(99u8);
+  let _next_bytes = by_bytes.write_u8(99u8);
+  return same_now && by_word.finish() == by_bytes.finish();
+}
+
 fn sip_matches(n : i32) -> bool {
   let bytes = input(n);
   let mut many = SipHasher13::with_keys(5u64, 7u64);
@@ -88,6 +111,10 @@ fn main() -> i32 {
     for n in 0..25 {
       fold = fold && fold_matches(prefix, n);
     }
+  }
+  let mut word = true;
+  for prefix in 0..8 {
+    word = word && word_matches(prefix);
   }
   let mut sip = true;
   for n in 0..25 {
@@ -130,6 +157,8 @@ fn main() -> i32 {
 
   print!("fold ");
   print(fold);
+  print!(" | word ");
+  print(word);
   print!(" | sip ");
   print(sip);
   print!(" | keys ");
