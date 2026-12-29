@@ -12,6 +12,17 @@
 // - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0):
 //   chacha20_poly1305_test.json and xchacha20_poly1305_test.json.
 //
+// Notes on oracle coverage:
+// - `TestRandom` (`run_go_random`) is a round trip with no outside oracle, as it is in Go
+//   (`golang.org/x/crypto/chacha20poly1305`).
+// - We made the three `E` vectors by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed
+//   key, nonce, and empty plaintext so the unreduced 5-limb Poly1305 accumulator hits a boundary
+//   state. We verified each tag against OpenSSL (Python `cryptography` `ChaCha20Poly1305`):
+//   - `poly_edge:p_minus_1`: accumulator equals 2^130 - 6, testing that reduction keeps h.
+//   - `poly_edge:exact_p`: accumulator equals 2^130 - 5, testing full carry and subtract of p.
+//   - `poly_edge:carry_h3`: accumulator limbs are [0, 2^26, 2^26 - 1, 2^26 - 1, 0], testing
+//     carry propagation from limb 1 through limbs 2 and 3 into limb 4.
+//
 // parity: rfc8439:2.6.2
 // parity: rfc8439:2.8.2
 // parity: rfc8439:A.4
@@ -44,9 +55,7 @@ import std::root;
 import std::vec;
 import vx_crypto::aead;
 import vx_crypto::chacha20;
-// Works around a vxc bug: .swarm/bugs/private-const-collision-across-modules.vx
-// Importing `vx_crypto::poly1305` alongside `vx_crypto::chacha20` triggers E6012/E5005 on
-// `BLOCK_BYTES`, so the `K` records carry the expected empty-message AEAD tag directly.
+import vx_crypto::poly1305;
 
 const SPACE : u8 = 32u8;
 const NEWLINE : u8 = 10u8;
@@ -370,6 +379,7 @@ fn fill_bytes(n : i32, base : u8) -> Vec<u8> {
 // Tests public constants, error cases, tag byte positions, nonce byte positions, and padding edges.
 fn run_error_and_edge_tests(tally : &mut Tally, runtime_zero : i32) -> void {
   // Public constants checked with a runtime offset so vxc cannot fold them at compile time.
+  // `AeadError::TooLong` for `MAX_PLAINTEXT_BYTES` cannot be reached with an `i32` slice length.
   tally.check(AEAD_KEY_BYTES + runtime_zero == 32, 9001);
   tally.check(AEAD_TAG_BYTES + runtime_zero == 16, 9002);
   tally.check(MAX_PLAINTEXT_BYTES + i64::from(runtime_zero) == 274877906880i64, 9003);
@@ -484,16 +494,21 @@ fn main(root : Root) -> i32 {
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();
       let want_otk = r.bytes();
-      let want_tag = r.bytes();
       let blk = block(&key.slice(0, key.len()), &nonce.slice(0, nonce.len()), 0u32).unwrap();
       let got_blk = declassify_secret(&blk);
       let mut got_otk = Vec<u8>::with_capacity(32);
       for i in 0..32 {
         got_otk.push(got_blk[i]);
       }
-      // Also verify `aead::seal` with empty plaintext and empty AAD produces the exact
-      // Poly1305 tag under `want_otk` over the 16-byte all-zero length block.
+      // Verify `aead::seal` with empty plaintext and empty AAD against `poly1305::poly1305`
+      // directly under the one-time key over the 16-byte all-zero length block.
       let empty = Vec<u8>::new();
+      let mut zero_lens = Vec<u8>::with_capacity(16);
+      for _i in 0..16 {
+        zero_lens.push(0u8);
+      }
+      let otk_sec = to_secret(&want_otk);
+      let want_tag = declassify_secret(&poly1305(&otk_sec.slice(0, 32), &zero_lens.slice(0, 16)).unwrap());
       let got_seal = seal(&key.slice(0, 32), &nonce.slice(0, 12), &empty.slice(0, 0), &empty.slice(0, 0));
       otk_tally.check(same_u8(&got_otk, &want_otk) && is_ok_equal(got_seal, &want_tag), 100 + otk_tally.passed);
     } else if kind == 82u8 {

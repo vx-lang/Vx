@@ -14,9 +14,8 @@ and wycheproof/ (C2SP/wycheproof at commit cb2308fa39a7).
 
 Record format (one record per line, lowercase hex bytes, "-" for empty):
 
-  K <id> <key> <nonce> <otk> <empty_tag>
-    Poly1305 one-time key generation test (RFC 8439 section 2.6.2 and Appendix A.4),
-    together with the expected empty-plaintext empty-AAD AEAD tag under that key and nonce.
+  K <id> <key> <nonce> <otk>
+    Poly1305 one-time key generation test (RFC 8439 section 2.6.2 and Appendix A.4).
 
   R <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     RFC 8439 (section 2.8.2, Appendix A.5) and draft-irtf-cfrg-xchacha-03 (Appendix A.3.1).
@@ -29,8 +28,10 @@ Record format (one record per line, lowercase hex bytes, "-" for empty):
     X (xchacha20_poly1305_test). <V|I> is V for valid or I for invalid.
 
   E <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
-    Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors,
-    verified against OpenSSL (via Python cryptography).
+    Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors. We made each vector
+    by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed key, nonce, and empty plaintext
+    so the unreduced 5-limb accumulator hits a boundary state, then checked the tag against
+    OpenSSL (via Python cryptography ChaCha20Poly1305).
 
 The script cross-checks every RFC vector and every valid vector with a plain Python
 implementation of RFC 8439 and draft-irtf-cfrg-xchacha-03.
@@ -357,11 +358,7 @@ def main():
     for vid, key, nonce, otk in RFC8439_OTK_VECTORS:
         got = _chacha20_block(bytes.fromhex(key), 0, bytes.fromhex(nonce))[:32].hex()
         assert got == otk, (vid, got, otk)
-        empty_tag = _poly1305(bytes.fromhex(otk), b"\x00" * 16).hex()
-        assert empty_tag == _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), b"", b"").hex()
-        lines.append(
-            f"K {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(otk)} {fmt_hex(empty_tag)}"
-        )
+        lines.append(f"K {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(otk)}")
 
     for vid, key, nonce, aad, pt, out in RFC_AEAD_VECTORS:
         got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()

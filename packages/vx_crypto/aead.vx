@@ -8,11 +8,10 @@
 // ChaCha20-Poly1305 and XChaCha20-Poly1305 authenticated encryption with associated data.
 //
 // Sources:
-// - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.5, 2.6, and 2.8.
+// - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.6 and 2.8.
 // - draft-irtf-cfrg-xchacha-03, section 2.3.
 // Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause),
 // chacha20poly1305/chacha20poly1305_generic.go and chacha20poly1305/xchacha20poly1305.go.
-// Private Poly1305 helper follows packages/vx_crypto/poly1305.vx (5 limbs of 26 bits).
 //
 // Keys, XChaCha20 subkeys, Poly1305 one-time keys, and computed tags stay in `Secret` values so
 // vxc forbids branches and indexes that depend on them. `seal` declassifies only the 16 tag bytes
@@ -20,14 +19,16 @@
 // byte, and declassifies only the final comparison bit.
 //===----------------------------------------------------------------------===//
 
-import core::convert;
 import core::ct;
 import core::marker;
+import core::num;
+import core::option;
 import core::result;
 import core::slice;
 import std::ct_bytes;
 import std::vec;
 import vx_crypto::chacha20;
+import vx_crypto::poly1305;
 
 /// Length of an AEAD key in bytes.
 pub const AEAD_KEY_BYTES : i32 = 32;
@@ -38,14 +39,8 @@ pub const AEAD_TAG_BYTES : i32 = 16;
 /// Maximum plaintext length in bytes for ChaCha20-Poly1305: (2^32 - 1) * 64 (RFC 8439 section 2.8).
 pub const MAX_PLAINTEXT_BYTES : i64 = 274877906880;
 
-// Length of a Poly1305 one-time key in bytes (RFC 8439 section 2.6).
-const AEAD_OTK_BYTES : i32 = 32;
-
 // Alignment of Poly1305 blocks in RFC 8439 section 2.8.
 const AEAD_PAD_BYTES : i32 = 16;
-
-// Mask for one 26-bit Poly1305 limb.
-const AEAD_POLY_LIMB_MASK : i64 = 0x3FFFFFFi64;
 
 // Number of nonce bytes passed to HChaCha20 in XChaCha20-Poly1305.
 const AEAD_XNONCE_PREFIX_BYTES : i32 = 16;
@@ -53,13 +48,12 @@ const AEAD_XNONCE_PREFIX_BYTES : i32 = 16;
 // Number of leading zero bytes in the derived 12-byte nonce of XChaCha20-Poly1305.
 const AEAD_XNONCE_ZERO_BYTES : i32 = 4;
 
-// Largest plaintext length whose ciphertext plus tag fits in a `Vec<u8>`.
-const AEAD_MAX_VEC_PLAINTEXT_BYTES : i32 = 2147483631;
-
 /// Errors returned by `seal` and `open`.
 pub enum AeadError {
   BadKeyLength,
   BadNonceLength,
+  // Plaintext exceeds MAX_PLAINTEXT_BYTES (cannot be reached with an i32 slice length) or
+  // overflows i32 when adding the 16-byte tag.
   TooLong,
   Authentication,
 }
@@ -83,194 +77,14 @@ fn map_chacha_err(e : ChaChaError) -> AeadError {
   }
 }
 
-// Works around a vxc bug: .swarm/bugs/private-const-collision-across-modules.vx
-// Importing both `vx_crypto::chacha20` (pub const BLOCK_BYTES) and `vx_crypto::poly1305`
-// (private const BLOCK_BYTES) fails semantic check with E6012/E5005 because vxc puts all
-// module constants into one global map. Until vxc scopes private constants per file, this
-// private helper computes RFC 8439 section 2.8 Poly1305 over 16-byte-aligned inputs using the
-// 5-limb 26-bit algorithm from `packages/vx_crypto/poly1305.vx`.
-struct AeadPoly1305 {
-  h0 : Secret<i64>,
-  h1 : Secret<i64>,
-  h2 : Secret<i64>,
-  h3 : Secret<i64>,
-  h4 : Secret<i64>,
-  r0 : Secret<i64>,
-  r1 : Secret<i64>,
-  r2 : Secret<i64>,
-  r3 : Secret<i64>,
-  r4 : Secret<i64>,
-  s0 : Secret<i64>,
-  s1 : Secret<i64>,
-  s2 : Secret<i64>,
-  s3 : Secret<i64>,
-}
-
-fn poly_load_secret(key : &Slice<Secret<u8>>, at : i32) -> Secret<i64> {
-  let b0 = key[at].to_i64();
-  let b1 = key[at + 1].to_i64().shift_left(8u32);
-  let b2 = key[at + 2].to_i64().shift_left(16u32);
-  let b3 = key[at + 3].to_i64().shift_left(24u32);
-  return b0 | b1 | b2 | b3;
-}
-
-fn poly_load_public(b : &Slice<u8>, at : i32) -> i64 {
-  return i64::from(b[at])
-  | (i64::from(b[at + 1]) << 8i64)
-  | (i64::from(b[at + 2]) << 16i64)
-  | (i64::from(b[at + 3]) << 24i64);
-}
-
-fn poly_push_word(out : &mut Vec<Secret<u8>>, f : Secret<i64>) -> void {
-  out.push(f.to_u8());
-  out.push(f.shift_right(8u32).to_u8());
-  out.push(f.shift_right(16u32).to_u8());
-  out.push(f.shift_right(24u32).to_u8());
-}
-
-impl AeadPoly1305 {
-  fn new(key : &Slice<Secret<u8>>) -> AeadPoly1305 {
-    let zero = secret(0i64);
-    return AeadPoly1305 {
-      h0 : zero,
-      h1 : zero,
-      h2 : zero,
-      h3 : zero,
-      h4 : zero,
-      r0 : poly_load_secret(key, 0) & secret(0x3FFFFFFi64),
-      r1 : poly_load_secret(key, 3).shift_right(2u32) & secret(0x3FFFF03i64),
-      r2 : poly_load_secret(key, 6).shift_right(4u32) & secret(0x3FFC0FFi64),
-      r3 : poly_load_secret(key, 9).shift_right(6u32) & secret(0x3F03FFFi64),
-      r4 : poly_load_secret(key, 12).shift_right(8u32) & secret(0x00FFFFFi64),
-      s0 : poly_load_secret(key, 16),
-      s1 : poly_load_secret(key, 20),
-      s2 : poly_load_secret(key, 24),
-      s3 : poly_load_secret(key, 28),
-    };
-  }
-
-  // Multiplies the 5-limb accumulator `h` by clamped `r` modulo 2^130 - 5.
-  // Limb bounds match `packages/vx_crypto/poly1305.vx`: each product is below 2^57 and each
-  // sum of five products is below 2^60, well below 2^63.
-  fn multiply(self : &mut AeadPoly1305) -> void {
-    let five = secret(5i64);
-    let r0 = self.r0;
-    let r1 = self.r1;
-    let r2 = self.r2;
-    let r3 = self.r3;
-    let r4 = self.r4;
-    let x1 = five * r1;
-    let x2 = five * r2;
-    let x3 = five * r3;
-    let x4 = five * r4;
-    let h0 = self.h0;
-    let h1 = self.h1;
-    let h2 = self.h2;
-    let h3 = self.h3;
-    let h4 = self.h4;
-    let mask = secret(AEAD_POLY_LIMB_MASK);
-    let d0 = h0 * r0 + h1 * x4 + h2 * x3 + h3 * x2 + h4 * x1;
-    let d1 = h0 * r1 + h1 * r0 + h2 * x4 + h3 * x3 + h4 * x2;
-    let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * x4 + h4 * x3;
-    let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * x4;
-    let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-    let c0 = d0.shift_right(26u32);
-    let o0 = d0 & mask;
-    let e1 = d1 + c0;
-    let c1 = e1.shift_right(26u32);
-    let o1 = e1 & mask;
-    let e2 = d2 + c1;
-    let c2 = e2.shift_right(26u32);
-    let o2 = e2 & mask;
-    let e3 = d3 + c2;
-    let c3 = e3.shift_right(26u32);
-    let o3 = e3 & mask;
-    let e4 = d4 + c3;
-    let c4 = e4.shift_right(26u32);
-    let o4 = e4 & mask;
-    let f0 = o0 + five * c4;
-    let c5 = f0.shift_right(26u32);
-    self.h0 = f0 & mask;
-    self.h1 = o1 + c5;
-    self.h2 = o2;
-    self.h3 = o3;
-    self.h4 = o4;
-  }
-
-  // Absorbs one full 16-byte block with the 2^128 bit set (RFC 8439 section 2.5).
-  fn absorb_full_block(self : &mut AeadPoly1305, block : &Slice<u8>, at : i32) -> void {
-    let m0 = poly_load_public(block, at) & AEAD_POLY_LIMB_MASK;
-    let m1 = (poly_load_public(block, at + 3) >> 2i64) & AEAD_POLY_LIMB_MASK;
-    let m2 = (poly_load_public(block, at + 6) >> 4i64) & AEAD_POLY_LIMB_MASK;
-    let m3 = (poly_load_public(block, at + 9) >> 6i64) & AEAD_POLY_LIMB_MASK;
-    let m4 = (poly_load_public(block, at + 12) >> 8i64) | (1i64 << 24i64);
-    self.h0 = self.h0 + secret(m0);
-    self.h1 = self.h1 + secret(m1);
-    self.h2 = self.h2 + secret(m2);
-    self.h3 = self.h3 + secret(m3);
-    self.h4 = self.h4 + secret(m4);
-    self.multiply();
-  }
-
-  // Absorbs `data` followed by 0 to 15 zero bytes to reach a multiple of 16 bytes.
-  fn absorb_padded(self : &mut AeadPoly1305, data : &Slice<u8>) -> void {
-    let n = data.len();
-    let mut at = 0;
-    while n - at >= AEAD_PAD_BYTES {
-      self.absorb_full_block(data, at);
-      at = at + AEAD_PAD_BYTES;
+fn map_poly_err(e : Poly1305Error) -> AeadError {
+  match e {
+    Poly1305Error::BadKeyLength => {
+      return AeadError::BadKeyLength;
     }
-    if at < n {
-      let mut tail = Vec<u8>::with_capacity(AEAD_PAD_BYTES);
-      for i in at..n {
-        tail.push(data[i]);
-      }
-      while tail.len() < AEAD_PAD_BYTES {
-        tail.push(0u8);
-      }
-      self.absorb_full_block(&tail.slice(0, AEAD_PAD_BYTES), 0);
+    Poly1305Error::Finished => {
+      return AeadError::Authentication;
     }
-  }
-
-  fn finish(self : &mut AeadPoly1305) -> SecretBytes {
-    let mask = secret(AEAD_POLY_LIMB_MASK);
-    let h0 = self.h0;
-    let mut h1 = self.h1;
-    let mut h2 = self.h2;
-    let mut h3 = self.h3;
-    let h4_in = self.h4;
-    h2 = h2 + h1.shift_right(26u32);
-    h1 = h1 & mask;
-    h3 = h3 + h2.shift_right(26u32);
-    h2 = h2 & mask;
-    let h4 = h4_in + h3.shift_right(26u32);
-    h3 = h3 & mask;
-    let g0 = h0 + secret(5i64);
-    let g1 = h1 + g0.shift_right(26u32);
-    let g2 = h2 + g1.shift_right(26u32);
-    let g3 = h3 + g2.shift_right(26u32);
-    let g4 = h4 + g3.shift_right(26u32) - secret(1i64 << 26i64);
-    let not_below = ((g4 + secret(1i64 << 40i64)).shift_right(40u32) & secret(1i64)).ct_eq(secret(1i64));
-    let w0 = not_below.select(g0 & mask, h0);
-    let w1 = not_below.select(g1 & mask, h1);
-    let w2 = not_below.select(g2 & mask, h2);
-    let w3 = not_below.select(g3 & mask, h3);
-    let w4 = not_below.select(g4 & mask, h4);
-    let word_mask = secret(0xFFFFFFFFi64);
-    let t0 = (w0 | w1.shift_left(26u32)) & word_mask;
-    let t1 = (w1.shift_right(6u32) | w2.shift_left(20u32)) & word_mask;
-    let t2 = (w2.shift_right(12u32) | w3.shift_left(14u32)) & word_mask;
-    let t3 = (w3.shift_right(18u32) | w4.shift_left(8u32)) & word_mask;
-    let f0 = t0 + self.s0;
-    let f1 = t1 + self.s1 + f0.shift_right(32u32);
-    let f2 = t2 + self.s2 + f1.shift_right(32u32);
-    let f3 = t3 + self.s3 + f2.shift_right(32u32);
-    let mut out : Vec<Secret<u8>> = Vec::with_capacity(AEAD_TAG_BYTES);
-    poly_push_word(&mut out, f0);
-    poly_push_word(&mut out, f1);
-    poly_push_word(&mut out, f2);
-    poly_push_word(&mut out, f3);
-    return SecretBytes::from_vec(out);
   }
 }
 
@@ -283,20 +97,64 @@ fn push_le64_len(out : &mut Vec<u8>, len : i32) -> void {
   }
 }
 
+// Feeds `data` into `mac` followed by 0 to 15 zero bytes to reach a multiple of 16 bytes.
+fn update_padded(mac : &mut Poly1305, data : &Slice<u8>) -> Result<void, AeadError> {
+  match mac.update(data) {
+    Result<void, Poly1305Error>::Ok() => {}
+    Result<void, Poly1305Error>::Err(e) => {
+      return Result<void, AeadError>::Err(map_poly_err(e));
+    }
+  }
+  let rem = data.len() % AEAD_PAD_BYTES;
+  if rem != 0 {
+    let pad_len = AEAD_PAD_BYTES - rem;
+    let mut pad = Vec<u8>::with_capacity(pad_len);
+    for _i in 0..pad_len {
+      pad.push(0u8);
+    }
+    match mac.update(&pad.slice(0, pad_len)) {
+      Result<void, Poly1305Error>::Ok() => {}
+      Result<void, Poly1305Error>::Err(e) => {
+        return Result<void, AeadError>::Err(map_poly_err(e));
+      }
+    }
+  }
+  return Result<void, AeadError>::Ok();
+}
+
 // Computes the 16-byte Poly1305 tag over `ad`, padding, `ct`, padding, and both 64-bit lengths.
 fn compute_tag(
   otk : &Slice<Secret<u8>>,
   ad : &Slice<u8>,
   ct : &Slice<u8>
-) -> SecretBytes {
-  let mut mac = AeadPoly1305::new(otk);
-  mac.absorb_padded(ad);
-  mac.absorb_padded(ct);
+) -> Result<SecretBytes, AeadError> {
+  let mut mac = match Poly1305::new(otk) {
+    Result<Poly1305, Poly1305Error>::Ok(m) => {
+      m
+    }
+    Result<Poly1305, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  };
+  update_padded(&mut mac, ad)?;
+  update_padded(&mut mac, ct)?;
   let mut lens = Vec<u8>::with_capacity(AEAD_PAD_BYTES);
   push_le64_len(&mut lens, ad.len());
   push_le64_len(&mut lens, ct.len());
-  mac.absorb_full_block(&lens.slice(0, AEAD_PAD_BYTES), 0);
-  return mac.finish();
+  match mac.update(&lens.slice(0, AEAD_PAD_BYTES)) {
+    Result<void, Poly1305Error>::Ok() => {}
+    Result<void, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  }
+  match mac.finish() {
+    Result<SecretBytes, Poly1305Error>::Ok(tag) => {
+      return Result<SecretBytes, AeadError>::Ok(tag);
+    }
+    Result<SecretBytes, Poly1305Error>::Err(e) => {
+      return Result<SecretBytes, AeadError>::Err(map_poly_err(e));
+    }
+  }
 }
 
 // Builds the 12-byte IETF ChaCha20 nonce `[0, 0, 0, 0] || nonce[16..24]` for XChaCha20-Poly1305.
@@ -316,7 +174,8 @@ fn seal_ietf(
   key : &Slice<Secret<u8>>,
   nonce : &Slice<u8>,
   plaintext : &Slice<u8>,
-  ad : &Slice<u8>
+  ad : &Slice<u8>,
+  out_cap : i32
 ) -> Result<Vec<u8>, AeadError> {
   // RFC 8439 section 2.6: block 0 produces the 32-byte one-time Poly1305 key.
   let otk_block = match block(key, nonce, 0u32) {
@@ -327,7 +186,7 @@ fn seal_ietf(
       return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
     }
   };
-  let otk = otk_block.slice(0, AEAD_OTK_BYTES);
+  let otk = otk_block.slice(0, POLY1305_KEY_BYTES);
 
   let mut cipher = match ChaCha20::new(key, nonce) {
     Result<ChaCha20, ChaChaError>::Ok(c) => {
@@ -345,7 +204,7 @@ fn seal_ietf(
   }
 
   let pt_len = plaintext.len();
-  let mut out = Vec<u8>::with_capacity(pt_len + AEAD_TAG_BYTES);
+  let mut out = Vec<u8>::with_capacity(out_cap);
   match cipher.xor_key_stream(plaintext, &mut out) {
     Result<void, ChaChaError>::Ok() => {}
     Result<void, ChaChaError>::Err(e) => {
@@ -353,7 +212,7 @@ fn seal_ietf(
     }
   }
 
-  let tag = compute_tag(&otk, ad, &out.slice(0, pt_len));
+  let tag = compute_tag(&otk, ad, &out.slice(0, pt_len))?;
   for i in 0..AEAD_TAG_BYTES {
     // The authentication tag is public output of `seal`, appended to the ciphertext.
     out.push(tag[i].declassify());
@@ -382,9 +241,9 @@ fn open_ietf(
       return Result<Vec<u8>, AeadError>::Err(map_chacha_err(e));
     }
   };
-  let otk = otk_block.slice(0, AEAD_OTK_BYTES);
+  let otk = otk_block.slice(0, POLY1305_KEY_BYTES);
 
-  let expected_tag = compute_tag(&otk, ad, &ct);
+  let expected_tag = compute_tag(&otk, ad, &ct)?;
   let mut diff = secret(0u8);
   for i in 0..AEAD_TAG_BYTES {
     diff = diff | (expected_tag[i] ^ secret(given_tag[i]));
@@ -438,13 +297,18 @@ pub fn seal(
   if nonce.len() != NONCE_BYTES && nonce.len() != XNONCE_BYTES {
     return Result<Vec<u8>, AeadError>::Err(AeadError::BadNonceLength);
   }
-  // `plaintext.len()` is an `i32`, which is already below `MAX_PLAINTEXT_BYTES`. Bound it so
-  // `plaintext.len() + AEAD_TAG_BYTES` cannot wrap an `i32`.
-  if plaintext.len() > AEAD_MAX_VEC_PLAINTEXT_BYTES {
-    return Result<Vec<u8>, AeadError>::Err(AeadError::TooLong);
-  }
+  // RFC 8439 MAX_PLAINTEXT_BYTES cannot be reached with an `i32` slice length. Check that
+  // adding the 16-byte tag does not overflow `i32`.
+  let out_cap = match plaintext.len().checked_add(AEAD_TAG_BYTES) {
+    Option<i32>::Some(n) => {
+      n
+    }
+    Option<i32>::None() => {
+      return Result<Vec<u8>, AeadError>::Err(AeadError::TooLong);
+    }
+  };
   if nonce.len() == NONCE_BYTES {
-    return seal_ietf(key, nonce, plaintext, ad);
+    return seal_ietf(key, nonce, plaintext, ad, out_cap);
   }
   let subkey = match hchacha20(key, &nonce.slice(0, AEAD_XNONCE_PREFIX_BYTES)) {
     Result<SecretBytes, ChaChaError>::Ok(k) => {
@@ -455,7 +319,13 @@ pub fn seal(
     }
   };
   let subnonce = xchacha_subnonce(nonce);
-  return seal_ietf(&subkey.slice(0, AEAD_KEY_BYTES), &subnonce.slice(0, NONCE_BYTES), plaintext, ad);
+  return seal_ietf(
+    &subkey.slice(0, AEAD_KEY_BYTES),
+    &subnonce.slice(0, NONCE_BYTES),
+    plaintext,
+    ad,
+    out_cap
+  );
 }
 
 /// Authenticates `ad` and `ciphertext` (ciphertext followed by its 16-byte tag) in constant time
