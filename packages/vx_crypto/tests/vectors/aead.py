@@ -30,8 +30,9 @@ Record format (one record per line, lowercase hex bytes, "-" for empty):
   E <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors. We made each vector
     by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed key, nonce, and empty plaintext
-    so the unreduced 5-limb accumulator hits a boundary state, then checked the tag against
-    OpenSSL (via Python cryptography ChaCha20Poly1305).
+    so the unreduced 5-limb accumulator hits a boundary state. `aead.py --check-openssl` checks
+    each tag against OpenSSL, through the ChaCha20Poly1305 class of the Python package
+    `cryptography`.
 
 The script cross-checks every RFC vector and every valid vector with a plain Python
 implementation of RFC 8439 and draft-irtf-cfrg-xchacha-03.
@@ -244,7 +245,7 @@ RFC_AEAD_VECTORS = [
 
 
 # Poly1305 mod 2^130 - 5 final-carry and reduction boundary AEAD vectors.
-# Each vector was cross-checked against OpenSSL (Python cryptography ChaCha20Poly1305).
+# `aead.py --check-openssl` checks each tag against OpenSSL (Python cryptography ChaCha20Poly1305).
 POLY_BOUNDARY_AEAD_VECTORS = [
     # Accumulator before final reduction equals 2^130 - 6 (no subtract of p).
     (
@@ -320,7 +321,25 @@ def parse_wycheproof(path, expected_count):
     return cases
 
 
+def check_openssl():
+    """Check the E vectors against OpenSSL, through the Python package `cryptography`."""
+    from cryptography.hazmat.backends.openssl import backend
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    failed = 0
+    for vid, key, nonce, aad, pt, out in POLY_BOUNDARY_AEAD_VECTORS:
+        got = ChaCha20Poly1305(bytes.fromhex(key)).encrypt(
+            bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)
+        )
+        ok = got.hex() == out
+        failed += 0 if ok else 1
+        print(f"{vid}: {'same as' if ok else 'NOT the same as'} {backend.openssl_version_text()}")
+    return 1 if failed else 0
+
+
 def main():
+    if sys.argv[1:] == ["--check-openssl"]:
+        return check_openssl()
     if len(sys.argv) == 2:
         go_dir = os.path.join(sys.argv[1], "go-crypto")
         wp_dir = os.path.join(sys.argv[1], "wycheproof")
@@ -352,7 +371,7 @@ def main():
         "# - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0):",
         "#   chacha20_poly1305_test.json (325 cases, 69 invalid) and",
         "#   xchacha20_poly1305_test.json (315 cases, 69 invalid).",
-        "# - Poly1305 mod 2^130 - 5 carry and reduction boundary vectors, verified against OpenSSL.",
+        "# - Poly1305 mod 2^130 - 5 carry and reduction boundary vectors. aead.py --check-openssl checks them.",
     ]
 
     for vid, key, nonce, otk in RFC8439_OTK_VECTORS:
@@ -397,4 +416,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -17,7 +17,7 @@
 //   (`golang.org/x/crypto/chacha20poly1305`).
 // - We made the three `E` vectors by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed
 //   key, nonce, and empty plaintext so the unreduced 5-limb Poly1305 accumulator hits a boundary
-//   state. We verified each tag against OpenSSL (Python `cryptography` `ChaCha20Poly1305`):
+//   state. `aead.py --check-openssl` checks each tag against OpenSSL, through Python `cryptography`:
 //   - `poly_edge:p_minus_1`: accumulator equals 2^130 - 6, testing that reduction keeps h.
 //   - `poly_edge:exact_p`: accumulator equals 2^130 - 5, testing full carry and subtract of p.
 //   - `poly_edge:carry_h3`: accumulator limbs are [0, 2^26, 2^26 - 1, 2^26 - 1, 0], testing
@@ -605,7 +605,7 @@ fn main(root : Root) -> i32 {
         }
       }
     } else if kind == 69u8 {
-      // E: Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors (OpenSSL-verified).
+      // E: Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors.
       r.skip_word();
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();
