@@ -19,7 +19,8 @@ Record format (one record per line, decimal integers, lowercase hex bytes, "-" f
     ChaCha20 block function test (RFC 8439 section 2.3.2 and Appendix A.1).
 
   E <id> <key_hex> <nonce_hex> <counter> <plaintext_hex> <ciphertext_hex>
-    ChaCha20 encryption test with an explicit initial counter (RFC 8439 section 2.4.2 and A.2).
+    ChaCha20 or XChaCha20 encryption test with an explicit initial counter
+    (RFC 8439 section 2.4.2, Appendix A.2, and draft-irtf-cfrg-xchacha-03 Appendix A.2.2).
 
   H <id> <key_hex> <nonce_hex> <out_hex>
     HChaCha20 test (draft-irtf-cfrg-xchacha-03 section 2.2.1 and Go TestHChaCha20).
@@ -248,6 +249,41 @@ RFC8439_ENC_VECTORS = [
             "87b58dfd728afa36757a797ac188d1"
         ),
     ),
+    # draft-irtf-cfrg-xchacha-03 Appendix A.2.2 (XChaCha20 with block counter = 1, 304 bytes)
+    (
+        "xchacha:A.2.2",
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "404142434445464748494a4b4c4d4e4f5051525354555658",
+        1,
+        (
+            b'The dhole (pronounced "dole") is also known as the Asiatic wild '
+            b'dog, red dog, and whistling dog. It is about the size of a German '
+            b'shepherd but looks more like a long-legged fox. This highly '
+            b'elusive and skilled jumper is classified with wolves, coyotes, '
+            b'jackals, and foxes in the taxonomic family Canidae.'
+        ).hex(),
+        (
+            "7d0a2e6b7f7c65a236542630294e063b"
+            "7ab9b555a5d5149aa21e4ae1e4fbce87"
+            "ecc8e08a8b5e350abe622b2ffa617b20"
+            "2cfad72032a3037e76ffdcdc4376ee05"
+            "3a190d7e46ca1de04144850381b9cb29"
+            "f051915386b8a710b8ac4d027b8b050f"
+            "7cba5854e028d564e453b8a968824173"
+            "fc16488b8970cac828f11ae53cabd201"
+            "12f87107df24ee6183d2274fe4c8b148"
+            "5534ef2c5fbc1ec24bfc3663efaa08bc"
+            "047d29d25043532db8391a8a3d776bf4"
+            "372a6955827ccb0cdd4af403a7ce4c63"
+            "d595c75a43e045f0cce1f29c8b93bd65"
+            "afc5974922f214a40b7c402cdb91ae73"
+            "c0b63615cdad0480680f16515a7ace9d"
+            "39236464328a37743ffc28f4ddb324f4"
+            "d0f5bbdc270c65b1749a6efff1fbaa09"
+            "536175ccd29fb9e6057b307320d31683"
+            "8a9c71f70b5b5907a66f7ea49aadc409"
+        ),
+    ),
 ]
 
 # draft-irtf-cfrg-xchacha-03 section 2.2.1 and golang.org/x/crypto/chacha20 TestHChaCha20.
@@ -297,7 +333,7 @@ def main():
         "# Sources:",
         "# - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.1.1, 2.2.1,",
         "#   2.3.2, 2.4.2, Appendix A.1, and Appendix A.2 (IETF Trust).",
-        "# - draft-irtf-cfrg-xchacha-03, section 2.2.1 (IETF Trust).",
+        "# - draft-irtf-cfrg-xchacha-03, section 2.2.1 and Appendix A.2.2 (IETF Trust).",
         "# - golang.org/x/crypto at commit 9fdfd382df7f, chacha20/vectors_test.go and",
         "#   chacha20/chacha_test.go.",
         "#   Copyright 2016 The Go Authors (BSD-3-Clause)",

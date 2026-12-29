@@ -34,10 +34,10 @@ import std::vec;
 /// The bytes of a Poly1305 key: 16 bytes of r and 16 bytes of s.
 pub const POLY1305_KEY_BYTES : i32 = 32;
 /// The bytes of a Poly1305 tag.
-pub const TAG_BYTES : i32 = 16;
+pub const POLY1305_TAG_BYTES : i32 = 16;
 
 const POLY1305_BLOCK_BYTES : i32 = 16;
-const LIMB_MASK : i64 = 0x3FFFFFFi64;
+const POLY1305_LIMB_MASK : i64 = 0x3FFFFFFi64;
 
 /// What can go wrong with a Poly1305 key or a Poly1305 state.
 pub enum Poly1305Error {
@@ -133,7 +133,7 @@ fn multiply(h : &mut Vec<Secret<i64>>, r : &Vec<Secret<i64>>) -> void {
   let h2 = h[2];
   let h3 = h[3];
   let h4 = h[4];
-  let mask = secret(LIMB_MASK);
+  let mask = secret(POLY1305_LIMB_MASK);
   let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
   let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
   let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
@@ -186,10 +186,10 @@ impl Poly1305 {
   // follows the message in the number of a block. It is 2^128 for a full block, and 0 for the
   // last block when the program has put the byte 1 into the block.
   fn absorb(self : &mut Poly1305, block : &Slice<u8>, at : i32, high : i64) -> void {
-    let m0 = load_public(block, at) & LIMB_MASK;
-    let m1 = (load_public(block, at + 3) >> 2i64) & LIMB_MASK;
-    let m2 = (load_public(block, at + 6) >> 4i64) & LIMB_MASK;
-    let m3 = (load_public(block, at + 9) >> 6i64) & LIMB_MASK;
+    let m0 = load_public(block, at) & POLY1305_LIMB_MASK;
+    let m1 = (load_public(block, at + 3) >> 2i64) & POLY1305_LIMB_MASK;
+    let m2 = (load_public(block, at + 6) >> 4i64) & POLY1305_LIMB_MASK;
+    let m3 = (load_public(block, at + 9) >> 6i64) & POLY1305_LIMB_MASK;
     let m4 = (load_public(block, at + 12) >> 8i64) | high;
     self.h[0] = self.h[0] + secret(m0);
     self.h[1] = self.h[1] + secret(m1);
@@ -246,10 +246,10 @@ impl Poly1305 {
       self.absorb(&block, 0, 0i64);
       self.used = 0;
     }
-    let mask = secret(LIMB_MASK);
-    // Carry the limbs once. After `multiply`, limb 0 is below 2^26, and limb 1 may be 2^26 or more
-    // by a small amount. A carry out of limb 4 would need a value near 2^130 + 2^52, which
-    // `multiply` cannot give. So limb 0 needs no carry, and each limb is below 2^26 at the end.
+    let mask = secret(POLY1305_LIMB_MASK);
+    // Carry the limbs once. After `multiply`, limb 0 is below 2^26 and h is below 2^130 + 2^32.
+    // So limb 4 can be exactly 2^26, but only when h is at least 2^130. The select below then
+    // picks g, whose limbs are all below 2^26.
     let h0 = self.h[0];
     let mut h1 = self.h[1];
     let mut h2 = self.h[2];
@@ -286,7 +286,7 @@ impl Poly1305 {
     let f1 = t1 + self.s[1] + f0.shift_right(32u32);
     let f2 = t2 + self.s[2] + f1.shift_right(32u32);
     let f3 = t3 + self.s[3] + f2.shift_right(32u32);
-    let mut out : Vec<Secret<u8>> = Vec::with_capacity(TAG_BYTES);
+    let mut out : Vec<Secret<u8>> = Vec::with_capacity(POLY1305_TAG_BYTES);
     push_word(&mut out, f0);
     push_word(&mut out, f1);
     push_word(&mut out, f2);
@@ -308,12 +308,12 @@ pub fn poly1305(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretByte
 /// public.
 pub fn poly1305_verify(key : &Slice<Secret<u8>>, msg : &Slice<u8>, tag : &Slice<u8>) -> Result<Choice, Poly1305Error> {
   let expected = poly1305(key, msg)?;
-  if tag.len() != TAG_BYTES {
+  if tag.len() != POLY1305_TAG_BYTES {
     return Result<Choice, Poly1305Error>::Ok(Choice::from_bool(false));
   }
   // Each bit of `diff` is 1 when that bit differs in some byte.
   let mut diff = secret(0u8);
-  for i in 0..TAG_BYTES {
+  for i in 0..POLY1305_TAG_BYTES {
     diff = diff | (expected[i] ^ secret(tag[i]));
   }
   return Result<Choice, Poly1305Error>::Ok(diff.ct_eq(secret(0u8)));

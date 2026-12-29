@@ -41,7 +41,7 @@
 // CHECK: wycheproof_chacha20: 325 total (256 valid, 69 invalid), 0 failed
 // CHECK: wycheproof_xchacha20: 315 total (246 valid, 69 invalid), 0 failed
 // CHECK: poly_edges: 3 passed, 0 failed
-// CHECK: errors_and_edges: 87 passed, 0 failed
+// CHECK: errors_and_edges: 137 passed, 0 failed
 // CHECK: every vector passed
 
 import core::convert;
@@ -225,8 +225,34 @@ fn is_ok_equal(r : Result<Vec<u8>, AeadError>, want : &Vec<u8>) -> bool {
   }
 }
 
-// Verifies seal, open, and authentication failure when AAD, nonce, or ciphertext/tag is altered.
-// Follows golang.org/x/crypto/chacha20poly1305 TestVectors.
+fn seal_variant(
+  use_x : bool,
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  pt : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  if use_x {
+    return xseal(key, nonce, pt, ad);
+  }
+  return seal(key, nonce, pt, ad);
+}
+
+fn open_variant(
+  use_x : bool,
+  key : &Slice<Secret<u8>>,
+  nonce : &Slice<u8>,
+  ct : &Slice<u8>,
+  ad : &Slice<u8>
+) -> Result<Vec<u8>, AeadError> {
+  if use_x {
+    return xopen(key, nonce, ct, ad);
+  }
+  return open(key, nonce, ct, ad);
+}
+
+// Verifies seal/open or xseal/xopen, and authentication failure when AAD, nonce, or
+// ciphertext/tag is altered. Follows golang.org/x/crypto/chacha20poly1305 TestVectors.
 fn verify_vector_and_tamper(
   key : &SecretBytes,
   nonce : &Vec<u8>,
@@ -235,12 +261,13 @@ fn verify_vector_and_tamper(
   want_ct : &Vec<u8>,
   seed : i32
 ) -> bool {
+  let use_x = nonce.len() == CHACHA_XNONCE_BYTES;
   let ks = key.slice(0, key.len());
   let ns = nonce.slice(0, nonce.len());
   let ads = ad.slice(0, ad.len());
   let pts = pt.slice(0, pt.len());
 
-  let sealed = match seal(&ks, &ns, &pts, &ads) {
+  let sealed = match seal_variant(use_x, &ks, &ns, &pts, &ads) {
     Result<Vec<u8>, AeadError>::Ok(v) => {
       v
     }
@@ -252,7 +279,7 @@ fn verify_vector_and_tamper(
     return false;
   }
 
-  let opened = open(&ks, &ns, &sealed.slice(0, sealed.len()), &ads);
+  let opened = open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &ads);
   if !is_ok_equal(opened, pt) {
     return false;
   }
@@ -263,7 +290,7 @@ fn verify_vector_and_tamper(
     let idx = seed % bad_ad.len();
     bad_ad[idx] = bad_ad[idx] ^ 0x80u8;
     if !is_err_kind(
-      open(&ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, bad_ad.len())),
+      open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, bad_ad.len())),
       AeadError::Authentication
     ) {
       return false;
@@ -275,7 +302,7 @@ fn verify_vector_and_tamper(
   let n_idx = seed % bad_nonce.len();
   bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x80u8;
   if !is_err_kind(
-    open(&ks, &bad_nonce.slice(0, bad_nonce.len()), &sealed.slice(0, sealed.len()), &ads),
+    open_variant(use_x, &ks, &bad_nonce.slice(0, bad_nonce.len()), &sealed.slice(0, sealed.len()), &ads),
     AeadError::Authentication
   ) {
     return false;
@@ -286,7 +313,7 @@ fn verify_vector_and_tamper(
   let c_idx = seed % bad_ct.len();
   bad_ct[c_idx] = bad_ct[c_idx] ^ 0x80u8;
   if !is_err_kind(
-    open(&ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
+    open_variant(use_x, &ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
     AeadError::Authentication
   ) {
     return false;
@@ -296,9 +323,10 @@ fn verify_vector_and_tamper(
 }
 
 // Ports golang.org/x/crypto/chacha20poly1305 TestRandom: 256 random round-trip and tamper tests
-// for each nonce length (12 bytes and 24 bytes).
-fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_code : i32) -> void {
+// for each variant (ChaCha20-Poly1305 and XChaCha20-Poly1305).
+fn run_go_random(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code : i32) -> void {
   // parity: go:chacha20poly1305/TestRandom
+  let nonce_size = if use_x { CHACHA_XNONCE_BYTES } else { CHACHA_NONCE_BYTES };
   for i in 0..256 {
     let key = SecretBytes::random(entropy, AEAD_KEY_BYTES);
     let nonce = entropy.bytes(nonce_size);
@@ -314,7 +342,7 @@ fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_
     let pts = pt.slice(0, pt.len());
 
     let mut ok = true;
-    let sealed = match seal(&ks, &ns, &pts, &ads) {
+    let sealed = match seal_variant(use_x, &ks, &ns, &pts, &ads) {
       Result<Vec<u8>, AeadError>::Ok(v) => {
         v
       }
@@ -327,7 +355,7 @@ fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_
       ok = false;
     }
     if ok {
-      if !is_ok_equal(open(&ks, &ns, &sealed.slice(0, sealed.len()), &ads), &pt) {
+      if !is_ok_equal(open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &ads), &pt) {
         ok = false;
       }
     }
@@ -336,7 +364,7 @@ fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_
       let idx = i32::from(len_bytes[3]) % al;
       bad_ad[idx] = bad_ad[idx] ^ 0x80u8;
       if !is_err_kind(
-        open(&ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, al)),
+        open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, al)),
         AeadError::Authentication
       ) {
         ok = false;
@@ -347,7 +375,7 @@ fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_
       let n_idx = i % nonce_size;
       bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x80u8;
       if !is_err_kind(
-        open(&ks, &bad_nonce.slice(0, nonce_size), &sealed.slice(0, sealed.len()), &ads),
+        open_variant(use_x, &ks, &bad_nonce.slice(0, nonce_size), &sealed.slice(0, sealed.len()), &ads),
         AeadError::Authentication
       ) {
         ok = false;
@@ -358,7 +386,7 @@ fn run_go_random(entropy : &Entropy, nonce_size : i32, tally : &mut Tally, base_
       let c_idx = (i * 17 + i32::from(len_bytes[3])) % bad_ct.len();
       bad_ct[c_idx] = bad_ct[c_idx] ^ 0x80u8;
       if !is_err_kind(
-        open(&ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
+        open_variant(use_x, &ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
         AeadError::Authentication
       ) {
         ok = false;
@@ -379,10 +407,10 @@ fn fill_bytes(n : i32, base : u8) -> Vec<u8> {
 // Tests public constants, error cases, tag byte positions, nonce byte positions, and padding edges.
 fn run_error_and_edge_tests(tally : &mut Tally, runtime_zero : i32) -> void {
   // Public constants checked with a runtime offset so vxc cannot fold them at compile time.
-  // `AeadError::TooLong` for `MAX_PLAINTEXT_BYTES` cannot be reached with an `i32` slice length.
+  // `AeadError::TooLong` for `AEAD_MAX_PLAINTEXT_BYTES` cannot be reached with an `i32` slice length.
   tally.check(AEAD_KEY_BYTES + runtime_zero == 32, 9001);
   tally.check(AEAD_TAG_BYTES + runtime_zero == 16, 9002);
-  tally.check(MAX_PLAINTEXT_BYTES + i64::from(runtime_zero) == 274877906880i64, 9003);
+  tally.check(AEAD_MAX_PLAINTEXT_BYTES + i64::from(runtime_zero) == 274877906880i64, 9003);
 
   let k32 = to_secret(&fill_bytes(32, 0x11u8));
   let n12 = fill_bytes(12, 0x22u8);
@@ -390,9 +418,9 @@ fn run_error_and_edge_tests(tally : &mut Tally, runtime_zero : i32) -> void {
   let pt = fill_bytes(37, 0x44u8);
   let ad = fill_bytes(19, 0x55u8);
   let ct12 = seal(&k32.slice(0, 32), &n12.slice(0, 12), &pt.slice(0, 37), &ad.slice(0, 19)).unwrap();
-  let ct24 = seal(&k32.slice(0, 32), &n24.slice(0, 24), &pt.slice(0, 37), &ad.slice(0, 19)).unwrap();
+  let ct24 = xseal(&k32.slice(0, 32), &n24.slice(0, 24), &pt.slice(0, 37), &ad.slice(0, 19)).unwrap();
 
-  // Bad key lengths (0, 16, 31, 33, 64) for seal and open on both 12-byte and 24-byte nonces.
+  // Bad key lengths (0, 16, 31, 33, 64) for seal, xseal, open, and xopen.
   let mut bad_key_lens = Vec<i32>::new();
   bad_key_lens.push(0);
   bad_key_lens.push(16);
@@ -404,30 +432,61 @@ fn run_error_and_edge_tests(tally : &mut Tally, runtime_zero : i32) -> void {
     let bk = to_secret(&fill_bytes(kl, 0x66u8));
     let bks = bk.slice(0, kl);
     tally.check(is_err_kind(seal(&bks, &n12.slice(0, 12), &pt.slice(0, 37), &ad.slice(0, 19)), AeadError::BadKeyLength), 9100 + i);
-    tally.check(is_err_kind(seal(&bks, &n24.slice(0, 24), &pt.slice(0, 37), &ad.slice(0, 19)), AeadError::BadKeyLength), 9110 + i);
+    tally.check(is_err_kind(xseal(&bks, &n24.slice(0, 24), &pt.slice(0, 37), &ad.slice(0, 19)), AeadError::BadKeyLength), 9110 + i);
     tally.check(is_err_kind(open(&bks, &n12.slice(0, 12), &ct12.slice(0, ct12.len()), &ad.slice(0, 19)), AeadError::BadKeyLength), 9120 + i);
-    tally.check(is_err_kind(open(&bks, &n24.slice(0, 24), &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::BadKeyLength), 9130 + i);
+    tally.check(is_err_kind(xopen(&bks, &n24.slice(0, 24), &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::BadKeyLength), 9130 + i);
   }
 
-  // Bad nonce lengths (0, 8, 11, 13, 16, 23, 25, 32) for seal and open.
-  let mut bad_nonce_lens = Vec<i32>::new();
-  bad_nonce_lens.push(0);
-  bad_nonce_lens.push(8);
-  bad_nonce_lens.push(11);
-  bad_nonce_lens.push(13);
-  bad_nonce_lens.push(16);
-  bad_nonce_lens.push(23);
-  bad_nonce_lens.push(25);
-  bad_nonce_lens.push(32);
-  for i in 0..bad_nonce_lens.len() {
-    let nl = bad_nonce_lens[i];
+  // Bad nonce lengths for seal and open (including 24 bytes).
+  let mut bad_ietf_nonces = Vec<i32>::new();
+  bad_ietf_nonces.push(0);
+  bad_ietf_nonces.push(8);
+  bad_ietf_nonces.push(11);
+  bad_ietf_nonces.push(13);
+  bad_ietf_nonces.push(16);
+  bad_ietf_nonces.push(23);
+  bad_ietf_nonces.push(24);
+  bad_ietf_nonces.push(25);
+  bad_ietf_nonces.push(32);
+  for i in 0..bad_ietf_nonces.len() {
+    let nl = bad_ietf_nonces[i];
     let bn = fill_bytes(nl, 0x77u8);
     let bns = bn.slice(0, nl);
     tally.check(is_err_kind(seal(&k32.slice(0, 32), &bns, &pt.slice(0, 37), &ad.slice(0, 19)), AeadError::BadNonceLength), 9200 + i);
     tally.check(is_err_kind(open(&k32.slice(0, 32), &bns, &ct12.slice(0, ct12.len()), &ad.slice(0, 19)), AeadError::BadNonceLength), 9210 + i);
   }
 
-  // Truncated ciphertexts (lengths 0, 1, 15) must fail with Authentication for 12-byte and 24-byte nonces.
+  // Bad nonce lengths for xseal and xopen (including 12 bytes).
+  let mut bad_x_nonces = Vec<i32>::new();
+  bad_x_nonces.push(0);
+  bad_x_nonces.push(8);
+  bad_x_nonces.push(11);
+  bad_x_nonces.push(12);
+  bad_x_nonces.push(13);
+  bad_x_nonces.push(16);
+  bad_x_nonces.push(23);
+  bad_x_nonces.push(25);
+  bad_x_nonces.push(32);
+  for i in 0..bad_x_nonces.len() {
+    let nl = bad_x_nonces[i];
+    let bn = fill_bytes(nl, 0x78u8);
+    let bns = bn.slice(0, nl);
+    tally.check(is_err_kind(xseal(&k32.slice(0, 32), &bns, &pt.slice(0, 37), &ad.slice(0, 19)), AeadError::BadNonceLength), 9220 + i);
+    tally.check(is_err_kind(xopen(&k32.slice(0, 32), &bns, &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::BadNonceLength), 9230 + i);
+  }
+
+  // Cross-variant checks: `open` refuses a 24-byte nonce even with a valid XChaCha20 ciphertext,
+  // and `xopen` refuses a 12-byte nonce even with a valid ChaCha20 ciphertext.
+  tally.check(
+    is_err_kind(open(&k32.slice(0, 32), &n24.slice(0, 24), &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::BadNonceLength),
+    9250
+  );
+  tally.check(
+    is_err_kind(xopen(&k32.slice(0, 32), &n12.slice(0, 12), &ct12.slice(0, ct12.len()), &ad.slice(0, 19)), AeadError::BadNonceLength),
+    9251
+  );
+
+  // Truncated ciphertexts (lengths 0, 1, 15) must fail with Authentication for open and xopen.
   let mut short_lens = Vec<i32>::new();
   short_lens.push(0);
   short_lens.push(1);
@@ -436,30 +495,42 @@ fn run_error_and_edge_tests(tally : &mut Tally, runtime_zero : i32) -> void {
     let sl = short_lens[i];
     let sct = fill_bytes(sl, 0x88u8);
     tally.check(is_err_kind(open(&k32.slice(0, 32), &n12.slice(0, 12), &sct.slice(0, sl), &ad.slice(0, 19)), AeadError::Authentication), 9300 + i);
-    tally.check(is_err_kind(open(&k32.slice(0, 32), &n24.slice(0, 24), &sct.slice(0, sl), &ad.slice(0, 19)), AeadError::Authentication), 9310 + i);
+    tally.check(is_err_kind(xopen(&k32.slice(0, 32), &n24.slice(0, 24), &sct.slice(0, sl), &ad.slice(0, 19)), AeadError::Authentication), 9310 + i);
   }
 
-  // Exact 16-byte ciphertext (empty plaintext) round-trips for both 12-byte and 24-byte nonces.
+  // Exact 16-byte ciphertext (empty plaintext) round-trips for both variants.
   let empty = Vec<u8>::new();
   let c0_12 = seal(&k32.slice(0, 32), &n12.slice(0, 12), &empty.slice(0, 0), &empty.slice(0, 0)).unwrap();
-  let c0_24 = seal(&k32.slice(0, 32), &n24.slice(0, 24), &empty.slice(0, 0), &empty.slice(0, 0)).unwrap();
+  let c0_24 = xseal(&k32.slice(0, 32), &n24.slice(0, 24), &empty.slice(0, 0), &empty.slice(0, 0)).unwrap();
   tally.check(c0_12.len() == 16 && is_ok_equal(open(&k32.slice(0, 32), &n12.slice(0, 12), &c0_12.slice(0, 16), &empty.slice(0, 0)), &empty), 9401);
-  tally.check(c0_24.len() == 16 && is_ok_equal(open(&k32.slice(0, 32), &n24.slice(0, 24), &c0_24.slice(0, 16), &empty.slice(0, 0)), &empty), 9402);
+  tally.check(c0_24.len() == 16 && is_ok_equal(xopen(&k32.slice(0, 32), &n24.slice(0, 24), &c0_24.slice(0, 16), &empty.slice(0, 0)), &empty), 9402);
 
-  // Flipping every individual byte of the 16-byte tag must fail Authentication.
+  // Flipping every individual byte of the 16-byte tag must fail Authentication for open and xopen.
   for i in 0..16 {
-    let mut bad = clone_vec(&ct12);
-    let pos = bad.len() - 16 + i;
-    bad[pos] = bad[pos] ^ 0x01u8;
-    tally.check(is_err_kind(open(&k32.slice(0, 32), &n12.slice(0, 12), &bad.slice(0, bad.len()), &ad.slice(0, 19)), AeadError::Authentication), 9500 + i);
+    let mut bad12 = clone_vec(&ct12);
+    let pos12 = bad12.len() - 16 + i;
+    bad12[pos12] = bad12[pos12] ^ 0x01u8;
+    tally.check(is_err_kind(open(&k32.slice(0, 32), &n12.slice(0, 12), &bad12.slice(0, bad12.len()), &ad.slice(0, 19)), AeadError::Authentication), 9500 + i);
+
+    let mut bad24 = clone_vec(&ct24);
+    let pos24 = bad24.len() - 16 + i;
+    bad24[pos24] = bad24[pos24] ^ 0x01u8;
+    tally.check(is_err_kind(xopen(&k32.slice(0, 32), &n24.slice(0, 24), &bad24.slice(0, bad24.len()), &ad.slice(0, 19)), AeadError::Authentication), 9520 + i);
+  }
+
+  // Flipping every byte of a 12-byte nonce must fail Authentication in open.
+  for i in 0..12 {
+    let mut bad_n12 = clone_vec(&n12);
+    bad_n12[i] = bad_n12[i] ^ 0x01u8;
+    tally.check(is_err_kind(open(&k32.slice(0, 32), &bad_n12.slice(0, 12), &ct12.slice(0, ct12.len()), &ad.slice(0, 19)), AeadError::Authentication), 9560 + i);
   }
 
   // Flipping every byte of a 24-byte nonce (both the 16-byte HChaCha20 prefix and 8-byte suffix)
-  // must fail Authentication.
+  // must fail Authentication in xopen.
   for i in 0..24 {
     let mut bad_n = clone_vec(&n24);
     bad_n[i] = bad_n[i] ^ 0x01u8;
-    tally.check(is_err_kind(open(&k32.slice(0, 32), &bad_n.slice(0, 24), &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::Authentication), 9600 + i);
+    tally.check(is_err_kind(xopen(&k32.slice(0, 32), &bad_n.slice(0, 24), &ct24.slice(0, ct24.len()), &ad.slice(0, 19)), AeadError::Authentication), 9600 + i);
   }
 }
 
@@ -557,13 +628,15 @@ fn main(root : Root) -> i32 {
       let pts = pt.slice(0, pt.len());
       let cts = ct_tag.slice(0, ct_tag.len());
 
+      let use_x = suite != 67u8;
+      let expected_nonce_len = if use_x { CHACHA_XNONCE_BYTES } else { CHACHA_NONCE_BYTES };
       let mut ok = true;
       if status == 86u8 {
-        // V: valid case. Both seal and open must succeed and match.
-        if !is_ok_equal(seal(&ks, &ns, &pts, &ads), &ct_tag) {
+        // V: valid case. Both seal/xseal and open/xopen must succeed and match.
+        if !is_ok_equal(seal_variant(use_x, &ks, &ns, &pts, &ads), &ct_tag) {
           ok = false;
         }
-        if !is_ok_equal(open(&ks, &ns, &cts, &ads), &pt) {
+        if !is_ok_equal(open_variant(use_x, &ks, &ns, &cts, &ads), &pt) {
           ok = false;
         }
         if suite == 67u8 {
@@ -572,20 +645,18 @@ fn main(root : Root) -> i32 {
           wp_xc_valid = wp_xc_valid + 1;
         }
       } else {
-        // I: invalid case. open must return an error.
-        // Because `vx_crypto::aead` accepts both 12-byte (ChaCha20-Poly1305) and 24-byte
-        // (XChaCha20-Poly1305) nonces, nonce lengths other than 12 and 24 must return
-        // `BadNonceLength` from both `seal` and `open`, while 12-byte and 24-byte invalid cases
-        // (modified tags and the cross-suite empty-tag nonce case) must return `Authentication`.
-        if nonce.len() != NONCE_BYTES && nonce.len() != XNONCE_BYTES {
-          if !is_err_kind(open(&ks, &ns, &cts, &ads), AeadError::BadNonceLength) {
+        // I: invalid case. Wrong nonce lengths (including C:323 with 24 bytes and X:310 with
+        // 12 bytes) must return `BadNonceLength`, and valid nonce lengths must return
+        // `Authentication`.
+        if nonce.len() != expected_nonce_len {
+          if !is_err_kind(open_variant(use_x, &ks, &ns, &cts, &ads), AeadError::BadNonceLength) {
             ok = false;
           }
-          if !is_err_kind(seal(&ks, &ns, &pts, &ads), AeadError::BadNonceLength) {
+          if !is_err_kind(seal_variant(use_x, &ks, &ns, &pts, &ads), AeadError::BadNonceLength) {
             ok = false;
           }
         } else {
-          if !is_err_kind(open(&ks, &ns, &cts, &ads), AeadError::Authentication) {
+          if !is_err_kind(open_variant(use_x, &ks, &ns, &cts, &ads), AeadError::Authentication) {
             ok = false;
           }
         }
@@ -623,8 +694,8 @@ fn main(root : Root) -> i32 {
   }
 
   let mut rand_tally = Tally::new();
-  run_go_random(&root.entropy, NONCE_BYTES, &mut rand_tally, 5000);
-  run_go_random(&root.entropy, XNONCE_BYTES, &mut rand_tally, 6000);
+  run_go_random(&root.entropy, false, &mut rand_tally, 5000);
+  run_go_random(&root.entropy, true, &mut rand_tally, 6000);
 
   let mut edge_tally = Tally::new();
   run_error_and_edge_tests(&mut edge_tally, runtime_zero);

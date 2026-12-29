@@ -5,13 +5,13 @@
 //
 // Sources:
 // - RFC 8439, sections 2.1.1, 2.2.1, 2.3.2, 2.4.2, Appendix A.1, and Appendix A.2.
-// - draft-irtf-cfrg-xchacha-03, section 2.2.1.
+// - draft-irtf-cfrg-xchacha-03, section 2.2.1 and Appendix A.2.2.
 // - golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause), chacha20/chacha_test.go and
 //   chacha20/vectors_test.go.
 //
 // CHECK: quarter_round: 2 passed, 0 failed
 // CHECK: block: 6 passed, 0 failed
-// CHECK: encrypt: 4 passed, 0 failed
+// CHECK: encrypt: 5 passed, 0 failed
 // CHECK: hchacha20: 1 passed, 0 failed
 // CHECK: go_vectors: 82 passed, 0 failed
 // CHECK: go_no_overlap: 82 passed, 0 failed
@@ -362,8 +362,8 @@ fn test_go_step(key : &SecretBytes, nonce : &Vec<u8>, input : &Vec<u8>, want : &
 
 // parity: go:chacha20/TestSetCounter
 fn run_set_counter_tests(t : &mut Tally) -> void {
-  let key = to_secret(&zero_vec(KEY_BYTES));
-  let nonce = zero_vec(NONCE_BYTES);
+  let key = to_secret(&zero_vec(CHACHA_KEY_BYTES));
+  let nonce = zero_vec(CHACHA_NONCE_BYTES);
 
   // Two 64-byte blocks of "test" repeated 32 times.
   let mut src = Vec<u8>::with_capacity(128);
@@ -375,22 +375,22 @@ fn run_set_counter_tests(t : &mut Tally) -> void {
   }
 
   // Case 1: full 2-block output vs set_counter(1) for the second block.
-  let mut c1 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c1 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let mut dst1 = Vec<u8>::with_capacity(128);
   t.check(c1.xor_key_stream(&src.slice(0, 128), &mut dst1).is_ok(), 101);
 
-  let mut c2 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c2 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c2.set_counter(1u32).is_ok(), 102);
   let mut dst2 = Vec<u8>::with_capacity(64);
   t.check(c2.xor_key_stream(&src.slice(64, 128), &mut dst2).is_ok(), 103);
   t.check(same_slice(&dst1.slice(64, 128), &dst2.slice(0, 64)), 104);
 
   // Case 2: unaligned blocks. Calling set_counter(1) must drop the buffered tail of block 0.
-  let mut c3 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c3 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let mut dst3 = Vec<u8>::with_capacity(70);
   t.check(c3.xor_key_stream(&src.slice(0, 70), &mut dst3).is_ok(), 105);
 
-  let mut c4 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c4 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let one_zero = zero_vec(1);
   let mut scratch = Vec<u8>::new();
   t.check(c4.xor_key_stream(&one_zero.slice(0, 1), &mut scratch).is_ok(), 106);
@@ -409,17 +409,17 @@ fn run_set_counter_tests(t : &mut Tally) -> void {
   // Case 4: drain 50 buffered bytes then process 160 more (n=210, pos=50: n-pos=160 < 256,
   // n+pos=260 >= 256) to exercise the 4-block threshold arithmetic for both methods.
   let msg = zero_vec(224);
-  let mut ref_c = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut ref_c = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let mut want_msg = Vec<u8>::with_capacity(224);
   let _rref = ref_c.xor_key_stream(&msg.slice(0, 224), &mut want_msg).unwrap();
 
-  let mut cs = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut cs = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let mut got_s = Vec<u8>::with_capacity(224);
   let ok_s1 = cs.xor_key_stream(&msg.slice(0, 14), &mut got_s).is_ok();
   let ok_s2 = cs.xor_key_stream(&msg.slice(14, 224), &mut got_s).is_ok();
   t.check(ok_s1 && ok_s2 && same_u8(&got_s, &want_msg), 113);
 
-  let mut ci = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut ci = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   let mut part1 = zero_vec(14);
   let mut part2 = zero_vec(210);
   let ok_i1 = ci.xor_in_place(&mut part1).is_ok();
@@ -452,11 +452,11 @@ fn run_last_block_tests(t : &mut Tally) -> void {
     want.push(want_last[i]);
   }
 
-  let key = to_secret(&zero_vec(KEY_BYTES));
-  let nonce = zero_vec(NONCE_BYTES);
+  let key = to_secret(&zero_vec(CHACHA_KEY_BYTES));
+  let nonce = zero_vec(CHACHA_NONCE_BYTES);
 
   // 1. Counter = 0xffffffff, encrypting 2 blocks must fail with CounterOverflow and make no output.
-  let mut c1 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c1 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c1.set_counter(0xFFFFFFFFu32).is_ok(), 201);
   let two_blocks = zero_vec(128);
   let mut out1 = Vec<u8>::new();
@@ -473,7 +473,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
   t.check(same_u8(&data1, &orig1), 205);
 
   // 2. Counter = 0xfffffffe, encrypting 2 blocks succeeds and block 2 matches want_last.
-  let mut c2 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c2 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c2.set_counter(0xFFFFFFFEu32).is_ok(), 206);
   let mut blocks2 = zero_vec(128);
   t.check(c2.xor_in_place(&mut blocks2).is_ok(), 207);
@@ -488,7 +488,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
   t.check(c2.xor_in_place(&mut empty).is_ok(), 211);
 
   // 3. Same 2-block last-block test via xor_key_stream.
-  let mut c2b = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c2b = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c2b.set_counter(0xFFFFFFFEu32).is_ok(), 212);
   let mut out2b = Vec<u8>::with_capacity(128);
   t.check(c2b.xor_key_stream(&two_blocks.slice(0, 128), &mut out2b).is_ok(), 213);
@@ -497,7 +497,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
   t.check(out2b.len() == 128, 216);
 
   // 4. Counter = 0xffffffff, encrypt 7 bytes, reject 58 bytes without output, then finish 57 bytes.
-  let mut c3 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c3 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c3.set_counter(0xFFFFFFFFu32).is_ok(), 217);
   let zeros64 = zero_vec(64);
   let mut out3 = Vec<u8>::with_capacity(64);
@@ -512,7 +512,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
 
   // 5. Counter = 0xfffffffc, 4 full blocks (256 bytes) exercises the 4-block hot loop at overflow.
   let four_blocks = zero_vec(256);
-  let mut c4 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c4 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c4.set_counter(0xFFFFFFFCu32).is_ok(), 223);
   let mut out4 = Vec<u8>::with_capacity(256);
   t.check(c4.xor_key_stream(&four_blocks.slice(0, 256), &mut out4).is_ok(), 224);
@@ -521,7 +521,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
   t.check(is_err_kind(c4.xor_key_stream(&zeros64.slice(0, 1), &mut out4), ChaChaError::CounterOverflow) && out4.len() == 256, 227);
 
   // Same 4-block overflow boundary for xor_in_place.
-  let mut c5 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c5 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c5.set_counter(0xFFFFFFFCu32).is_ok(), 228);
   let mut data5 = zero_vec(256);
   t.check(c5.xor_in_place(&mut data5).is_ok(), 229);
@@ -532,7 +532,7 @@ fn run_last_block_tests(t : &mut Tally) -> void {
 
   // 6. Counter = 0xfffffffe with partial buffer (10 bytes read, 54 left): 119 bytes overflows
   // without output, while 118 bytes finishes block 0xfffffffe and all of block 0xffffffff.
-  let mut c6 = ChaCha20::new(&key.slice(0, KEY_BYTES), &nonce.slice(0, NONCE_BYTES)).unwrap();
+  let mut c6 = ChaCha20::new(&key.slice(0, CHACHA_KEY_BYTES), &nonce.slice(0, CHACHA_NONCE_BYTES)).unwrap();
   t.check(c6.set_counter(0xFFFFFFFEu32).is_ok(), 233);
   let mut out6 = Vec<u8>::with_capacity(128);
   t.check(c6.xor_key_stream(&two_blocks.slice(0, 10), &mut out6).is_ok(), 234);
@@ -558,7 +558,10 @@ fn run_error_tests(t : &mut Tally) -> void {
   let n25 = zero_vec(25);
 
   // Public constants.
-  t.check(KEY_BYTES == 32 && NONCE_BYTES == 12 && XNONCE_BYTES == 24 && BLOCK_BYTES == 64, 301);
+  t.check(
+    CHACHA_KEY_BYTES == 32 && CHACHA_NONCE_BYTES == 12 && CHACHA_XNONCE_BYTES == 24 && CHACHA_BLOCK_BYTES == 64,
+    301
+  );
 
   // block() error checks.
   t.check(is_secret_err_kind(block(&k31.slice(0, 31), &n12.slice(0, 12), 0u32), ChaChaError::BadKeyLength), 302);
@@ -628,9 +631,10 @@ fn main(root : Root) -> i32 {
       let got = block(&key.slice(0, key.len()), &nonce.slice(0, nonce.len()), counter).unwrap();
       blk_tally.check(same_u8(&declassify_secret(&got), &want), 2);
     } else if kind == 69u8 {
-      // E: ChaCha20 encryption test vectors with explicit counter.
+      // E: ChaCha20 and XChaCha20 encryption test vectors with explicit counter.
       // parity: rfc8439:2.4.2
       // parity: rfc8439:A.2
+      // parity: xchacha:A.2.2
       r.skip_word();
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();

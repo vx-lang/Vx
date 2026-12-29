@@ -8,9 +8,10 @@
 // in one call, and in parts: in two parts split at a third of the message, and in parts of 1, 15,
 // 16 and 17 bytes. It also checks that a changed message, key or tag does not verify.
 //
-// Four vectors of Go set the start value of the accumulator. `Poly1305` has no way to set it, so
-// the program skips them. The burn-in test of Go runs 10^10 rounds and only with its -stress
-// flag. The program runs 10000 rounds, with a tag from a Python program.
+// Four of the 72 vectors of Go set the start value of the accumulator. `Poly1305` has no way to
+// set it, so this test runs 68 of 72 Go vectors and skips those 4. The burn-in test of Go runs
+// 10^10 rounds and only with its -stress flag. The program runs 10000 rounds, with a tag from a
+// Python program.
 //
 // parity: go:poly1305/testData
 // parity: go:poly1305/TestSum
@@ -42,6 +43,7 @@
 
 import core::convert;
 import core::ct;
+import core::result;
 import core::slice;
 import std::ct_bytes;
 import std::io;
@@ -217,6 +219,96 @@ fn has_nonzero(v : &Vec<u8>, from : i32, to : i32) -> bool {
   return false;
 }
 
+fn is_bad_key_state(r : Result<Poly1305, Poly1305Error>) -> bool {
+  match r {
+    Result<Poly1305, Poly1305Error>::Ok(_s) => {
+      return false;
+    }
+    Result<Poly1305, Poly1305Error>::Err(e) => {
+      match e {
+        Poly1305Error::BadKeyLength => {
+          return true;
+        }
+        Poly1305Error::Finished => {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+fn is_bad_key_bytes(r : Result<SecretBytes, Poly1305Error>) -> bool {
+  match r {
+    Result<SecretBytes, Poly1305Error>::Ok(_b) => {
+      return false;
+    }
+    Result<SecretBytes, Poly1305Error>::Err(e) => {
+      match e {
+        Poly1305Error::BadKeyLength => {
+          return true;
+        }
+        Poly1305Error::Finished => {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+fn is_bad_key_choice(r : Result<Choice, Poly1305Error>) -> bool {
+  match r {
+    Result<Choice, Poly1305Error>::Ok(_c) => {
+      return false;
+    }
+    Result<Choice, Poly1305Error>::Err(e) => {
+      match e {
+        Poly1305Error::BadKeyLength => {
+          return true;
+        }
+        Poly1305Error::Finished => {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+fn is_finished_bytes(r : Result<SecretBytes, Poly1305Error>) -> bool {
+  match r {
+    Result<SecretBytes, Poly1305Error>::Ok(_b) => {
+      return false;
+    }
+    Result<SecretBytes, Poly1305Error>::Err(e) => {
+      match e {
+        Poly1305Error::BadKeyLength => {
+          return false;
+        }
+        Poly1305Error::Finished => {
+          return true;
+        }
+      }
+    }
+  }
+}
+
+fn is_finished_void(r : Result<void, Poly1305Error>) -> bool {
+  match r {
+    Result<void, Poly1305Error>::Ok() => {
+      return false;
+    }
+    Result<void, Poly1305Error>::Err(e) => {
+      match e {
+        Poly1305Error::BadKeyLength => {
+          return false;
+        }
+        Poly1305Error::Finished => {
+          return true;
+        }
+      }
+    }
+  }
+}
+
 fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
@@ -322,19 +414,23 @@ fn main(root : Root) -> i32 {
           println!("FAIL: the tag of vector {} of source {} did not verify", number, which);
           failed = failed + 1;
         }
-        // A change to the message matters only when r is not 0. A change to the key matters
-        // only when the message has bytes.
+        // Flip each of the 16 tag bytes so every byte of `poly1305_verify` is checked.
         let mut changed_tag = Vec<u8>::new();
-        for i in 0..16 {
+        for i in 0..POLY1305_TAG_BYTES {
           changed_tag.push(tag[i]);
         }
-        changed_tag[0] = changed_tag[0] ^ 255u8;
-        if verifies(&key, &msg, &changed_tag) {
-          verified_when_changed = verified_when_changed + 1;
+        for pos in 0..POLY1305_TAG_BYTES {
+          changed_tag[pos] = changed_tag[pos] ^ 0x01u8;
+          if verifies(&key, &msg, &changed_tag) {
+            verified_when_changed = verified_when_changed + 1;
+          }
+          changed_tag[pos] = tag[pos];
         }
+        // A change to the message matters only when r is not 0. A change to the key matters
+        // only when the message has bytes.
         if msg.len() > 0 {
           let mut changed_key = Vec<u8>::new();
-          for i in 0..32 {
+          for i in 0..POLY1305_KEY_BYTES {
             changed_key.push(key[i]);
           }
           changed_key[0] = changed_key[0] ^ 255u8;
@@ -369,6 +465,13 @@ fn main(root : Root) -> i32 {
     failed = failed + 1;
   }
 
+  // Public constants checked with a runtime offset so vxc cannot fold them at compile time.
+  let runtime_zero = if r.text.len() > 0 { 0 } else { 1 };
+  if POLY1305_KEY_BYTES + runtime_zero != 32 || POLY1305_TAG_BYTES + runtime_zero != 16 {
+    println!("FAIL: wrong Poly1305 constant values");
+    failed = failed + 1;
+  }
+
   // An error for a key of the wrong length.
   let mut key31 = Vec<u8>::new();
   let mut key33 = Vec<u8>::new();
@@ -383,7 +486,7 @@ fn main(root : Root) -> i32 {
   let k31_all = k31.slice(0, k31.len());
   let k33_all = k33.slice(0, k33.len());
   let empty = Vec<u8>::new();
-  if Poly1305::new(&k31_all).is_err() && Poly1305::new(&k33_all).is_err() && poly1305(&k31_all, &all(&empty)).is_err() && poly1305_verify(&k33_all, &all(&empty), &all(&empty)).is_err() {
+  if is_bad_key_state(Poly1305::new(&k31_all)) && is_bad_key_state(Poly1305::new(&k33_all)) && is_bad_key_bytes(poly1305(&k31_all, &all(&empty))) && is_bad_key_choice(poly1305_verify(&k33_all, &all(&empty), &all(&empty))) {
     println!("PASS: a key of 31 bytes and a key of 33 bytes give an error");
   } else {
     println!("FAIL: a key of 31 bytes and a key of 33 bytes give an error");
@@ -392,7 +495,7 @@ fn main(root : Root) -> i32 {
 
   // The state takes no byte after `finish`.
   let mut key = Vec<u8>::new();
-  for i in 0..32 {
+  for i in 0..POLY1305_KEY_BYTES {
     key.push((i + 1) as u8);
   }
   let k = secret_bytes(&key);
@@ -402,7 +505,7 @@ fn main(root : Root) -> i32 {
   let first = state.finish();
   let second = state.finish();
   let late = state.update(&all(&message));
-  if first.is_ok() && second.is_err() && late.is_err() {
+  if first.is_ok() && is_finished_bytes(second) && is_finished_void(late) {
     println!("PASS: finish and update after finish give an error");
   } else {
     println!("FAIL: finish and update after finish give an error");
