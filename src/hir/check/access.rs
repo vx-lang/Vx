@@ -1666,7 +1666,9 @@ impl<'a> TypeChecker<'a> {
 
     /// `t[i]` where the compiler knows both the extent of `t`'s first axis and the largest
     /// value `i` can take: an index past the end is an error. This holds for a row too, so
-    /// `t[0][j]` cannot reach into the next row.
+    /// `t[0][j]` cannot reach into the next row. When the facts show `i` is nonnegative and
+    /// below the extent, or `i` has an unsigned type, set `proved_in_range` so CPU lowering
+    /// skips the run-time check.
     ///
     /// Returns whether this call reported an E8003. Callers that also have a value-based
     /// array range check should run that check only when this returns false, so an index
@@ -1686,7 +1688,7 @@ impl<'a> TypeChecker<'a> {
             return false;
         }
         let extent_expr = dims.first().and_then(|d| d.as_static());
-        // `largest_index_value` also reads the right side of each fact `idx < bound`.
+        // `index_bounds` also reads the right side of each fact `idx < bound`.
         let mut read: Vec<&Expr> = extent_expr.into_iter().chain([idx]).collect();
         read.extend(self.facts_on_index(idx).map(|r| &*r.rhs));
         let env = self.consteval_values_for_all(&read);
@@ -1694,34 +1696,41 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
 
-        if let Some(largest) = self.largest_index_value(idx, &env) {
-            if largest >= extent || largest < 0 {
-                let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
-                let message = match idx {
-                    Expr::Identifier(id) if !constant => format!(
-                        "index `{}` can be {largest}, which is out of range: this dimension has \
-                         {extent} elements",
-                        id.name
-                    ),
-                    _ => {
-                        format!(
-                            "index {largest} is out of range: this dimension has {extent} elements"
-                        )
-                    }
-                };
-                self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E8003,
-                    message,
-                    Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
-                );
-                return true;
-            }
+        if let Some((lower, upper)) = self.index_bounds(idx, &env) {
+            if let Some(largest) = upper {
+                if largest >= extent || largest < 0 {
+                    let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
+                    let message = match idx {
+                        Expr::Identifier(id) if !constant => format!(
+                            "index `{}` can be {largest}, which is out of range: this dimension has \
+                             {extent} elements",
+                            id.name
+                        ),
+                        _ => {
+                            format!(
+                                "index {largest} is out of range: this dimension has {extent} elements"
+                            )
+                        }
+                    };
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E8003,
+                        message,
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
+                    );
+                    return true;
+                }
 
-            // GPU lowering removes its bounds checks, so the mark only applies to CPU code.
-            if self.active_topology == Topology::CPU {
-                *proved_in_range = true;
+                let unsigned = matches!(
+                    self.operand_type_without_diagnostics(idx),
+                    Type::Scalar(elem) if elem.is_unsigned_int()
+                );
+                if (lower.is_some_and(|smallest| smallest >= 0) || unsigned)
+                    && self.active_topology == Topology::CPU
+                {
+                    *proved_in_range = true;
+                    return false;
+                }
             }
-            return false;
         }
 
         let obligation = Expr::LogicalOp(LogicalOpExpr {
@@ -1940,17 +1949,17 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The largest value an index can take, when the compiler knows it: a constant, or a
-    /// variable with a known upper limit, such as the variable of `for j in 0..6`. `None` for
+    /// The bounds an index can take, when the compiler knows them: a constant, or a variable
+    /// with a known lower or upper limit, such as the variable of `for j in 0..6`. `None` for
     /// a variable that can take no value at all, such as that of `for j in 0..0`, since the
     /// code that indexes with it never runs.
-    fn largest_index_value(
+    fn index_bounds(
         &self,
         idx: &Expr,
         env: &HashMap<crate::symbol::Symbol, Value>,
-    ) -> Option<i64> {
+    ) -> Option<(Option<i64>, Option<i64>)> {
         if let Some(Value::Int(i)) = self.eval_expr(idx, env) {
-            return Some(i);
+            return Some((Some(i), Some(i)));
         }
         let (mut lo, mut hi) = (None::<i64>, None::<i64>);
         for r in self.facts_on_index(idx) {
@@ -1973,12 +1982,12 @@ impl<'a> TypeChecker<'a> {
         }
         match (lo, hi) {
             (Some(lo), Some(hi)) if lo > hi => None,
-            (_, hi) => hi,
+            bounds => Some(bounds),
         }
     }
 
     /// The known facts `idx < bound`, `idx == bound` and so on, with the variable `idx` on
-    /// the left. `largest_index_value` reads the right side of each, so the copy of values
+    /// the left. `index_bounds` reads the right side of each, so the copy of values
     /// in `check_tensor_index_in_range` must find the same facts.
     fn facts_on_index<'s>(
         &'s self,
@@ -1992,14 +2001,30 @@ impl<'a> TypeChecker<'a> {
             }),
             _ => None,
         };
-        self.consteval.constraints.iter().filter_map(move |c| match &**c {
-            Expr::RelationalOp(r)
-                if matches!(&*r.lhs, Expr::Identifier(l) if var.as_ref().is_some_and(|v| v.names(l))) =>
-            {
-                Some(r)
+        fn conjuncts<'e>(fact: &'e Expr, out: &mut Vec<&'e Expr>) {
+            if let Expr::LogicalOp(l) = fact {
+                if l.op == LogicalOp::And {
+                    conjuncts(&l.lhs, out);
+                    conjuncts(&l.rhs, out);
+                    return;
+                }
             }
-            _ => None,
-        })
+            out.push(fact);
+        }
+        let mut leaves = Vec::new();
+        for fact in self.consteval.constraints.iter() {
+            conjuncts(fact, &mut leaves);
+        }
+        leaves
+            .into_iter()
+            .filter_map(move |fact| match fact {
+                Expr::RelationalOp(r)
+                    if matches!(&*r.lhs, Expr::Identifier(l) if var.as_ref().is_some_and(|v| v.names(l))) =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
     }
 
     /// The type of `q[a..b]`: rows `a` to `b - 1`, so `q`'s dimensions with the first one
