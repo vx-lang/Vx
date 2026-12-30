@@ -1,0 +1,59 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_a_let_of_the_result' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_assignment_of_the_result' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_changes_a_mut_argument' cannot prove postcondition
+//
+// Each call below gets a raw pointer into `u` and an argument `u[0]`. The callee writes through
+// the pointer, so `u[0]` after the call is not the value that the callee got. A fact from its
+// `ensures` about that argument would read `u[0]` after the call, so the prover gets no such
+// fact and refuses each `ensures`.
+
+struct Counter {
+  n : i64,
+}
+
+fn _set(q : *mut i64, x : i64) -> i64
+ensures return == x {
+  unsafe { *q = 9i64; }
+  return x;
+}
+
+fn _set_and_count(c : &mut Counter, q : *mut i64, x : i64) -> void
+ensures c.n == x {
+  unsafe { *q = 9i64; }
+  c.n = x;
+}
+
+fn _a_let_of_the_result(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let r = _set(p, u[0]);
+  return r - u[0];
+}
+
+fn _an_assignment_of_the_result(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let mut r = 0i64;
+  r = _set(p, u[0]);
+  return r - u[0];
+}
+
+fn _a_call_that_changes_a_mut_argument(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let mut c = Counter { n : 0i64 };
+  _set_and_count(&mut c, p, u[0]);
+  return c.n - u[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

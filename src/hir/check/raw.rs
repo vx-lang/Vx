@@ -1836,7 +1836,7 @@ impl<'a> TypeChecker<'a> {
     /// Whether `e` reads an element, reads through a pointer, names a whole tensor or `Vec`, as
     /// `u == t` does, names `*r` of a parameter, or calls a function with an argument that is not
     /// a number. A name that the prover made, such as the old value `$tensor_N`, does not change.
-    fn reads_what_a_raw_pointer_can_change(&self, e: &Expr) -> bool {
+    pub(crate) fn reads_what_a_raw_pointer_can_change(&self, e: &Expr) -> bool {
         let whole = |e: &Expr| {
             let mut ty = self.check_expr_type_probe(e);
             while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = ty {
@@ -1918,6 +1918,28 @@ impl<'a> TypeChecker<'a> {
             _ => return false,
         };
         (receiver.into_iter().chain(args)).any(|arg| self.may_give_a_raw_pointer(arg, locals))
+    }
+
+    /// The parameters of the call `call` whose arguments a write through a raw pointer in the
+    /// call can change after the call read them: a by-value argument that reads an element, `*r`
+    /// or a whole tensor. A fact after the call reads such an argument again, so it cannot name
+    /// the parameter.
+    pub(crate) fn arguments_a_raw_pointer_write_can_change<'p>(
+        &self,
+        call: &Expr,
+        params: &'p [(crate::symbol::Symbol, Type)],
+        args: &[Expr],
+    ) -> Vec<&'p crate::symbol::Symbol> {
+        if !self.a_call_can_write_through_a_raw_pointer(call, &Default::default()) {
+            return Vec::new();
+        }
+        (params.iter().zip(args))
+            .filter(|((_, ty), arg)| {
+                !matches!(ty, Type::Borrow { .. } | Type::Ref(..))
+                    && self.reads_what_a_raw_pointer_can_change(arg)
+            })
+            .map(|((p, _), _)| p)
+            .collect()
     }
 
     /// Whether the value of `e` can hold a raw pointer. When the checker cannot find the type of

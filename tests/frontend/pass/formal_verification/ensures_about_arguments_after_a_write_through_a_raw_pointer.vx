@@ -1,0 +1,63 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A call that writes through a raw pointer can change an element, so the caller gets no fact
+// about an argument such as `u[0]`. The other facts of the `ensures` stay: one about a number
+// variable, one about a `&mut` argument, and each one of a call that gets no raw pointer. The
+// prover proves each `ensures` below.
+// `ensures_about_arguments_after_a_write_through_a_raw_pointer_that_do_not_hold.vx` has the
+// proofs that it must refuse.
+
+struct Counter {
+  n : i64,
+}
+
+fn _set(q : *mut i64, x : i64) -> i64
+ensures return == x {
+  unsafe { *q = 9i64; }
+  return x;
+}
+
+fn _set_and_count(c : &mut Counter, q : *mut i64, x : i64) -> void
+ensures c.n == x {
+  unsafe { *q = 9i64; }
+  c.n = x;
+}
+
+fn _count_and_give(c : &mut Counter, x : i64) -> i64
+ensures return == x {
+  c.n = c.n + 1i64;
+  return x;
+}
+
+fn _a_number_variable(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let k = u[0];
+  let r = _set(p, k);
+  return r - k;
+}
+
+fn _a_mut_argument(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let mut c = Counter { n : 0i64 };
+  _set_and_count(&mut c, p, 4i64);
+  return c.n - 4i64;
+}
+
+fn _a_call_with_no_raw_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  u[0] = 3i64;
+  let mut c = Counter { n : 0i64 };
+  let r = _count_and_give(&mut c, u[0]);
+  return r - u[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}
