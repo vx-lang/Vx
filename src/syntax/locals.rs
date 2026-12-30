@@ -92,7 +92,8 @@ pub fn give_new_ids(f: &mut Function) {
 /// Asserts that each binder of `f` holds an ID, and that no two binders hold one ID. A use that
 /// holds an ID must be in the scope of the binder with that ID, and no nearer binder may have
 /// its name. Only a drop and the read of an extent (`t.$extent`) can name a local that a nearer
-/// binder hides. A use with no ID is not checked yet.
+/// binder hides. A use with no ID must name no local in scope, and a drop of a variable must
+/// hold an ID.
 pub fn check_locals(f: &mut Function) {
     let mut n = Numbering::new(Mode::Check, f);
     n.parameters(f);
@@ -311,6 +312,15 @@ impl Numbering {
             (Mode::Check, Some(l)) => assert!(
                 self.in_scope(l),
                 "the drop of `{}` in `{}` holds local {l:?}, which is not in scope",
+                d.name,
+                self.function
+            ),
+            // A drop with no `expr` frees the variable itself, and a drop that ends a lifetime
+            // ends the variable's: both need it. The drop of an old value behind a reference
+            // has its place in `expr`, and its name is only a label.
+            (Mode::Check, None) => assert!(
+                d.expr.is_some() && !d.ends_lifetime,
+                "the drop of `{}` in `{}` frees a variable, but holds no local",
                 d.name,
                 self.function
             ),
