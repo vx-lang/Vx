@@ -10,6 +10,12 @@ This chapter walks through a complete, runnable Python compiler in
 The script uses only the Python standard library. You can copy it as a starting point for your
 own language or DSL.
 
+`mini_vx.py` is part of Vx, under the Apache License 2.0 with LLVM Exceptions. If you copy or
+change it and give your copy to others, keep its license header and include Vx's LICENSE and
+NOTICE files. A program that `vxc` compiles does not have to include them. If your language or
+compiler uses ideas from Vx, the authors ask you to credit the Vx Project, as
+[Using ideas from Vx](https://github.com/vx-lang/Vx#using-ideas-from-vx) describes.
+
 ## Step 1: Checked values and reserved words
 
 Start with four small checked classes: `Ident`, `IntLit`, `FloatLit`, and `Text`. They catch
