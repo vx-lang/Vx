@@ -110,7 +110,12 @@ pub fn granule_round(bytes: u64, granule: Option<u64>) -> u64 {
 /// on the fleet's own corpus -- produced no cost at all. The *result* still fits `u64`
 /// comfortably (64 GiB over a 100 GB/s link is 6.9e10 ps), so only the intermediate needs the
 /// width; the final narrowing is checked rather than truncating.
+///
+/// `None` for a rate of 0, which moves nothing.
 pub fn hop_cost(bytes: u64, bw: crate::syntax::Bandwidth) -> Option<u64> {
+    if bw.bytes == 0 {
+        return None;
+    }
     match bw.per {
         RatePer::Cycle => Some(bytes.div_ceil(bw.bytes)),
         RatePer::Second => {
@@ -588,7 +593,7 @@ impl<'a> MemoryHierarchy<'a> {
                     if hz == 0 {
                         return None;
                     }
-                    let cycles = bytes.div_ceil(bw.bytes) as u128;
+                    let cycles = hop_cost(bytes, *bw)? as u128;
                     cycles.checked_mul(PICOS_PER_SEC as u128)?.div_ceil(hz)
                 }
             };
@@ -1430,6 +1435,35 @@ mod tests {
             MemoryHierarchy::build(&mixed).derived_transfer_cost(&space("Cyc"), &space("Sec"), 100),
             None
         );
+    }
+
+    /// A rate of 0 gives no cost. It must not stop the compiler with a division by zero.
+    #[test]
+    fn a_rate_of_zero_gives_no_cost() {
+        for per in [RatePer::Second, RatePer::Cycle] {
+            assert_eq!(hop_cost(4096, Bandwidth { bytes: 0, per }), None);
+        }
+
+        // One memory in B/s, the other in B/cyc with a clock.
+        let cost = |bytes_per_cycle: u64| {
+            let mut inner = mem_bw("Inner", Some("Outer"), bytes_per_cycle, RatePer::Cycle);
+            inner.clock_hz = Some(1_000_000_000);
+            let memories = [mem_bw("Outer", None, 1_000_000_000, RatePer::Second), inner];
+            MemoryHierarchy::build(&memories).derived_transfer_cost(
+                &space("Outer"),
+                &space("Inner"),
+                1000,
+            )
+        };
+        // 1000 bytes take 1 us at 1 GB/s, and 1 us in 1000 cycles at 1 GHz.
+        assert_eq!(
+            cost(1),
+            Some(DerivedCost {
+                value: 2_000_000,
+                per: RatePer::Second
+            })
+        );
+        assert_eq!(cost(0), None);
     }
 
     #[test]
