@@ -2,6 +2,8 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// A tuple payload can hold an owned or borrowed tensor. An arm can write through the
+// borrowed tensor or read an owned tensor through a reference to the enum.
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 // CHECK: {{^}}42 47{{$}}

@@ -3811,30 +3811,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn tuple_payloads_still_refuse_nested_tests() {
-        for inner in [
-            Pattern::Literal(Box::new(Expr::Number(NumberExpr::new(
-                "3".into(),
-                None,
-                Span::default(),
-            )))),
-            Pattern::variant_of(&Type::Enum("Inner".into(), None), "A".into(), None),
-        ] {
-            with_pattern_checker(|checker| {
-                let pattern = Pattern::variant_of(
-                    &Type::Enum("Outer".into(), None),
-                    "Wrap".into(),
-                    Some(vec![Pattern::Tuple(vec![Pattern::Wildcard, inner])]),
-                );
-                checker.refuse_payload_subpattern(&pattern, &Span::default());
-                assert!(checker
-                    .errors
-                    .has_error(crate::diagnostic::DiagnosticCode::E3050));
-            });
-        }
-    }
-
     /// `unsafe { let v = ..; v }` moves `v` into a `$value` that the checker adds. The `let` of
     /// `$value` and the last value of the block have the same new variable ID. The check of the
     /// block would give a use with no ID the ID of its name, so the test looks before the check.

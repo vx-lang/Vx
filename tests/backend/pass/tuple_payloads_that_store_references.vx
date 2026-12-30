@@ -2,6 +2,8 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// A tuple payload can hold a reference to another tuple. A borrowed match can read or
+// change its fields. The original owner still drops the fields.
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 // CHECK: {{^}}42 42 7 alive d1 43{{$}}

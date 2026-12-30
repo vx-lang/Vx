@@ -1,10 +1,10 @@
-//===- tuple_payload_bindings_through_references.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-//===----------------------------------------------------------------------===//
+// Tuple elements bind references when the enum is matched through `&` or `&mut`.
+// An arm can return a shared reference or change a field through a mutable reference.
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 // CHECK: 47 58 6

@@ -2,6 +2,8 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// A shared reference in the path to a tuple field prevents a write through that field.
+// This holds when the shared reference is to the enum or to the tuple.
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // CHECK-DAG: Error[E4006]{{.*}}this assigns through `from_shared_field`, which is a shared reference
 // CHECK-DAG: Error[E4006]{{.*}}this assigns through `from_shared_enum`, which is a shared reference

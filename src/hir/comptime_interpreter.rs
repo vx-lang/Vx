@@ -3135,7 +3135,18 @@ mod tests {
         }
         let mut slots = Vec::new();
         ComptimeInterpreter::pattern_binding_slots(&pattern, &mut slots);
-        assert_eq!(slots, vec![a, b]);
+        assert_eq!(slots, vec![a.clone(), b]);
+
+        let plain_pattern = Pattern::variant_of(
+            &Type::Enum("Maybe".into(), None),
+            "Some".into(),
+            Some(vec![Pattern::Identifier(a.0.clone(), a.1)]),
+        );
+        interpreter
+            .env
+            .insert(a.clone(), ComptimeEvalValue::known(Value::Int(4)));
+        interpreter.bind_pattern_value(&plain_pattern, &value);
+        assert_eq!(interpreter.env[&a].concrete, None);
 
         let source = "enum Maybe { Some((i64, i64)), None } \
             fn test() -> i64 { \

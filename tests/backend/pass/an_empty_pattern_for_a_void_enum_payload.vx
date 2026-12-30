@@ -2,9 +2,11 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// `Result::Ok()` matches a single `void` payload, as `Result::Ok()` builds one.
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
-// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 // CHECK: {{^}}42 7{{$}}
+// EXPECT: 42 7
 
 import core::result;
 

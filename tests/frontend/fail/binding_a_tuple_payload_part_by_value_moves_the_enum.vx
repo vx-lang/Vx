@@ -1,10 +1,10 @@
-//===- tuple_payload_binding_moves_its_owner.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-//===----------------------------------------------------------------------===//
+// Binding `item` by value moves it out of the enum. The arm takes all of `value`, so
+// a later use of `value` gets E4001.
 // RUN: not vxc %s 2>&1 | FileCheck %s
 import core::option;
 struct Item {

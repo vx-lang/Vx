@@ -2,6 +2,8 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// A list of payload patterns must match the number of fields in the variant. A bare
+// variant can skip its payload.
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // CHECK-DAG: Error[E3009]{{.*}}this pattern has 2 payload patterns, but `Packet::Pair` has 1
 // CHECK-DAG: Error[E3009]{{.*}}this pattern has 1 payload patterns, but `Packet::Tagged` has 2

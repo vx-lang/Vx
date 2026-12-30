@@ -2,13 +2,15 @@
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
+// A match arm cannot bind a name twice, even when the names are in different parts
+// of a tuple or an enum payload. The error points to the second name.
 // RUN: split-file %s %t
 // RUN: not vxc %t/enum.vx 2>&1 | FileCheck %s --check-prefix=ENUM
 // RUN: not vxc %t/payload.vx 2>&1 | FileCheck %s --check-prefix=PAYLOAD
 // RUN: not vxc %t/tuple.vx 2>&1 | FileCheck %s --check-prefix=TUPLE
-// ENUM: this match pattern binds `item` more than once
-// PAYLOAD: this match pattern binds `value` more than once
-// TUPLE: this match pattern binds `number` more than once
+// ENUM: enum.vx:7:22: this match pattern binds `item` more than once
+// PAYLOAD: payload.vx:7:27: this match pattern binds `value` more than once
+// TUPLE: tuple.vx:7:33: this match pattern binds `number` more than once
 
 //--- enum.vx
 enum Pair {

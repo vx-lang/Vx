@@ -1,14 +1,14 @@
-//===- tuple_payload_bindings_drop_owned_parts.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
-//===----------------------------------------------------------------------===//
+// An arm that takes the value drops the named field and then the field marked with `_`.
+// An arm that matches through a reference leaves both fields for the owner to drop.
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
-// CHECK: a1 d1 d2 end
-// EXPECT: a1 d1 d2 end
+// CHECK: {{^}}a1 d1 d2 | r1 r1 end d1 d2{{ *$}}
+// EXPECT: a1 d1 d2 | r1 r1 end d1 d2
 import core::option;
 
 struct Noisy {
@@ -24,6 +24,15 @@ fn make() -> Option<((Noisy, Noisy), i32)> {
   return Option<((Noisy, Noisy), i32)>::Some(((Noisy { id: 1 }, Noisy { id: 2 }), 0));
 }
 
+fn read(value : &Option<((Noisy, Noisy), i32)>) -> void {
+  match value {
+    Option::Some(((a, _), _)) => {
+      print!("r{} ", a.id);
+    },
+    Option::None => {}
+  }
+}
+
 fn main() -> i32 {
   match make() {
     Option<((Noisy, Noisy), i32)>::Some(((a, _), _)) => {
@@ -31,6 +40,10 @@ fn main() -> i32 {
     },
     Option<((Noisy, Noisy), i32)>::None => {}
   }
-  print!("end");
+  print!("| ");
+  let kept = make();
+  read(&kept);
+  read(&kept);
+  print!("end ");
   return 0;
 }

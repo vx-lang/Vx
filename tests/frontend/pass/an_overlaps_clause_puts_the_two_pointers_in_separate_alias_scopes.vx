@@ -13,6 +13,7 @@
 // again. Nor does it say anything once the body changes `dst`, `src` or `n`. A `let` that hides
 // `i` or `n` makes a new variable, so the accesses before it keep their scopes. A safe function
 // gets the scopes too, because each call in safe code proves the clause.
+// A name in a tuple payload pattern can also hide the loop variable.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=EXEC --implicit-check-not=Error
@@ -40,6 +41,8 @@
 // MLIR-LABEL: func.func @copy(
 // MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC:.*]]], noalias_scopes = [#[[DST:.*]]]} : !llvm.ptr -> i64
 // MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST]]], noalias_scopes = [#[[SRC]]]} : i64, !llvm.ptr
+// MLIR-LABEL: func.func @copy_shadowed_by_a_tuple_payload(
+// MLIR-NOT: alias_scopes
 // MLIR-LABEL: func.func @copy_safe(
 // MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC2:.*]]], noalias_scopes = [#[[DST2:.*]]]} : !llvm.ptr -> i64
 // MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST2]]], noalias_scopes = [#[[SRC2]]]} : i64, !llvm.ptr
@@ -109,6 +112,22 @@ requires !overlaps(dst, src, n)
   for i in 0i64..n {
     let i = 0i64;
     unsafe { dst[i] = src[i]; }
+  }
+}
+
+enum Index {
+  Pair((i64, i64)),
+}
+
+unsafe fn copy_shadowed_by_a_tuple_payload(dst : *mut i64, src : *mut i64, n : i64, index : Index) -> void
+requires !overlaps(dst, src, n)
+{
+  for i in 0i64..n {
+    match index {
+      Index::Pair((i, _)) => {
+        unsafe { dst[i] = src[i]; }
+      }
+    }
   }
 }
 
