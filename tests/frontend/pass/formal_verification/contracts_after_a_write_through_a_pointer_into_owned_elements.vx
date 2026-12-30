@@ -1,0 +1,53 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `u.as_mut_ptr()` of a tensor or a `Vec` that the function owns points only into the elements of
+// `u`. So a write through that pointer ends only the facts that can read `u`. The facts about
+// another tensor or `Vec` stay, and the prover proves each `ensures` below.
+// `contracts_after_a_write_through_a_pointer_into_owned_elements_that_do_not_hold.vx` has the
+// proofs that it must refuse.
+
+import std::vec;
+
+fn _a_tensor_parameter(t : Tensor<i64, [4]>, w : Tensor<i64, [4]>) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  let mut u = w;
+  let p = u.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return t[0];
+}
+
+fn _a_local_tensor(t : Tensor<i64, [4]>, w : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut a = t;
+  let mut u = w;
+  let p = u.as_mut_ptr();
+  a[1] = 3i64;
+  unsafe { p[2] = 7i64; }
+  return a[1];
+}
+
+fn _a_tensor_after_a_write_into_a_vec(t : Tensor<i64, [4]>) -> i64
+requires t[0] == 3i64
+ensures return == 3i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return t[0];
+}
+
+fn _a_vec_after_a_write_into_a_tensor(w : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut v = Vec<i64>::new();
+  v.push(3i64);
+  let mut u = w;
+  let p = u.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return v[0i32];
+}
+
+fn main() -> i32 {
+  return 0;
+}

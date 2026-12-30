@@ -1,0 +1,124 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_the_same_vec' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_after_a_move' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_vec_after_a_move' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_after_a_move_in_the_else_branch' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_after_a_swap' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_after_a_swap_in_a_closure' cannot prove postcondition
+//
+// `p = u.as_mut_ptr()` points into the elements of `u`. A write through `p` can change a fact
+// about `u`, and a fact about `*r` of a parameter: a caller can give `r` that points into the
+// elements of the tensor that it moves into `u`. After a move of `u`, or a swap of `u` with `w`,
+// the elements that `p` points into belong to `w`. So in each function below, the write through
+// `p` can change the value that the function returns or gives to `_needs_three`, and the prover
+// refuses the proof.
+
+import core::mem;
+import std::vec;
+
+fn _needs_three(x : i64) -> i32
+requires x == 3i64 {
+  return 0i32;
+}
+
+fn _the_same_vec() -> i64
+ensures return == 3i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  unsafe { *p = 7i64; }
+  return v[0i32];
+}
+
+fn _a_reference_parameter(r : &i64, w : Tensor<i64, [4]>) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  let mut u = w;
+  let p = u.as_mut_ptr();
+  unsafe { *p = 7i64; }
+  return *r;
+}
+
+fn _after_a_move(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let mut w = u;
+  w[0] = 3i64;
+  unsafe { *p = 7i64; }
+  return w[0];
+}
+
+fn _a_vec_after_a_move() -> i64
+ensures return == 3i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let p = v.as_mut_ptr();
+  let mut w = v;
+  w[0i32] = 3i64;
+  unsafe { *p = 7i64; }
+  return w[0i32];
+}
+
+// When `c` is false, `w` holds the elements of `u` after the `if`.
+fn _after_a_move_in_the_else_branch(t : Tensor<i64, [4]>, s : Tensor<i64, [4]>, c : bool) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut w = s;
+  let p = u.as_mut_ptr();
+  if c {
+    w[1] = 0i64;
+  } else {
+    w = u;
+  }
+  w[0] = 3i64;
+  unsafe { *p = 7i64; }
+  return w[0];
+}
+
+fn _after_a_swap(t : Tensor<i64, [4]>, s : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut w = s;
+  let p = u.as_mut_ptr();
+  swap(&mut u, &mut w);
+  w[0] = 3i64;
+  unsafe { *p = 7i64; }
+  return w[0];
+}
+
+fn _after_a_swap_in_a_closure(t : Tensor<i64, [4]>, s : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let mut w = s;
+  let p = u.as_mut_ptr();
+  let c = || {
+    swap(&mut u, &mut w);
+  };
+  c();
+  w[0] = 3i64;
+  unsafe { *p = 7i64; }
+  return w[0];
+}
+
+// The second pass writes 3 and then 7 into the same element of `w`.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+8]]:5: this call to '_needs_three' may not meet
+fn _after_a_swap_in_a_loop(t : Tensor<i64, [4]>, s : Tensor<i64, [4]>) -> i32 {
+  let mut u = t;
+  let mut w = s;
+  let p = u.as_mut_ptr();
+  for _k in 0..2 {
+    w[0] = 3i64;
+    unsafe { *p = 7i64; }
+    _needs_three(w[0]);
+    swap(&mut u, &mut w);
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}
