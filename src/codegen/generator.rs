@@ -634,19 +634,9 @@ impl<'c> MeliorGenerator<'c> {
         self.env.get(&self.local_of(id)?).copied()
     }
 
-    /// The value of the local that `name` finds, and its MLIR type.
-    pub(crate) fn value_named(&self, name: &str) -> Option<(Value<'c, 'c>, Type<'c>)> {
-        self.env.get(&self.local_named(name)?).copied()
-    }
-
     /// The type of the local that `id` names.
     pub(crate) fn ast_type_of(&self, id: &syntax::IdentifierExpr) -> Option<&syntax::Type> {
         self.ast_env.get(&self.local_of(id)?)
-    }
-
-    /// The type of the local that `name` finds.
-    pub(crate) fn ast_type_named(&self, name: &str) -> Option<&syntax::Type> {
-        self.ast_env.get(&self.local_named(name)?)
     }
 
     /// Whether the value of `local` in `env` is the slot that holds it.
