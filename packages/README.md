@@ -7,7 +7,7 @@ While the core primitives (like `Tensor`, `Verified`, memory layout intrinsics) 
 ## Packages
 
 This is the intended shape of the first-party ecosystem, not a description of what exists today.
-**Four of the six are placeholders**: the directory is there and the implementation is not. Do not
+**Four of the seven are placeholders**: the directory is there and the implementation is not. Do not
 plan against them yet.
 
 | Package | Intended scope | Status |
@@ -18,6 +18,7 @@ plan against them yet.
 | **`vx_vision`** | Image loading, pre-processing and augmentation | Placeholder, no implementation |
 | **`vx_models`** | Reference architectures | Placeholder, no implementation |
 | **[`vx_pqc`](vx_pqc/README.md)** | Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA), with proofs that vxc checks | Early implementation: ML-KEM, X25519MLKEM768, X25519, SLH-DSA, the FN-DSA signature check, SHA-3 and SHA-2. No ML-DSA yet |
+| **[`vx_crypto`](vx_crypto/README.md)** | Classical cryptography on the CPU for the Vx apps: ciphers, MACs and AEADs, with outside test vectors | Early implementation: ChaCha20, XChaCha20, Poly1305, ChaCha20-Poly1305 and XChaCha20-Poly1305 |
 
 For a model that actually runs, see [`examples/llama.vx`](../examples/llama.vx) — a Llama 2
 inference port.
