@@ -117,12 +117,12 @@ ______________________________________________________________________
 
 | layer | question | model | status |
 | --- | --- | --- | --- |
-| 0 | one edge | `α + bytes/β` | **α is not implemented**; we compute `bytes/β` |
+| 0 | one edge | `α + bytes/β` | `latency:` declares α, and the reported cost adds it; routes are still chosen by `bytes/β` |
 | 1 | one route (multi-hop) | how the legs compose | mechanism landed, law unsettled |
 | 2 | one placement | Σ route-cost, subject to capacity | admission works (E6009/E6010) |
 | 3 | many transfers at once | contention | measured once; no term in the model |
 
-Layer 0's missing α is not a rounding error. On an A100, `bytes/β` alone is wrong by **−98.4%** at
+Layer 0's α is not a rounding error. On an A100, `bytes/β` alone is wrong by **−98.4%** at
 4 KiB — and 4 KiB is where activations and decode steps live. See §7.
 
 ______________________________________________________________________

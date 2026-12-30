@@ -159,6 +159,43 @@ pub fn to_hertz(mantissa: &str, unit: FreqUnit) -> Result<u64, UnitError> {
     scale_exact(mantissa, unit.factor())
 }
 
+/// A unit of time, for the `latency:` of a transfer edge. The baseline is the picosecond, the unit
+/// of every predicted transfer time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Ns,
+    Us,
+    Ms,
+}
+
+impl TimeUnit {
+    fn factor(self) -> u128 {
+        match self {
+            TimeUnit::Ns => 1_000,
+            TimeUnit::Us => 1_000_000,
+            TimeUnit::Ms => 1_000_000_000,
+        }
+    }
+
+    /// Case-sensitive, like `ByteUnit::parse`.
+    pub fn parse(s: &str) -> Option<TimeUnit> {
+        match s {
+            "ns" => Some(TimeUnit::Ns),
+            "us" => Some(TimeUnit::Us),
+            "ms" => Some(TimeUnit::Ms),
+            _ => None,
+        }
+    }
+
+    /// Every spelling this module accepts, for diagnostics.
+    pub const ALL: &'static str = "ns/us/ms";
+}
+
+/// Convert a decimal mantissa plus a time unit into picoseconds, **exactly**, like [`to_bytes`].
+pub fn to_picoseconds(mantissa: &str, unit: TimeUnit) -> Result<u64, UnitError> {
+    scale_exact(mantissa, unit.factor())
+}
+
 /// The shared exact-scaling core: `(digits * factor) / 10^places` in `u128`, exact division
 /// required.
 fn scale_exact(mantissa: &str, factor: u128) -> Result<u64, UnitError> {
@@ -213,6 +250,36 @@ mod tests {
         assert_eq!(FreqUnit::parse("kHz"), Some(FreqUnit::KHz));
         assert_eq!(FreqUnit::parse("ghz"), None);
         assert_eq!(FreqUnit::parse("KHz"), None);
+    }
+
+    #[test]
+    fn times_convert_exactly_or_are_refused() {
+        assert_eq!(to_picoseconds("20", TimeUnit::Ns), Ok(20_000));
+        assert_eq!(to_picoseconds("2.5", TimeUnit::Us), Ok(2_500_000));
+        assert_eq!(to_picoseconds("3", TimeUnit::Ms), Ok(3_000_000_000));
+        assert_eq!(to_picoseconds("0", TimeUnit::Ns), Ok(0));
+        assert_eq!(to_picoseconds("0.001", TimeUnit::Ns), Ok(1));
+        assert_eq!(
+            to_picoseconds("0.0001", TimeUnit::Ns),
+            Err(UnitError::NotWholeBytes)
+        );
+        assert_eq!(
+            to_picoseconds("1e3", TimeUnit::Ns),
+            Err(UnitError::Malformed)
+        );
+        assert_eq!(
+            to_picoseconds("99999999999", TimeUnit::Ms),
+            Err(UnitError::Overflow)
+        );
+        for (text, unit) in [
+            ("ns", TimeUnit::Ns),
+            ("us", TimeUnit::Us),
+            ("ms", TimeUnit::Ms),
+        ] {
+            assert_eq!(TimeUnit::parse(text), Some(unit));
+            assert_eq!(TimeUnit::parse(&text.to_uppercase()), None);
+        }
+        assert_eq!(TimeUnit::parse("s"), None);
     }
 
     /// The bug this module was written for: the fleet's figures must convert to what their `spec:`

@@ -954,6 +954,12 @@ pub enum DiagnosticCode {
     /// a clause at the declaration, because no call can change its sides. Add a `transfer` edge
     /// to the topology, or remove the clause.
     E6046,
+    /// A `transfer` edge declares a `latency:`, and the compiler has no time to add it to. The edge
+    /// declares no cost, so its cost comes from the `bandwidth:` of the memories. Either they give
+    /// no cost, or each of them is in `B/cyc`, which gives a number of cycles. Give the edge a
+    /// bandwidth such as `: 64 GB/s`, change the `bandwidth:` of the memories, or remove
+    /// `latency:`.
+    E6047,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

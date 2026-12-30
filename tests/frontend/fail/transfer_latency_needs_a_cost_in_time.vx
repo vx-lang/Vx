@@ -1,0 +1,44 @@
+//===- transfer_latency_needs_a_cost_in_time.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `latency:` is a time, and the compiler adds it to the cost of the transfer. These edges declare
+// no cost, so the cost comes from the bandwidths of their memories.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// NO_RATE has no bandwidth, so there is no cost. A latency of 0 does not change that.
+// CHECK: Error[E6047]{{.*}}transfer Memory::HBM -> Memory::NO_RATE declares a `latency:`, but the `bandwidth:` of its memories gives no cost
+// CHECK: Error[E6047]{{.*}}transfer Memory::NO_RATE -> Memory::HBM declares a `latency:`, but the `bandwidth:` of its memories gives no cost
+//
+// Two bandwidths in B/cyc give a cost in cycles, although both memories have a clock.
+// CHECK: Error[E6047]{{.*}}transfer Memory::CACHE -> Memory::REGISTERS declares a `latency:`, but the `bandwidth:` of its memories gives a cost in cycles
+//
+// HBM -> CACHE gets no error: HBM has a bandwidth in B/s, so the cost is a time.
+
+Memory HBM {
+  capacity: 1 GiB, bandwidth: 1 TB/s, scope: device
+}
+Memory NO_RATE {
+  within: Memory::HBM, capacity: 1 GiB
+}
+Memory CACHE {
+  within: Memory::HBM, capacity: 1 MiB, bandwidth: 128 B/cyc, clock: 1 GHz
+}
+Memory REGISTERS {
+  within: Memory::CACHE, capacity: 1 KiB, bandwidth: 256 B/cyc, clock: 1 GHz
+}
+Topology Gpu {
+  memory: Memory::HBM,
+  transfer Memory::HBM -> Memory::NO_RATE latency: 10 ns,
+  transfer Memory::NO_RATE -> Memory::HBM latency: 0 ns,
+  transfer Memory::CACHE -> Memory::REGISTERS latency: 10 ns,
+  transfer Memory::HBM -> Memory::CACHE latency: 10 ns
+}
+
+fn main() -> i32 {
+  return 0;
+}

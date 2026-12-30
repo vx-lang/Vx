@@ -1936,61 +1936,6 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
-        // Bandwidth-derived roofline cost (bytes / bandwidth along the hierarchy). When the
-        // memory declarations make it computable it becomes the transfer's cost (emitted on
-        // `vx.transfer`); otherwise the fixed cost-graph value is kept. This does not touch
-        // reachability/seam, which still use `transfer_path` below.
-        // Two ways a hop's cost can be known, and exactly one applies per edge (E6013): a
-        // bandwidth declared on the *link* (`transfer A -> B : 64 GB/s`), or the roofline
-        // derived from the endpoints' own bandwidths along the containment tree. The link rate
-        // is checked first because it exists precisely where the containment walk cannot help
-        // -- a host<->device hop whose endpoints do not nest.
-        // How many bytes this transfer moves. Recorded, not just consumed: a harvested cost is
-        // uninterpretable without the size it is a cost *of*, and S4's freeze artifact is this
-        // record.
-        let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
-            .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
-
-        // Same-space transfers do not read a self-edge link rate: a same-device copy is local,
-        // and a cross-device transfer stages through another space until peer links exist.
-        let link_bw = if source_mem == target_mem {
-            None
-        } else {
-            self.transfer_cost_graph.link_rate(&source_mem, &target_mem)
-        };
-        let shared = source_mem != target_mem
-            && self
-                .transfer_cost_graph
-                .is_shared_edge(&source_mem, &target_mem);
-        let derived: Option<crate::hir::memory::DerivedCost> = moved_bytes.and_then(|bytes| {
-            if shared {
-                return Some(crate::hir::memory::DerivedCost {
-                    value: 0,
-                    per: crate::syntax::RatePer::Second,
-                });
-            }
-            link_bw
-                .and_then(|bw| {
-                    crate::hir::memory::hop_cost(bytes, bw)
-                        .map(|value| crate::hir::memory::DerivedCost { value, per: bw.per })
-                })
-                .or_else(|| {
-                    crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied())
-                        .derived_transfer_cost(&source_mem, &target_mem, bytes)
-                })
-        });
-        let derived_cost = derived.map(|d| d.value);
-        let derived_unit = derived.map(|d| d.per);
-        let cost_source = derived.map(|_| {
-            if shared {
-                crate::report::CostSource::Shared
-            } else if link_bw.is_some() {
-                crate::report::CostSource::LinkRate
-            } else {
-                crate::report::CostSource::Containment
-            }
-        });
-
         let mut path_result = if cross_device {
             self.transfer_cost_graph
                 .transfer_path_via_other_space(&source_mem)
@@ -2097,6 +2042,17 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let (graph_cost, path) = path_result.unwrap();
+
+        // How many bytes this transfer moves. Recorded, not just consumed: a harvested cost is
+        // uninterpretable without the size it is a cost *of*, and S4's freeze artifact is this
+        // record.
+        let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
+            .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
+        let derived =
+            moved_bytes.and_then(|bytes| self.edge_cost(&source_mem, &target_mem, &path, bytes));
+        let derived_cost = derived.map(|(d, _)| d.value);
+        let derived_unit = derived.map(|(d, _)| d.per);
+        let cost_source = derived.map(|(_, source)| source);
         Some(ResolvedEdge {
             inner_ty,
             source_mem,
@@ -2110,6 +2066,59 @@ impl<'a> TypeChecker<'a> {
             derived_unit,
             cost_source,
         })
+    }
+
+    /// The predicted cost of moving `bytes` from `source` to `target` over `path`, and where the
+    /// cost comes from. It is emitted on `vx.transfer` and in the diagnostics record.
+    ///
+    /// Exactly one source applies per edge (E6013): `: shared`, a bandwidth declared on the *link*
+    /// (`transfer A -> B : 64 GB/s`), or the roofline derived from the bandwidths of the memories.
+    /// The link comes first because it exists precisely where the containment walk cannot help --
+    /// a host<->device hop whose endpoints do not nest.
+    ///
+    /// Same-space transfers do not read a self-edge: a same-device copy is local, and a
+    /// cross-device transfer stages through another space until peer links exist.
+    fn edge_cost(
+        &self,
+        source: &MemorySpace,
+        target: &MemorySpace,
+        path: &[MemorySpace],
+        bytes: u64,
+    ) -> Option<(crate::hir::memory::DerivedCost, crate::report::CostSource)> {
+        use crate::hir::memory::{hop_cost, DerivedCost, MemoryHierarchy};
+        use crate::report::CostSource;
+        use crate::syntax::RatePer;
+        if source == target {
+            return None;
+        }
+        let graph = self.transfer_cost_graph;
+        let (mut cost, latency, cost_source) = if graph.is_shared_edge(source, target) {
+            let no_copy = DerivedCost {
+                value: 0,
+                per: RatePer::Second,
+            };
+            let latency = graph.shared_edge_latency_ps(source, target);
+            (no_copy, latency, CostSource::Shared)
+        } else if let Some((bw, latency)) = graph.link_rate_with_latency(source, target) {
+            let value = hop_cost(bytes, bw)?;
+            let rate = DerivedCost { value, per: bw.per };
+            (rate, latency, CostSource::LinkRate)
+        } else {
+            let derived = MemoryHierarchy::build(self.env.memories.values().copied())
+                .derived_transfer_cost(source, target, bytes)?;
+            // A memory with no edge of its own uses the edge of a memory around it. So the latency
+            // is that of the edge on the path, not of `source -> target`.
+            let latency = match path {
+                [from, to] => graph.derived_edge_latency_ps(from, to),
+                _ => 0,
+            };
+            (derived, latency, CostSource::Containment)
+        };
+        // A latency is a time. It is never added to a number of cycles (E6047).
+        if cost.per == RatePer::Second {
+            cost.value = cost.value.checked_add(latency)?;
+        }
+        Some((cost, cost_source))
     }
 
     /// The tile shape a type declares, when every extent is a literal. `None` for anything

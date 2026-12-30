@@ -752,8 +752,39 @@ impl<'a> Parser<'a> {
                 // is what makes `raw::async_copy` legal in a lowering for this edge (Vx#353).
                 let mut sync = true;
                 let mut copy_engine = false;
+                // `latency: 10 us` is a fixed time that each transfer adds to its cost.
+                let mut latency_ps = None;
                 while let TokenType::Identifier(s) = &self.peek().kind {
                     match *s {
+                        "latency" => {
+                            let marker = self.peek().clone();
+                            self.advance();
+                            self.consume(
+                                &TokenType::Colon,
+                                "Expected ':' after 'latency' in transfer clause",
+                            )?;
+                            let refusal = match cost {
+                                _ if latency_ps.is_some() => {
+                                    Some("duplicate `latency:` in transfer clause")
+                                }
+                                crate::arch::EdgeCost::Fixed(_) => Some(
+                                    "`latency:` needs a bandwidth or `shared`, not a unitless cost",
+                                ),
+                                crate::arch::EdgeCost::Rate(bw)
+                                    if bw.per == crate::syntax::RatePer::Cycle =>
+                                {
+                                    Some(
+                                        "`latency:` is in time units and cannot be added to a \
+                                         `B/cyc` rate",
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(message) = refusal {
+                                return Err(self.error_at(&marker, message));
+                            }
+                            latency_ps = Some(self.parse_latency()?);
+                        }
                         "relaxed" => {
                             self.advance();
                             sync = false;
@@ -775,6 +806,7 @@ impl<'a> Parser<'a> {
                     cost,
                     sync,
                     copy_engine,
+                    latency_ps,
                 });
                 self.match_token(&TokenType::Comma);
                 continue;
@@ -947,6 +979,13 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     features = Some(listed);
+                }
+
+                "latency" => {
+                    return Err(self.error(
+                        "`latency:` belongs on a `transfer` clause before the comma, not as a \
+                         topology field",
+                    ))
                 }
 
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
@@ -1370,6 +1409,30 @@ impl<'a> Parser<'a> {
                 "`clock: {} {}` is not a whole number of hertz ({:?})",
                 mantissa, unit_str, e
             ))
+        })
+    }
+
+    /// The time after `latency:`, such as `10 us`, in picoseconds.
+    fn parse_latency(&mut self) -> ParseResult<'a, u64> {
+        use crate::units::{TimeUnit, UnitError};
+        let mantissa = self.parse_number_text("a latency")?;
+        let token = self.peek().clone();
+        let unit = match token.kind {
+            TokenType::Identifier(s) => TimeUnit::parse(s),
+            _ => None,
+        };
+        let Some(unit) = unit else {
+            let message = format!("`latency:` needs a time unit ({})", TimeUnit::ALL);
+            return Err(self.error_at(&token, &message));
+        };
+        self.advance();
+        crate::units::to_picoseconds(&mantissa, unit).map_err(|e| {
+            let why = match e {
+                UnitError::Malformed => "not a decimal number",
+                UnitError::Overflow => "too large to represent in picoseconds",
+                UnitError::NotWholeBytes => "not a whole number of picoseconds",
+            };
+            self.error_at(&token, &format!("the latency `{mantissa}` is {why}"))
         })
     }
 

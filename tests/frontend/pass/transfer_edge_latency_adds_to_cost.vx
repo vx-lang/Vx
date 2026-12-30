@@ -1,0 +1,56 @@
+//===- transfer_edge_latency_adds_to_cost.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The cost of a transfer is the time to move its bytes plus the `latency:` of the edge. Each tensor
+// here has 4000 bytes:
+//
+//   CPU_DRAM -> HBM   64 GB/s:         62500 ps + 10 us = 10062500 ps
+//   HBM -> L2         1 TB/s, twice:    8000 ps + 20 ns = 28000 ps
+//   HBM -> SMEM       1 TB/s, 3 times: 12000 ps + 20 ns = 32000 ps
+//   HBM -> CPU_DRAM   copies nothing:      0 ps +  5 us = 5000000 ps
+//
+// No edge names SMEM. It is inside L2, so the transfer uses the edge HBM -> L2 and its latency.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "verdict": "admitted"
+// CHECK: "path": ["CPU_DRAM", "HBM"]{{.*}}"derived_cost": 10062500, "derived_unit": "ps", "cost_source": "link_rate"
+// CHECK: "path": ["HBM", "L2"]{{.*}}"derived_cost": 28000, "derived_unit": "ps", "cost_source": "containment"
+// CHECK: "path": ["HBM", "L2"]{{.*}}"derived_cost": 32000, "derived_unit": "ps", "cost_source": "containment"
+// CHECK: "path": ["HBM", "CPU_DRAM"]{{.*}}"derived_cost": 5000000, "derived_unit": "ps", "cost_source": "shared"
+//
+// The generated code gives the same costs.
+// RUN: vxc %s --action emit-mlir --legacy-codegen 2>/dev/null | FileCheck %s --check-prefix=CODE
+// CODE: vx.transfer{{.*}}cost = 10062500
+// CODE: vx.transfer{{.*}}cost = 28000
+// CODE: vx.transfer{{.*}}cost = 32000
+// CODE: vx.transfer{{.*}}cost = 5000000
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, bandwidth: 1 TB/s, managed: explicit, scope: device
+}
+Memory L2 {
+  within: Memory::HBM, capacity: 50 MiB, bandwidth: 1 TB/s, managed: cached, scope: device
+}
+Memory SMEM {
+  within: Memory::L2, capacity: 200 KiB, bandwidth: 1 TB/s, managed: explicit, scope: sm
+}
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM, visible: [Memory::HBM, Memory::L2, Memory::SMEM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s latency: 10 us,
+  transfer Memory::HBM -> Memory::CPU_DRAM : shared latency: 5 us,
+  transfer Memory::HBM -> Memory::L2 latency: 20 ns
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [1000]>::fill(1.0);
+  let on_hbm = transfer(t, Memory::HBM);
+  let _on_l2 = transfer(on_hbm, Memory::L2);
+  let _on_smem = transfer(on_hbm, Memory::SMEM);
+  let _back = transfer(on_hbm, Memory::CPU_DRAM);
+  return 0;
+}

@@ -22,7 +22,7 @@ the test suite has one, a program that triggers it.
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4020` (20 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5009` (9 codes)
-- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
+- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6047` (47 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
 - [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (23 codes)
 
@@ -275,6 +275,7 @@ Raised by the placement and capacity rules — the checks that make Vx different
 | [`E6044`](/errors/E6044/) | A register budget (`max_registers`) that is 0 or greater than 255. |
 | [`E6045`](/errors/E6045/) | A `where Reachable<A, B>` clause that the compiler cannot check. A side is a bare name that is not a topology parameter of the function, a `Topology::X` that is not a parameter and not a declared or built-in topology, or `Topology::Current`. Or the clause is on a method, and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a topology such as `Topology::CPU`, on a function that is not a method. |
 | [`E6046`](/errors/E6046/) | An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the cost graph has no transfer path from A's default memory to B's. The compiler checks such a clause at the declaration, because no call can change its sides. Add a `transfer` edge to the topology, or remove the clause. |
+| [`E6047`](/errors/E6047/) | A `transfer` edge declares a `latency:`, and the compiler has no time to add it to. The edge declares no cost, so its cost comes from the `bandwidth:` of the memories. Either they give no cost, or each of them is in `B/cyc`, which gives a number of cycles. Give the edge a bandwidth such as `: 64 GB/s`, change the `bandwidth:` of the memories, or remove `latency:`. |
 
 ## Tensor/Math Errors
 
@@ -319,4 +320,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-228 diagnostics.
+229 diagnostics.
