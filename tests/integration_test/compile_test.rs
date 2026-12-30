@@ -89,12 +89,11 @@ fn is_qemu_variable(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with("QEMU_")
 }
 
-/// Remove every `QEMU_*` variable from `command`'s environment, and pass on `VX_RUN_WITH`.
+/// Remove every `QEMU_*` variable from `command`'s environment.
 ///
 /// The test harness runs each RUN line in a child of its own process. The child inherits the
 /// environment, so without this a `QEMU_*` value set for some other tool would reach the
-/// emulator. `VX_RUN_WITH` is the wrapper the corpus runs through (an emulator, for example),
-/// and the harness gives it to every RUN line for the same reason.
+/// emulator. `VX_RUN_WITH` is inherited normally and needs no handling here.
 fn prepare_harness_command(command: &mut std::process::Command) {
     let names: Vec<std::ffi::OsString> = std::env::vars_os()
         .map(|(name, _)| name)
@@ -102,9 +101,6 @@ fn prepare_harness_command(command: &mut std::process::Command) {
         .collect();
     for name in names {
         command.env_remove(name);
-    }
-    if let Some(run_with) = std::env::var_os("VX_RUN_WITH") {
-        command.env("VX_RUN_WITH", run_with);
     }
 }
 
