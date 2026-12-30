@@ -1390,6 +1390,17 @@ struct RouteKey {
     weight: u32,
 }
 
+/// Whether `candidate` is the rate to keep when two topologies declare the same link. A rate in
+/// B/s wins over a rate in B/cyc, because the router can only price B/s.
+fn is_faster_rate(candidate: syntax::Bandwidth, current: syntax::Bandwidth) -> bool {
+    use crate::syntax::RatePer;
+    match (candidate.per, current.per) {
+        (RatePer::Second, RatePer::Cycle) => true,
+        (RatePer::Cycle, RatePer::Second) => false,
+        _ => candidate.bytes > current.bytes,
+    }
+}
+
 impl TransferCostGraph {
     pub fn add_transfer_edge(&mut self, src: MemorySpace, dst: MemorySpace, cost: u32) {
         self.transfer_edges
@@ -1403,11 +1414,18 @@ impl TransferCostGraph {
     pub fn apply_descriptor_edges(&mut self, desc: &TopologyDescriptor) {
         for e in &desc.transfers {
             self.add_transfer_edge(e.from.clone(), e.to.clone(), e.cost.routing_weight());
+            // Two topologies can declare the same edge. The reported figure is then the cheapest
+            // one, which is also the one that the router uses.
+            let key = (e.from.clone(), e.to.clone());
             if let EdgeCost::Rate(bw) = e.cost {
-                self.edge_rates.insert((e.from.clone(), e.to.clone()), bw);
+                let current = self.edge_rates.get(&key);
+                if bw.bytes > 0 && current.is_none_or(|&cur| is_faster_rate(bw, cur)) {
+                    self.edge_rates.insert(key.clone(), bw);
+                }
             }
             if let Some(c) = e.cost.declared() {
-                self.edge_declared.insert((e.from.clone(), e.to.clone()), c);
+                let best = self.edge_declared.get(&key).map_or(c, |&cur| cur.min(c));
+                self.edge_declared.insert(key.clone(), best);
             }
             // The routing key. A declared link rate prices itself; a `Derived` edge is deferred to
             // `resolve_derived_route_costs`, which needs the memory declarations; a `Fixed` weight
@@ -1417,11 +1435,10 @@ impl TransferCostGraph {
             // several descriptors can contribute the same edge, and taking the last would make the
             // result depend on descriptor order.
             if let Some(attos) = e.cost.per_byte_attos() {
-                let key = (e.from.clone(), e.to.clone());
                 let best = self.route_cost.get(&key).map_or(attos, |&c| c.min(attos));
                 self.route_cost.insert(key, best);
             } else if matches!(e.cost, EdgeCost::Derived) {
-                self.derived_edges.push((e.from.clone(), e.to.clone()));
+                self.derived_edges.push(key);
             }
         }
     }
@@ -1454,7 +1471,9 @@ impl TransferCostGraph {
                     // `hop_cost` yields picoseconds; 1 ps = 10^6 as.
                     let attos = (d.value as u128 * 1_000_000) / PROBE_BYTES as u128;
                     if let Ok(a) = u64::try_from(attos) {
-                        self.route_cost.insert((from.clone(), to.clone()), a);
+                        let key = (from.clone(), to.clone());
+                        let best = self.route_cost.get(&key).map_or(a, |&c| c.min(a));
+                        self.route_cost.insert(key, best);
                     }
                 }
             }
@@ -3204,6 +3223,71 @@ mod tests {
             g.transfer_path_via_other_space(&cs("GPU")),
             Some((3, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
         );
+    }
+
+    /// A graph from two topologies that each declare the edge A -> B, in the given order.
+    fn graph_with_edge_twice(first: EdgeCost, second: EdgeCost) -> TransferCostGraph {
+        let edge = |cost| TransferEdge {
+            from: cs("A"),
+            to: cs("B"),
+            cost,
+            sync: true,
+            copy_engine: false,
+        };
+        let mut g = graph_with(vec![edge(first)]);
+        let mut other = g.descriptor(&syntax::TopologyKind::CPU).unwrap().clone();
+        other.transfers = vec![edge(second)];
+        g.apply_descriptor_edges(&other);
+        g
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_faster_rate() {
+        use syntax::RatePer::{Cycle, Second};
+        let rate = |bytes, per| syntax::Bandwidth { bytes, per };
+        for (slow, fast) in [
+            (rate(32_000_000_000, Second), rate(64_000_000_000, Second)),
+            (rate(64, Cycle), rate(128, Cycle)),
+            // The router can compare only B/s, so B/s wins, although 1 is less than 128.
+            (rate(128, Cycle), rate(1, Second)),
+            // A rate of 0 is never kept.
+            (rate(0, Second), rate(64, Cycle)),
+        ] {
+            for (first, second) in [(slow, fast), (fast, slow)] {
+                let g = graph_with_edge_twice(EdgeCost::Rate(first), EdgeCost::Rate(second));
+                assert_eq!(g.link_rate(&cs("A"), &cs("B")), Some(fast));
+            }
+        }
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_lower_declared_cost() {
+        for (first, second) in [(300, 50), (50, 300)] {
+            let g = graph_with_edge_twice(EdgeCost::Fixed(first), EdgeCost::Fixed(second));
+            assert_eq!(g.declared_edge_cost(&cs("A"), &cs("B")), Some(50));
+        }
+    }
+
+    /// One topology gives the link a rate. The other gives no cost, so its cost comes from the
+    /// bandwidths of the two memories. The router keeps the cheaper cost.
+    #[test]
+    fn a_cost_from_the_memories_does_not_replace_a_faster_link() {
+        let src = "Memory A { bandwidth: 1 GB/s } \
+                   Memory B { within: Memory::A, bandwidth: 1 GB/s }";
+        let module = crate::parse_module(src).unwrap();
+        // The memories take 2 ns for each byte: 1 ns out of A and 1 ns into B. The first link takes
+        // 1 ns, so the router keeps the link. The second takes 1000 ns, so it keeps the memories.
+        for (bytes_per_second, attoseconds) in
+            [(1_000_000_000, 1_000_000_000), (1_000_000, 2_000_000_000)]
+        {
+            let link = EdgeCost::Rate(syntax::Bandwidth {
+                bytes: bytes_per_second,
+                per: syntax::RatePer::Second,
+            });
+            let mut g = graph_with_edge_twice(link, EdgeCost::Derived);
+            g.resolve_derived_route_costs(module.memories.iter());
+            assert_eq!(g.route_cost[&(cs("A"), cs("B"))], attoseconds);
+        }
     }
 
     #[test]
