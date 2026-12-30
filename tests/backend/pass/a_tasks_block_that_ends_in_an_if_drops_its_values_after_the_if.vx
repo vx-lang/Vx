@@ -1,0 +1,56 @@
+//===- a_tasks_block_that_ends_in_an_if_drops_its_values_after_the_if.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The last `if` of a `tasks` block reads `l`, which the block made. `l` is dropped only after
+// the `if`, when the block ends. The `-j 2` line compiles the program with the parallel compiler.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: {{^}}in the if{{$}}
+// CHECK-NEXT: {{^}}l holds 1 value{{$}}
+// CHECK-NEXT: {{^}}drop loud 1 with 1 value{{$}}
+// CHECK-NEXT: {{^}}after the block{{$}}
+
+import std::vec;
+
+struct Loud {
+  id : i32,
+  data : Vec<i64>,
+}
+
+impl Drop for Loud {
+  fn drop(self : &mut Loud) -> void {
+    println!("drop loud {} with {} value", self.id, self.data.len());
+  }
+}
+
+fn work(n : i32) -> i32 {
+  return n * 10;
+}
+
+fn reads(c : bool) -> void {
+  tasks {
+    spawn {
+      work(1);
+    };
+    let mut v : Vec<i64> = Vec<i64>::new();
+    v.push(7);
+    let l = Loud { id: 1, data: v };
+    if c {
+      println!("in the if");
+      println!("l holds {} value", l.data.len());
+    }
+  };
+  println!("after the block");
+}
+
+fn main() -> i32 {
+  reads(true);
+  return 0;
+}

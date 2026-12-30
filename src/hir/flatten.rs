@@ -5462,6 +5462,9 @@ impl<'r> Lowerer<'r> {
             }
             return Ok(Some(ended));
         }
+        // The drops that wait for the last expression run after it, as in a plain block. A
+        // statement inside the expression, in an `if` for example, must not run them.
+        let waiting = std::mem::take(&mut self.queued_drops);
         match ret {
             // The value of a block that can fail goes to its slot, as the value of a branch does.
             Some(tail) if tail_slot.is_some() && !self.block_terminated() => {
@@ -5482,6 +5485,7 @@ impl<'r> Lowerer<'r> {
             }
             None => {}
         }
+        self.queued_drops.extend(waiting);
         self.run_queued_drops()?;
         self.close_blocks_to(depth);
         self.spawn_depth -= 1;

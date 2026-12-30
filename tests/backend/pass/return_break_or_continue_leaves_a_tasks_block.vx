@@ -6,9 +6,11 @@
 //
 //===----------------------------------------------------------------------===//
 // A `return`, `break` or `continue` inside a `tasks` block leaves the block. It first
-// waits for the tasks of the block, and then drops the values it leaves.
+// waits for the tasks of the block, and then drops the values it leaves. The `-j 2` line
+// compiles the program with the parallel compiler.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run -j 2 2>&1 | FileCheck %s
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
 
 struct Noisy {
