@@ -1,0 +1,74 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// After `let p = u.as_mut_ptr();`, `p` points at the element 0 of `u`. So the prover reads `*p`
+// as `u[0]` and `p[i]` as `u[i]`, and after `let q = add_mut(p, 1);`, it reads `q[i]` as
+// `u[1 + i]`. This works for a tensor with one dimension and for a `Vec`. A write to `u` changes
+// what a read through `p` gives, as it does when the program runs. The prover proves each
+// `ensures` below.
+// `contracts_that_read_through_a_raw_pointer_that_do_not_hold.vx` has the proofs that it must
+// refuse.
+
+import core::ptr;
+import std::vec;
+
+fn _a_read_through_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let v = unsafe { *p };
+  return v;
+}
+
+fn _an_index_through_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 5i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[1] = 5i64;
+  let v = unsafe { p[1] };
+  return v;
+}
+
+fn _a_pointer_after_an_add(t : Tensor<i64, [4]>) -> i64
+ensures return == 7i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let q = add_mut(p, 1);
+  u[2] = 7i64;
+  let v = unsafe { q[1] };
+  return v;
+}
+
+fn _a_const_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 4i64 {
+  let mut u = t;
+  let p = u.as_ptr();
+  u[3] = 4i64;
+  let v = unsafe { p[3] };
+  return v;
+}
+
+fn _a_read_after_two_writes(t : Tensor<i64, [4]>) -> i64
+ensures return == 7i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  u[0] = 7i64;
+  let v = unsafe { p[0] };
+  return v;
+}
+
+fn _a_vec(n : i64) -> i64
+ensures return == 5i64 {
+  let mut v = Vec<i64>::new();
+  v.push(n);
+  let p = v.as_mut_ptr();
+  v[0] = 5i64;
+  let x = unsafe { p[0] };
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -1914,6 +1914,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
         self.give_local_ids(&mut e, &[]);
         self.read_through_references(&mut e);
+        self.read_through_raw_pointers(&mut e);
         e
     }
 
@@ -1943,6 +1944,7 @@ impl<'a> TypeChecker<'a> {
     /// Adds one fact for the prover.
     pub(crate) fn add_fact(&mut self, fact: Expr) {
         let fact = self.with_local_ids(fact);
+        let fact = self.without_reads_through_raw_pointers(&fact);
         self.consteval
             .constraints
             .push(crate::hir::check_state::Fact::new(fact));

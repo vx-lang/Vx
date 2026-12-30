@@ -1,0 +1,125 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_two_reads_around_a_write' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_two_reads_through_a_field' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_of_another_type' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_that_reads_through_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_read_in_an_argument' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_vec_after_a_move' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_read_in_an_or' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_read_under_a_not' cannot prove postcondition
+//
+// The prover reads `p[i]` as an element of `u` only when it knows that `p` points into `u`, and
+// `p` reads elements of the type of `u`. Each function below asks for a value that the program
+// does not give, so the prover refuses it.
+
+fn _set(q : *mut i64, x : i64) -> i64
+ensures return == x {
+  unsafe { *q = 9i64; }
+  return x;
+}
+
+import std::vec;
+
+// The second read gives 7, so the result is -4.
+fn _two_reads_around_a_write(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let v = unsafe { p[0] };
+  u[0] = 7i64;
+  let w = unsafe { p[0] };
+  return v - w;
+}
+
+// A caller can give a pointer into the tensor behind `r`. Then the write to `r[0]` changes `p[0]`.
+fn _a_pointer_parameter(p : *mut i64, r : &mut Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let v = unsafe { p[0] };
+  r[0] = 7i64;
+  let w = unsafe { p[0] };
+  return v - w;
+}
+
+struct Holder {
+  p : *mut i64,
+}
+
+// A pointer in a field reads the same memory: the second read gives 7, so the result is -4.
+fn _two_reads_through_a_field(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let h = Holder { p : u.as_mut_ptr() };
+  u[0] = 3i64;
+  let v = unsafe { h.p[0] };
+  u[0] = 7i64;
+  let w = unsafe { h.p[0] };
+  return v - w;
+}
+
+// `q[0]` reads the bits of `-1` as a `u64`, which is larger than 5.
+fn _a_pointer_of_another_type(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  let q = p as *mut u64;
+  u[0] = -1i64;
+  let x = unsafe { q[0] };
+  if x > 5u64 {
+    return 1i64;
+  }
+  return 0i64;
+}
+
+// The value reads `u[0]` before the write, so the result is 4.
+fn _a_write_that_reads_through_the_pointer(t : Tensor<i64, [4]>) -> i64
+ensures return == 5i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  u[0] = unsafe { p[0] } + 1i64;
+  return u[0];
+}
+
+// `_set` gets the value of `p[0]` from before its write, and the write sets `u[0]` to 9.
+fn _a_read_in_an_argument(t : Tensor<i64, [4]>) -> i64
+ensures return == 0i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let r = _set(p, unsafe { p[0] });
+  return r - u[0];
+}
+
+// The move keeps the elements in place, so `p` points into `w` now, and the read gives 7.
+fn _a_vec_after_a_move(n : i64) -> i64
+ensures return == 5i64 {
+  let mut v = Vec<i64>::new();
+  v.push(n);
+  v[0] = 5i64;
+  let p = v.as_mut_ptr();
+  let mut w = v;
+  w[0] = 7i64;
+  let x = unsafe { p[0] };
+  return x;
+}
+
+// A caller can give `p[0] == 4` and `n == -1`. The body gets no fact from this `requires`.
+fn _a_read_in_an_or(p : *mut i64, n : i64) -> i64
+requires p[0] > 3i64 || n > 0i64
+ensures return > 0i64 {
+  return n;
+}
+
+// A caller can give `p[0] == 0` and `n == -1`.
+fn _a_read_under_a_not(p : *mut i64, n : i64) -> i64
+requires !(p[0] > 3i64) || n > 0i64
+ensures return > 0i64 {
+  return n;
+}
+
+fn main() -> i32 {
+  return 0;
+}
