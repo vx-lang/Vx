@@ -1,0 +1,416 @@
+//===- a_linked_list_passes_the_cases_of_rusts_linked_list_tests.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Ports the applicable test cases from Rust's standard library LinkedList test suite.
+// Sources: rust-lang/rust 1.98.1, commit 48a229ceaefd4985c50990b14116b6d856af0985,
+// library/alloc/src/collections/linked_list/tests.rs (MIT OR Apache-2.0).
+//
+// The other tests in Rust's `tests.rs` use methods this list does not have (`append`, `split_off`,
+// `Clone`, `PartialEq`, `Ord`, `Debug`, `Send`, cursors, `extract_if`, `contains`, `new_in`, and
+// panic unwinding).
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: test_basic ok
+// CHECK-NEXT: test_iterator ok
+// CHECK-NEXT: test_iterator_double_end ok
+// CHECK-NEXT: test_rev_iter ok
+// CHECK-NEXT: test_mut_iter ok
+// CHECK-NEXT: test_iterator_mut_double_end ok
+// CHECK-NEXT: test_mut_rev_iter ok
+// CHECK-NEXT: test_extend ok
+// CHECK-NEXT: test_into_iter_and_default ok
+// CHECK-NEXT: test_drop ok
+// CHECK-NEXT: test_drop_with_pop ok
+// CHECK-NEXT: test_drop_clear ok
+
+import core::convert;
+import core::default;
+import core::iter;
+import core::mem;
+import core::option;
+import core::sync::atomic;
+import std::box;
+import std::linked_list;
+import std::root;
+import std::string;
+import std::vec;
+
+struct CountedElem {
+  drops : &AtomicI32,
+}
+
+impl Drop for CountedElem {
+  fn drop(self : &mut CountedElem) -> void {
+    let _prev = self.drops.fetch_add(1, AtomicOrdering::SeqCst);
+  }
+}
+
+fn generate_test(zero : i32) -> LinkedList<i32> {
+  let mut v = Vec<i32>::new();
+  for i in 0..7 {
+    v.push(i + zero);
+  }
+  let list : LinkedList<i32> = v.into_iter().collect();
+  return list;
+}
+
+fn assert_pop_box_eq(opt : Option<Box<i32>>, expected : i32) -> void {
+  assert(opt.is_some(), "expected Some(Box)");
+  let b = opt.unwrap();
+  assert(*b.get() == expected, "boxed value mismatch");
+}
+
+fn assert_list_eq_slice(list : &LinkedList<i32>, expected : &Vec<i32>) -> void {
+  assert(list.len() == expected.len(), "length mismatch");
+  let mut i = 0;
+  for elt in list.iter() {
+    assert(*elt == expected.get(i), "element mismatch");
+    i = i + 1;
+  }
+  assert(i == expected.len(), "iterator count mismatch");
+}
+
+// parity: rust:linked_list/test_basic
+fn test_basic(zero : i32) -> void {
+  let mut m = LinkedList<Box<i32>>::new();
+  assert(m.pop_front().is_none(), "empty pop_front");
+  assert(m.pop_back().is_none(), "empty pop_back");
+  assert(m.pop_front().is_none(), "empty pop_front again");
+  let _r1 = m.push_front(Box<i32>::new(1 + zero));
+  assert_pop_box_eq(m.pop_front(), 1 + zero);
+  let _r2 = m.push_back(Box<i32>::new(2 + zero));
+  let _r3 = m.push_back(Box<i32>::new(3 + zero));
+  assert(m.len() == 2 + zero, "len after two pushes");
+  assert_pop_box_eq(m.pop_front(), 2 + zero);
+  assert_pop_box_eq(m.pop_front(), 3 + zero);
+  assert(m.len() == zero, "len after popping both");
+  assert(m.pop_front().is_none(), "pop_front when empty again");
+  let _r4 = m.push_back(Box<i32>::new(1 + zero));
+  let _r5 = m.push_back(Box<i32>::new(3 + zero));
+  let _r6 = m.push_back(Box<i32>::new(5 + zero));
+  let _r7 = m.push_back(Box<i32>::new(7 + zero));
+  assert_pop_box_eq(m.pop_front(), 1 + zero);
+
+  let mut n = LinkedList<i32>::new();
+  let _n1 = n.push_front(2 + zero);
+  let _n2 = n.push_front(3 + zero);
+
+  let front_ref = n.front().unwrap();
+  assert(*front_ref == 3 + zero, "front is 3");
+  let x = n.front_mut().unwrap();
+  assert(*x == 3 + zero, "front_mut is 3");
+  *x = zero;
+
+  let back_ref = n.back().unwrap();
+  assert(*back_ref == 2 + zero, "back is 2");
+  let y = n.back_mut().unwrap();
+  assert(*y == 2 + zero, "back_mut is 2");
+  *y = 1 + zero;
+
+  assert(n.pop_front().unwrap() == zero, "pop_front is 0");
+  assert(n.pop_front().unwrap() == 1 + zero, "pop_front is 1");
+  assert(n.pop_front().is_none(), "pop_front is None");
+  println!("test_basic ok");
+}
+
+// parity: rust:linked_list/test_iterator
+fn test_iterator(zero : i32) -> void {
+  let m = generate_test(zero);
+  let mut count = 0;
+  for pair in m.iter().enumerate() {
+    let i = pair.0;
+    let elt = pair.1;
+    assert((i as i32) + zero == *elt, "iter enumerate mismatch");
+    count = count + 1;
+  }
+  assert(count == 7 + zero, "iter visited all 7");
+
+  // Also check iterator adapter chain with map and sum.
+  let mut sums = LinkedList<i64>::new();
+  for k in 0..7 {
+    let _r = sums.push_back(i64::from(k + zero));
+  }
+  let total = sums.iter().map(| x : &i64 | *x).sum();
+  assert(total == 21i64 + i64::from(zero), "iter map sum mismatch");
+
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter().next().is_none(), "empty iter next");
+  let _r = n.push_front(4 + zero);
+  let mut it = n.iter();
+  assert(it.len() == 1i64 + i64::from(zero), "iter len 1");
+  let v1 = it.next().unwrap();
+  assert(*v1 == 4 + zero, "iter next 4");
+  assert(it.len() == i64::from(zero), "iter len 0");
+  assert(it.next().is_none(), "iter next None");
+  println!("test_iterator ok");
+}
+
+// parity: rust:linked_list/test_iterator_double_end
+fn test_iterator_double_end(zero : i32) -> void {
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter().next().is_none(), "empty double end iter");
+  let _r1 = n.push_front(4 + zero);
+  let _r2 = n.push_front(5 + zero);
+  let _r3 = n.push_front(6 + zero);
+  let mut it = n.iter();
+  assert(it.len() == 3i64 + i64::from(zero), "iter len 3");
+  let v1 = it.next().unwrap();
+  assert(*v1 == 6 + zero, "double end next 6");
+  assert(it.len() == 2i64 + i64::from(zero), "iter len 2");
+  let v2 = it.next_back().unwrap();
+  assert(*v2 == 4 + zero, "double end next_back 4");
+  assert(it.len() == 1i64 + i64::from(zero), "iter len 1");
+  let v3 = it.next_back().unwrap();
+  assert(*v3 == 5 + zero, "double end next_back 5");
+  assert(it.len() == i64::from(zero), "iter len 0");
+  assert(it.next_back().is_none(), "double end next_back None");
+  assert(it.next().is_none(), "double end next None");
+  println!("test_iterator_double_end ok");
+}
+
+// parity: rust:linked_list/test_rev_iter
+fn test_rev_iter(zero : i32) -> void {
+  let m = generate_test(zero);
+  let mut count = 0;
+  for pair in m.iter().rev().enumerate() {
+    let i = pair.0;
+    let elt = pair.1;
+    assert((6i64 - i) as i32 + zero == *elt, "rev iter mismatch");
+    count = count + 1;
+  }
+  assert(count == 7 + zero, "rev iter visited all 7");
+
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter().rev().next().is_none(), "empty rev iter");
+  let _r = n.push_front(4 + zero);
+  let mut it = n.iter().rev();
+  assert(it.len() == 1i64 + i64::from(zero), "rev iter len 1");
+  let v1 = it.next().unwrap();
+  assert(*v1 == 4 + zero, "rev iter next 4");
+  assert(it.len() == i64::from(zero), "rev iter len 0");
+  assert(it.next().is_none(), "rev iter next None");
+  println!("test_rev_iter ok");
+}
+
+// parity: rust:linked_list/test_mut_iter
+fn test_mut_iter(zero : i32) -> void {
+  let mut m = generate_test(zero);
+  let mut len = m.len();
+  for pair in m.iter_mut().enumerate() {
+    let i = pair.0;
+    let elt = pair.1;
+    assert((i as i32) + zero == *elt, "mut iter mismatch");
+    *elt = *elt + 10;
+    len = len - 1;
+  }
+  assert(len == zero, "mut iter count");
+  let mut check_i = 0;
+  for elt in m.iter() {
+    assert(*elt == check_i + 10 + zero, "mut iter write persisted");
+    check_i = check_i + 1;
+  }
+
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter_mut().next().is_none(), "empty iter_mut");
+  let _r1 = n.push_front(4 + zero);
+  let _r2 = n.push_back(5 + zero);
+  let mut it = n.iter_mut();
+  assert(it.len() == 2i64 + i64::from(zero), "iter_mut len 2");
+  assert(it.next().is_some(), "iter_mut first");
+  assert(it.next().is_some(), "iter_mut second");
+  assert(it.len() == i64::from(zero), "iter_mut len 0");
+  assert(it.next().is_none(), "iter_mut done");
+  println!("test_mut_iter ok");
+}
+
+// parity: rust:linked_list/test_iterator_mut_double_end
+fn test_iterator_mut_double_end(zero : i32) -> void {
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter_mut().next_back().is_none(), "empty iter_mut next_back");
+  let _r1 = n.push_front(4 + zero);
+  let _r2 = n.push_front(5 + zero);
+  let _r3 = n.push_front(6 + zero);
+  let mut it = n.iter_mut();
+  assert(it.len() == 3i64 + i64::from(zero), "iter_mut de len 3");
+  let a = it.next().unwrap();
+  assert(*a == 6 + zero, "iter_mut de next 6");
+  *a = 60 + zero;
+  assert(it.len() == 2i64 + i64::from(zero), "iter_mut de len 2");
+  let b = it.next_back().unwrap();
+  assert(*b == 4 + zero, "iter_mut de next_back 4");
+  *b = 40 + zero;
+  assert(it.len() == 1i64 + i64::from(zero), "iter_mut de len 1");
+  let c = it.next_back().unwrap();
+  assert(*c == 5 + zero, "iter_mut de next_back 5");
+  *c = 50 + zero;
+  assert(it.len() == i64::from(zero), "iter_mut de len 0");
+  assert(it.next_back().is_none(), "iter_mut de next_back None");
+  assert(it.next().is_none(), "iter_mut de next None");
+
+  assert(n.pop_front().unwrap() == 60 + zero, "mutated front");
+  assert(n.pop_front().unwrap() == 50 + zero, "mutated middle");
+  assert(n.pop_front().unwrap() == 40 + zero, "mutated back");
+  println!("test_iterator_mut_double_end ok");
+}
+
+// parity: rust:linked_list/test_mut_rev_iter
+fn test_mut_rev_iter(zero : i32) -> void {
+  let mut m = generate_test(zero);
+  let mut count = 0;
+  for pair in m.iter_mut().rev().enumerate() {
+    let i = pair.0;
+    let elt = pair.1;
+    assert((6i64 - i) as i32 + zero == *elt, "mut rev iter mismatch");
+    *elt = *elt * 2;
+    count = count + 1;
+  }
+  assert(count == 7 + zero, "mut rev iter count");
+  let mut k = 0;
+  for elt in m.iter() {
+    assert(*elt == (k + zero) * 2, "mut rev iter write persisted");
+    k = k + 1;
+  }
+
+  let mut n = LinkedList<i32>::new();
+  assert(n.iter_mut().rev().next().is_none(), "empty mut rev iter");
+  let _r = n.push_front(4 + zero);
+  let mut it = n.iter_mut().rev();
+  assert(it.next().is_some(), "mut rev iter single");
+  assert(it.next().is_none(), "mut rev iter done");
+  println!("test_mut_rev_iter ok");
+}
+
+// parity: rust:linked_list/test_extend
+fn test_extend(zero : i32) -> void {
+  let mut a = LinkedList<i32>::new();
+  let _r = a.push_back(1 + zero);
+  let mut v = Vec<i32>::new();
+  v.push(2 + zero);
+  v.push(3 + zero);
+  v.push(4 + zero);
+  let rc1 = a.extend(v.into_iter());
+  assert(rc1 == zero, "extend returns 0");
+
+  let mut exp1 = Vec<i32>::new();
+  exp1.push(1 + zero);
+  exp1.push(2 + zero);
+  exp1.push(3 + zero);
+  exp1.push(4 + zero);
+  assert_list_eq_slice(&a, &exp1);
+
+  let mut v2 = Vec<i32>::new();
+  v2.push(5 + zero);
+  v2.push(6 + zero);
+  v2.push(7 + zero);
+  let b : LinkedList<i32> = v2.into_iter().collect();
+  let rc2 = a.extend(b.into_iter());
+  assert(rc2 == zero, "extend from list returns 0");
+
+  let mut exp2 = Vec<i32>::new();
+  for k in 1..8 {
+    exp2.push(k + zero);
+  }
+  assert_list_eq_slice(&a, &exp2);
+
+  let rc3 = a.extend_one(8 + zero);
+  assert(rc3 == zero, "extend_one returns 0");
+  exp2.push(8 + zero);
+  assert_list_eq_slice(&a, &exp2);
+  println!("test_extend ok");
+}
+
+fn test_into_iter_and_default(zero : i32) -> void {
+  let d : LinkedList<i32> = LinkedList<i32>::default();
+  assert(d.is_empty(), "default is empty");
+  assert(d.len() == zero, "default len 0");
+
+  let mut list = LinkedList<i32>::new();
+  let _r1 = list.push_back(10 + zero);
+  let _r2 = list.push_back(20 + zero);
+  let _r3 = list.push_back(30 + zero);
+  let mut it = list.into_iter();
+  assert(it.len() == 3i64 + i64::from(zero), "into_iter len 3");
+  assert(it.next().unwrap() == 10 + zero, "into_iter next 10");
+  assert(it.len() == 2i64 + i64::from(zero), "into_iter len 2");
+  assert(it.next_back().unwrap() == 30 + zero, "into_iter next_back 30");
+  assert(it.len() == 1i64 + i64::from(zero), "into_iter len 1");
+  assert(it.next().unwrap() == 20 + zero, "into_iter next 20");
+  assert(it.len() == i64::from(zero), "into_iter len 0");
+  assert(it.next().is_none(), "into_iter next None");
+  assert(it.next_back().is_none(), "into_iter next_back None");
+  println!("test_into_iter_and_default ok");
+}
+
+// parity: rust:linked_list/test_drop
+fn test_drop(zero : i32) -> void {
+  let drops = AtomicI32::new(zero);
+  let mut ring = LinkedList<CountedElem>::new();
+  let _r1 = ring.push_back(CountedElem { drops : &drops });
+  let _r2 = ring.push_front(CountedElem { drops : &drops });
+  let _r3 = ring.push_back(CountedElem { drops : &drops });
+  let _r4 = ring.push_front(CountedElem { drops : &drops });
+  drop(ring);
+  assert(drops.load(AtomicOrdering::SeqCst) == 4 + zero, "test_drop count");
+  println!("test_drop ok");
+}
+
+// parity: rust:linked_list/test_drop_with_pop
+fn test_drop_with_pop(zero : i32) -> void {
+  let drops = AtomicI32::new(zero);
+  let mut ring = LinkedList<CountedElem>::new();
+  let _r1 = ring.push_back(CountedElem { drops : &drops });
+  let _r2 = ring.push_front(CountedElem { drops : &drops });
+  let _r3 = ring.push_back(CountedElem { drops : &drops });
+  let _r4 = ring.push_front(CountedElem { drops : &drops });
+
+  drop(ring.pop_back());
+  drop(ring.pop_front());
+  assert(drops.load(AtomicOrdering::SeqCst) == 2 + zero, "test_drop_with_pop after pops");
+
+  drop(ring);
+  assert(drops.load(AtomicOrdering::SeqCst) == 4 + zero, "test_drop_with_pop after drop");
+  println!("test_drop_with_pop ok");
+}
+
+// parity: rust:linked_list/test_drop_clear
+fn test_drop_clear(zero : i32) -> void {
+  let drops = AtomicI32::new(zero);
+  let mut ring = LinkedList<CountedElem>::new();
+  let _r1 = ring.push_back(CountedElem { drops : &drops });
+  let _r2 = ring.push_front(CountedElem { drops : &drops });
+  let _r3 = ring.push_back(CountedElem { drops : &drops });
+  let _r4 = ring.push_front(CountedElem { drops : &drops });
+
+  ring.clear();
+  assert(drops.load(AtomicOrdering::SeqCst) == 4 + zero, "test_drop_clear after clear");
+
+  drop(ring);
+  assert(drops.load(AtomicOrdering::SeqCst) == 4 + zero, "test_drop_clear after drop");
+  println!("test_drop_clear ok");
+}
+
+fn run(n : i32) -> void {
+  let zero = n - 1;
+  test_basic(zero);
+  test_iterator(zero);
+  test_iterator_double_end(zero);
+  test_rev_iter(zero);
+  test_mut_iter(zero);
+  test_iterator_mut_double_end(zero);
+  test_mut_rev_iter(zero);
+  test_extend(zero);
+  test_into_iter_and_default(zero);
+  test_drop(zero);
+  test_drop_with_pop(zero);
+  test_drop_clear(zero);
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let _r = root;
+  run(args.len());
+  return 0;
+}
