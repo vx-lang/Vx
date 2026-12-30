@@ -17,6 +17,7 @@
 // Ed25519. So `compress` wipes `w` before it returns, and the `Drop` of `Sha256` and `Sha512` wipes
 // the state and the block. `wipe` of `core::reset` writes zeros that the optimizer keeps.
 //===----------------------------------------------------------------------===//
+import core::clone;
 import core::convert;
 import core::num;
 import core::reset;
@@ -108,6 +109,29 @@ impl Drop for Sha256 {
   fn drop(self : &mut Sha256) -> void {
     self.h.wipe();
     self.block.wipe();
+  }
+}
+
+// A clone gets its own copy of the state and the block, so each hash goes on alone. HMAC can hash
+// the key block once and clone that state for each message.
+impl Clone for Sha256 {
+  fn clone(self : &Sha256) -> Sha256 {
+    let mut h = Tensor<u32, [8]>::new();
+    for i in 0..8 {
+      h[i] = self.h[i];
+    }
+    let mut block = Tensor<u8, [64]>::new();
+    for i in 0..64 {
+      block[i] = self.block[i];
+    }
+    return Sha256 {
+      h : h,
+      block : block,
+      pos : self.pos,
+      bytes : self.bytes,
+      out : self.out,
+      finished : self.finished
+    };
   }
 }
 
@@ -263,6 +287,29 @@ impl Drop for Sha512 {
   fn drop(self : &mut Sha512) -> void {
     self.h.wipe();
     self.block.wipe();
+  }
+}
+
+// A clone gets its own copy of the state and the block, so each hash goes on alone. HMAC can hash
+// the key block once and clone that state for each message.
+impl Clone for Sha512 {
+  fn clone(self : &Sha512) -> Sha512 {
+    let mut h = Tensor<u64, [8]>::new();
+    for i in 0..8 {
+      h[i] = self.h[i];
+    }
+    let mut block = Tensor<u8, [128]>::new();
+    for i in 0..128 {
+      block[i] = self.block[i];
+    }
+    return Sha512 {
+      h : h,
+      block : block,
+      pos : self.pos,
+      bytes : self.bytes,
+      out : self.out,
+      finished : self.finished
+    };
   }
 }
 
