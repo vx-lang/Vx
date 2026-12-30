@@ -1274,9 +1274,31 @@ fn link_program(
     cross_link: Option<&CrossLinkConfig>,
 ) -> Result<String, String> {
     // A sysroot is only supplied for a foreign target. Host LLVM runner libraries,
-    // compiler-built shims, and dispatch plugins cannot be linked into that target.
+    // compiler-built shims, and the compiler's own dispatch plugin cannot be linked into
+    // that target.
     let is_cross_link = cross_link.is_some();
-    let lib_npu = dispatch_library_path();
+    // A foreign link uses only a target dispatch library named by VX_DISPATCH_LIB.
+    // The compiler's own dispatch library is built for the host and must not be linked.
+    let lib_npu: Option<String> = if is_cross_link {
+        match std::env::var("VX_DISPATCH_LIB") {
+            Ok(val) if !val.trim().is_empty() => {
+                if !std::path::Path::new(&val).is_file() {
+                    return Err(format!(
+                        "VX_DISPATCH_LIB '{}' is not a file (build the dispatch backend for the target and set VX_DISPATCH_LIB)",
+                        val
+                    ));
+                }
+                Some(val)
+            }
+            _ => None,
+        }
+    } else {
+        Some(dispatch_library_path())
+    };
+    let target_os = target
+        .map(|spec| triple_arch_and_os(spec.triple).1)
+        .unwrap_or(std::env::consts::OS);
+
     if progress {
         println!("[JIT] Linking executable...");
     }
@@ -1372,10 +1394,7 @@ fn link_program(
     // symbol when the program starts, and the symbols of the program are still checked here.
     // A cross link names target runner libraries. They can leave references for the target
     // loader to resolve at program start.
-    let target_is_linux = target
-        .map(|spec| triple_arch_and_os(spec.triple).1 == "linux")
-        .unwrap_or(cfg!(target_os = "linux"));
-    if target_is_linux {
+    if target_os == "linux" {
         clang_cmd.arg("-Wl,--allow-shlib-undefined");
     }
 
@@ -1390,13 +1409,21 @@ fn link_program(
     // containing a non-CPU `spawn on` calls. macOS gets the ANE/AMX backend
     // (runtime/npu_dispatch.mm); other platforms get the portable host shim
     // (runtime/host_dispatch.cpp). Both call outlined kernels through libffi.
-    // Existence, not just non-emptiness. The default is an absolute path into the OUT_DIR of the
-    // machine that BUILT this compiler, so in an installed toolchain it names a file that was
-    // never shipped -- and handing clang a path that is not there fails the link outright with
-    // "no such file or directory", rather than falling back to host execution. The sibling
-    // resolution in `shared_library_paths` has always checked this; the link path had not.
-    if !is_cross_link && !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
-        clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&lib_npu)));
+    // A native link resolves the compiler's own dispatch library; a foreign link
+    // uses only VX_DISPATCH_LIB, resolved and checked above. Existence, not just
+    // non-emptiness. The default is an absolute path into the OUT_DIR of the
+    // machine that BUILT this compiler, so in an installed toolchain it names a file
+    // that was never shipped -- and handing clang a path that is not there fails
+    // the link outright with "no such file or directory", rather than falling back
+    // to host execution. The sibling resolution in `shared_library_paths` has
+    // always checked this; the link path had not.
+    if let Some(lib_npu) = lib_npu
+        .as_deref()
+        .filter(|path| !path.is_empty() && std::path::Path::new(path).exists())
+    {
+        if !is_cross_link {
+            clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(lib_npu)));
+        }
         // Linked only if the program actually uses it. A program with no
         // `spawn on` never calls the plugin, and a dispatch backend linked
         // anyway drags its whole vendor runtime into every binary -- which is
@@ -1408,10 +1435,9 @@ fn link_program(
         // the flag that does it is the linker's, so it differs by platform.
         // `dispatch_backend_link_args` holds that difference where a test can
         // read it back on a machine that is not the one being linked for.
-        clang_cmd.args(dispatch_backend_link_args(
-            std::env::consts::OS,
-            lib_npu.as_str(),
-        ));
+        clang_cmd.args(dispatch_backend_link_args(target_os, lib_npu));
+        // A foreign link resolves -lffi from the target sysroot; it must carry libffi
+        // built for the target.
         clang_cmd.arg("-lffi");
 
         // The dispatcher resolves the outlined kernel with
@@ -1423,7 +1449,7 @@ fn link_program(
         // program is the exception and keeps the whole table, because
         // ThreadSanitizer's interceptors live in it.
         clang_cmd.args(outlined_kernel_link_args(
-            std::env::consts::OS,
+            target_os,
             scratch,
             thread_sanitizer,
         )?);
@@ -1434,7 +1460,7 @@ fn link_program(
         // plugin itself opens the CUDA runtime of CUDA 13 or 12 with dlopen, so any other
         // program runs on a machine with either version.
         if let Some(cuda_libdir) = option_env!("VX_CUDA_LIBDIR") {
-            if lib_npu.contains("vx_cuda_dispatch") && !cuda_libdir.is_empty() {
+            if !is_cross_link && lib_npu.contains("vx_cuda_dispatch") && !cuda_libdir.is_empty() {
                 clang_cmd.arg(format!("-L{cuda_libdir}"));
                 clang_cmd.arg(format!("-Wl,-rpath,{cuda_libdir}"));
                 clang_cmd.args([

@@ -52,6 +52,63 @@ fn write_riscv_program(dir: &Path) {
     .unwrap();
 }
 
+/// A fake clang that records the link arguments it receives.
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+fn write_fake_clang(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let clang_log = dir.join("clang-arguments");
+    let fake_clang = dir.join("fake-clang");
+    std::fs::write(
+        &fake_clang,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CLANG_ARGS_LOG\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&fake_clang).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake_clang, permissions).unwrap();
+    (fake_clang, clang_log)
+}
+
+/// The files a cross link reads for RISC-V, except for the dispatch library.
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+struct CrossLinkInputs {
+    sysroot: PathBuf,
+    gcc_toolchain: PathBuf,
+    runtime_dir: PathBuf,
+    runtime_library: PathBuf,
+    target_mlir_dir: PathBuf,
+}
+
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+fn write_cross_link_inputs(dir: &Path) -> CrossLinkInputs {
+    let inputs = CrossLinkInputs {
+        sysroot: dir.join("sysroot"),
+        gcc_toolchain: dir.join("gcc"),
+        runtime_dir: dir.join("runtime"),
+        runtime_library: dir.join("runtime").join("libvx_std_core.so"),
+        target_mlir_dir: dir.join("target_mlir"),
+    };
+    for path in [
+        &inputs.sysroot,
+        &inputs.gcc_toolchain,
+        &inputs.runtime_dir,
+        &inputs.target_mlir_dir,
+    ] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(&inputs.runtime_library, "").unwrap();
+    for name in [
+        "libmlir_c_runner_utils.so",
+        "libmlir_runner_utils.so",
+        "libmlir_float16_utils.so",
+        "libvx_mlir_shims.so",
+    ] {
+        std::fs::write(inputs.target_mlir_dir.join(name), "").unwrap();
+    }
+    inputs
+}
+
 /// Check that vxc refused to build, said to use `-o`, and left each source as it was.
 fn assert_refused_and_sources_kept(dir: &Path, built: &std::process::Output, sources: &[&str]) {
     assert!(!built.status.success(), "vxc wrote a program over a source");
@@ -210,45 +267,16 @@ fn a_missing_cross_runtime_fails_before_compilation() {
     assert!(!built.status.success());
 }
 
-/// vxc passes RISC-V link options to clang without host-only libraries.
+/// vxc passes RISC-V target options, including target dispatch and libffi, without host libraries.
 #[cfg(all(unix, not(target_arch = "riscv64")))]
 #[test]
 fn a_riscv_link_passes_target_arguments_without_host_libraries() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = empty_dir("emit_exe_riscv_cross_link");
     write_riscv_program(&dir);
-    let sysroot = dir.join("sysroot");
-    let gcc_toolchain = dir.join("gcc");
-    let runtime_dir = dir.join("runtime");
-    let runtime_library = runtime_dir.join("libvx_std_core.so");
-    let dispatch_library = dir.join("host_dispatch.so");
-    let target_mlir_dir = dir.join("target_mlir");
-    let target_mlir_libraries = [
-        "libmlir_c_runner_utils.so",
-        "libmlir_runner_utils.so",
-        "libmlir_float16_utils.so",
-        "libvx_mlir_shims.so",
-    ];
-    for path in [&sysroot, &gcc_toolchain, &runtime_dir, &target_mlir_dir] {
-        std::fs::create_dir(path).unwrap();
-    }
-    std::fs::write(&runtime_library, "").unwrap();
-    std::fs::write(&dispatch_library, "").unwrap();
-    for name in target_mlir_libraries {
-        std::fs::write(target_mlir_dir.join(name), "").unwrap();
-    }
-
-    let clang_log = dir.join("clang-arguments");
-    let fake_clang = dir.join("fake-clang");
-    std::fs::write(
-        &fake_clang,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CLANG_ARGS_LOG\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&fake_clang).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_clang, permissions).unwrap();
+    let inputs = write_cross_link_inputs(&dir);
+    let target_dispatch = dir.join("libvx_target_dispatch.so");
+    std::fs::write(&target_dispatch, "").unwrap();
+    let (fake_clang, clang_log) = write_fake_clang(&dir);
 
     let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
         .current_dir(&dir)
@@ -263,11 +291,11 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
         ])
         .env("CLANG_PATH", &fake_clang)
         .env("CLANG_ARGS_LOG", &clang_log)
-        .env("VX_SYSROOT", &sysroot)
-        .env("VX_GCC_TOOLCHAIN", &gcc_toolchain)
-        .env("VX_RUNTIME_LIB_DIR", &runtime_dir)
-        .env("VX_MLIR_RUNNER_LIB_DIR", &target_mlir_dir)
-        .env("VX_DISPATCH_LIB", &dispatch_library)
+        .env("VX_SYSROOT", &inputs.sysroot)
+        .env("VX_GCC_TOOLCHAIN", &inputs.gcc_toolchain)
+        .env("VX_RUNTIME_LIB_DIR", &inputs.runtime_dir)
+        .env("VX_MLIR_RUNNER_LIB_DIR", &inputs.target_mlir_dir)
+        .env("VX_DISPATCH_LIB", &target_dispatch)
         .output()
         .expect("failed to run vxc");
     assert!(
@@ -294,16 +322,20 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
         "clang did not select LLD: {args:?}"
     );
     assert!(
-        args.windows(2)
-            .any(|pair| { pair[0] == "--sysroot" && pair[1] == sysroot.display().to_string() }),
+        args.windows(2).any(|pair| {
+            pair[0] == "--sysroot" && pair[1] == inputs.sysroot.display().to_string()
+        }),
         "clang did not get the sysroot: {args:?}"
     );
     assert!(
-        args.contains(&format!("--gcc-toolchain={}", gcc_toolchain.display())),
+        args.contains(&format!(
+            "--gcc-toolchain={}",
+            inputs.gcc_toolchain.display()
+        )),
         "clang did not get the GCC toolchain: {args:?}"
     );
     assert!(
-        args.contains(&runtime_library.to_string_lossy().into_owned()),
+        args.contains(&inputs.runtime_library.to_string_lossy().into_owned()),
         "clang did not get the target runtime: {args:?}"
     );
     for name in [
@@ -311,7 +343,8 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
         "libmlir_runner_utils",
         "libvx_mlir_shims",
     ] {
-        let target = target_mlir_dir
+        let target = inputs
+            .target_mlir_dir
             .join(format!("{name}.so"))
             .to_string_lossy()
             .into_owned();
@@ -322,17 +355,142 @@ fn a_riscv_link_passes_target_arguments_without_host_libraries() {
             "clang did not get exactly the target MLIR input '{name}': {args:?}"
         );
     }
+    let target_dispatch_arg = target_dispatch.to_string_lossy().into_owned();
+    let matching: Vec<_> = args
+        .iter()
+        .filter(|arg| arg.contains("libvx_target_dispatch.so"))
+        .collect();
+    assert_eq!(
+        matching,
+        vec![&target_dispatch_arg],
+        "clang did not get exactly the target dispatch library: {args:?}"
+    );
+    assert!(
+        args.contains(&"-lffi".to_string()),
+        "clang did not link target libffi for the dispatch backend: {args:?}"
+    );
+    assert!(
+        args.contains(&"-Wl,--as-needed".to_string())
+            && args.contains(&"-Wl,--no-as-needed".to_string()),
+        "clang did not keep an unused target dispatch backend out of the link: {args:?}"
+    );
+    assert!(
+        args.contains(&"-Wl,--export-dynamic-symbol=_vx_ciface_*".to_string()),
+        "clang did not export the outlined kernels for the target Linux loader: {args:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("-Wl,--version-script=")),
+        "clang did not get the kernel export version script: {args:?}"
+    );
     assert!(
         !args.iter().any(|arg| arg.contains("libmlir_float16_utils")),
         "clang got the float16 library, which the target loader finds at run time: {args:?}"
     );
     assert!(
-        !args.iter().any(|arg| arg.contains("host_dispatch.so")),
-        "clang got the host dispatch library: {args:?}"
-    );
-    assert!(
         !args.iter().any(|arg| arg.contains("-Wl,-rpath")),
         "clang got a host rpath: {args:?}"
+    );
+}
+
+/// Without VX_DISPATCH_LIB, a RISC-V link must not fall back to the compiler's host dispatch
+/// library or link host libffi.
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+#[test]
+fn a_riscv_link_without_a_dispatch_library_omits_dispatch_and_libffi() {
+    let dir = empty_dir("emit_exe_riscv_cross_link_no_dispatch");
+    write_riscv_program(&dir);
+    let inputs = write_cross_link_inputs(&dir);
+    let (fake_clang, clang_log) = write_fake_clang(&dir);
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env("CLANG_PATH", &fake_clang)
+        .env("CLANG_ARGS_LOG", &clang_log)
+        .env("VX_SYSROOT", &inputs.sysroot)
+        .env("VX_GCC_TOOLCHAIN", &inputs.gcc_toolchain)
+        .env("VX_RUNTIME_LIB_DIR", &inputs.runtime_dir)
+        .env("VX_MLIR_RUNNER_LIB_DIR", &inputs.target_mlir_dir)
+        .env_remove("VX_DISPATCH_LIB")
+        .output()
+        .expect("failed to run vxc");
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let args = std::fs::read_to_string(&clang_log)
+        .expect("vxc did not call the fake clang")
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        !args.iter().any(|arg| {
+            Path::new(arg)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("dispatch"))
+        }),
+        "clang got a host dispatch library: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|arg| arg == "-lffi"),
+        "clang linked libffi without a dispatch library: {args:?}"
+    );
+}
+
+/// A VX_DISPATCH_LIB that names no file is an error, not a quiet fallback to the host library.
+#[cfg(all(unix, not(target_arch = "riscv64")))]
+#[test]
+fn a_missing_target_dispatch_library_is_refused_before_clang() {
+    let dir = empty_dir("emit_exe_riscv_missing_dispatch");
+    write_riscv_program(&dir);
+    let inputs = write_cross_link_inputs(&dir);
+    let (fake_clang, clang_log) = write_fake_clang(&dir);
+    let missing_dispatch = dir.join("missing-dispatch.so");
+
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env("CLANG_PATH", &fake_clang)
+        .env("CLANG_ARGS_LOG", &clang_log)
+        .env("VX_SYSROOT", &inputs.sysroot)
+        .env("VX_GCC_TOOLCHAIN", &inputs.gcc_toolchain)
+        .env("VX_RUNTIME_LIB_DIR", &inputs.runtime_dir)
+        .env("VX_MLIR_RUNNER_LIB_DIR", &inputs.target_mlir_dir)
+        .env("VX_DISPATCH_LIB", &missing_dispatch)
+        .output()
+        .expect("failed to run vxc");
+    assert!(
+        !built.status.success(),
+        "vxc linked with a missing target dispatch library"
+    );
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("VX_DISPATCH_LIB") && stderr.contains("missing-dispatch.so"),
+        "the error does not name the missing dispatch library: {stderr}"
+    );
+    assert!(
+        !clang_log.exists(),
+        "vxc called clang with a missing target dispatch library"
     );
 }
 

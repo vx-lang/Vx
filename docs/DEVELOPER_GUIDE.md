@@ -150,8 +150,16 @@ tracks building these libraries in `scripts/provision/build_llvm.sh`.
 
 A Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
 `/usr/<triple>`. The sysroot and a QEMU `-L` loader prefix are separate settings. Cross-linking uses
-`-fuse-ld=lld`, so `ld.lld` must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch
-libraries. Programs that use dispatch need target-built versions. `--run` remains native-only.
+`-fuse-ld=lld`, so `ld.lld` must be on `PATH`.
+
+A program that uses dispatch needs a dispatch library built for the target. Set `VX_DISPATCH_LIB` to
+that library's path. A foreign link uses that library and never falls back to the compiler's own
+host dispatch library; without `VX_DISPATCH_LIB`, the link omits dispatch. When it links a dispatch
+library, vxc also adds `-lffi`, so the target sysroot must contain libffi built for the target. vxc
+adds no rpath to a foreign executable. The target loader finds the dispatch library and libffi
+through `LD_LIBRARY_PATH` or the target library directory. Give the dispatch library a SONAME (for
+example,
+`-Wl,-soname,libvx_host_dispatch.so`) so `LD_LIBRARY_PATH` can find it. `--run` remains native-only.
 
 ## What `vxc` can be asked to do
 
