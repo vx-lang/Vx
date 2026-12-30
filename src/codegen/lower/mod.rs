@@ -998,10 +998,10 @@ pub(crate) fn lower_usize_checked<'c>(
     Ok(Some(result.result(0)?.into()))
 }
 
-/// Before `a + b`, `a - b` or `a * b` on two tensors of `usize` of rank `rank`, trap through
-/// `cf.assert` unless every element of the result fits. A `linalg.generic` of its own reduces
-/// the check of each element to one bit, so the loop of the operation keeps a body with no side
-/// effects.
+/// Before `a + b`, `a - b` or `a * b` on two tensors of `usize` of rank `rank`, or on such a
+/// tensor and a number, trap through `cf.assert` unless every element of the result fits. A
+/// `linalg.generic` of its own reduces the check of each element to one bit, so the loop of the
+/// operation keeps a body with no side effects.
 pub(crate) fn check_usize_elements<'c>(
     gen: &MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
@@ -1010,6 +1010,10 @@ pub(crate) fn check_usize_elements<'c>(
     b: melior::ir::Value<'c, 'c>,
     rank: usize,
 ) -> Result<(), LowerError> {
+    assert!(
+        *op != BinaryOp::Shl,
+        "usize left shift on elements needs its count masked modulo 64"
+    );
     let ctx = gen.context;
     let loc = gen.loc();
     let (i1_ty, i64_ty) = (gen.i1_ty, gen.i64_ty);
@@ -1072,6 +1076,13 @@ pub(crate) fn check_usize_elements<'c>(
             .ok_or_else(|| LowerError::from(format!("an affine map of rank {rank} did not parse")))
     };
     let (whole, one) = (map(&dims)?, map("")?);
+    let map_of = |v: melior::ir::Value<'c, 'c>| {
+        if crate::codegen::generator::is_any_memref(v.r#type()) {
+            whole
+        } else {
+            one
+        }
+    };
     let reduction = Attribute::parse(ctx, "#linalg.iterator_type<reduction>")
         .ok_or_else(|| LowerError::from("the iterator type did not parse".to_string()))?;
     block.append_operation(
@@ -1084,7 +1095,7 @@ pub(crate) fn check_usize_elements<'c>(
                 ),
                 (
                     Identifier::new(ctx, "indexing_maps"),
-                    ArrayAttribute::new(ctx, &[whole, whole, one]).into(),
+                    ArrayAttribute::new(ctx, &[map_of(a), map_of(b), one]).into(),
                 ),
                 (
                     Identifier::new(ctx, "iterator_types"),

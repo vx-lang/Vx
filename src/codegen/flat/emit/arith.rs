@@ -67,6 +67,24 @@ fn usize_fits(
     })
 }
 
+/// The ops that mask a shift count `n` modulo the bit width of `e`, for the body of a
+/// `linalg.generic`. Returns the masked value's name and the MLIR lines.
+fn mask_shift_count(prefix: &str, e: &ElementType, n: &str) -> (String, String) {
+    let width = int_bits(e).expect("a shift of integers");
+    assert!(
+        width.is_power_of_two(),
+        "a shift of `{e}`: the amount needs `arith.remui` by {width}, not an `and`"
+    );
+    let et = mlir_scalar(e).expect("a shift of an integer with an MLIR form");
+    let count = format!("{prefix}k");
+    let ops = format!(
+        "    {prefix}m = arith.constant {} : {et}\n    \
+         {count} = arith.andi {n}, {prefix}m : {et}\n",
+        width - 1
+    );
+    (count, ops)
+}
+
 impl FnEmit<'_> {
     /// `v[i] = x` on a vector: a `vector.insert` of the scalar `operand2` at lane `imm`.
     pub(crate) fn op_vector_insert(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
@@ -403,34 +421,43 @@ impl FnEmit<'_> {
         true
     }
 
-    /// Before `a + b`, `a - b` or `a * b` on two tensors of `usize`, trap through `cf.assert`
-    /// unless every element of the result fits. A loop of its own reduces the check of each
-    /// element to one bit, so the loop of the operation keeps a body with no side effects.
+    /// Before `+`, `-`, `*` or `<<` on `usize`, where one operand or both are tensors, trap
+    /// through `cf.assert` unless every element of the result fits. Each operand comes with its
+    /// type and whether it is a tensor. A loop of its own reduces the check of each element to
+    /// one bit, so the loop of the operation keeps a body with no side effects.
     fn check_usize_elements(
         &mut self,
         idx: usize,
         op: Opcode,
-        (a, ma): (&str, &str),
-        (b, mb): (&str, &str),
+        (a, ma, ta): (&str, &str, bool),
+        (b, mb, tb): (&str, &str, bool),
         rank: usize,
     ) {
         let p = format!("%u{idx}");
         let (x, y) = (format!("{p}x"), format!("{p}y"));
-        let Some((check, failure)) = usize_fits(&format!("{p}e"), op, &x, &y, None) else {
+        // A shift takes its count modulo 64, so the check reads that count.
+        let (count, mask) = if op == Opcode::Shl {
+            mask_shift_count(&format!("{p}s"), &ElementType::USize, &y)
+        } else {
+            (y.clone(), String::new())
+        };
+        let Some((check, failure)) = usize_fits(&format!("{p}e"), op, &x, &count, None) else {
             return;
         };
         let dims: Vec<String> = (0..rank).map(|i| format!("d{i}")).collect();
         let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
         let one = format!("affine_map<({}) -> ()>", dims.join(", "));
+        let map = |tensor: bool| if tensor { &whole } else { &one };
+        let (map_a, map_b) = (map(ta), map(tb));
         let iters = vec!["\"reduction\""; rank].join(", ");
         self.body += &format!(
             "  {p}acc = memref.alloc() : memref<i1>\n  \
              {p}true = arith.constant true\n  \
              memref.store {p}true, {p}acc[] : memref<i1>\n  \
-             linalg.generic {{indexing_maps = [{whole}, {whole}, {one}], iterator_types = [{iters}]}} \
+             linalg.generic {{indexing_maps = [{map_a}, {map_b}, {one}], iterator_types = [{iters}]}} \
              ins({a}, {b} : {ma}, {mb}) outs({p}acc : memref<i1>) {{\n  \
              ^bb0({x}: i64, {y}: i64, {p}in: i1):\n\
-             {check}  \
+             {mask}{check}  \
              {p}and = arith.andi {p}in, {p}eok : i1\n  \
              linalg.yield {p}and : i1\n  \
              }}\n  \
@@ -524,13 +551,13 @@ impl FnEmit<'_> {
                 (n, memty)
             }
         };
+        if *elem == ElementType::USize {
+            self.check_usize_elements(idx, ins.opcode, (&a, &ma, ta), (&b, &mb, tb), shape.len());
+        }
         if named {
             let op = element_op_of(ins.opcode, elem)
                 .and_then(|o| o.linalg)
                 .ok_or(crate::emitter_gap!())?;
-            if *elem == ElementType::USize {
-                self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
-            }
             self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({n} : {memty})\n");
         } else {
             // The operation on one element, as on two numbers: `%`, the bitwise operators and
@@ -573,13 +600,8 @@ impl FnEmit<'_> {
             let mut xb = widen(xb, &eb, sb)?;
             // A shift takes each count modulo the element width, as for one number.
             if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
-                let width = int_bits(elem).expect("a shift of integers");
-                let (mask, count) = (format!("%ewm{idx}"), format!("%ewk{idx}"));
-                self.body += &format!(
-                    "    {mask} = arith.constant {} : {et}\n    \
-                     {count} = arith.andi {xb}, {mask} : {et}\n",
-                    width - 1
-                );
+                let (count, ops) = mask_shift_count(&format!("%ew{idx}"), elem, &xb);
+                self.body += &ops;
                 xb = count;
             }
             let r = format!("%ewr{idx}");

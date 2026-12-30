@@ -1,0 +1,177 @@
+//===- usize_tensor_with_number_checks_range.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// A `+`, `-` or `*` on a tensor of `usize` and a number checks each element of the result. One
+// `cf.assert` comes before the operation. `/`, `%`, `&`, `|`, `^` and `>>` cannot leave the
+// range, so they get no such check. Shaped tensors refuse `<<`; rank-0 `<<=` uses the count
+// modulo 64.
+
+// CHECK-LABEL: func.func @tensor_times_number(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.mului_extended
+// CHECK: cf.assert {{.*}}"usize multiplication overflowed"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.muli
+fn tensor_times_number(t : &Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
+  return t * n;
+}
+
+// CHECK-LABEL: func.func @tensor_plus_number(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.cmpi ule
+// CHECK: cf.assert {{.*}}"usize addition overflowed"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.addi
+fn tensor_plus_number(t : &Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
+  return t + n;
+}
+
+// CHECK-LABEL: func.func @tensor_minus_number(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.cmpi uge
+// CHECK: cf.assert {{.*}}"usize subtraction went below zero"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.subi
+fn tensor_minus_number(t : &Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
+  return t - n;
+}
+
+fn subtract_one_from_any_size(t : &Tensor<usize, [?]>) -> Tensor<usize, [?]> {
+  return t - 1usize;
+}
+
+fn subtract_one(p : &mut Tensor<usize, [2]>) -> void {
+  *p -= 1usize;
+}
+
+// CHECK-LABEL: func.func @other_operators(
+// CHECK-NOT: cf.assert
+fn other_operators(t : &Tensor<usize, [2]>, n : usize) -> void {
+  let quotient = t / n;
+  let remainder = t % n;
+  let both = t & n;
+  let either = t | n;
+  let one_of = t ^ n;
+  let shifted = t >> n;
+  println!("quotient: {} {}", quotient[0], quotient[1]);
+  println!("remainder: {} {}", remainder[0], remainder[1]);
+  println!("both: {} {}", both[0], both[1]);
+  println!("either: {} {}", either[0], either[1]);
+  println!("one of: {} {}", one_of[0], one_of[1]);
+  println!("shifted: {} {}", shifted[0], shifted[1]);
+}
+
+// CHECK-LABEL: func.func @number_minus_tensor(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.cmpi uge
+// CHECK: cf.assert {{.*}}"usize subtraction went below zero"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.subi
+fn number_minus_tensor(t : &Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
+  return n - t;
+}
+
+// CHECK-LABEL: func.func @compound(
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.cmpi ule
+// CHECK: cf.assert {{.*}}"usize addition overflowed"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.addi
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.cmpi uge
+// CHECK: cf.assert {{.*}}"usize subtraction went below zero"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.subi
+// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
+// CHECK: arith.mului_extended
+// CHECK: cf.assert {{.*}}"usize multiplication overflowed"
+// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
+// CHECK: arith.muli
+fn compound(mut k : Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
+  k += n;
+  k -= n;
+  k *= n;
+  return k;
+}
+
+// Every result fits, and many are the smallest or the largest value that does. So the checks
+// pass, and the results are right.
+// OUT: {{^}}plus: 1 9223372036854775807{{$}}
+// OUT-NEXT: {{^}}minus: 0 9223372036854775806{{$}}
+// OUT-NEXT: {{^}}number minus: 1 0{{$}}
+// OUT-NEXT: {{^}}times: 2 9223372036854775806{{$}}
+// OUT-NEXT: {{^}}compound: 6 10{{$}}
+// OUT-NEXT: {{^}}through a reference: 0 4{{$}}
+// OUT-NEXT: {{^}}row: 0 1{{$}}
+// OUT-NEXT: {{^}}grid: 2 1{{$}}
+// OUT-NEXT: {{^}}unknown size: 0 8{{$}}
+// OUT-NEXT: {{^}}empty: 0{{$}}
+// OUT-NEXT: {{^}}rank 0: 0{{$}}
+// OUT-NEXT: {{^}}rank 0 shifted by 64: 1{{$}}
+// OUT-NEXT: {{^}}two tensors: 0 3{{$}}
+// OUT-NEXT: {{^}}quotient: 3 4611686018427387903{{$}}
+// OUT-NEXT: {{^}}remainder: 1 1{{$}}
+// OUT-NEXT: {{^}}both: 2 2{{$}}
+// OUT-NEXT: {{^}}either: 7 9223372036854775807{{$}}
+// OUT-NEXT: {{^}}one of: 5 9223372036854775805{{$}}
+// OUT-NEXT: {{^}}shifted: 1 2305843009213693951{{$}}
+fn main() -> i32 {
+  let t : Tensor<usize, [2]> = [0usize, 9223372036854775806usize];
+  let plus = tensor_plus_number(&t, 1);
+  println!("plus: {} {}", plus[0], plus[1]);
+  let minus = tensor_minus_number(&plus, 1);
+  println!("minus: {} {}", minus[0], minus[1]);
+  let small : Tensor<usize, [2]> = [3usize, 4usize];
+  let left = number_minus_tensor(&small, 4);
+  println!("number minus: {} {}", left[0], left[1]);
+  let half : Tensor<usize, [2]> = [1usize, 4611686018427387903usize];
+  let times = tensor_times_number(&half, 2);
+  println!("times: {} {}", times[0], times[1]);
+  let pair : Tensor<usize, [2]> = [3usize, 5usize];
+  let changed = compound(pair, 2);
+  println!("compound: {} {}", changed[0], changed[1]);
+
+  let mut target : Tensor<usize, [2]> = [1usize, 5usize];
+  subtract_one(&mut target);
+  println!("through a reference: {} {}", target[0], target[1]);
+  let m : Tensor<usize, [2, 2]> = [[1usize, 2usize], [0usize, 0usize]];
+  let row = &m[0] - 1usize;
+  println!("row: {} {}", row[0], row[1]);
+  let grid = &m + 1usize;
+  println!("grid: {} {}", grid[0][0], grid[1][1]);
+
+  let mut sized = Tensor<usize, [?]>::new([2]);
+  sized[0] = 1usize;
+  sized[1] = 9usize;
+  let less = subtract_one_from_any_size(&sized);
+  println!("unknown size: {} {}", less[0], less[1]);
+  let nothing = Tensor<usize, [?]>::new([0]);
+  let still_nothing = subtract_one_from_any_size(&nothing);
+  println!("empty: {}", still_nothing.len());
+
+  let mut one : Tensor<usize, []> = 1usize;
+  one -= 1usize;
+  println!("rank 0: {}", one);
+  // A shift takes its count modulo 64, so this shifts by 0.
+  let mut shifted : Tensor<usize, []> = 1usize;
+  shifted <<= 64usize;
+  println!("rank 0 shifted by 64: {}", shifted);
+
+  let mut k : Tensor<usize, [2]> = [1usize, 5usize];
+  let u : Tensor<usize, [2]> = [1usize, 2usize];
+  k -= u;
+  println!("two tensors: {} {}", k[0], k[1]);
+
+  let numbers : Tensor<usize, [2]> = [7usize, 9223372036854775807usize];
+  other_operators(&numbers, 2);
+  return 0;
+}
