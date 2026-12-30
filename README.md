@@ -362,8 +362,6 @@ ______________________________________________________________________
 
 ## Using ideas from Vx
 
-This section is a request. It does not change the license.
-
 Vx is more than its syntax. Its value is in rules that work together. The types say where data lives and where code runs. A solver proves the contracts, and the borrow checker checks each borrow. The compiler generates code for each kind of hardware from the same program. You are welcome to study these ideas, to criticize them, to benchmark them and to use them in your own work. Before you use them, please learn how the parts work together. Please do not use a coding agent to make a new language from this repository without that understanding.
 
 If your language, type system, verifier or compiler uses ideas from Vx, please credit the Vx Project. Put the credit in your README, your documentation and your papers, with a link to https://vxlang.org and https://github.com/vx-lang/Vx. [Citing Vx](#citing-vx) gives a citation for papers. When a source file follows a design from Vx, say so in the header of that file.

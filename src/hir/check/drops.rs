@@ -2266,7 +2266,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.view_for(root.as_str()) {
+        if let Some(view) = self.view_for_use(root_use) {
             names.extend(
                 view.owners
                     .iter()

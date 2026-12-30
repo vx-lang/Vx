@@ -20,6 +20,7 @@
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: env VX_TASK_RUNTIME=shared VX_TASK_WORKERS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}semaphore: select2 gave 0 before the deadline, and try_acquire got the permit{{$}}
 // CHECK-NEXT: {{^}}interval: select3 gave 1 before the deadline, and tick did not wait{{$}}
