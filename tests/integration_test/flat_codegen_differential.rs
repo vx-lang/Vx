@@ -2113,14 +2113,14 @@ fn flat_matches_ast_reborrow_of_a_raw_pointer() {
 
 #[test]
 fn flat_prints_a_string_value() {
-    // A `String` value prints its C string through `vx_print_str`. Flat-only: the AST path types
-    // a print argument by its MLIR spelling and has no case for the struct.
+    // A `String` value prints the `data` and `len` fields of its `bytes` through
+    // `vx_print_bytes`. `len` is 3, so the `x` after `hi|` is not printed. Flat-only: this
+    // program declares its own small `String` and does not import `std::string`.
     let flat = flat_llvm(
-        "extern \"C\" { fn vx_string_from_c_str(c_str : *const i8) -> *mut i8; \
-           fn vx_string_as_c_str(ptr : *mut i8) -> *const i8; \
-           fn vx_string_free_c_str(ptr : *const i8) -> i32; }\n\
-         struct String { ptr : *mut i8 }\n\
-         fn main() -> i32 { let s = String { ptr : unsafe { vx_string_from_c_str(\"hi|\") } }; \
+        "extern \"C\" { fn vx_print_bytes(ptr : *const i8, len : i32) -> i32; }\n\
+         struct Bytes { data : *const i8, len : i32, capacity : i32 }\n\
+         struct String { bytes : Bytes }\n\
+         fn main() -> i32 { let s = String { bytes : Bytes { data : \"hi|x\", len : 3, capacity : 0 } }; \
            print!(s); println!(\"\"); return 0; }",
     )
     .expect("flat path lowers this printing program");

@@ -7,6 +7,7 @@
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Pass.h"
+#include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/Passes.h"
@@ -75,8 +76,10 @@
 #include "llvm/IR/ConstantFold.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
@@ -126,14 +129,7 @@ Value floatToF32(OpBuilder &b, Location loc, Value x);
 
 namespace {
 
-// Classify what an outlined region computes, for plugins that route to vendor
-// kernels (#325). Returns "" when the region is not a single recognised
-// operation, which is the common case and carries no attribute.
-//
-// Deliberately conservative: it counts the payload operations in the region and
-// classifies only when exactly one is present, because a library call replaces
-// the whole kernel. A matmul with a bias add fused around it is not something a
-// plain GEMM call can stand in for.
+// Whether `v` is the floating-point constant 0.
 static bool isZeroConstant(Value v) {
   Operation *def = v.getDefiningOp();
   if (!def || def->getName().getStringRef() != "arith.constant")
@@ -363,61 +359,95 @@ static std::string regionInWords(vx::KernelOp kernel) {
   return text + " (kernel `" + kernel.getSymName().str() + "`)";
 }
 
-static StringRef kernelKindOf(Region &body, Operation **payloadOut = nullptr) {
-  if (payloadOut)
-    *payloadOut = nullptr;
-  Operation *matmul = nullptr;
-  Operation *fill = nullptr;
-  unsigned otherPayload = 0;
+// Whether `type` is a slot that holds one buffer. The AST code generator keeps
+// a tensor variable in such a slot.
+static bool isBufferSlotType(Type type) {
+  auto slot = dyn_cast<MemRefType>(type);
+  return slot && slot.getRank() == 0 &&
+         isa<BaseMemRefType>(slot.getElementType());
+}
 
-  // Only the region's own operations, not a deep walk: a linalg op carries its
-  // arithmetic in a nested region, and descending into it would count that
-  // op's `linalg.yield` as separate payload and classify nothing.
-  for (Block &block : body) {
-    for (Operation &opRef : block) {
-      Operation *op = &opRef;
-      StringRef name = op->getName().getStringRef();
-      // Structural and bookkeeping operations are not the payload.
-      if (name == "vx.yield" || name == "vx.return" ||
-          name.starts_with("arith.") || name.starts_with("memref.") ||
-          name.starts_with("llvm.") || name.starts_with("scf.") ||
-          name.starts_with("cf.") || name.starts_with("builtin.")) {
-        continue;
-      }
-      if (name == "linalg.matmul" && !matmul) {
-        matmul = op;
-        continue;
-      }
-      if (name == "linalg.fill" && !fill) {
-        fill = op;
-        continue;
-      }
-      ++otherPayload;
-    }
-  }
+// On a `cf.assert` that checks the size of a tensor allocation.
+constexpr StringLiteral allocCheckAttr = "vx.alloc_check";
 
-  if (!matmul || otherPayload > 0)
+static std::string matmulRolesOf(Operation *matmul, Region &body,
+                                 const SetVector<Value> &captures,
+                                 StringRef &outKind);
+
+// Classify what an outlined region computes, for plugins that route to vendor
+// kernels. Returns "" when the region is not a single recognised operation,
+// which is the common case and carries no attribute.
+//
+// Deliberately conservative: the region must be one matmul that always runs,
+// its zero fill, and setup, because a library call replaces the whole kernel. A
+// matmul with a store or a loop after it is not something a plain GEMM call can
+// stand in for.
+//
+// Fills `roles` and `outKind` when the region has a kind.
+static StringRef kernelKindOf(Region &body, const SetVector<Value> &captures,
+                              std::string &roles, StringRef &outKind) {
+  // With a branch or a loop, the matmul may not run, or may run many times. A
+  // library call also gives back no value.
+  if (!body.hasOneBlock())
+    return StringRef();
+  if (auto spawn = dyn_cast_or_null<vx::SpawnOp>(body.getParentOp());
+      spawn && spawn.getNumResults() != 0)
     return StringRef();
 
-  // `c = a @ b` emits a zero-fill of the accumulator followed by the matmul,
-  // which is precisely GEMM with beta = 0 -- a library call subsumes both. The
-  // fill has to be zeroing *this* matmul's output for that to hold: filling
-  // with a non-zero v computes A*B + v, which no beta = 0 GEMM reproduces.
-  if (fill) {
-    if (fill->getNumOperands() < 2 || matmul->getNumOperands() < 3)
-      return StringRef();
-    if (fill->getOperand(1) != matmul->getOperand(2))
-      return StringRef();
-    if (!isZeroConstant(fill->getOperand(0)))
-      return StringRef();
+  auto madeHere = [&](Value v) { return v.getParentBlock() == &body.front(); };
+  linalg::FillOp fill;
+  linalg::MatmulOp matmul;
+  memref::AllocOp result;
+  bool published = false;
+  for (Operation &op : body.front()) {
+    if (isa<vx::YieldOp>(op))
+      continue;
+    // Setup, which nothing outside the region sees.
+    if ((isPure(&op) && op.getNumRegions() == 0) || op.hasAttr(allocCheckAttr))
+      continue;
+    if (auto load = dyn_cast<memref::LoadOp>(op);
+        load && isBufferSlotType(load.getMemRefType()))
+      continue;
+    if (auto slot = dyn_cast<memref::AllocaOp>(op);
+        slot && isBufferSlotType(slot.getType()))
+      continue;
+    if (auto alloc = dyn_cast<memref::AllocOp>(op); alloc && !result) {
+      result = alloc;
+      continue;
+    }
+    if (auto f = dyn_cast<linalg::FillOp>(op); f && !fill) {
+      fill = f;
+      continue;
+    }
+    // `c = a @ b` is a zero fill of the result and then the matmul, which is
+    // GEMM with beta = 0. A matmul adds to its result, so without a zero fill
+    // of that result before it, it is not that GEMM.
+    if (auto m = dyn_cast<linalg::MatmulOp>(op);
+        m && !matmul && fill && fill.getOutputs()[0] == m.getOutputs()[0] &&
+        isZeroConstant(fill.getInputs()[0])) {
+      matmul = m;
+      continue;
+    }
+    if (auto store = dyn_cast<memref::StoreOp>(op);
+        store && isBufferSlotType(store.getMemRefType())) {
+      Value slot = store.getMemRef();
+      if (madeHere(slot) && slot.getDefiningOp<memref::AllocaOp>())
+        continue;
+      // The one store that gives the new tensor to the code around the region.
+      // `matmulRolesOf` finds no roles when it stores another tensor.
+      if (result && !published) {
+        published = true;
+        continue;
+      }
+    }
+    return StringRef();
   }
+  if (!matmul || (result && result.getResult() != matmul.getOutputs()[0]))
+    return StringRef();
 
-  // Only on success, so a caller cannot read a payload op out of a region that
-  // was ultimately rejected.
-  if (payloadOut)
-    *payloadOut = matmul;
-
-  return "matmul";
+  // Without the roles no plugin can run the matmul.
+  roles = matmulRolesOf(matmul, body, captures, outKind);
+  return roles.empty() ? StringRef() : "matmul";
 }
 
 // Describe which launch operand plays which role in a recognised matmul, as
@@ -541,8 +571,9 @@ static std::string matmulRolesOf(Operation *matmul, Region &body,
   // A plugin reads the operands out of the slots as they stand when the launch
   // is called, which is before any of the region runs. That matches what the
   // loads above would have produced only if nothing in the region writes to an
-  // input's slot first. Nothing does today -- the region holds one matmul and
-  // at most a zero fill -- but the reading is only valid while that is true.
+  // input's slot first. The region can hold one zero fill, one matmul, one
+  // allocation, and one store of the result, so this loop rejects a store into
+  // an input slot.
   for (Block &block : body) {
     for (Operation &opRef : block) {
       if (opRef.getName().getStringRef() != "memref.store" ||
@@ -1038,6 +1069,66 @@ static void addLaneCopyTensorMaps(PatternRewriter &rewriter, Operation *spawn,
   }
 }
 
+/// A host scalar local is a stack slot. Reading it inside a device region
+/// captures the slot, but a device can neither use the host `llvm.alloca`
+/// pointer nor the descriptor of a rank-0 `memref.alloca`. Hoist the load to
+/// just before the spawn so the kernel takes the scalar value instead.
+static void hoistScalarSlotCaptures(SpawnOp op, Region &body,
+                                    PatternRewriter &rewriter) {
+  SetVector<Value> captures;
+  getUsedValuesDefinedAbove(body, captures);
+  for (Value slot : captures) {
+    Operation *def = slot.getDefiningOp();
+    if (!def || body.isAncestor(def->getParentRegion()) ||
+        !isa<LLVM::AllocaOp, memref::AllocaOp>(def))
+      continue;
+    SmallVector<Operation *> loads;
+    bool safe = true;
+    for (Operation *user : slot.getUsers()) {
+      if (!body.isAncestor(user->getParentRegion()))
+        continue;
+      Type loadedType;
+      if (auto load = dyn_cast<LLVM::LoadOp>(user)) {
+        if (load.getAddr() != slot) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else if (auto load = dyn_cast<memref::LoadOp>(user)) {
+        if (load.getMemRef() != slot || !load.getIndices().empty()) {
+          safe = false;
+          break;
+        }
+        loadedType = load.getResult().getType();
+      } else {
+        safe = false;
+        break;
+      }
+      if (!loadedType.isIntOrFloat()) {
+        safe = false;
+        break;
+      }
+      loads.push_back(user);
+    }
+    if (!safe || loads.empty())
+      continue;
+
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    Value loaded;
+    if (auto llvmLoad = dyn_cast<LLVM::LoadOp>(loads.front())) {
+      loaded = LLVM::LoadOp::create(rewriter, op.getLoc(),
+                                    llvmLoad.getResult().getType(), slot);
+    } else {
+      loaded = rewriter.create<memref::LoadOp>(op.getLoc(), slot);
+    }
+    for (Operation *user : loads) {
+      rewriter.replaceAllUsesWith(user->getResult(0), loaded);
+      rewriter.eraseOp(user);
+    }
+  }
+}
+
 // "file:line" of a `spawn`, or "" when the line is not known. Both code
 // generators put the line in `vx.line` and the file of the function in
 // `vx.file`. A `spawn` in an MLIR file has them in its location. The file of
@@ -1212,6 +1303,7 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     }
 
     addLaneCopyTensorMaps(rewriter, op, spawnBody);
+    hoistScalarSlotCaptures(op, spawnBody, rewriter);
 
     SetVector<Value> captures;
     getUsedValuesDefinedAbove(spawnBody, captures);
@@ -1406,29 +1498,21 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // assignment conforms, and swapping them yields a plausible matrix of wrong
     // numbers rather than a failure.
     //
-    // Matched on the operation name rather than through the Linalg headers, to
-    // avoid taking a dialect dependency here for what is a single string
-    // comparison. Only a region whose whole job is the one op is classified: a
-    // matmul with other computation around it is not a matmul the runtime can
-    // hand to cuBLAS wholesale.
+    // Only a region whose whole job is the one op is classified: a matmul with
+    // other computation around it is not a matmul the runtime can hand to
+    // cuBLAS wholesale.
     //
     // A kernel that is not recognised carries no attribute and dispatches
     // exactly as before -- routing is an optimisation, and a kernel the
     // compiler cannot classify is not an error.
-    Operation *payloadOp = nullptr;
-    StringRef kernelKind = kernelKindOf(spawnBody, &payloadOp);
+    std::string kernelRoles;
     StringRef outKind;
-    std::string kernelRoles =
-        matmulRolesOf(payloadOp, spawnBody, captures, outKind);
+    StringRef kernelKind =
+        kernelKindOf(spawnBody, captures, kernelRoles, outKind);
     if (!kernelKind.empty()) {
       kernelOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        kernelOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          kernelOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      kernelOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      kernelOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
 
     // Clone the entire region to avoid leaving SpawnOp with an invalid empty
@@ -1499,13 +1583,8 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     // the dispatch call, so this is where the fact has to be to reach a plugin.
     if (!kernelKind.empty()) {
       launchOp->setAttr("vx.kernel_kind", rewriter.getStringAttr(kernelKind));
-      if (!kernelRoles.empty()) {
-        launchOp->setAttr("vx.kernel_roles",
-                          rewriter.getStringAttr(kernelRoles));
-        if (!outKind.empty())
-          launchOp->setAttr("vx.kernel_out_kind",
-                            rewriter.getStringAttr(outKind));
-      }
+      launchOp->setAttr("vx.kernel_roles", rewriter.getStringAttr(kernelRoles));
+      launchOp->setAttr("vx.kernel_out_kind", rewriter.getStringAttr(outKind));
     }
     // The trip count too, for the same reason: the launch's payload is how the
     // runtime learns how wide the strided kernel's work is (#251).
@@ -2521,13 +2600,14 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
     Region &body = spawn.getBody();
     if (body.empty())
       return;
-    std::string spirvReason;
-    if (!kernelKindOf(body).empty() ||
+    SetVector<Value> captures;
+    getUsedValuesDefinedAbove(body, captures);
+    std::string spirvReason, roles;
+    StringRef outKind;
+    if (!kernelKindOf(body, captures, roles, outKind).empty() ||
         spawnRunsOnDevice(spawn, /*valueInDeviceMemory=*/false, &spirvReason))
       return;
 
-    SetVector<Value> captures;
-    getUsedValuesDefinedAbove(body, captures);
     vx::TransferOp xfer =
         captureTheHostCannotRead(body, captures.getArrayRef());
     if (!xfer)
@@ -7407,7 +7487,7 @@ static void readCellsBeforeSpawns(ModuleOp module) {
     spawn.getBody().walk([&](Operation *op) {
       for (Value v : op->getOperands()) {
         auto cell = v.getDefiningOp<memref::AllocaOp>();
-        if (!cell || !isa<BaseMemRefType>(cell.getType().getElementType()) ||
+        if (!cell || !isBufferSlotType(cell.getType()) ||
             spawn->isAncestor(cell))
           continue;
         if (auto load = dyn_cast<memref::LoadOp>(op))
@@ -7664,7 +7744,7 @@ static void promoteBufferCells(ModuleOp module) {
   module.walk([](func::FuncOp func) {
     SmallVector<PromotableAllocationOpInterface> cells;
     func.walk([&](memref::AllocaOp alloca) {
-      if (isa<BaseMemRefType>(alloca.getType().getElementType()))
+      if (isBufferSlotType(alloca.getType()))
         cells.push_back(cast<PromotableAllocationOpInterface>(*alloca));
     });
     if (cells.empty())
@@ -9399,13 +9479,12 @@ struct ConvertVxToStandardPass
         }
       }
       // Say so, or a program meant for the GPU runs on the CPU in silence. A
-      // `linalg` op is the matmul that the plugin sends to cuBLAS, on purpose.
+      // kernel with the matmul label is one that the plugin sends to cuBLAS.
       // A kernel with `across` loops asked for a launch of its own, so it gets
       // no such route: the checker refuses a whole matmul there (E6032), and
       // this stops what the checker does not see.
       bool across = k->hasAttr("vx.across");
-      if (!across && blocker->getDialect() &&
-          blocker->getDialect()->getNamespace() == "linalg")
+      if (!across && k->hasAttr("vx.kernel_kind"))
         return;
       std::string what =
           "the op '" + blocker->getName().getStringRef().str() + "'";
@@ -10220,8 +10299,7 @@ struct ConvertVxToStandardPass
 
     // Before anything is rewritten, so the diagnostic describes the program as
     // written rather than a partially converted version of it.
-    if (::mlir::failed(diagnoseUnrunnableSpawns(getOperation())) ||
-        ::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
+    if (::mlir::failed(diagnoseHostSharedMemoryTransfers(getOperation()))) {
       signalPassFailure();
       return;
     }
@@ -10241,6 +10319,13 @@ struct ConvertVxToStandardPass
     // After the cells are promoted, so that a value the region reads from a
     // cell is a plain value.
     forwardCapturedSpawnResults(getOperation());
+    // After cell promotion and result forwarding, so `kernelKindOf` sees the
+    // promoted region. Before the next step, which would let a region that
+    // computes a number pass this check.
+    if (failed(diagnoseUnrunnableSpawns(getOperation()))) {
+      signalPassFailure();
+      return;
+    }
     returnSpawnNumbersThroughDeviceMemory(getOperation());
     // After the cells are promoted, so that most buffers a drop names are
     // plain values again.
@@ -11994,8 +12079,8 @@ static bool chipHasTensorMaps(StringRef chip) {
 /// libdevice.10.bc, if this machine has it.
 ///
 /// Every `math` op lowers to a libdevice call under the NVVM conversion --
-/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` and `__nv_fabsf` too, which have
-/// native PTX instructions. Linking the bitcode resolves and inlines them:
+/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` too, which has a native PTX
+/// instruction. Linking the bitcode resolves and inlines them:
 /// `math.exp` becomes a single `ex2.approx.f32` and the module is left with no
 /// externals at all, which is what makes it loadable.
 ///
@@ -12586,6 +12671,155 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
+/// Whether `user` gives a result that does not depend on the sign or the other
+/// bits of a NaN operand. LLVM specifies no such bits for a NaN result of
+/// arithmetic. An operation that is not in this list costs one instruction, but
+/// the result is still correct.
+static bool ignoresNanBits(const llvm::Instruction *user) {
+  if (isa<llvm::FCmpInst, llvm::FPToSIInst, llvm::FPToUIInst,
+          llvm::BinaryOperator>(user))
+    return true;
+  auto *call = dyn_cast<llvm::CallInst>(user);
+  const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+  if (!callee)
+    return false;
+  // These are functions of libdevice. On a machine without libdevice, a kernel
+  // keeps its calls to them.
+  if (llvm::StringSwitch<bool>(callee->getName())
+          .Cases({"__nv_fmaf", "__nv_floorf", "__nv_ceilf", "__nv_rintf",
+                  "__nv_rint", "__nv_sqrtf"},
+                 true)
+          .Default(false))
+    return true;
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(user);
+  if (!intrinsic)
+    return false;
+  switch (intrinsic->getIntrinsicID()) {
+  case llvm::Intrinsic::fma:
+  case llvm::Intrinsic::sqrt:
+  case llvm::Intrinsic::tanh:
+  case llvm::Intrinsic::floor:
+  case llvm::Intrinsic::ceil:
+  case llvm::Intrinsic::trunc:
+  case llvm::Intrinsic::vector_reduce_fadd:
+  case llvm::Intrinsic::nvvm_round_f:
+  case llvm::Intrinsic::nvvm_round_d:
+  case llvm::Intrinsic::nvvm_sqrt_rn_f:
+  case llvm::Intrinsic::nvvm_sqrt_approx_f:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isNegOrAbs(const llvm::Instruction *i) {
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(i);
+  return i->getOpcode() == llvm::Instruction::FNeg ||
+         (intrinsic && intrinsic->getIntrinsicID() == llvm::Intrinsic::fabs);
+}
+
+/// Whether `changeSignBit` accepts a value of this type. It does not accept an
+/// `fp128`, because one PTX integer instruction changes at most 64 bits.
+static bool isSupportedSignBitType(llvm::Type *type) {
+  if (type->isScalableTy())
+    return false;
+  llvm::Type *scalar = type->getScalarType();
+  return scalar->isHalfTy() || scalar->isBFloatTy() || scalar->isFloatTy() ||
+         scalar->isDoubleTy();
+}
+
+/// Whether the result of `user` can hold the bits of a NaN operand.
+static bool forwardsNanBits(const llvm::Instruction *user) {
+  return isNegOrAbs(user) ||
+         isa<llvm::PHINode, llvm::SelectInst, llvm::FPExtInst,
+             llvm::FPTruncInst, llvm::InsertElementInst,
+             llvm::ExtractElementInst, llvm::ShuffleVectorInst>(user);
+}
+
+/// `-x`, or the absolute value of `x`, as one integer instruction on the bits
+/// of `x`. It is inline assembly because NVPTX turns an LLVM `xor` of the sign
+/// bit back into `neg.f32`.
+static llvm::Value *changeSignBit(llvm::IRBuilder<> &b, llvm::Value *x,
+                                  bool isAbs) {
+  llvm::Type *type = x->getType();
+  unsigned laneBits = type->getScalarSizeInBits();
+  unsigned bits = type->getPrimitiveSizeInBits();
+  // Two 16-bit lanes share one 32-bit register. Other vectors go lane by lane.
+  if (auto *vector = dyn_cast<llvm::FixedVectorType>(type);
+      vector && (laneBits != 16 || bits != 32)) {
+    llvm::Value *result = llvm::PoisonValue::get(type);
+    for (unsigned lane = 0; lane < vector->getNumElements(); ++lane)
+      result = b.CreateInsertElement(
+          result, changeSignBit(b, b.CreateExtractElement(x, lane), isAbs),
+          lane);
+    return result;
+  }
+  assert(bits == 16 || bits == 32 || bits == 64);
+  llvm::APInt mask =
+      llvm::APInt::getSplat(bits, llvm::APInt::getSignMask(laneBits));
+  if (isAbs)
+    mask.flipAllBits();
+  std::string text =
+      llvm::formatv("{0}.b{1} $0, $1, {2:x};", isAbs ? "and" : "xor", bits,
+                    mask.getZExtValue());
+  StringRef constraints = bits == 16 ? "=h,h" : bits == 32 ? "=r,r" : "=l,l";
+  llvm::Type *integer = b.getIntNTy(bits);
+  llvm::CallInst *call = b.CreateCall(
+      llvm::InlineAsm::get(llvm::FunctionType::get(integer, {integer}, false),
+                           text, constraints, /*hasSideEffects=*/false),
+      {b.CreateBitCast(x, integer)});
+  call->setDoesNotAccessMemory();
+  call->setDoesNotThrow();
+  call->addFnAttr(llvm::Attribute::WillReturn);
+  return b.CreateBitCast(call, type);
+}
+
+/// Makes `-x` and `abs(x)` of a NaN keep its bits except the sign, as on the
+/// CPU. The PTX instructions `neg.f32` and `abs.f32` can give any NaN. This
+/// changes only an operation whose NaN bits the program can read, such as one
+/// that it stores. An operation that only arithmetic uses stays, because
+/// `ptxas` folds it into that arithmetic.
+static void keepNanBitsInNegAndAbs(llvm::Module &module) {
+  for (llvm::Function &f : module) {
+    llvm::SetVector<llvm::Instruction *> reached;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (isNegOrAbs(&i) && !i.hasNoNaNs() &&
+          isSupportedSignBitType(i.getType()))
+        reached.insert(&i);
+    llvm::SmallVector<llvm::Instruction *> candidates(reached.begin(),
+                                                      reached.end());
+    // Follow each result to its uses. `sources` is the way back.
+    llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *>>
+        sources;
+    llvm::SetVector<llvm::Instruction *> observed;
+    for (size_t n = 0; n < reached.size(); ++n) {
+      llvm::Instruction *i = reached[n];
+      for (llvm::User *u : i->users()) {
+        auto *user = cast<llvm::Instruction>(u);
+        if (ignoresNanBits(user))
+          continue;
+        if (!forwardsNanBits(user)) {
+          observed.insert(i);
+          continue;
+        }
+        sources[user].push_back(i);
+        reached.insert(user);
+      }
+    }
+    for (size_t n = 0; n < observed.size(); ++n)
+      for (llvm::Instruction *source : sources.lookup(observed[n]))
+        observed.insert(source);
+    for (llvm::Instruction *i : candidates) {
+      if (!observed.contains(i))
+        continue;
+      llvm::IRBuilder<> b(i);
+      i->replaceAllUsesWith(changeSignBit(
+          b, i->getOperand(0), i->getOpcode() != llvm::Instruction::FNeg));
+      i->eraseFromParent();
+    }
+  }
+}
+
 /// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
 /// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
 /// before them. Returns null on failure, with `error` naming the stage.
@@ -12720,6 +12954,31 @@ static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // The NVVM conversion turns `math.absf` into libdevice's `__nv_fabsf`, and
+  // converts an `f16` to `f32` and back for it. Both can change the bits of a
+  // NaN. The conversion leaves a call to `llvm.fabs` as it is.
+  {
+    SmallVector<math::AbsFOp> absolutes;
+    device->walk([&](math::AbsFOp op) {
+      Type element = getElementTypeOrSelf(op.getType());
+      if (LLVM::isCompatibleType(op.getType()) &&
+          (element.isF16() || element.isBF16() || element.isF32() ||
+           element.isF64()))
+        absolutes.push_back(op);
+    });
+    for (math::AbsFOp op : absolutes) {
+      OpBuilder b(op);
+      auto fabs = b.create<LLVM::CallIntrinsicOp>(
+          op.getLoc(), op.getType(), b.getStringAttr("llvm.fabs"),
+          ValueRange{op.getOperand()},
+          LLVM::FastmathFlagsAttr::get(
+              context,
+              arith::convertArithFastMathFlagsToLLVM(op.getFastmath())));
+      op.getResult().replaceAllUsesWith(fabs.getResult(0));
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -12783,7 +13042,11 @@ static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
           symbols.emplace(device);
         return &*symbols;
       },
-      /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
+      /*initialLlvmIRCallback=*/{}, unrollShortLoops,
+      [](llvm::Module &module) {
+        moveDisjointConstantsOut(module);
+        keepNanBitsInNegAndAbs(module);
+      });
   if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -16159,6 +16422,14 @@ struct LinalgToAffineLoopsPass
 // the call was, inside the caller's loop. Such an alloca moves with a copy of
 // its constant count, when it sits in a block of the function's own body.
 //
+// A slot that is already in the entry block can still sit after a call. At
+// -O2, LLVM inlines the call and copies the code after it to each exit. The
+// copies include the slot, and LLVM merges the copies with a phi value (a
+// value selected by the path the program took). `llvm.lifetime.end` then
+// names the phi value rather than an alloca, and the LLVM verifier rejects
+// the module. Moving the slot before the call keeps the later code from
+// copying it.
+//
 // This runs late, after device regions have been outlined into `gpu.module`, so
 // a kernel's own scratch is never lifted out into the host frame.
 struct NormalizeStackBuffersPass
@@ -16197,7 +16468,7 @@ struct NormalizeStackBuffersPass
       // and means it.
       if (alloca.getAlignment().value_or(0) < kMallocAlignment)
         alloca.setAlignment(kMallocAlignment);
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       if (!alloca->getOperands().empty())
         return; // a run-time extent: its operand may not reach the entry block
@@ -16209,7 +16480,7 @@ struct NormalizeStackBuffersPass
 
     llvm::SmallVector<LLVM::AllocaOp, 8> llvmToHoist;
     func.walk([&](LLVM::AllocaOp alloca) {
-      if (alloca->getBlock() == &entry)
+      if (alloca->getBlock() == &entry && alloca->getPrevNode() == nullptr)
         return;
       // Only from a block of the function's own body: a slot inside a region
       // op, such as a parallel loop, needs one copy per thread.
@@ -17025,9 +17296,15 @@ struct CheckTensorAllocsPass
   }
 
   using CmpIPredicate = arith::CmpIPredicate;
+  static void emitAssert(ImplicitLocOpBuilder &b, Value ok,
+                         const char *message) {
+    b.create<cf::AssertOp>(ok, message)
+        ->setAttr(allocCheckAttr, b.getUnitAttr());
+  }
+
   static void emitFalseAssert(ImplicitLocOpBuilder &b, const char *message) {
     Value f = b.create<arith::ConstantIntOp>(b.getI1Type(), 0);
-    b.create<cf::AssertOp>(f, message);
+    emitAssert(b, f, message);
   }
 
   // Check the source of the cast before a wide extent can lose bits.
@@ -17057,12 +17334,12 @@ struct CheckTensorAllocsPass
     if (!ui) {
       Value zero = b.create<arith::ConstantIntOp>(n.getType(), 0);
       Value ok = b.create<arith::CmpIOp>(CmpIPredicate::sge, n, zero);
-      b.create<cf::AssertOp>(ok, kNegativeMessage);
+      emitAssert(b, ok, kNegativeMessage);
     }
     if (width > 64 || (ui && width == 64)) {
       Value max = b.create<arith::ConstantIntOp>(n.getType(), kMaxBytes);
       Value fits = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
-      b.create<cf::AssertOp>(fits, kOverflowMessage);
+      emitAssert(b, fits, kOverflowMessage);
     }
     if (width > 64)
       n = b.create<arith::TruncIOp>(i64, n);
@@ -17078,7 +17355,7 @@ struct CheckTensorAllocsPass
     };
     auto check = [&](Value n, Value max) {
       Value ok = b.create<arith::CmpIOp>(CmpIPredicate::ule, n, max);
-      b.create<cf::AssertOp>(ok, message);
+      emitAssert(b, ok, message);
     };
     Dim product{1, {}};
     for (Dim factor : llvm::reverse(dims)) {
@@ -17117,8 +17394,7 @@ struct CheckTensorAllocsPass
             b.create<arith::CmpIOp>(CmpIPredicate::eq, mul.getHigh(), zero);
         Value loNonNeg =
             b.create<arith::CmpIOp>(CmpIPredicate::sge, mul.getLow(), zero);
-        b.create<cf::AssertOp>(b.create<arith::AndIOp>(hiZero, loNonNeg),
-                               message);
+        emitAssert(b, b.create<arith::AndIOp>(hiZero, loNonNeg), message);
         product.runtime = mul.getLow();
       }
     }
@@ -17810,6 +18086,71 @@ struct ProbeStackPass
   }
 };
 
+// Each function the program defines tells LLVM the width in bits of the widest
+// vector that it takes, returns or uses, as clang does. Without this attribute,
+// the X86 backend assumes that a function may need 512-bit vectors. It then
+// uses 512-bit registers even on a CPU that prefers 256-bit vectors, and the
+// SLP vectorizer made slower code for `keccak_f1600` on a Xeon.
+struct MinLegalVectorWidthPass
+    : public PassWrapper<MinLegalVectorWidthPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MinLegalVectorWidthPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-min-legal-vector-width";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Gives each function the width of its widest vector";
+  }
+
+  // The bits of the widest vector in `type`, inside structs and arrays too. A
+  // lane that is not a number counts as 64 bits, so the width is never too
+  // small. A lane narrower than a byte counts as a byte: x86 passes a mask of
+  // 64 lanes as 64 bytes, and a caller and its callee must agree on that.
+  static uint64_t vectorBits(Type type) {
+    if (auto vector = dyn_cast<VectorType>(type)) {
+      Type lane = vector.getElementType();
+      uint64_t laneBits =
+          lane.isIntOrFloat() ? lane.getIntOrFloatBitWidth() : 64;
+      return std::max<uint64_t>(laneBits, 8) * vector.getNumElements();
+    }
+    if (auto array = dyn_cast<LLVM::LLVMArrayType>(type))
+      return vectorBits(array.getElementType());
+    uint64_t widest = 0;
+    if (auto structType = dyn_cast<LLVM::LLVMStructType>(type))
+      for (Type field : structType.getBody())
+        widest = std::max(widest, vectorBits(field));
+    return widest;
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    MLIRContext *ctx = module.getContext();
+    for (auto func : module.getOps<LLVM::LLVMFuncOp>()) {
+      if (func.isExternal())
+        continue;
+      LLVM::LLVMFunctionType type = func.getFunctionType();
+      uint64_t widest = vectorBits(type.getReturnType());
+      for (Type param : type.getParams())
+        widest = std::max(widest, vectorBits(param));
+      // Each vector that the body makes is an operand of a later operation.
+      // A call is one too: the caller passes its vector arguments in registers
+      // of the same width as the function that it calls.
+      func.walk([&](Operation *op) {
+        for (Type t : op->getOperandTypes())
+          widest = std::max(widest, vectorBits(t));
+      });
+      llvm::SmallVector<Attribute> attrs;
+      if (ArrayAttr passthrough = func.getPassthroughAttr())
+        attrs.append(passthrough.begin(), passthrough.end());
+      attrs.push_back(
+          ArrayAttr::get(ctx, {StringAttr::get(ctx, "min-legal-vector-width"),
+                               StringAttr::get(ctx, std::to_string(widest))}));
+      func.setPassthroughAttr(ArrayAttr::get(ctx, attrs));
+    }
+  }
+};
+
 // `promoteOwnedBuffers` marks the lifetime of a stack buffer by its pointer.
 // LLVM wants the `alloca` itself, so this pass follows the pointer back through
 // the memref descriptor to the alloca. A marker that it cannot follow is
@@ -18238,6 +18579,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ProbeStackPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<MinLegalVectorWidthPass>();
   });
   mlir::registerPass(createLifetimeMarkersOnAllocasPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {

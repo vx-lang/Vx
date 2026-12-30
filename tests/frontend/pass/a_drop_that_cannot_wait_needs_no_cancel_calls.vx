@@ -10,7 +10,8 @@
 // limit. A `drop` that cannot wait, call `cancelled()` or start a task cannot see these calls.
 // So `vx-remove-unseen-drop-scopes` removes them around such a `drop`.
 //
-// - The `drop` of a `Vec<u64>` and the `drop` of a `String` only free memory: no calls.
+// - The `drop` of a `Vec<u64>` and the `drop` of a `String`, which drops the `Vec<u8>` of its
+//   bytes, only free memory: no calls.
 // - The `drop` of a `Nap` sleeps, and the `drop` of a `HoldsANap` drops a `Nap`: both keep the
 //   calls.
 // - The `drop` of an `Asks` calls `cancelled()`: it keeps the calls.
@@ -26,7 +27,7 @@
 // CHECK-NOT: call @vx_cancel_
 // CHECK-LABEL: func.func @drop$String(
 // CHECK-NOT: call @vx_cancel_
-// CHECK: call @String$drop(
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK-NOT: call @vx_cancel_
 // CHECK-LABEL: func.func @drop$Spawns(
 // CHECK: call @vx_cancel_off(

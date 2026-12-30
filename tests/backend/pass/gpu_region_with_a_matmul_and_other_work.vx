@@ -1,0 +1,105 @@
+//===- gpu_region_with_a_matmul_and_other_work.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `spawn` region that holds one matmul and nothing else may run as one call of a matmul
+// library. Each region here holds a matmul and more: a loop, a store, an `if` or a result. The
+// program must do all of that work. Every matmul multiplies two 2x2 tensors of ones, so it
+// gives 2.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: loop after: 12
+// CHECK: store after: 2 100
+// CHECK: store before: 2 100
+// CHECK: if false: 5
+// CHECK: if true: 2
+// CHECK: result: 42 2
+
+fn ones() -> Tensor<f32, [2, 2], Memory::GPU_HBM> {
+  return transfer(Tensor<f32, [2, 2]>::fill(1.0), Memory::GPU_HBM);
+}
+
+fn filled(value : f32) -> Tensor<f32, [2, 2], Memory::GPU_HBM> {
+  return transfer(Tensor<f32, [2, 2]>::fill(value), Memory::GPU_HBM);
+}
+
+fn first(t : Tensor<f32, [2, 2], Memory::GPU_HBM>) -> f32 {
+  let h = transfer(t, Memory::CPU_DRAM);
+  return h[0][0];
+}
+
+fn loop_after() -> void {
+  let a = ones();
+  let b = ones();
+  let mut c = filled(0.0);
+  spawn on(Topology::GPU[0]) {
+    matmul_into(&mut c, &a, &b);
+    for i in 0..2 {
+      for j in 0..2 {
+        c[i][j] = c[i][j] + 10.0;
+      }
+    }
+  }
+  println!("loop after: {}", first(c));
+}
+
+fn store_after() -> void {
+  let a = ones();
+  let b = ones();
+  let mut c = filled(0.0);
+  let mut d = filled(0.0);
+  spawn on(Topology::GPU[0]) {
+    matmul_into(&mut c, &a, &b);
+    d[0][0] = 100.0;
+  }
+  println!("store after: {} {}", first(c), first(d));
+}
+
+fn store_before() -> void {
+  let a = ones();
+  let b = ones();
+  let mut c = filled(0.0);
+  let mut d = filled(0.0);
+  spawn on(Topology::GPU[0]) {
+    d[0][0] = 100.0;
+    matmul_into(&mut c, &a, &b);
+  }
+  println!("store before: {} {}", first(c), first(d));
+}
+
+fn only_if(flag : bool) -> f32 {
+  let a = ones();
+  let b = ones();
+  let mut c = filled(5.0);
+  spawn on(Topology::GPU[0]) {
+    if flag {
+      matmul_into(&mut c, &a, &b);
+    }
+  }
+  return first(c);
+}
+
+fn with_a_result() -> void {
+  let a = ones();
+  let b = ones();
+  let mut c = filled(0.0);
+  let r = spawn on(Topology::GPU[0]) {
+    matmul_into(&mut c, &a, &b);
+    42
+  };
+  println!("result: {} {}", r, first(c));
+}
+
+fn main() -> i32 {
+  loop_after();
+  store_after();
+  store_before();
+  println!("if false: {}", only_if(false));
+  println!("if true: {}", only_if(true));
+  with_a_result();
+  return 0;
+}

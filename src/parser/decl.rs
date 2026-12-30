@@ -1442,6 +1442,7 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok(crate::arch::EdgeCost::Shared);
         }
+        let number = self.peek().clone();
         let mantissa = self.parse_number_text("a transfer cost or link bandwidth")?;
         let is_rate = matches!(
             &self.peek().kind,
@@ -1451,6 +1452,9 @@ impl<'a> Parser<'a> {
             let unit = self.parse_byte_unit()?;
             let bytes = self.scaled_bytes(&mantissa, unit)?;
             let per = self.parse_rate_denominator()?;
+            if bytes == 0 {
+                return Err(self.error_at(&number, "transfer link bandwidth must be positive"));
+            }
             Ok(crate::arch::EdgeCost::Rate(crate::syntax::Bandwidth {
                 bytes,
                 per,
@@ -2641,6 +2645,16 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let mut f = self.parse_function()?;
+                // C calls `main` with `argc` and `argv`, whatever types its parameters name. Only
+                // the `main` that `give_main_its_root` writes takes them, so a program never
+                // reads them as other types.
+                if takes_parameters_without_a_root(&f) && !self.recording() {
+                    return Err(self.error_at(
+                        &start,
+                        "A `main` without a `Root` cannot take parameters. To read the command \
+                         line, write `fn main(root : Root, args : Vec<String>) -> i32`",
+                    ));
+                }
                 // A generic function becomes one copy per type, each with its own name, so
                 // there is no single name to export.
                 if exported && !f.generics.is_empty() && !self.recording() {
@@ -2948,6 +2962,11 @@ fn takes_a_root_and_more(params: &[(crate::symbol::Symbol, Type)]) -> bool {
     }
 }
 
+/// Whether `f` is a `main` with parameters and no `Root` first.
+fn takes_parameters_without_a_root(f: &Function) -> bool {
+    f.name.as_ref() == "main" && f.params.first().is_some_and(|(_, t)| !is_a_root(t))
+}
+
 /// Whether `f` is the `main` that `give_main_its_root` writes, which makes the `Root` of the
 /// program.
 pub(crate) fn makes_the_root(f: &Function) -> bool {
@@ -2992,6 +3011,26 @@ mod tests {
         false
     )]
     fn main_takes_a_root_and_only_the_command_line(#[case] input: &str, #[case] parses: bool) {
+        let tokens = Lexer::new(input).tokenize();
+        assert_eq!(
+            Parser::new(&tokens, input).parse().is_ok(),
+            parses,
+            "{input}"
+        );
+    }
+
+    /// A `main` without a `Root` takes no parameters. A method named `main` can take any.
+    #[rstest]
+    #[case("fn main() -> i32 { return 0; }", true)]
+    #[case("fn main(argc : i32) -> i32 { return 0; }", false)]
+    #[case("fn main(argc : i32, argv : *mut *mut i8) -> i32 { return 0; }", false)]
+    #[case("fn main(args : Vec<String>) -> i32 { return 0; }", false)]
+    #[case("pub fn main(n : i32) -> i32 { return n; }", false)]
+    #[case(
+        "struct S {} impl S { fn main(self : &S, n : i32) -> i32 { return n; } }",
+        true
+    )]
+    fn main_without_a_root_takes_no_parameters(#[case] input: &str, #[case] parses: bool) {
         let tokens = Lexer::new(input).tokenize();
         assert_eq!(
             Parser::new(&tokens, input).parse().is_ok(),

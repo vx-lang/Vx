@@ -53,11 +53,16 @@ fn with_a_known_value(x : i32) -> i32 {
   return x + 4;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let a = in_an_if(argc);
   let b = in_an_else(argc);
   let c = in_a_match_arm(Result<i32, i32>::Ok(argc));
   let d = with_a_known_value(argc);
   println!("{} {} {} {}", a, b, c, d);
   return 0;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

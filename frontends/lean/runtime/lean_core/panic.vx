@@ -1,0 +1,30 @@
+//===- panic.vx - Vx Lean frontend --------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `panic!` prints a message to standard error and gives a default value. The program
+// goes on. A Vx `panic` stops the program, so a Lean panic must never become one.
+//
+// Lean stops the program instead when the environment sets `LEAN_ABORT_ON_PANIC`. This file does
+// not read the environment, so it always goes on.
+//===----------------------------------------------------------------------===//
+import lean_trusted::stderr;
+import std::string;
+import std::vec;
+
+/// Print `msg` and a newline to standard error, and give `default`, as Lean's `lean_panic_fn`
+/// does.
+pub fn lean_panic_text<T>(default : T, msg : &String) -> T {
+  lean_panic_message(msg);
+  return default;
+}
+
+/// Print `msg` and a newline to standard error.
+pub fn lean_panic_message(msg : &String) -> void {
+  let mut bytes = msg.to_bytes();
+  bytes.push(10u8);
+  write_to_stderr(&bytes);
+}

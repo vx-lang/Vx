@@ -1,0 +1,75 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// After `let r = &x;`, the prover reads `*r` as `x`. It does the same in the condition of an
+// `if`, a `while` and a `match`. So the `then` branch knows the condition, the `else` branch and
+// the code after a `while` know that it is false, and each arm of a `match` knows its pattern.
+// The prover proves each `ensures` below with no warning.
+// `conditions_that_read_through_a_reference_that_do_not_hold.vx` has the proofs that the prover
+// must refuse.
+
+fn _an_if(x : i64) -> i64
+ensures return > 0i64 {
+  let r = &x;
+  if *r > 0i64 {
+    return *r;
+  }
+  return 1i64;
+}
+
+fn _an_else(x : i64) -> i64
+ensures return >= 0i64 {
+  let r = &x;
+  if *r < 0i64 {
+    return 0i64;
+  } else {
+    return *r;
+  }
+}
+
+fn _an_if_on_a_parameter(r : &i64) -> i64
+ensures return > 0i64 {
+  if *r > 0i64 {
+    return *r;
+  }
+  return 1i64;
+}
+
+fn _a_while_loop_that_writes_through_the_reference() -> i64
+ensures return >= 10i64 {
+  let mut x = 0i64;
+  let r = &mut x;
+  while *r < 10i64 {
+    *r = *r + 1i64;
+  }
+  return x;
+}
+
+fn _a_while_loop_on_a_parameter(r : &i64) -> i64
+requires *r >= 0i64
+ensures return >= *r {
+  let mut i = 0i64;
+  while i < *r {
+    i = i + 1i64;
+  }
+  return i;
+}
+
+fn _a_match(x : i64) -> i64
+requires x >= 0i64
+ensures return > 0i64 {
+  let r = &x;
+  match *r {
+    0i64 => {
+      return 1i64;
+    }
+    _ => {
+      return *r;
+    }
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

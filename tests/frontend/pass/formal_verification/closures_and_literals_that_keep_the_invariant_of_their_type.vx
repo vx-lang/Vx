@@ -6,11 +6,13 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning' --implicit-check-not='Error'
-// CHECK: 3 1 1 1 1
+// CHECK: 3 1 1 1 1 1
 //
 // A closure in the file of a type with an invariant assumes the invariant of its parameters, as
 // a function does. A value that goes into a struct literal, a tuple or an enum value keeps its
 // invariant, so the new value has it too. A value behind a `&mut` field comes back to its owner.
+// A closure that changes a captured `c` keeps its invariant, also when a `let c` in the body
+// hides it.
 
 import core::option;
 
@@ -70,6 +72,19 @@ fn bump_behind(mut w : Wrapper) -> void {
   }
 }
 
+fn bump_a_capture_that_the_closure_hides() -> i32 {
+  let mut c = Counter { n : 0i32, cap : 1i32 };
+  let k = || -> i32 {
+    if c.n < c.cap {
+      c.n = c.n + 1i32;
+    }
+    let c = 0i32;
+    return c;
+  };
+  k();
+  return c.n;
+}
+
 fn main() -> i32 {
   let mut c = make(4i32);
   bump_with_a_closure(&mut c);
@@ -85,6 +100,7 @@ fn main() -> i32 {
     }
   };
   bump_behind(Wrapper { r : &mut c });
-  println!("{} {} {} {} {}", c.n, h.counter.cap, d.counter.cap, p.1, s);
+  let hidden = bump_a_capture_that_the_closure_hides();
+  println!("{} {} {} {} {} {}", c.n, h.counter.cap, d.counter.cap, p.1, s, hidden);
   return 0;
 }

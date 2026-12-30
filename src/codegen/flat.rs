@@ -4861,7 +4861,7 @@ mod tests {
             "struct Buf { data: *mut i32, len: i32 }\n\
              fn make(p: *mut i32) -> Buf { return Buf { data: p, len: 0 }; }\n\
              fn getlen(b: &Buf) -> i32 { return b.len; }\n\
-             fn getdata(b: &Buf) -> *mut i32 { return b.data; }",
+             fn getdata(b: &Buf) -> *const i32 { return b.data; }",
         );
         assert!(mlir.contains("!llvm.struct<(!llvm.ptr, i32)>"), "{mlir}");
         assert!(mlir.contains("llvm.store %arg0"), "{mlir}"); // the pointer field initializer

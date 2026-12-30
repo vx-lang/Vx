@@ -859,7 +859,7 @@ pub unsafe extern "C" fn vx_unix_stream_write(
 /// # Safety
 /// `ptr` must be a stream that is not dropped.
 #[no_mangle]
-pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *const std::ffi::c_void) -> i32 {
     assert!(!ptr.is_null());
     std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::os::unix::net::UnixStream) })
 }
@@ -872,7 +872,7 @@ pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
 /// `ptr` must be a stream that is not dropped, and `uid`, `gid` and `pid` must point at numbers.
 #[no_mangle]
 pub unsafe extern "C" fn vx_unix_stream_peer_credentials(
-    ptr: *mut std::ffi::c_void,
+    ptr: *const std::ffi::c_void,
     uid: *mut u32,
     gid: *mut u32,
     pid: *mut i32,

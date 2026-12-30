@@ -1,0 +1,80 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir > %t.ll
+// RUN: FileCheck %s --check-prefix=DROP256 < %t.ll
+// RUN: FileCheck %s --check-prefix=DROP512 < %t.ll
+// RUN: FileCheck %s --check-prefix=SCHEDULE256 < %t.ll
+// RUN: FileCheck %s --check-prefix=SCHEDULE512 < %t.ll
+// RUN: FileCheck %s --check-prefix=HASH256 < %t.ll
+// RUN: FileCheck %s --check-prefix=HASH512 < %t.ll
+// RUN: vxc --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// A SHA-2 hash keeps bytes of its message in its block, its state `h` and the schedule `w` of
+// `compress`. In HMAC these bytes come from the key, so `vx_pqc::sha2` wipes all three. The checks
+// read the LLVM IR with no `-O` option, where each function stays whole.
+// - The `drop` of `Sha256` and of `Sha512` wipes `h` and the block.
+// - `compress` wipes the stack slot of `w` before its one return. No store and no call come after
+//   the wipe.
+// - `sha256` and `sha512` call the `drop` of their hash before the two calls of `free`.
+// The last RUN line builds with `--no-trusted-code`, as the other package tests do, and hashes
+// "abc".
+//
+// DROP256-LABEL: define hidden void @"Sha256$drop"(
+// DROP256: call void @"Tensor$u32$8$wipe"(
+// DROP256: call void @"Tensor$u8$64$wipe"(
+// DROP256-NEXT: ret void
+//
+// DROP512-LABEL: define hidden void @"Sha512$drop"(
+// DROP512: call void @"Tensor$u64$8$wipe"(
+// DROP512: call void @"Tensor$u8$128$wipe"(
+// DROP512-NEXT: ret void
+//
+// SCHEDULE256-LABEL: define {{.*}}@"ref$mut$Sha256$compress"(
+// SCHEDULE256: [[W:%[0-9]+]] = alloca i32, i64 64,
+// SCHEDULE256-NOT: ret void
+// SCHEDULE256: call void @"Tensor$u32$64$wipe"(ptr [[W]], ptr [[W]],
+// SCHEDULE256-NOT: store
+// SCHEDULE256-NOT: call void @"
+// SCHEDULE256: ret void
+//
+// SCHEDULE512-LABEL: define {{.*}}@"ref$mut$Sha512$compress"(
+// SCHEDULE512: [[W:%[0-9]+]] = alloca i64, i64 80,
+// SCHEDULE512-NOT: ret void
+// SCHEDULE512: call void @"Tensor$u64$80$wipe"(ptr [[W]], ptr [[W]],
+// SCHEDULE512-NOT: store
+// SCHEDULE512-NOT: call void @"
+// SCHEDULE512: ret void
+//
+// HASH256-LABEL: define {{.*}}@sha256(
+// HASH256: call void @"Sha256$absorb"(ptr [[HASH:%[0-9]+]],
+// HASH256: call void @"Sha256$drop"(ptr [[HASH]])
+// HASH256-NOT: ret {
+// HASH256: call void @free(
+// HASH256-NOT: ret {
+// HASH256: call void @free(
+// HASH256: ret {
+//
+// HASH512-LABEL: define {{.*}}@sha512(
+// HASH512: call void @"Sha512$absorb"(ptr [[HASH:%[0-9]+]],
+// HASH512: call void @"Sha512$drop"(ptr [[HASH]])
+// HASH512-NOT: ret {
+// HASH512: call void @free(
+// HASH512-NOT: ret {
+// HASH512: call void @free(
+// HASH512: ret {
+//
+// OUT: sha256 186 22 173
+// OUT-NEXT: sha512 221 175 159
+import core::slice;
+import std::vec;
+import vx_pqc::sha2;
+
+fn main() -> i32 {
+  let mut abc = Vec<u8>::new();
+  abc.push(97u8);
+  abc.push(98u8);
+  abc.push(99u8);
+  let a = sha256(&abc.slice(0, abc.len()));
+  let b = sha512(&abc.slice(0, abc.len()));
+  println!("sha256 {} {} {}", a[0], a[2], a[31]);
+  println!("sha512 {} {} {}", b[0], b[1], b[63]);
+  return 0;
+}

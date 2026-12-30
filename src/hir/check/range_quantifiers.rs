@@ -201,7 +201,7 @@ impl<'a> TypeChecker<'a> {
     /// The invariants of a loop, with each range as one fact `$all(..)` or `$any(..)`, also when
     /// its ends are constants. So an error shows an invariant in its short form.
     pub(crate) fn invariants_with_ranges(&self, invariants: &[Expr]) -> Vec<Expr> {
-        let hides = |name: &Symbol| self.lookup(name.as_ref()).is_some();
+        let hides = |name: &Symbol| self.has_a_variable_named(name.as_ref());
         let write_out = |e: &Expr| self.expand_ranges_in(e, &hides, &mut 0, ClauseUse::Invariant);
         invariants.iter().map(write_out).collect()
     }

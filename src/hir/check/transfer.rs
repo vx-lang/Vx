@@ -73,6 +73,16 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The variable of the transferred operand, as [`Self::buffer_label`] names it.
+    pub(crate) fn buffer_use(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+        match e {
+            Expr::Identifier(id) => Some(id),
+            Expr::Transfer(t) => Self::buffer_use(&t.expr),
+            Expr::Borrow(b) => Self::buffer_use(&b.expr),
+            _ => None,
+        }
+    }
+
     /// Source span of the transferred operand. The parser leaves transfer/method-call
     /// nodes with a default span, but the operand identifier carries a real one — using
     /// it lets each seam in a multi-stage pipeline be localized to its own statement.
@@ -379,12 +389,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// If `name` holds a statically-known non-negative integer (tracked by the
-    /// constant evaluator) that fits the seam obligation's value field, return it.
+    /// If the variable of the use `id` holds a statically-known non-negative integer (tracked
+    /// by the constant evaluator) that fits the seam obligation's value field, return it.
     /// This is what lets a seam be checked with a *value* contract rather than the
     /// coarser visibility one when the producer's payload is known at compile time.
-    pub(crate) fn const_value_of(&self, name: &str) -> Option<u64> {
-        match self.known_value(name)? {
+    pub(crate) fn const_value_of(&self, id: &crate::syntax::IdentifierExpr) -> Option<u64> {
+        match self.known_value_of(id)? {
             // An integer is already exact, so it pins the value field directly.
             crate::hir::env::Value::Int(i) => {
                 if *i >= 0 {
@@ -519,7 +529,7 @@ impl<'a> TypeChecker<'a> {
     /// The declared fields of the struct `ty` names, from this module, a generated
     /// instantiation, or an import -- the same three places a struct literal is resolved.
     #[allow(clippy::type_complexity)]
-    fn struct_fields_of(
+    pub(super) fn struct_fields_of(
         &self,
         ty: &Type,
     ) -> Option<(
@@ -960,9 +970,7 @@ impl<'a> TypeChecker<'a> {
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
                 Some(name) => {
-                    let local = (self.current_let_local.as_ref())
-                        .filter(|(n, _)| n.as_ref() == name)
-                        .map(|(_, l)| *l);
+                    let local = self.current_assignment_target.local();
                     !self.borrow.is_variable_ever_read(name, local)
                 }
                 None => false,
@@ -1814,8 +1822,11 @@ impl<'a> TypeChecker<'a> {
         let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
         let before = copies_a_borrow.then(|| {
             let target = self.current_assignment_target.clone();
-            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
-                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            if let AssignmentTarget::BorrowHolder { name, local, .. } = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly {
+                    name: name.clone(),
+                    local: *local,
+                };
             }
             (target, self.borrow.snapshot())
         });
@@ -1877,8 +1888,8 @@ impl<'a> TypeChecker<'a> {
         // `wait`, so the token holds the borrow until then.
         if let Some(borrows) = async_borrows {
             if source_mem == MemorySpace::CPUDRAM && matches!(source_device, DeviceEnd::None) {
-                let token = self.current_assignment_target.borrower();
-                self.end_borrows_since(&borrows, token.as_deref());
+                let token = self.current_assignment_target.holder();
+                self.end_borrows_since(&borrows, token.as_ref());
             }
         }
         let target_mem = t.space.clone();
@@ -2581,7 +2592,8 @@ impl<'a> TypeChecker<'a> {
             .current_assignment_target
             .name()
             .and_then(|tgt| self.seam.contracts.get(tgt).copied());
-        let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
+        let known_val = asserted_val
+            .or_else(|| Self::buffer_use(&t.expr).and_then(|id| self.const_value_of(id)));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's
         // `*_relaxed` intrinsic escape hatch: route it through the same seam obligation so a
         // declared relaxed transfer gets the per-buffer E6004 at the use site, not only the
@@ -2710,36 +2722,12 @@ impl<'a> TypeChecker<'a> {
         self.transfer_result_type(expr, edge.inner_ty, &edge.target_mem, consume)
     }
 
-    /// Which topology a value living in `space` is pinned on. Every memory space maps to
-    /// one, so this is total.
-    fn pinned_topology_for(space: &MemorySpace) -> Topology {
-        match space {
-            MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
-                written: None,
-                value: "0".into(),
-                ty: Some(ElementType::I32),
-                span: Span::default(),
-            }))),
-            MemorySpace::NicRam | MemorySpace::RemoteHbm => {
-                Topology::NPU(Box::new(Expr::Number(NumberExpr {
-                    written: None,
-                    value: "0".into(),
-                    ty: Some(ElementType::I32),
-                    span: Span::default(),
-                })))
-            }
-            MemorySpace::GpuHbm => Topology::gpu(0),
-            MemorySpace::CPUDRAM => Topology::CPU,
-            // A value in a user-defined memory space is pinned on the like-named
-            // custom topology (naming convention: Memory::Foo <-> Topology::Foo).
-            MemorySpace::Custom(name) => Topology::Custom(name.clone(), None),
-        }
+    /// Which topology a value living in `space` is pinned on: the one that owns the space. A
+    /// space with no single owner gives the like-named topology, as `Placement::at` does.
+    fn pinned_topology_for(&self, space: &MemorySpace) -> Topology {
+        self.transfer_cost_graph
+            .owning_topology(space)
+            .unwrap_or_else(|_| Topology::Custom(space.name().as_str().into(), None))
     }
 
     /// The type a transfer produces: the value's own type, restated in the space it now
@@ -2762,7 +2750,7 @@ impl<'a> TypeChecker<'a> {
                 p.space = target_mem.clone();
                 p
             }
-            None => Placement::in_space(target_mem.clone(), Self::pinned_topology_for(target_mem)),
+            None => Placement::in_space(target_mem.clone(), self.pinned_topology_for(target_mem)),
         };
         match inner_ty {
             Type::Ref(base_ty, _) => Type::Ref(base_ty, target_mem.clone()),
@@ -2799,7 +2787,7 @@ impl<'a> TypeChecker<'a> {
             }
             Type::Pinned(base, _) => Type::Pinned(
                 base,
-                device.unwrap_or_else(|| Self::pinned_topology_for(target_mem)),
+                device.unwrap_or_else(|| self.pinned_topology_for(target_mem)),
             ),
             // An error already reported made this value's type unknown.
             Type::Unknown => Type::Unknown,
@@ -2862,7 +2850,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let name = id.name.to_string();
-        if !self.is_device_topology(&spawn.top) || self.lookup(&name).is_some() {
+        if !self.is_device_topology(&spawn.top) || self.has_a_variable_named(&name) {
             return None;
         }
         let declares =
@@ -3123,9 +3111,10 @@ impl<'a> TypeChecker<'a> {
                     });
                     if made_here {
                         kept_inside = true;
+                        let local = self.new_local("$value", crate::syntax::LocalKind::Let);
                         let value =
                             crate::syntax::Statement::LetDecl(crate::syntax::stmt::LetDeclStmt {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 is_mut: false,
                                 ty_ann: None,
@@ -3136,7 +3125,7 @@ impl<'a> TypeChecker<'a> {
                         stmts.push(value);
                         *ret = Some(Box::new(Expr::Identifier(
                             crate::syntax::expr::IdentifierExpr {
-                                local: None,
+                                local: Some(local),
                                 name: "$value".into(),
                                 span,
                             },
@@ -3315,7 +3304,7 @@ impl TypeChecker<'_> {
         let mut base = *m.base;
         let ty = self.check_expr_type_flag(&mut base, true);
         if let Expr::Identifier(id) = &base {
-            self.consume(id.name.as_ref());
+            self.consume_use(id);
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))
@@ -3382,16 +3371,27 @@ impl TypeChecker<'_> {
         Some(self.check_expr_type_flag(expr, true))
     }
 
-    /// A `let` of `name` that holds a token: it must be waited before its scope ends.
-    pub(crate) fn note_token_let(&mut self, name: &crate::symbol::Symbol, span: Span) {
+    /// A `let` of `name`, the variable `local`, that holds a token: it must be waited before its
+    /// scope ends.
+    pub(crate) fn note_token_let(
+        &mut self,
+        name: &crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+        span: Span,
+    ) {
         if self.speculating {
             return;
         }
+        let token = IdentifierExpr {
+            local,
+            name: name.clone(),
+            span,
+        };
         let is_token = self
-            .lookup(name.as_ref())
-            .is_some_and(|(ty, _)| token_inner(ty).is_some());
+            .type_of_local(&token)
+            .is_some_and(|ty| token_inner(ty).is_some());
         if is_token {
-            self.tokens.push((name.clone(), span, self.scopes.len()));
+            self.tokens.push((token, self.scopes.len()));
         }
     }
 
@@ -3401,13 +3401,13 @@ impl TypeChecker<'_> {
         let ending: Vec<_> = self
             .tokens
             .iter()
-            .filter(|(_, _, d)| *d == depth)
+            .filter(|(_, d)| *d == depth)
             .cloned()
             .collect();
-        self.tokens.retain(|(_, _, d)| *d != depth);
-        for (name, span, _) in ending {
-            if !self.is_moved(name.as_ref()) {
-                self.report_dropped_token(&name, &span, "its scope ends");
+        self.tokens.retain(|(_, d)| *d != depth);
+        for (token, _) in ending {
+            if !self.is_moved_use(&token) {
+                self.report_dropped_token(&token, &token.span, "its scope ends");
             }
         }
     }
@@ -3418,20 +3418,22 @@ impl TypeChecker<'_> {
             return;
         };
         let is_token = self
-            .lookup(id.name.as_ref())
-            .is_some_and(|(ty, _)| token_inner(ty).is_some());
-        if is_token && !self.is_moved(id.name.as_ref()) {
-            self.report_dropped_token(&id.name, span, "this assignment gives it a new value");
+            .type_of_local(id)
+            .is_some_and(|ty| token_inner(ty).is_some());
+        if is_token && !self.is_moved_use(id) {
+            self.report_dropped_token(id, span, "this assignment gives it a new value");
         }
     }
 
-    fn report_dropped_token(&mut self, name: &crate::symbol::Symbol, span: &Span, when: &str) {
+    /// E6036 for the token in the variable of `token`.
+    fn report_dropped_token(&mut self, token: &IdentifierExpr, span: &Span, when: &str) {
         if self.speculating {
             return;
         }
+        let name = &token.name;
         let copy = self
-            .lookup(name.as_ref())
-            .is_some_and(|(ty, _)| crate::syntax::types::is_copy_token(ty));
+            .type_of_local(token)
+            .is_some_and(crate::syntax::types::is_copy_token);
         let message = if copy {
             format!(
                 "the copy token '{name}' is dropped with no `.wait()` when {when}, so the copy \

@@ -31,10 +31,16 @@ Most blocks are only parsed. A block marked
 is compiled and run instead, and what it prints must equal the ```text block that follows it
 (one short line, such as "It prints:", may come between them).
 
+An example in `packages/NAME/` can import every package in `packages/`: vxc gets
+`--package NAME=packages/NAME` for each of them, because one package can use another.
+
 The hand-written pages under `www/` are checked as well, through their `<pre><code>` blocks. The
 landing page carries the most-read Vx code on the site and was the only code on it that nothing
 compiled -- everything in the book is covered because the book is markdown. The same skip comment
 works there, on the line before the `<pre>`.
+
+The `///` comments in `stdlib/` are checked too, because the standard library reference shows them.
+Their examples and markers are written as in markdown, behind the `///`.
 
 Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 See LICENSE for license information.
@@ -91,8 +97,27 @@ RUST_ONLY = re.compile(
 ELIDED = re.compile(r"(^|\s)\.\.\.(\s|$)|/\*\s*\.\.\.\s*\*/|\$\{|<<")
 
 
+def doc_comments(source):
+    """The text of each run of `///` lines in a .vx file, with the number of its first line."""
+    comment = []
+    # The empty line at the end closes a comment on the last line of the file.
+    for number, line in enumerate([*source.split("\n"), ""], 1):
+        line = line.strip()
+        if line.startswith("///"):
+            comment.append(line[3:].removeprefix(" "))
+        elif comment:
+            yield number - len(comment), "\n".join(comment) + "\n"
+            comment = []
+
+
 def blocks(path):
     text = path.read_text()
+
+    if path.suffix == ".vx":
+        # One comment at a time, so that a fence with no end cannot take in the next comment.
+        for first_line, comment in doc_comments(text):
+            yield from markdown_blocks(path, comment, first_line)
+        return
 
     if path.suffix == ".html":
         for m in HTML_BLOCK.finditer(text):
@@ -105,9 +130,14 @@ def blocks(path):
             yield line, "vx", body, bool(skip_marker), None
         return
 
+    yield from markdown_blocks(path, text, 1)
+
+
+def markdown_blocks(path, text, first_line):
+    """The fenced blocks of `text`, which starts at line `first_line` of the file."""
     for m in FENCE.finditer(text):
         marker, lang, body = m.group(1), m.group(2), m.group(3)
-        line = text[: m.start()].count("\n") + 1
+        line = text[: m.start()].count("\n") + first_line
         expected = None
         if marker == "run":
             out = OUTPUT.match(text, m.end())
@@ -129,9 +159,18 @@ def classify(body, lang, skipped):
     return None
 
 
-def run_and_compare(vxc, source, expected):
+def package_flags(path: Path) -> list[str]:
+    """The flags that let an example in packages/NAME/ import every package in packages/."""
+    parts = path.parts
+    if len(parts) > 2 and parts[0] == "packages":
+        names = sorted(p.name for p in Path("packages").iterdir() if p.is_dir())
+        return [flag for name in names for flag in ("--package", f"{name}=packages/{name}")]
+    return []
+
+
+def run_and_compare(vxc, source, expected, flags):
     """Compile and run one program; an error message, or None when it printed `expected`."""
-    ran = subprocess.run([vxc, source], capture_output=True, text=True)
+    ran = subprocess.run([vxc, *flags, source], capture_output=True, text=True)
     # The compiler's own progress lines are printed beside the program's output.
     printed = "".join(
         l for l in ran.stdout.splitlines(keepends=True) if not l.startswith(("[JIT]", "[flat-codegen]"))
@@ -145,9 +184,9 @@ def run_and_compare(vxc, source, expected):
     return None
 
 
-def parse_only(vxc, source):
+def parse_only(vxc, source, flags):
     """Parse one program; the first error line, or None when it parses."""
-    proc = subprocess.run([vxc, "--parse-only", source], capture_output=True, text=True)
+    proc = subprocess.run([vxc, "--parse-only", *flags, source], capture_output=True, text=True)
     combined = proc.stdout + proc.stderr
     if proc.returncode == 0 and not re.search(r"\berror\b", combined, re.I):
         return None
@@ -264,11 +303,12 @@ def check_block(vxc: str, task: BlockTask) -> Failure | None:
     with tempfile.NamedTemporaryFile("w", suffix=".vx", delete=False, encoding="utf-8") as fh:
         fh.write(task.body)
         tmp = fh.name
+    flags = package_flags(task.path)
     try:
         if task.expected is not None:
-            err = run_and_compare(vxc, tmp, task.expected)
+            err = run_and_compare(vxc, tmp, task.expected, flags)
         else:
-            err = parse_only(vxc, tmp)
+            err = parse_only(vxc, tmp, flags)
     finally:
         os.unlink(tmp)
     if err is None:
@@ -306,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     files = options.files
     if not files:
         out = subprocess.run(
-            ["git", "ls-files", "*.md", "www/*.html", "www/blog/*.html"],
+            ["git", "ls-files", "*.md", "www/*.html", "www/blog/*.html", "stdlib/*.vx"],
             capture_output=True,
             text=True,
             check=True,

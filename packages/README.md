@@ -7,7 +7,7 @@ While the core primitives (like `Tensor`, `Verified`, memory layout intrinsics) 
 ## Packages
 
 This is the intended shape of the first-party ecosystem, not a description of what exists today.
-**Four of the six are placeholders**: the directory is there and the implementation is not. Do not
+**Four of the seven are placeholders**: the directory is there and the implementation is not. Do not
 plan against them yet.
 
 | Package | Intended scope | Status |
@@ -17,7 +17,8 @@ plan against them yet.
 | **`vx_optim`** | Optimizers (Adam, SGD, RMSProp) and learning-rate schedulers | Placeholder, no implementation |
 | **`vx_vision`** | Image loading, pre-processing and augmentation | Placeholder, no implementation |
 | **`vx_models`** | Reference architectures | Placeholder, no implementation |
-| **`vx_pqc`** | Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA), with proofs that vxc checks | Early implementation: `field.vx`, `pack.vx`, `poly.vx`, `sha2.vx`, `sha3.vx`, `shake_x4.vx` and `slh_dsa.vx` |
+| **[`vx_pqc`](vx_pqc/README.md)** | Post-quantum cryptography (ML-KEM, ML-DSA, SLH-DSA), with proofs that vxc checks | Early implementation: ML-KEM, X25519MLKEM768, X25519, SLH-DSA, the FN-DSA signature check, SHA-3 and SHA-2. No ML-DSA yet |
+| **[`vx_crypto`](vx_crypto/README.md)** | Classical cryptography on the CPU for the Vx apps: ciphers, MACs, AEADs, hashes, key derivation and signatures, with outside test vectors | Early implementation: ChaCha20, XChaCha20, Poly1305, ChaCha20-Poly1305, XChaCha20-Poly1305, HMAC, HKDF, PBKDF2, scrypt, BLAKE2b, BLAKE2s, BLAKE2X and Ed25519 |
 
 For a model that actually runs, see [`examples/llama.vx`](../examples/llama.vx) — a Llama 2
 inference port.

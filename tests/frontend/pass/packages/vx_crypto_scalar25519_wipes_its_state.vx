@@ -1,0 +1,69 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=DROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=REDUCE
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=MULADD
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=CLAMP
+//
+// Checks that `vx_crypto::scalar25519` wipes its secret state and temporary limb vectors.
+// The checks read LLVM IR with no `-O` option so each function stays whole:
+// - `Scalar::drop` calls `SecretBytes::wipe` on `bytes`.
+// - `sc_reduce` calls `Vec::wipe` on its 24-limb vector `s`.
+// - `sc_mul_add` calls `Vec::wipe` on all four limb vectors (`av`, `bv`, `cv`, `s`).
+// - `scalar_from_bytes_with_clamping` calls `Vec::wipe` on its 64-byte buffer `wide`.
+//
+// Sources: packages/vx_crypto/scalar25519.vx.
+//
+// DROP-LABEL: define hidden void @"Scalar$drop"(
+// DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
+// DROP-NEXT: [[BYTES:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// DROP-NEXT: call void @"SecretBytes$wipe"(ptr [[BYTES]])
+// DROP-NEXT: ret void
+//
+// REDUCE-LABEL: define internal {{.*}}@sc_reduce(
+// REDUCE-NOT: {{^(define |declare |attributes )}}
+// REDUCE: call {{.*}}@reduce_24_limbs(ptr [[LIMBS:%[0-9]+]])
+// REDUCE-NOT: {{^(define |declare |attributes )}}
+// REDUCE: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[LIMBS]])
+// REDUCE-NOT: {{^(define |declare |attributes )}}
+// REDUCE: ret { ptr, i32, i32 }
+//
+// MULADD-LABEL: define internal {{.*}}@sc_mul_add(
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: call {{.*}}@reduce_24_limbs(ptr [[S:%[0-9]+]])
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[AV:%[0-9]+]])
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[BV:%[0-9]+]])
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[CV:%[0-9]+]])
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[S]])
+// MULADD-NOT: {{^(define |declare |attributes )}}
+// MULADD: ret { ptr, i32, i32 }
+//
+// CLAMP-LABEL: define hidden {{.*}}@scalar_from_bytes_with_clamping(
+// CLAMP-NOT: {{^(define |declare |attributes )}}
+// CLAMP: call {{.*}}@sc_reduce(
+// CLAMP-NOT: {{^(define |declare |attributes )}}
+// CLAMP: call void @"Vec$Secret$u8$wipe$Secret$u8"(
+// CLAMP-NOT: {{^(define |declare |attributes )}}
+// CLAMP: ret { i32,
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::scalar25519;
+
+fn main(root : Root) -> i32 {
+  let raw64 = SecretBytes::random(&root.entropy, SCALAR25519_UNIFORM_BYTES);
+  let raw32 = SecretBytes::random(&root.entropy, SCALAR25519_BYTES);
+  let a = scalar_from_uniform_bytes(&raw64.slice(0, SCALAR25519_UNIFORM_BYTES)).unwrap();
+  let b = scalar_from_bytes_with_clamping(&raw32.slice(0, SCALAR25519_BYTES)).unwrap();
+  let c = scalar_one();
+  let d = scalar_mul_add(&a, &b, &c);
+  let out = scalar_to_bytes(&d);
+  println!("scalar {} bytes", out.len());
+  return 0;
+}

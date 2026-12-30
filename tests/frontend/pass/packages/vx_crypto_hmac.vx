@@ -1,0 +1,607 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/hmac.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Tests `vx_crypto::hmac` (HMAC with SHA-224, SHA-256, SHA-384 and SHA-512) against outside vectors.
+// Sources: RFC 4231 sections 4.2 to 4.8, golang/go crypto/hmac/hmac_test.go at the commit in
+// runs/upstream/go-std/COMMIT (BSD-3-Clause, Copyright The Go Authors), and Wycheproof at commit
+// cb2308fa39a7 (Apache-2.0), hmac_sha256_test.json and hmac_sha512_test.json.
+//
+// `vx_crypto::hmac` against the vectors of those three sources, which the program reads from
+// standard input. packages/vx_crypto/tests/vectors/hmac.py made hmac.txt. It says where each vector
+// comes from, and it checks each vector with the HMAC of the Python standard library.
+//
+// For each vector the program makes the tag in one call. A tag of a valid vector must be the
+// start of that HMAC, and `hmac_verify` must accept it. For a whole tag the program also makes
+// the tag in parts of 1, 7, a block, and a block and 1 bytes, in 2 parts split at a third of the
+// message, and 4 times in a row with `reset` between. It checks that a changed tag, key or message
+// does not verify, and that a tag of the wrong length does not verify. An invalid vector of
+// Wycheproof must not verify.
+//
+// parity: go:crypto/hmac/TestHMAC
+// Go's TestHMAC has 28 vectors. 8 of them use SHA-1 or MD5, and `vx_pqc` has neither, so the
+// program does not run them. The other 20 use SHA-224, SHA-256, SHA-384 and SHA-512. Go writes the
+// message 4 times, takes the sum twice each time, and calls Reset. A `Hmac` gives its tag once
+// with `finish`, so the program calls `finish` and `reset` 4 times in a row. Go also checks Size and
+// BlockSize, and the program checks `output_bytes` and `block_bytes`. Go's second pass uses a hash
+// without MarshalBinary. Vx has no `hash.Hash` interface, so that pass has no counterpart.
+// parity: go:crypto/hmac/TestEqual
+// The 4 checks of Go's TestEqual are in `check_equal` below, with more.
+// parity: rfc4231:4.2
+// parity: rfc4231:4.3
+// parity: rfc4231:4.4
+// parity: rfc4231:4.5
+// parity: rfc4231:4.6
+// Section 4.6 gives the first 128 bits of the HMAC. `hmac_verify` takes such a tag.
+// parity: rfc4231:4.7
+// parity: rfc4231:4.8
+// parity: wycheproof:hmac_sha256_test
+// parity: wycheproof:hmac_sha512_test
+// A tag of Wycheproof can be 128 bits for SHA-256 and 256 bits for SHA-512, and then it is cut
+// short. The program takes such a valid tag as a start of the HMAC, and an invalid one must not
+// verify.
+//
+// CHECK: RFC 4231: 28 vectors, 28 valid and 0 invalid, 28 right and 0 wrong.
+// CHECK: Go: 20 vectors, 20 valid and 0 invalid, 20 right and 0 wrong.
+// CHECK: Wycheproof SHA-256: 174 vectors, 66 valid and 108 invalid, 174 right and 0 wrong.
+// CHECK: Wycheproof SHA-512: 174 vectors, 66 valid and 108 invalid, 174 right and 0 wrong.
+// CHECK: Extra: 96 vectors, 96 valid and 0 invalid, 96 right and 0 wrong.
+// CHECK: PASS: output_bytes and block_bytes of the four hashes
+// CHECK: PASS: finish and update after finish give an error, and reset makes the state new
+// CHECK: PASS: reset in the middle of a message drops the bytes before it
+// CHECK: PASS: ct_equal
+// CHECK: PASS: a key of any length, also 0 bytes
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::hmac;
+
+const HMAC_TEST_SPACE : u8 = 32u8;
+const HMAC_TEST_NEWLINE : u8 = 10u8;
+const HMAC_TEST_DASH : u8 = 45u8;
+
+// The records of the vectors, one on each line.
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  // Skips the spaces, and gives the start and the end of the next word of the line.
+  fn word(self : &mut Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == HMAC_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != HMAC_TEST_SPACE && self.text[self.at] != HMAC_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  // The first letter of the next word.
+  fn letter(self : &mut Records) -> u8 {
+    let (start, _end) = self.word();
+    return self.text[start];
+  }
+
+  fn number(self : &mut Records) -> i64 {
+    let (start, end) = self.word();
+    let mut value : i64 = 0;
+    for i in start..end {
+      value = value * 10 + i64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  // The bytes of the next word, in hex. The word "-" has no bytes.
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    if end - start == 1 && self.text[start] == HMAC_TEST_DASH {
+      return out;
+    }
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != HMAC_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn all(v : &Vec<u8>) -> Slice<u8> {
+  return v.slice(0, v.len());
+}
+
+// The bytes as secrets, as a program holds a key.
+fn secret_bytes(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+// The bytes of a tag, for the test to compare. A program sends a tag, so it declassifies it.
+fn public_bytes(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The first `n` bytes of `v`.
+fn first_bytes(v : &Vec<u8>, n : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..n {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+// A copy of `v` with the bits of `mask` changed in the byte `at`.
+fn flipped(v : &Vec<u8>, at : i32, mask : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..v.len() {
+    out.push(v[i]);
+  }
+  out[at] = out[at] ^ mask;
+  return out;
+}
+
+fn kind_of(bits : i64) -> HashKind {
+  if bits == 224 {
+    return HashKind::Sha224;
+  }
+  if bits == 256 {
+    return HashKind::Sha256;
+  }
+  if bits == 384 {
+    return HashKind::Sha384;
+  }
+  return HashKind::Sha512;
+}
+
+// The tag of `msg` from the one-call function.
+fn tag_in_one_call(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  return public_bytes(&hmac(kind, &k_all, &all(msg)));
+}
+
+// The tag of `msg` when the program gives it in parts of `step` bytes. The last part may be
+// shorter.
+fn tag_in_steps(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>, step : i32) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Hmac::new(kind, &k_all);
+  let mut at = 0;
+  while at < msg.len() {
+    let mut end = at + step;
+    if end > msg.len() {
+      end = msg.len();
+    }
+    state.update(&msg.slice(at, end)).unwrap();
+    at = end;
+  }
+  return public_bytes(&state.finish().unwrap());
+}
+
+// The tag of `msg` when the program gives it in 2 parts, split at a third of the message.
+fn tag_in_two_parts(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>) -> Vec<u8> {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Hmac::new(kind, &k_all);
+  let cut = msg.len() / 3;
+  state.update(&msg.slice(0, cut)).unwrap();
+  state.update(&msg.slice(cut, msg.len())).unwrap();
+  return public_bytes(&state.finish().unwrap());
+}
+
+// How many of `rounds` rounds of update, finish and reset gave a tag that is not `tag`.
+fn wrong_rounds(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>, tag : &Vec<u8>, rounds : i32) -> i32 {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  let mut state = Hmac::new(kind, &k_all);
+  let mut wrong = 0;
+  for _round in 0..rounds {
+    state.update(&all(msg)).unwrap();
+    let got = public_bytes(&state.finish().unwrap());
+    if !same(&got, tag) {
+      wrong = wrong + 1;
+    }
+    state.reset();
+  }
+  return wrong;
+}
+
+// Whether `tag` verifies for `msg` and `key`, as `hmac_verify` says.
+fn verifies(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>, tag : &Vec<u8>) -> bool {
+  let k = secret_bytes(key);
+  let k_all = k.slice(0, k.len());
+  return hmac_verify(kind, &k_all, &all(msg), &all(tag)).declassify();
+}
+
+// Whether `tag` verifies when it is cut to `n` bytes. For n above the length of `tag`, it gets
+// zero bytes at the end.
+fn verifies_with_length(kind : HashKind, key : &Vec<u8>, msg : &Vec<u8>, tag : &Vec<u8>, n : i32) -> bool {
+  let mut cut = Vec<u8>::new();
+  for i in 0..n {
+    if i < tag.len() {
+      cut.push(tag[i]);
+    } else {
+      cut.push(0u8);
+    }
+  }
+  return verifies(kind, key, msg, &cut);
+}
+
+// Checks one vector, and gives how many checks failed. `valid` says that `tag` is the start of
+// the right HMAC.
+fn check_vector(source : u8, number : i64, bits : i64, key : &Vec<u8>, msg : &Vec<u8>, tag : &Vec<u8>, valid : bool) -> i32 {
+  let kind = kind_of(bits);
+  let out = output_bytes(kind);
+  let mut bad = 0;
+  // The sizes of the hash: Go's Size and BlockSize.
+  let mut block = 64;
+  if bits >= 384 {
+    block = 128;
+  }
+  if i64::from(out) != bits / 8 || block_bytes(kind) != block {
+    println!("FAIL: vector {} of source {}: the size or the block size is wrong", number, source);
+    bad = bad + 1;
+  }
+  let got = tag_in_one_call(kind, key, msg);
+  if i64::from(got.len()) != bits / 8 {
+    println!("FAIL: vector {} of source {}: the tag has {} bytes", number, source, got.len());
+    bad = bad + 1;
+  }
+  let whole = tag.len() == out;
+  let right_prefix = tag.len() <= got.len() && same(&first_bytes(&got, tag.len()), tag);
+  if right_prefix != valid {
+    println!("FAIL: vector {} of source {}: the tag of one call is not the vector", number, source);
+    bad = bad + 1;
+  }
+  if verifies(kind, key, msg, tag) != valid {
+    println!("FAIL: vector {} of source {}: hmac_verify gave the wrong answer", number, source);
+    bad = bad + 1;
+  }
+  if whole {
+    if ct_equal(&all(&got), &all(tag)).declassify() != valid {
+      println!("FAIL: vector {} of source {}: ct_equal gave the wrong answer", number, source);
+      bad = bad + 1;
+    }
+  }
+  if !valid {
+    return bad;
+  }
+  // From here the vector is valid.
+  if whole {
+    let mut wrong_parts = 0;
+    if !same(&tag_in_steps(kind, key, msg, 1), tag) {
+      wrong_parts = wrong_parts + 1;
+    }
+    if !same(&tag_in_steps(kind, key, msg, 7), tag) {
+      wrong_parts = wrong_parts + 1;
+    }
+    if !same(&tag_in_steps(kind, key, msg, block), tag) {
+      wrong_parts = wrong_parts + 1;
+    }
+    if !same(&tag_in_steps(kind, key, msg, block + 1), tag) {
+      wrong_parts = wrong_parts + 1;
+    }
+    if !same(&tag_in_two_parts(kind, key, msg), tag) {
+      wrong_parts = wrong_parts + 1;
+    }
+    wrong_parts = wrong_parts + wrong_rounds(kind, key, msg, tag, 4);
+    if wrong_parts > 0 {
+      println!("FAIL: vector {} of source {}: {} tags in parts or after reset were wrong", number, source, wrong_parts);
+      bad = bad + 1;
+    }
+    // A tag of another length. 16 bytes is the shortest that verifies. A tag that is longer than
+    // the hash output never verifies.
+    let mut wrong_length = 0;
+    if verifies_with_length(kind, key, msg, tag, 0) || verifies_with_length(kind, key, msg, tag, 1) || verifies_with_length(kind, key, msg, tag, 15) {
+      wrong_length = wrong_length + 1;
+    }
+    if !verifies_with_length(kind, key, msg, tag, 16) || !verifies_with_length(kind, key, msg, tag, out - 1) {
+      wrong_length = wrong_length + 1;
+    }
+    if verifies_with_length(kind, key, msg, tag, out + 1) || verifies_with_length(kind, key, msg, tag, 2 * out) {
+      wrong_length = wrong_length + 1;
+    }
+    if wrong_length > 0 {
+      println!("FAIL: vector {} of source {}: a tag of a wrong length gave a wrong answer", number, source);
+      bad = bad + 1;
+    }
+  }
+  // A change in any of the tag, the key or the message gives a tag that does not verify. The
+  // change in the tag is in the first byte and in the last byte.
+  let mut verified = 0;
+  if verifies(kind, key, msg, &flipped(tag, 0, 1u8)) {
+    verified = verified + 1;
+  }
+  if verifies(kind, key, msg, &flipped(tag, tag.len() - 1, 128u8)) {
+    verified = verified + 1;
+  }
+  let mut other_key = Vec<u8>::new();
+  if key.len() == 0 {
+    other_key.push(1u8);
+  } else {
+    other_key = flipped(key, 0, 1u8);
+  }
+  if verifies(kind, &other_key, msg, tag) {
+    verified = verified + 1;
+  }
+  let mut other_msg = Vec<u8>::new();
+  if msg.len() == 0 {
+    other_msg.push(0u8);
+  } else {
+    other_msg = flipped(msg, msg.len() - 1, 1u8);
+  }
+  if verifies(kind, key, &other_msg, tag) {
+    verified = verified + 1;
+  }
+  if verified > 0 {
+    println!("FAIL: vector {} of source {}: {} changed inputs verified", number, source, verified);
+    bad = bad + 1;
+  }
+  return bad;
+}
+
+// The bytes of a text, for the checks below.
+fn text_bytes(a : u8, b : u8, c : u8, d : u8, e : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  out.push(a);
+  out.push(b);
+  out.push(c);
+  out.push(d);
+  if e != 0u8 {
+    out.push(e);
+  }
+  return out;
+}
+
+// The 4 checks of TestEqual of Go: "test", "test1" and "test2" (the digit 1 is 49, and 2 is 50).
+// More checks follow: strings with no bytes, and one difference in each place.
+fn check_equal() -> bool {
+  let a = text_bytes(116u8, 101u8, 115u8, 116u8, 0u8);
+  let b = text_bytes(116u8, 101u8, 115u8, 116u8, 49u8);
+  let c = text_bytes(116u8, 101u8, 115u8, 116u8, 50u8);
+  let empty = Vec<u8>::new();
+  let mut ok = true;
+  // Go: Equal(b, b) is true.
+  if !ct_equal(&all(&b), &all(&b)).declassify() {
+    ok = false;
+  }
+  // Go: a is a prefix of b, and Equal says no. Also the other way.
+  if ct_equal(&all(&a), &all(&b)).declassify() {
+    ok = false;
+  }
+  if ct_equal(&all(&b), &all(&a)).declassify() {
+    ok = false;
+  }
+  // Go: Equal(b, c) is false.
+  if ct_equal(&all(&b), &all(&c)).declassify() {
+    ok = false;
+  }
+  if !ct_equal(&all(&empty), &all(&empty)).declassify() {
+    ok = false;
+  }
+  if ct_equal(&all(&empty), &all(&a)).declassify() || ct_equal(&all(&a), &all(&empty)).declassify() {
+    ok = false;
+  }
+  // Flip each bit of each byte of `b` in turn. Each changed copy must differ from `b`.
+  let mut at = 0;
+  while at < b.len() {
+    for bit in 0..8 {
+      let other = flipped(&b, at, (1u32 << (bit as u32)) as u8);
+      if ct_equal(&all(&b), &all(&other)).declassify() || ct_equal(&all(&other), &all(&b)).declassify() {
+        ok = false;
+      }
+    }
+    at = at + 1;
+  }
+  let copy = flipped(&b, 0, 0u8);
+  if !ct_equal(&all(&b), &all(&copy)).declassify() {
+    ok = false;
+  }
+  return ok;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+  let mut failed = 0;
+  // Index 0 is RFC 4231, 1 is Go, 2 is Wycheproof SHA-256, 3 is Wycheproof SHA-512, 4 is extra.
+  let mut total = Vec<i64>::new();
+  let mut valid_count = Vec<i64>::new();
+  let mut right = Vec<i64>::new();
+  for _ in 0..5 {
+    total.push(0);
+    valid_count.push(0);
+    right.push(0);
+  }
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == 35u8 {
+      // A line of comment.
+      r.next_line();
+    } else {
+      let source = r.letter();
+      let number = r.number();
+      let bits = r.number();
+      let key = r.bytes();
+      let msg = r.bytes();
+      let tag = r.bytes();
+      let result = r.letter();
+      r.next_line();
+      let mut which = 0;
+      if source == 71u8 {
+        which = 1;
+      }
+      if source == 65u8 {
+        which = 2;
+      }
+      if source == 66u8 {
+        which = 3;
+      }
+      if source == 88u8 {
+        which = 4;
+      }
+      let valid = result == 118u8;
+      total[which] = total[which] + 1;
+      if valid {
+        valid_count[which] = valid_count[which] + 1;
+      }
+      let bad = check_vector(source, number, bits, &key, &msg, &tag, valid);
+      if bad == 0 {
+        right[which] = right[which] + 1;
+      } else {
+        failed = failed + 1;
+      }
+    }
+  }
+  println!("RFC 4231: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[0], valid_count[0], total[0] - valid_count[0], right[0], total[0] - right[0]);
+  println!("Go: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
+  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
+  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
+  println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
+
+  // The sizes of the four hashes, from FIPS 180-4, and the minimum tag size.
+  if HMAC_MIN_TAG_BYTES == 16 && output_bytes(HashKind::Sha224) == 28 && output_bytes(HashKind::Sha256) == 32 && output_bytes(HashKind::Sha384) == 48 && output_bytes(HashKind::Sha512) == 64 && block_bytes(HashKind::Sha224) == 64 && block_bytes(HashKind::Sha256) == 64 && block_bytes(HashKind::Sha384) == 128 && block_bytes(HashKind::Sha512) == 128 {
+    println!("PASS: output_bytes and block_bytes of the four hashes");
+  } else {
+    println!("FAIL: output_bytes and block_bytes of the four hashes");
+    failed = failed + 1;
+  }
+
+  // The state takes no byte after `finish`, and `reset` makes it new. The key is 4 bytes of 7.
+  let mut key = Vec<u8>::new();
+  for _i in 0..4 {
+    key.push(7u8);
+  }
+  let k = secret_bytes(&key);
+  let k_all = k.slice(0, k.len());
+  let message = Vec<u8>::new();
+  let mut state = Hmac::new(HashKind::Sha256, &k_all);
+  let first = public_bytes(&state.finish().unwrap());
+  let second = state.finish();
+  let late = state.update(&all(&message));
+  state.reset();
+  let mut after_reset = Vec<u8>::new();
+  let reset_update = state.update(&all(&message));
+  let reset_finish = state.finish();
+  if reset_finish.is_ok() {
+    after_reset = public_bytes(&reset_finish.unwrap());
+  }
+  if second.is_err() && late.is_err() && reset_update.is_ok() && same(&first, &after_reset) && same(&first, &tag_in_one_call(HashKind::Sha256, &key, &message)) {
+    println!("PASS: finish and update after finish give an error, and reset makes the state new");
+  } else {
+    println!("FAIL: finish and update after finish give an error, and reset makes the state new");
+    failed = failed + 1;
+  }
+
+  // `reset` in the middle of a message drops the bytes before it.
+  let mut part_a = Vec<u8>::new();
+  let mut part_b = Vec<u8>::new();
+  for i in 0..10 {
+    part_a.push((i + 1) as u8);
+    part_b.push((i + 50) as u8);
+  }
+  let mut state2 = Hmac::new(HashKind::Sha512, &k_all);
+  state2.update(&all(&part_a)).unwrap();
+  state2.reset();
+  state2.update(&all(&part_b)).unwrap();
+  let got = public_bytes(&state2.finish().unwrap());
+  if same(&got, &tag_in_one_call(HashKind::Sha512, &key, &part_b)) && !same(&got, &tag_in_one_call(HashKind::Sha512, &key, &part_a)) {
+    println!("PASS: reset in the middle of a message drops the bytes before it");
+  } else {
+    println!("FAIL: reset in the middle of a message drops the bytes before it");
+    failed = failed + 1;
+  }
+
+  if check_equal() {
+    println!("PASS: ct_equal");
+  } else {
+    println!("FAIL: ct_equal");
+    failed = failed + 1;
+  }
+
+  // A key of 0 bytes and a key of all zero bytes are the same key to HMAC, because K0 is padded
+  // with zeros. A key of 1 byte of 1 is another key. This holds for each hash.
+  let mut zero_key = Vec<u8>::new();
+  let mut one_key = Vec<u8>::new();
+  for _i in 0..5 {
+    zero_key.push(0u8);
+  }
+  one_key.push(1u8);
+  let no_key = Vec<u8>::new();
+  let mut zero_ok = true;
+  let mut all_bits = Vec<i64>::new();
+  all_bits.push(224);
+  all_bits.push(256);
+  all_bits.push(384);
+  all_bits.push(512);
+  for n in 0..4 {
+    let kind = kind_of(all_bits[n]);
+    let a = tag_in_one_call(kind, &no_key, &part_a);
+    let b = tag_in_one_call(kind, &zero_key, &part_a);
+    let c = tag_in_one_call(kind, &one_key, &part_a);
+    if !same(&a, &b) || same(&a, &c) {
+      zero_ok = false;
+    }
+  }
+  if zero_ok {
+    println!("PASS: a key of any length, also 0 bytes");
+  } else {
+    println!("FAIL: a key of any length, also 0 bytes");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}

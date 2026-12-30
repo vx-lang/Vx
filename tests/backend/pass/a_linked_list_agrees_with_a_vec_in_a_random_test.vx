@@ -1,0 +1,373 @@
+//===- a_linked_list_agrees_with_a_vec_in_a_random_test.vx --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The first part ports `test_fuzz` from Rust 1.98.1 (rust-lang/rust 48a229ceaefd,
+// library/alloc/src/collections/linked_list/tests.rs, MIT OR Apache-2.0). Then 200,000 random
+// steps change a `LinkedList<i64>` and a model of two vectors, the values and the handles. After
+// each step, the test compares the list with the model forward, backward and through the handles.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: rust_fuzz ok
+// CHECK-NEXT: steps 200000 max_len 40
+// CHECK-NEXT: counts pf=16572 pb=16590 popf=20962 popb=21555 ib=16377 ia=16181 rm=17772 mf=17762 mb=17711 gm=17851 old=17926 clr=219
+// CHECK-NEXT: checksum 7151392468085033056
+
+import core::convert;
+import core::iter;
+import core::option;
+import std::linked_list;
+import std::root;
+import std::string;
+import std::vec;
+
+const FUZZ_TOTAL_STEPS : i32 = 200000;
+const FUZZ_MAX_NODES : i32 = 40;
+const FUZZ_RETIRED_CAP : i32 = 128;
+
+fn xorshift64(state : &mut u64) -> u64 {
+  let mut x = *state;
+  x = x ^ (x << 13u64);
+  x = x ^ (x >> 7u64);
+  x = x ^ (x << 17u64);
+  *state = x;
+  return x;
+}
+
+fn vec_insert_i64(v : &mut Vec<i64>, pos : i32, val : i64) -> void {
+  v.push(val);
+  let mut i = v.len() - 1;
+  while i > pos {
+    v.swap(i - 1, i);
+    i = i - 1;
+  }
+}
+
+fn vec_insert_ref(v : &mut Vec<ListRef<i64>>, pos : i32, val : ListRef<i64>) -> void {
+  v.push(val);
+  let mut i = v.len() - 1;
+  while i > pos {
+    v.swap(i - 1, i);
+    i = i - 1;
+  }
+}
+
+fn vec_remove_i64(v : &mut Vec<i64>, pos : i32) -> i64 {
+  let mut i = pos;
+  while i + 1 < v.len() {
+    v.swap(i, i + 1);
+    i = i + 1;
+  }
+  return v.pop().unwrap();
+}
+
+fn vec_remove_ref(v : &mut Vec<ListRef<i64>>, pos : i32) -> ListRef<i64> {
+  let mut i = pos;
+  while i + 1 < v.len() {
+    v.swap(i, i + 1);
+    i = i + 1;
+  }
+  return v.pop().unwrap();
+}
+
+fn record_retired(retired : &mut Vec<ListRef<i64>>, slot : &mut i32, h : ListRef<i64>) -> void {
+  if retired.len() < FUZZ_RETIRED_CAP {
+    retired.push(h);
+  } else {
+    retired.set(*slot, h);
+    *slot = *slot + 1;
+    if *slot >= FUZZ_RETIRED_CAP {
+      *slot = 0;
+    }
+  }
+}
+
+fn check_model(list : &LinkedList<i64>, vals : &Vec<i64>, refs : &Vec<ListRef<i64>>) -> u64 {
+  let n = vals.len();
+  assert(list.len() == n, "len mismatch");
+  assert(list.is_empty() == (n == 0), "is_empty mismatch");
+  assert(refs.len() == n, "model refs len mismatch");
+
+  let mut hash : u64 = i64::from(n) as u64;
+  if n == 0 {
+    assert(list.front().is_none(), "empty front");
+    assert(list.back().is_none(), "empty back");
+    assert(list.first().is_none(), "empty first");
+    assert(list.last().is_none(), "empty last");
+  } else {
+    assert(*list.front().unwrap() == vals.get(0), "front mismatch");
+    assert(*list.back().unwrap() == vals.get(n - 1), "back mismatch");
+  }
+
+  // Forward with iter.
+  let mut fi = 0;
+  for x in list.iter() {
+    assert(*x == vals.get(fi), "iter forward mismatch");
+    hash = hash * 1315423911u64 + (*x as u64);
+    fi = fi + 1;
+  }
+  assert(fi == n, "iter forward count mismatch");
+
+  // Backward with iter().rev().
+  let mut bi = n - 1;
+  for x in list.iter().rev() {
+    assert(*x == vals.get(bi), "iter rev mismatch");
+    bi = bi - 1;
+  }
+  assert(bi == -1, "iter rev count mismatch");
+
+  // Forward via first and next.
+  let mut cur = list.first();
+  let mut hi = 0;
+  while cur.is_some() {
+    let r = cur.unwrap();
+    assert(*list.get(r) == vals.get(hi), "first/next value mismatch");
+    assert(*list.get(refs.get(hi)) == vals.get(hi), "stored handle value mismatch");
+    cur = list.next(r);
+    hi = hi + 1;
+  }
+  assert(hi == n, "first/next count mismatch");
+
+  return hash;
+}
+
+fn rust_fuzz_one(sz : i32, rng : &mut u64) -> void {
+  let mut m = LinkedList<i64>::new();
+  let mut v = Vec<i64>::new();
+  for i in 0..sz {
+    let r = (xorshift64(rng) % 6u64) as i32;
+    let iv = i64::from(i);
+    if r == 0 {
+      let a = m.pop_back();
+      let b = v.pop();
+      assert(a.is_some() == b.is_some(), "rust_fuzz pop_back presence");
+      if a.is_some() {
+        assert(a.unwrap() == b.unwrap(), "rust_fuzz pop_back value");
+      }
+    } else if r == 1 {
+      if !v.is_empty() {
+        let a = m.pop_front().unwrap();
+        let b = vec_remove_i64(&mut v, 0);
+        assert(a == b, "rust_fuzz pop_front value");
+      }
+    } else if r == 2 || r == 4 {
+      let _h = m.push_front(0i64 - iv);
+      vec_insert_i64(&mut v, 0, 0i64 - iv);
+    } else {
+      let _h = m.push_back(iv);
+      v.push(iv);
+    }
+    assert(m.len() == v.len(), "rust_fuzz len");
+  }
+  let mut seen = 0;
+  for pair in m.into_iter().zip(v.iter()) {
+    assert(pair.0 == *pair.1, "rust_fuzz zip mismatch");
+    seen = seen + 1;
+  }
+  assert(seen == v.len(), "rust_fuzz final len");
+}
+
+// parity: rust:linked_list/test_fuzz
+fn run(n : i32) -> void {
+  let zero = n - 1;
+  let mut rng : u64 = 88172645463325252u64 + (i64::from(zero) as u64);
+
+  // Run Rust's three fuzz sizes 25 times each.
+  for _round in 0..25 {
+    rust_fuzz_one(3 + zero, &mut rng);
+    rust_fuzz_one(16 + zero, &mut rng);
+    rust_fuzz_one(189 + zero, &mut rng);
+  }
+  println!("rust_fuzz ok");
+
+  // 200,000-step model check covering all handle and list operations.
+  let mut list = LinkedList<i64>::new();
+  let mut vals = Vec<i64>::new();
+  let mut refs = Vec<ListRef<i64>>::new();
+  let mut retired = Vec<ListRef<i64>>::new();
+  let mut retired_slot = 0;
+
+  let mut c_push_front = 0;
+  let mut c_push_back = 0;
+  let mut c_pop_front = 0;
+  let mut c_pop_back = 0;
+  let mut c_insert_before = 0;
+  let mut c_insert_after = 0;
+  let mut c_remove = 0;
+  let mut c_move_front = 0;
+  let mut c_move_back = 0;
+  let mut c_get_mut = 0;
+  let mut c_contains_old = 0;
+  let mut c_clear = 0;
+
+  let mut next_val : i64 = 1i64 + i64::from(zero);
+  let mut max_len = 0;
+  let mut checksum : u64 = 14695981039346656037u64;
+  let total_steps = FUZZ_TOTAL_STEPS + zero;
+
+  for _step in 0..total_steps {
+    let roll = xorshift64(&mut rng);
+    let len = vals.len();
+    let op_raw = (roll % 1000u64) as i32;
+
+    if op_raw == 0 {
+      // Rare clear (about 0.1% of steps).
+      for k in 0..refs.len() {
+        record_retired(&mut retired, &mut retired_slot, refs.get(k));
+      }
+      list.clear();
+      vals.clear();
+      refs.clear();
+      c_clear = c_clear + 1;
+    } else {
+      let mut op = (op_raw % 11);
+      // Keep the list under FUZZ_MAX_NODES (well below 100).
+      if len >= FUZZ_MAX_NODES && (op == 0 || op == 1 || op == 4 || op == 5) {
+        op = 2 + (op % 2);
+      }
+
+      if op == 0 {
+        let v = next_val;
+        next_val = next_val + 1i64;
+        let h = list.push_front(v);
+        vec_insert_i64(&mut vals, 0, v);
+        vec_insert_ref(&mut refs, 0, h);
+        c_push_front = c_push_front + 1;
+      } else if op == 1 {
+        let v = next_val;
+        next_val = next_val + 1i64;
+        let h = list.push_back(v);
+        vals.push(v);
+        refs.push(h);
+        c_push_back = c_push_back + 1;
+      } else if op == 2 {
+        let got = list.pop_front();
+        if len == 0 {
+          assert(got.is_none(), "pop_front empty");
+        } else {
+          let expected = vec_remove_i64(&mut vals, 0);
+          let old_h = vec_remove_ref(&mut refs, 0);
+          record_retired(&mut retired, &mut retired_slot, old_h);
+          assert(got.unwrap() == expected, "pop_front val");
+        }
+        c_pop_front = c_pop_front + 1;
+      } else if op == 3 {
+        let got = list.pop_back();
+        if len == 0 {
+          assert(got.is_none(), "pop_back empty");
+        } else {
+          let expected = vals.pop().unwrap();
+          let old_h = refs.pop().unwrap();
+          record_retired(&mut retired, &mut retired_slot, old_h);
+          assert(got.unwrap() == expected, "pop_back val");
+        }
+        c_pop_back = c_pop_back + 1;
+      } else if op == 4 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = refs.get(pos);
+          let v = next_val;
+          next_val = next_val + 1i64;
+          let h = list.insert_before(target, v);
+          vec_insert_i64(&mut vals, pos, v);
+          vec_insert_ref(&mut refs, pos, h);
+          c_insert_before = c_insert_before + 1;
+        }
+      } else if op == 5 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = refs.get(pos);
+          let v = next_val;
+          next_val = next_val + 1i64;
+          let h = list.insert_after(target, v);
+          vec_insert_i64(&mut vals, pos + 1, v);
+          vec_insert_ref(&mut refs, pos + 1, h);
+          c_insert_after = c_insert_after + 1;
+        }
+      } else if op == 6 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = vec_remove_ref(&mut refs, pos);
+          let expected = vec_remove_i64(&mut vals, pos);
+          let got = list.remove(target);
+          assert(got == expected, "remove val");
+          record_retired(&mut retired, &mut retired_slot, target);
+          c_remove = c_remove + 1;
+        }
+      } else if op == 7 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = refs.get(pos);
+          list.move_to_front(target);
+          let v = vec_remove_i64(&mut vals, pos);
+          let h = vec_remove_ref(&mut refs, pos);
+          vec_insert_i64(&mut vals, 0, v);
+          vec_insert_ref(&mut refs, 0, h);
+          c_move_front = c_move_front + 1;
+        }
+      } else if op == 8 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = refs.get(pos);
+          list.move_to_back(target);
+          let v = vec_remove_i64(&mut vals, pos);
+          let h = vec_remove_ref(&mut refs, pos);
+          vals.push(v);
+          refs.push(h);
+          c_move_back = c_move_back + 1;
+        }
+      } else if op == 9 {
+        if len > 0 {
+          let pos = (xorshift64(&mut rng) % (i64::from(len) as u64)) as i32;
+          let target = refs.get(pos);
+          let v = next_val;
+          next_val = next_val + 1i64;
+          let p = list.get_mut(target);
+          *p = v;
+          vals.set(pos, v);
+          c_get_mut = c_get_mut + 1;
+        }
+      } else {
+        if !retired.is_empty() {
+          let pos = (xorshift64(&mut rng) % (i64::from(retired.len()) as u64)) as i32;
+          let old_h = retired.get(pos);
+          assert(!list.contains_ref(old_h), "old handle must not match");
+          c_contains_old = c_contains_old + 1;
+        }
+      }
+    }
+
+    if list.len() > max_len {
+      max_len = list.len();
+    }
+    let step_hash = check_model(&list, &vals, &refs);
+    checksum = (checksum ^ step_hash) * 1099511628211u64;
+  }
+
+  println!("steps {} max_len {}", total_steps, max_len);
+  println!(
+    "counts pf={} pb={} popf={} popb={} ib={} ia={} rm={} mf={} mb={} gm={} old={} clr={}",
+    c_push_front,
+    c_push_back,
+    c_pop_front,
+    c_pop_back,
+    c_insert_before,
+    c_insert_after,
+    c_remove,
+    c_move_front,
+    c_move_back,
+    c_get_mut,
+    c_contains_old,
+    c_clear
+  );
+  println!("checksum {}", checksum);
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let _r = root;
+  run(args.len());
+  return 0;
+}

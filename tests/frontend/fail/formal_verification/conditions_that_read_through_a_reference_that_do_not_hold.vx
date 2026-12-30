@@ -1,0 +1,86 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_an_if_that_lets_zero_through' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_else_that_returns_zero' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_if_on_a_parameter' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_wrong_end_of_a_while_loop' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_reference_that_a_call_gets' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_match_on_a_negative_number' cannot prove postcondition
+//
+// The prover reads `*r` in a condition as the place behind `r`. Each contract below is false, and
+// the prover must refuse it:
+// - The first three return 0 when `*r` is 0. In the first and the third, the `then` branch returns
+//   it, and in the second, the `else` branch does.
+// - The loop ends when `x` is 10, so `x` is not more than 10.
+// - A call that gets `r` can change `x`, so the prover does not know `*r` after the call.
+// - When `x` is -1, the `match` returns -1.
+// `conditions_that_read_through_a_reference.vx` has the proofs that the prover makes.
+
+fn _set_minus_one(r : &mut i64) -> void {
+  *r = -1i64;
+}
+
+fn _an_if_that_lets_zero_through(x : i64) -> i64
+ensures return > 0i64 {
+  let r = &x;
+  if *r >= 0i64 {
+    return *r;
+  }
+  return 1i64;
+}
+
+fn _an_else_that_returns_zero(x : i64) -> i64
+ensures return > 0i64 {
+  let r = &x;
+  if *r < 0i64 {
+    return 1i64;
+  } else {
+    return *r;
+  }
+}
+
+fn _an_if_on_a_parameter(r : &i64) -> i64
+ensures return > 0i64 {
+  if *r >= 0i64 {
+    return *r;
+  }
+  return 1i64;
+}
+
+fn _a_wrong_end_of_a_while_loop() -> i64
+ensures return > 10i64 {
+  let mut x = 0i64;
+  let r = &mut x;
+  while *r < 10i64 {
+    *r = *r + 1i64;
+  }
+  return x;
+}
+
+fn _a_reference_that_a_call_gets() -> i64
+ensures return == 1i64 {
+  let mut x = 1i64;
+  let r = &mut x;
+  _set_minus_one(r);
+  if *r > 0i64 {
+    return 1i64;
+  }
+  return 0i64;
+}
+
+fn _a_match_on_a_negative_number(x : i64) -> i64
+ensures return > 0i64 {
+  let r = &x;
+  match *r {
+    0i64 => {
+      return 1i64;
+    }
+    _ => {
+      return *r;
+    }
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

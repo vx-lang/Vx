@@ -52,9 +52,9 @@ fn write_seven(w : &mut Tensor<u32, [?], Memory::HBM>) -> void {
   return;
 }
 
-fn main(argc : i32, argv : *mut *mut i8) -> i32 {
-  assert(argc == 2, "give the path of this file");
-  let fd : i32 = unsafe { open(argv[1], 0) };
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  assert(args.len() == 2, "give the path of this file");
+  let fd : i32 = unsafe { open(args.get_ref(1).as_c_str(), 0) };
   assert(fd >= 0, "cannot open the file");
   // PROT_READ and MAP_SHARED.
   let base : *mut i8 = unsafe {

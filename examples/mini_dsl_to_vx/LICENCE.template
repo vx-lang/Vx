@@ -1,0 +1,13 @@
+$project -- generated Vx source
+Copyright $year $author
+License: $license
+
+mini_vx.py, an example from the Vx Project, generated the Vx source in
+this folder. The generated code belongs to the author above, who chooses
+its license. The Vx Project is at https://vxlang.org and
+https://github.com/vx-lang/Vx.
+
+A program that vxc compiles does not have to include the LICENSE or
+NOTICE files of Vx. If your language or compiler uses ideas from Vx, the
+authors of Vx ask you to credit the Vx Project. See
+https://github.com/vx-lang/Vx#using-ideas-from-vx.

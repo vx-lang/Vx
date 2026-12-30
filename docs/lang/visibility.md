@@ -236,6 +236,9 @@ The other items:
   }
   ```
 
+  Here `private` is the name of the field, not a keyword. No keyword writes the private level: a
+  field with no level has it.
+
 ## 8. Steps
 
 1. A function with no level is private to its file, `pub` makes it public, and `extern fn`

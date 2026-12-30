@@ -536,11 +536,23 @@ pub fn declared_dispatch_ids(name: &crate::symbol::Symbol, count: Option<u64>) -
         .collect()
 }
 
-/// The dispatch id of the topology that holds a value of type `ty`, the `source_topology` of a
-/// `transfer` of it, or 0 for host memory. A tensor parameter, owned or borrowed, says it with
-/// its placement, and no transfer in the function put it there.
-pub fn source_topology_id(ty: &Type) -> i32 {
-    let placed = |t: &Type| t.topology().map_or(0, |top| topology_dispatch_id(&top));
+/// Where a value of type `ty` is, as the `source_topology` of a `transfer` of it, or 0 for host
+/// memory. A tensor parameter, owned or borrowed, says it with its placement, and no transfer in
+/// the function put it there.
+///
+/// On a declared topology, this is the id of the memory that holds the tensor. The runtime
+/// allocates and frees the tensor with that id, and it knows no id for `Gpu[1]`. `space_of` gives
+/// the memory of a placement, because only the caller knows if `p.space` is final.
+pub fn source_topology_id(
+    ty: &Type,
+    space_of: impl Fn(&crate::syntax::Placement) -> MemorySpace,
+) -> i32 {
+    let placed = |t: &Type| {
+        t.placement().map_or(0, |p| match &p.topology {
+            Topology::Custom(..) => memory_space_dispatch_id(&space_of(p)),
+            top => topology_dispatch_id(top),
+        })
+    };
     match ty {
         Type::Pinned(_, top) => topology_dispatch_id(top),
         Type::Borrow { inner, .. } => placed(inner),
@@ -1369,6 +1381,26 @@ pub(crate) fn sweep_sizes() -> Vec<usize> {
     SWEEP_SIZES.with(|v| v.borrow().clone())
 }
 
+/// What a route costs, as the route search compares it: `cost` first, then `weight`.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Default)]
+struct RouteKey {
+    /// Attoseconds per byte on a priced pass; zero and unused otherwise.
+    cost: u64,
+    /// Declared weights, the objective on the unpriced pass and a tie-break on the priced one.
+    weight: u32,
+}
+
+/// Whether `candidate` is the rate to keep when two topologies declare the same link. A rate in
+/// B/s wins over a rate in B/cyc, because the router can only price B/s.
+fn is_faster_rate(candidate: syntax::Bandwidth, current: syntax::Bandwidth) -> bool {
+    use crate::syntax::RatePer;
+    match (candidate.per, current.per) {
+        (RatePer::Second, RatePer::Cycle) => true,
+        (RatePer::Cycle, RatePer::Second) => false,
+        _ => candidate.bytes > current.bytes,
+    }
+}
+
 impl TransferCostGraph {
     pub fn add_transfer_edge(&mut self, src: MemorySpace, dst: MemorySpace, cost: u32) {
         self.transfer_edges
@@ -1382,11 +1414,18 @@ impl TransferCostGraph {
     pub fn apply_descriptor_edges(&mut self, desc: &TopologyDescriptor) {
         for e in &desc.transfers {
             self.add_transfer_edge(e.from.clone(), e.to.clone(), e.cost.routing_weight());
+            // Two topologies can declare the same edge. The reported figure is then the cheapest
+            // one, which is also the one that the router uses.
+            let key = (e.from.clone(), e.to.clone());
             if let EdgeCost::Rate(bw) = e.cost {
-                self.edge_rates.insert((e.from.clone(), e.to.clone()), bw);
+                let current = self.edge_rates.get(&key);
+                if bw.bytes > 0 && current.is_none_or(|&cur| is_faster_rate(bw, cur)) {
+                    self.edge_rates.insert(key.clone(), bw);
+                }
             }
             if let Some(c) = e.cost.declared() {
-                self.edge_declared.insert((e.from.clone(), e.to.clone()), c);
+                let best = self.edge_declared.get(&key).map_or(c, |&cur| cur.min(c));
+                self.edge_declared.insert(key.clone(), best);
             }
             // The routing key. A declared link rate prices itself; a `Derived` edge is deferred to
             // `resolve_derived_route_costs`, which needs the memory declarations; a `Fixed` weight
@@ -1396,11 +1435,10 @@ impl TransferCostGraph {
             // several descriptors can contribute the same edge, and taking the last would make the
             // result depend on descriptor order.
             if let Some(attos) = e.cost.per_byte_attos() {
-                let key = (e.from.clone(), e.to.clone());
                 let best = self.route_cost.get(&key).map_or(attos, |&c| c.min(attos));
                 self.route_cost.insert(key, best);
             } else if matches!(e.cost, EdgeCost::Derived) {
-                self.derived_edges.push((e.from.clone(), e.to.clone()));
+                self.derived_edges.push(key);
             }
         }
     }
@@ -1433,7 +1471,9 @@ impl TransferCostGraph {
                     // `hop_cost` yields picoseconds; 1 ps = 10^6 as.
                     let attos = (d.value as u128 * 1_000_000) / PROBE_BYTES as u128;
                     if let Ok(a) = u64::try_from(attos) {
-                        self.route_cost.insert((from.clone(), to.clone()), a);
+                        let key = (from.clone(), to.clone());
+                        let best = self.route_cost.get(&key).map_or(a, |&c| c.min(a));
+                        self.route_cost.insert(key, best);
                     }
                 }
             }
@@ -1724,6 +1764,42 @@ impl TransferCostGraph {
         }
     }
 
+    /// Whether two placements name one place: the same memory of the same device. `Memory::HBM`
+    /// and the `Topology::Gpu` that owns it do.
+    pub fn is_same_place(
+        &self,
+        a: &crate::syntax::Placement,
+        b: &crate::syntax::Placement,
+    ) -> bool {
+        (a.topology == b.topology && a.space == b.space && a.written() == b.written())
+            || (self.placement_topology(a) == self.placement_topology(b)
+                && self.placement_space(a) == self.placement_space(b))
+    }
+
+    /// Whether two pointers point into one place, with the same alignment. `None` is host memory.
+    pub fn is_same_pointer_place(
+        &self,
+        a: &Option<crate::syntax::Placement>,
+        b: &Option<crate::syntax::Placement>,
+    ) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => a.alignment == b.alignment && self.is_same_place(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+
+    /// `ty` with every placement completed from the topologies of this program.
+    pub fn with_complete_placements<'t>(&self, ty: &'t Type) -> std::borrow::Cow<'t, Type> {
+        let mut placed = false;
+        ty.for_each_placement(&mut |_| placed = true);
+        if !placed {
+            return std::borrow::Cow::Borrowed(ty);
+        }
+        let mut ty = ty.clone();
+        ty.complete_placements(&self.descriptors);
+        std::borrow::Cow::Owned(ty)
+    }
+
     /// The device holding a placement, derived from the half the source wrote. The mirror of
     /// [`Self::placement_space`], for the same reason.
     pub fn placement_topology(&self, p: &crate::syntax::Placement) -> Topology {
@@ -1833,6 +1909,7 @@ impl TransferCostGraph {
         }
         self.search(source, target, true)
             .or_else(|| self.search(source, target, false))
+            .map(|(key, path)| (key.weight, path))
     }
 
     /// Whether the graph declares a direct edge from `space` to itself.
@@ -1855,121 +1932,46 @@ impl TransferCostGraph {
             .or_else(|| self.search_via_other_space(space, false))
     }
 
+    /// The cheapest edge from `space` to another space, plus the cheapest route back from there.
+    /// Costs are never negative, so the route back takes no self-edge. The first declared edge
+    /// wins a tie.
     fn search_via_other_space(
         &self,
         space: &MemorySpace,
         priced_only: bool,
     ) -> Option<(u32, Vec<MemorySpace>)> {
-        use std::collections::BinaryHeap;
-
-        #[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Default)]
-        struct Key {
-            cost: u64,
-            weight: u32,
-        }
-
-        #[derive(Eq, PartialEq)]
-        struct State {
-            key: Key,
-            mem: MemorySpace,
-        }
-
-        impl Ord for State {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                other.key.cmp(&self.key)
+        let mut best: Option<(RouteKey, Vec<MemorySpace>)> = None;
+        for (next, edge_weight) in self.transfer_edges.get(space)? {
+            if next == space {
+                continue;
             }
-        }
-
-        impl PartialOrd for State {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
+            let priced = self.route_cost.get(&(space.clone(), next.clone())).copied();
+            if priced_only && priced.is_none() {
+                continue;
             }
-        }
-
-        let mut heap = BinaryHeap::new();
-        let mut dists: HashMap<MemorySpace, Key> = HashMap::new();
-        let mut predecessors: HashMap<MemorySpace, MemorySpace> = HashMap::new();
-
-        if let Some(neighbors) = self.transfer_edges.get(space) {
-            for (next, edge_weight) in neighbors {
-                if next == space {
-                    continue;
-                }
-                let priced = self.route_cost.get(&(space.clone(), next.clone())).copied();
-                if priced_only && priced.is_none() {
-                    continue;
-                }
-                let next_key = Key {
-                    cost: if priced_only { priced.unwrap_or(0) } else { 0 },
-                    weight: *edge_weight,
-                };
-                if dists.get(next).is_none_or(|&c| next_key < c) {
-                    dists.insert(next.clone(), next_key);
-                    predecessors.insert(next.clone(), space.clone());
-                    heap.push(State {
-                        key: next_key,
-                        mem: next.clone(),
-                    });
-                }
-            }
-        }
-
-        while let Some(State { key, mem }) = heap.pop() {
-            if mem == *space {
+            let Some((rest_key, rest_path)) = self.search(next, space, priced_only) else {
+                continue;
+            };
+            let first_cost = if priced_only { priced.unwrap_or(0) } else { 0 };
+            let total_key = RouteKey {
+                cost: first_cost.saturating_add(rest_key.cost),
+                weight: edge_weight.saturating_add(rest_key.weight),
+            };
+            if best.as_ref().is_none_or(|(key, _)| total_key < *key) {
                 let mut path = vec![space.clone()];
-                let mut curr = predecessors.get(space).unwrap().clone();
-                while curr != *space {
-                    path.push(curr.clone());
-                    curr = predecessors.get(&curr).unwrap().clone();
-                }
-                path.push(space.clone());
-                path.reverse();
-                return Some((key.weight, path));
-            }
-
-            if let Some(current_dist) = dists.get(&mem) {
-                if key > *current_dist {
-                    continue;
-                }
-            }
-
-            if let Some(neighbors) = self.transfer_edges.get(&mem) {
-                for (next, edge_weight) in neighbors {
-                    if next == &mem {
-                        continue;
-                    }
-                    let priced = self.route_cost.get(&(mem.clone(), next.clone())).copied();
-                    if priced_only && priced.is_none() {
-                        continue;
-                    }
-                    let next_key = Key {
-                        cost: key.cost.saturating_add(if priced_only {
-                            priced.unwrap_or(0)
-                        } else {
-                            0
-                        }),
-                        weight: key.weight.saturating_add(*edge_weight),
-                    };
-                    if dists.get(next).is_none_or(|&c| next_key < c) {
-                        dists.insert(next.clone(), next_key);
-                        predecessors.insert(next.clone(), mem.clone());
-                        heap.push(State {
-                            key: next_key,
-                            mem: next.clone(),
-                        });
-                    }
-                }
+                path.extend(rest_path);
+                best = Some((total_key, path));
             }
         }
-
-        None
+        best.map(|(key, path)| (key.weight, path))
     }
 
     /// One Dijkstra pass. `priced_only` restricts the search to edges that declare a per-byte cost
     /// and minimises that cost; otherwise every edge is admissible and the declared weights are
     /// minimised.
     ///
-    /// Returns the declared-weight sum along the chosen route either way. Every existing consumer
+    /// Returns the key of the chosen route, so that a caller can compare two routes. Its `weight` is
+    /// the declared-weight sum along the route on either pass. Every existing consumer
     /// -- the cost matrix, the `total_cost` field of the diagnostics record -- reads that as "the
     /// unitless figures along this route", and changing which route is chosen must not quietly
     /// change what the number means.
@@ -1978,21 +1980,12 @@ impl TransferCostGraph {
         source: &MemorySpace,
         target: &MemorySpace,
         priced_only: bool,
-    ) -> Option<(u32, Vec<MemorySpace>)> {
+    ) -> Option<(RouteKey, Vec<MemorySpace>)> {
         use std::collections::BinaryHeap;
-
-        #[derive(Eq, PartialEq, PartialOrd, Ord, Clone, Copy, Default)]
-        struct Key {
-            /// Attoseconds per byte on a priced pass; zero and unused otherwise.
-            cost: u64,
-            /// Declared weights, the objective on the unpriced pass and a tie-break on the priced
-            /// one.
-            weight: u32,
-        }
 
         #[derive(Eq, PartialEq)]
         struct State {
-            key: Key,
+            key: RouteKey,
             mem: MemorySpace,
         }
 
@@ -2009,14 +2002,14 @@ impl TransferCostGraph {
         }
 
         let mut heap = BinaryHeap::new();
-        let mut dists: HashMap<MemorySpace, Key> = HashMap::new();
+        let mut dists: HashMap<MemorySpace, RouteKey> = HashMap::new();
         let mut predecessors: HashMap<MemorySpace, MemorySpace> = HashMap::new();
 
         heap.push(State {
-            key: Key::default(),
+            key: RouteKey::default(),
             mem: source.clone(),
         });
-        dists.insert(source.clone(), Key::default());
+        dists.insert(source.clone(), RouteKey::default());
 
         while let Some(State { key, mem }) = heap.pop() {
             if mem == *target {
@@ -2028,7 +2021,7 @@ impl TransferCostGraph {
                 }
                 path.push(source.clone());
                 path.reverse();
-                return Some((key.weight, path));
+                return Some((key, path));
             }
 
             if let Some(current_dist) = dists.get(&mem) {
@@ -2043,7 +2036,7 @@ impl TransferCostGraph {
                     if priced_only && priced.is_none() {
                         continue;
                     }
-                    let next_key = Key {
+                    let next_key = RouteKey {
                         cost: key.cost.saturating_add(if priced_only {
                             priced.unwrap_or(0)
                         } else {
@@ -2416,6 +2409,50 @@ mod tests {
         let mut want = vec![(ids[0], gpu(0)), (hbm, gpu(0))];
         want.sort_unstable();
         assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
+    }
+
+    /// The source id of a transfer of a `Tensor<f32, [], top>`, when each declared topology has
+    /// the memory `space`.
+    fn source_id(top: Topology, space: MemorySpace, wrap: impl Fn(Type) -> Type) -> i32 {
+        let place = crate::syntax::Placement::on(top);
+        let ty = wrap(Type::Tensor(ElementType::F32, vec![], Some(place)));
+        source_topology_id(&ty, |_| space.clone())
+    }
+
+    /// A transfer from any device of a declared topology names the memory that holds the tensor,
+    /// also when the tensor is borrowed or `Distinct`.
+    #[test]
+    fn a_transfer_from_a_declared_device_names_its_memory() {
+        let borrow = |is_mut| {
+            move |inner| Type::Borrow {
+                inner: Box::new(inner),
+                mem_space: None,
+                is_mut,
+                region_id: 0,
+            }
+        };
+        let hbm = MemorySpace::Custom("HBM".into());
+        let want = memory_space_dispatch_id(&hbm);
+        let gpu = |i| Topology::declared_device("Gpu".into(), i);
+        let bare = Topology::Custom("Gpu".into(), None);
+        assert_eq!(source_id(bare, hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(0), hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), |t| t), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), borrow(false)), want);
+        assert_eq!(source_id(gpu(1), hbm.clone(), borrow(true)), want);
+        let distinct = |t| Type::Distinct(Box::new(t));
+        assert_eq!(source_id(gpu(1), hbm, distinct), want);
+        // The memory of a declared topology can also be a built-in one.
+        assert_eq!(source_id(gpu(1), MemorySpace::GpuHbm, |t| t), 500);
+        assert_eq!(source_id(gpu(1), MemorySpace::CPUDRAM, |t| t), 0);
+    }
+
+    /// A built-in device with an index keeps its own id, and a tensor with no placement is in
+    /// host memory.
+    #[test]
+    fn a_transfer_from_a_built_in_device_names_the_device() {
+        assert_eq!(source_id(Topology::gpu(1), MemorySpace::GpuHbm, |t| t), 501);
+        assert_eq!(source_topology_id(&make_tensor(), |p| p.space.clone()), 0);
     }
 
     /// A declared SPIR-V topology, and the space it declares as its own, both stand for the SPIR-V
@@ -3092,6 +3129,165 @@ mod tests {
         g.add_transfer_edge(cs("HOST"), cs("GPU"), 10);
         g.add_transfer_edge(cs("GPU"), cs("GPU"), 1);
         assert!(g.transfer_path_via_other_space(&cs("GPU")).is_none());
+    }
+
+    /// A graph with the built-in edges and `transfers`.
+    fn graph_with(transfers: Vec<TransferEdge>) -> TransferCostGraph {
+        let mut g = TransferCostGraph::default();
+        g.apply_descriptor_edges(&TopologyDescriptor {
+            default_space: cs("GPU"),
+            visibility: vec![cs("GPU")],
+            transfers,
+            arch: None,
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: None,
+            isa: None,
+            features: None,
+        });
+        g
+    }
+
+    #[test]
+    fn via_other_space_keeps_first_declared_relay_on_tie() {
+        // Both relays cost the same. The test tries both orders, so a fixed preference for one
+        // name fails.
+        for (first, second) in [("HOST", "NIC"), ("NIC", "HOST")] {
+            let g = graph_with(vec![
+                rate_edge(cs("GPU"), cs(first), 63),
+                rate_edge(cs(first), cs("GPU"), 63),
+                rate_edge(cs("GPU"), cs(second), 63),
+                rate_edge(cs(second), cs("GPU"), 63),
+            ]);
+            let (_, path) = g.transfer_path_via_other_space(&cs("GPU")).unwrap();
+            assert_eq!(path, vec![cs("GPU"), cs(first), cs("GPU")]);
+        }
+    }
+
+    #[test]
+    fn via_other_space_adds_first_hop_and_return_costs() {
+        // FAST_OUT has the cheapest way out and FAST_BACK the cheapest way back. The route through
+        // A and B is the cheapest in total.
+        let g = graph_with(vec![
+            rate_edge(cs("GPU"), cs("FAST_OUT"), 1000),
+            rate_edge(cs("FAST_OUT"), cs("GPU"), 20),
+            rate_edge(cs("GPU"), cs("FAST_BACK"), 20),
+            rate_edge(cs("FAST_BACK"), cs("GPU"), 1000),
+            rate_edge(cs("GPU"), cs("A"), 100),
+            rate_edge(cs("A"), cs("B"), 200),
+            rate_edge(cs("B"), cs("GPU"), 200),
+        ]);
+        assert_eq!(
+            g.transfer_path_via_other_space(&cs("GPU")),
+            Some((3, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
+        );
+    }
+
+    #[test]
+    fn via_other_space_adds_first_hop_and_return_weights() {
+        // The same shape as the test above, but no edge has a bandwidth, so the weights decide.
+        let mut g = TransferCostGraph::default();
+        g.add_transfer_edge(cs("GPU"), cs("FAST_OUT"), 1);
+        g.add_transfer_edge(cs("FAST_OUT"), cs("GPU"), 9);
+        g.add_transfer_edge(cs("GPU"), cs("FAST_BACK"), 9);
+        g.add_transfer_edge(cs("FAST_BACK"), cs("GPU"), 1);
+        g.add_transfer_edge(cs("GPU"), cs("A"), 3);
+        g.add_transfer_edge(cs("A"), cs("B"), 1);
+        g.add_transfer_edge(cs("B"), cs("GPU"), 1);
+        assert_eq!(
+            g.transfer_path_via_other_space(&cs("GPU")),
+            Some((5, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
+        );
+    }
+
+    #[test]
+    fn via_other_space_prefers_priced_route_over_unpriced_route() {
+        // The route through NO_RATE has the lower weight, but its first edge has no bandwidth, so
+        // its time is not known. Its way back is fast: only the first edge rules it out.
+        let g = graph_with(vec![
+            TransferEdge {
+                from: cs("GPU"),
+                to: cs("NO_RATE"),
+                cost: EdgeCost::Fixed(1),
+                sync: true,
+                copy_engine: false,
+            },
+            rate_edge(cs("NO_RATE"), cs("GPU"), 1000),
+            rate_edge(cs("GPU"), cs("A"), 10),
+            rate_edge(cs("A"), cs("B"), 10),
+            rate_edge(cs("B"), cs("GPU"), 10),
+        ]);
+        assert_eq!(
+            g.transfer_path_via_other_space(&cs("GPU")),
+            Some((3, vec![cs("GPU"), cs("A"), cs("B"), cs("GPU")]))
+        );
+    }
+
+    /// A graph from two topologies that each declare the edge A -> B, in the given order.
+    fn graph_with_edge_twice(first: EdgeCost, second: EdgeCost) -> TransferCostGraph {
+        let edge = |cost| TransferEdge {
+            from: cs("A"),
+            to: cs("B"),
+            cost,
+            sync: true,
+            copy_engine: false,
+        };
+        let mut g = graph_with(vec![edge(first)]);
+        let mut other = g.descriptor(&syntax::TopologyKind::CPU).unwrap().clone();
+        other.transfers = vec![edge(second)];
+        g.apply_descriptor_edges(&other);
+        g
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_faster_rate() {
+        use syntax::RatePer::{Cycle, Second};
+        let rate = |bytes, per| syntax::Bandwidth { bytes, per };
+        for (slow, fast) in [
+            (rate(32_000_000_000, Second), rate(64_000_000_000, Second)),
+            (rate(64, Cycle), rate(128, Cycle)),
+            // The router can compare only B/s, so B/s wins, although 1 is less than 128.
+            (rate(128, Cycle), rate(1, Second)),
+            // A rate of 0 is never kept.
+            (rate(0, Second), rate(64, Cycle)),
+        ] {
+            for (first, second) in [(slow, fast), (fast, slow)] {
+                let g = graph_with_edge_twice(EdgeCost::Rate(first), EdgeCost::Rate(second));
+                assert_eq!(g.link_rate(&cs("A"), &cs("B")), Some(fast));
+            }
+        }
+    }
+
+    #[test]
+    fn two_topologies_with_the_same_edge_keep_the_lower_declared_cost() {
+        for (first, second) in [(300, 50), (50, 300)] {
+            let g = graph_with_edge_twice(EdgeCost::Fixed(first), EdgeCost::Fixed(second));
+            assert_eq!(g.declared_edge_cost(&cs("A"), &cs("B")), Some(50));
+        }
+    }
+
+    /// One topology gives the link a rate. The other gives no cost, so its cost comes from the
+    /// bandwidths of the two memories. The router keeps the cheaper cost.
+    #[test]
+    fn a_cost_from_the_memories_does_not_replace_a_faster_link() {
+        let src = "Memory A { bandwidth: 1 GB/s } \
+                   Memory B { within: Memory::A, bandwidth: 1 GB/s }";
+        let module = crate::parse_module(src).unwrap();
+        // The memories take 2 ns for each byte: 1 ns out of A and 1 ns into B. The first link takes
+        // 1 ns, so the router keeps the link. The second takes 1000 ns, so it keeps the memories.
+        for (bytes_per_second, attoseconds) in
+            [(1_000_000_000, 1_000_000_000), (1_000_000, 2_000_000_000)]
+        {
+            let link = EdgeCost::Rate(syntax::Bandwidth {
+                bytes: bytes_per_second,
+                per: syntax::RatePer::Second,
+            });
+            let mut g = graph_with_edge_twice(link, EdgeCost::Derived);
+            g.resolve_derived_route_costs(module.memories.iter());
+            assert_eq!(g.route_cost[&(cs("A"), cs("B"))], attoseconds);
+        }
     }
 
     #[test]

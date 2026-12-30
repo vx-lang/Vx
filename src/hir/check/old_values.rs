@@ -103,6 +103,12 @@ impl OldValues {
         self.push("$gone_", ty, place)
     }
 
+    /// A new name `$entry_N` for the value of `place` where the function starts, for `old(place)`
+    /// in an `ensures`. No write and no join gives it another name.
+    pub(crate) fn new_entry_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
+        self.push("$entry_", ty, place)
+    }
+
     fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
         let name = Expr::Identifier(IdentifierExpr {
             local: None,
@@ -121,11 +127,13 @@ impl OldValues {
         name.strip_prefix("$old_")?.parse().ok()
     }
 
-    /// The type of an old value, of a value after a join, or of a value after its scope.
+    /// The type of an old value, of a value after a join, of a value after its scope, or of a
+    /// value where the function starts.
     pub(crate) fn type_of(&self, name: &str) -> Option<&ElementType> {
         let i = Self::index_of(name)
             .or_else(|| name.strip_prefix("$join_")?.parse().ok())
-            .or_else(|| name.strip_prefix("$gone_")?.parse().ok())?;
+            .or_else(|| name.strip_prefix("$gone_")?.parse().ok())
+            .or_else(|| name.strip_prefix("$entry_")?.parse().ok())?;
         Some(
             &self
                 .0

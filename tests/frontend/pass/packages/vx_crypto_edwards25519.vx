@@ -1,0 +1,668 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/edwards25519.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// Tests `vx_crypto::edwards25519` against vectors read from standard input: generator and
+// identity checks, invalid and non-canonical encodings, group addition/subtraction/negation,
+// constant-time scalar multiplication, variable-time double-scalar multiplication, lookup
+// table coverage and algebraic laws.
+//
+// Sources:
+// - RFC 8032, sections 5.1 and 6.
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   crypto/internal/fips140/edwards25519/{edwards25519,scalarmult,tables}_test.go.
+// - packages/vx_crypto/tests/vectors/edwards25519.py (Python exact-integer affine oracle).
+//
+// parity: go:edwards25519/TestGenerator
+// parity: go:edwards25519/TestAddSubNegOnBasePoint
+// parity: go:edwards25519/TestInvalidEncodings
+// parity: go:edwards25519/TestNonCanonicalPoints
+// parity: go:edwards25519/TestScalarMultSmallScalars
+// parity: go:edwards25519/TestScalarMultVsDalek
+// parity: go:edwards25519/TestBaseMultVsDalek
+// parity: go:edwards25519/TestVarTimeDoubleBaseMultVsDalek
+// parity: go:edwards25519/TestScalarMultDistributesOverAdd
+// parity: go:edwards25519/TestScalarMultNonIdentityPoint
+// parity: go:edwards25519/TestScalarMultMatchesBaseMult
+// parity: go:edwards25519/TestVarTimeDoubleBaseMultMatchesBaseMult
+// parity: go:edwards25519/TestProjLookupTable
+// parity: go:edwards25519/TestNafLookupTable5
+//
+// Go tests not in the parity list:
+// - TestComparable: tests Go's `==` on a struct value. Vx structs do not derive `==`.
+// - TestBasepointTableGeneration, TestBasepointNafTableGeneration, TestAffineLookupTable and
+//   TestNafLookupTable8: test precomputed basepoint tables, which this task omits.
+//
+// CHECK: generator: 1 passed, 0 failed.
+// CHECK: invalid: 28 passed, 0 failed.
+// CHECK: non_canonical: 40 passed, 0 failed.
+// CHECK: dalek: 1 passed, 0 failed.
+// CHECK: group_ops: 36 passed, 0 failed.
+// CHECK: scalar_mult: 87 passed, 0 failed.
+// CHECK: double_mult: 98 passed, 0 failed.
+// CHECK: distributivity: 32 passed, 0 failed.
+// CHECK: PASS: curve constants d and generator B on curve
+// CHECK: PASS: lookup table consistency and small scalar checks
+// CHECK: PASS: point_equal and bad length checks
+// CHECK: every check passed
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::edwards25519;
+import vx_crypto::field25519;
+import vx_crypto::scalar25519;
+
+const ED25519_PT_TEST_SPACE : u8 = 32u8;
+const ED25519_PT_TEST_NEWLINE : u8 = 10u8;
+const ED25519_PT_TEST_HASH : u8 = 35u8;
+
+struct PointRecords {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn pt_hex_nibble(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl PointRecords {
+  fn word(self : &mut PointRecords) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == ED25519_PT_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != ED25519_PT_TEST_SPACE && self.text[self.at] != ED25519_PT_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn tag(self : &mut PointRecords) -> u8 {
+    let (start, end) = self.word();
+    if start >= end {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn hex_bytes(self : &mut PointRecords) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(pt_hex_nibble(self.text[i]) * 16u8 + pt_hex_nibble(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut PointRecords) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != ED25519_PT_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &PointRecords) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn pt_to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn pt_to_public(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn pt_bytes_eq(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn pt_is_bad_length(r : Result<Point, PointError>) -> bool {
+  match r {
+    Result<Point, PointError>::Ok(_p) => {
+      return false;
+    }
+    Result<Point, PointError>::Err(e) => {
+      match e {
+        PointError::BadLength => {
+          return true;
+        }
+        PointError::NotOnCurve => {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+fn pt_is_not_on_curve(r : Result<Point, PointError>) -> bool {
+  match r {
+    Result<Point, PointError>::Ok(_p) => {
+      return false;
+    }
+    Result<Point, PointError>::Err(e) => {
+      match e {
+        PointError::BadLength => {
+          return false;
+        }
+        PointError::NotOnCurve => {
+          return true;
+        }
+      }
+    }
+  }
+}
+
+fn small_scalar_bytes(n : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(32);
+  out.push(n);
+  for _i in 1..32 {
+    out.push(0u8);
+  }
+  return out;
+}
+
+fn scalar_from_u8(n : u8) -> Scalar {
+  let raw = small_scalar_bytes(n);
+  let sb = pt_to_secret(&raw);
+  return scalar_from_canonical_bytes(&sb.slice(0, 32)).unwrap();
+}
+
+fn scalar_from_vec(raw : &Vec<u8>) -> Scalar {
+  let sb = pt_to_secret(raw);
+  return scalar_from_canonical_bytes(&sb.slice(0, 32)).unwrap();
+}
+
+fn decode_point_ok(raw : &Vec<u8>) -> Point {
+  return point_from_bytes(&raw.slice(0, raw.len())).unwrap();
+}
+
+fn point_matches_bytes(p : &Point, exp : &Vec<u8>) -> bool {
+  let got = pt_to_public(&point_to_bytes(p));
+  if !pt_bytes_eq(&got, exp) {
+    return false;
+  }
+  let dec = decode_point_ok(exp);
+  return point_equal(p, &dec).declassify();
+}
+
+// Checks both `p` and `p + B` against expected encodings so a corrupted T coordinate fails.
+fn point_and_t_match(p : &Point, exp : &Vec<u8>, exp_plus_b : &Vec<u8>, b_gen : &Point) -> bool {
+  if !point_matches_bytes(p, exp) {
+    return false;
+  }
+  let pb = point_add(p, b_gen);
+  let bp = point_add(b_gen, p);
+  return point_matches_bytes(&pb, exp_plus_b) && point_equal(&pb, &bp).declassify();
+}
+
+fn fe_from_u32(val : u32) -> Fe {
+  let mut buf = Vec<Secret<u8>>::with_capacity(32);
+  buf.push(secret((val & 0xffu32) as u8));
+  buf.push(secret(((val >> 8u32) & 0xffu32) as u8));
+  buf.push(secret(((val >> 16u32) & 0xffu32) as u8));
+  buf.push(secret(((val >> 24u32) & 0xffu32) as u8));
+  for _i in 4..32 {
+    buf.push(secret(0u8));
+  }
+  return fe_from_bytes(&buf.slice(0, 32));
+}
+
+// Verifies d * 121666 == -121665 mod p and that generator B lies on -x^2 + y^2 == 1 + d*x^2*y^2.
+fn check_curve_constants_and_generator() -> bool {
+  let c121665 = fe_from_u32(121665u32);
+  let c121666 = fe_from_u32(121666u32);
+  let neg_121665 = fe_neg(c121665);
+  let d = fe_mul(neg_121665, fe_invert(c121666));
+  if !fe_equal(fe_mul(d, c121666), neg_121665).declassify() {
+    return false;
+  }
+
+  let b_gen = point_generator();
+  let b_sec = point_to_bytes(&b_gen);
+  let b_pub = pt_to_public(&b_sec);
+  let y = fe_from_bytes(&b_sec.slice(0, 32));
+  // Check y == 4 / 5 mod p.
+  let c4 = fe_from_u32(4u32);
+  let c5 = fe_from_u32(5u32);
+  if !fe_equal(fe_mul(y, c5), c4).declassify() {
+    return false;
+  }
+  let one = fe_one();
+  let y2 = fe_square(y);
+  let u = fe_carry(fe_sub(y2, one));
+  let v = fe_carry(fe_add(fe_mul(y2, d), one));
+  let sr = fe_sqrt_ratio(u, v);
+  if !sr.was_square.declassify() {
+    return false;
+  }
+  let sign = Choice::from_bool((b_pub[31] >> 7u8) != 0u8);
+  let x = fe_cond_negate(sr.r, sign);
+  let x2 = fe_square(x);
+  let lhs = fe_carry(fe_sub(y2, x2));
+  let rhs = fe_carry(fe_add(one, fe_mul(d, fe_mul(x2, y2))));
+  if !fe_equal(lhs, rhs).declassify() {
+    return false;
+  }
+  // Decoding B's bytes through `point_from_bytes` (which uses `edwards_d`) must recover B.
+  let b_dec = decode_point_ok(&b_pub);
+  return point_equal(&b_gen, &b_dec).declassify();
+}
+
+// Checks Go's TestScalarMultSmallScalars, TestProjLookupTable and TestNafLookupTable5.
+fn check_tables_and_small_scalars() -> bool {
+  let id = point_identity();
+  let b = point_generator();
+
+  // go:edwards25519/TestScalarMultSmallScalars: 0*B == I, 1*B == B.
+  let s0 = scalar_zero();
+  let s1 = scalar_one();
+  let p0 = point_scalar_mult(&s0, &b);
+  let p1 = point_scalar_mult(&s1, &b);
+  if !point_equal(&p0, &id).declassify() || !point_equal(&p1, &b).declassify() {
+    return false;
+  }
+  if !point_equal(&point_add(&p0, &b), &b).declassify() {
+    return false;
+  }
+
+  // go:edwards25519/TestProjLookupTable:
+  // Exercises all signed radix-16 digits -8..=7 across scalars 0..=16 and checks Go's
+  // identity 6*B + (-2)*B + (-4)*B == I using digits -2 (from 14 = 16 - 2) and -4 (from 12 = 16 - 4).
+  let mut acc = point_identity();
+  for k in 0..17 {
+    let sk = scalar_from_u8(k as u8);
+    let pk = point_scalar_mult(&sk, &b);
+    if !point_equal(&pk, &acc).declassify() {
+      return false;
+    }
+    acc = point_add(&acc, &b);
+  }
+  let p6 = point_scalar_mult(&scalar_from_u8(6u8), &b);
+  let p12 = point_scalar_mult(&scalar_from_u8(12u8), &b);
+  let p14 = point_scalar_mult(&scalar_from_u8(14u8), &b);
+  let p16 = point_scalar_mult(&scalar_from_u8(16u8), &b);
+  let neg2 = point_sub(&p14, &p16);
+  let neg4 = point_sub(&p12, &p16);
+  let sum_tbl = point_add(&point_add(&p6, &neg2), &neg4);
+  if !point_equal(&sum_tbl, &id).declassify() {
+    return false;
+  }
+
+  // go:edwards25519/TestNafLookupTable5:
+  // Checks Go's identity 9*B + 11*B == 7*B + 13*B and the same on a non-basepoint P = 6*B.
+  let b9 = small_scalar_bytes(9u8);
+  let b11 = small_scalar_bytes(11u8);
+  let b7 = small_scalar_bytes(7u8);
+  let b13 = small_scalar_bytes(13u8);
+  let lhs_b = point_var_time_double_scalar_base_mult(&b9.slice(0, 32), &b, &b11.slice(0, 32));
+  let rhs_b = point_var_time_double_scalar_base_mult(&b7.slice(0, 32), &b, &b13.slice(0, 32));
+  if !point_equal(&lhs_b, &rhs_b).declassify() {
+    return false;
+  }
+  let p20 = point_scalar_base_mult(&scalar_from_u8(20u8));
+  if !point_equal(&lhs_b, &p20).declassify() {
+    return false;
+  }
+  // Check on non-basepoint P = 6*B: 9*P + 11*P == 7*P + 13*P via double mult with b = 0.
+  let b0 = small_scalar_bytes(0u8);
+  let p9_alt = point_var_time_double_scalar_base_mult(&b9.slice(0, 32), &p6, &b0.slice(0, 32));
+  let p11_alt = point_var_time_double_scalar_base_mult(&b11.slice(0, 32), &p6, &b0.slice(0, 32));
+  let p7_alt = point_var_time_double_scalar_base_mult(&b7.slice(0, 32), &p6, &b0.slice(0, 32));
+  let p13_alt = point_var_time_double_scalar_base_mult(&b13.slice(0, 32), &p6, &b0.slice(0, 32));
+  if !point_equal(&point_add(&p9_alt, &p11_alt), &point_add(&p7_alt, &p13_alt)).declassify() {
+    return false;
+  }
+
+  return true;
+}
+
+fn check_equal_and_bad_lengths() -> bool {
+  let id = point_identity();
+  let b = point_generator();
+  let b_neg = point_neg(&b);
+  let b2 = point_add(&b, &b);
+
+  // Same point in non-normalized projective form (Z != 1) equals decoded canonical form (Z == 1).
+  let b2_bytes = pt_to_public(&point_to_bytes(&b2));
+  let b2_dec = decode_point_ok(&b2_bytes);
+  if !point_equal(&b2, &b2_dec).declassify() {
+    return false;
+  }
+
+  // Same y, opposite x: B vs -B must not be equal.
+  if point_equal(&b, &b_neg).declassify() {
+    return false;
+  }
+  // Same x, opposite y: B vs -(B + (0, p - 1)) must not be equal.
+  let mut order2_bytes = Vec<u8>::with_capacity(32);
+  order2_bytes.push(0xecu8);
+  for _i in 1..31 {
+    order2_bytes.push(0xffu8);
+  }
+  order2_bytes.push(0x7fu8);
+  let order2 = decode_point_ok(&order2_bytes);
+  let b_flip_y = point_neg(&point_add(&b, &order2));
+  if point_equal(&b, &b_flip_y).declassify() {
+    return false;
+  }
+  if point_equal(&id, &b).declassify() || point_equal(&id, &order2).declassify() {
+    return false;
+  }
+  if !point_equal(&id, &id).declassify() {
+    return false;
+  }
+
+  // Bad lengths must return PointError::BadLength.
+  let mut lengths = Vec<i32>::new();
+  lengths.push(0);
+  lengths.push(1);
+  lengths.push(31);
+  lengths.push(33);
+  lengths.push(64);
+  for idx in 0..lengths.len() {
+    let len = lengths[idx];
+    let mut v = Vec<u8>::with_capacity(len);
+    for _i in 0..len {
+      v.push(0u8);
+    }
+    if !pt_is_bad_length(point_from_bytes(&v.slice(0, len))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = PointRecords { text : text, at : 0 };
+  let b_gen = point_generator();
+  let id = point_identity();
+  let mut failed = 0;
+
+  let mut g_pass = 0;
+  let mut g_fail = 0;
+  let mut i_pass = 0;
+  let mut i_fail = 0;
+  let mut n_pass = 0;
+  let mut n_fail = 0;
+  let mut d_pass = 0;
+  let mut d_fail = 0;
+  let mut a_pass = 0;
+  let mut a_fail = 0;
+  let mut s_pass = 0;
+  let mut s_fail = 0;
+  let mut v_pass = 0;
+  let mut v_fail = 0;
+  let mut t_pass = 0;
+  let mut t_fail = 0;
+
+  while !r.at_end() {
+    let ch = r.text[r.at];
+    if ch == ED25519_PT_TEST_HASH || ch == ED25519_PT_TEST_NEWLINE {
+      r.next_line();
+      continue;
+    }
+    let kind = r.tag();
+    if kind == 71u8 {
+      // 'G': TestGenerator and TestAddSubNegOnBasePoint.
+      let exp_b = r.hex_bytes();
+      let exp_2b = r.hex_bytes();
+      let l_minus_1_raw = r.hex_bytes();
+      r.next_line();
+
+      let b_ok = point_and_t_match(&b_gen, &exp_b, &exp_2b, &b_gen);
+      let b_plus_b = point_add(&b_gen, &b_gen);
+      let b_doubled = point_scalar_base_mult(&scalar_from_u8(2u8));
+      let b_minus_b = point_sub(&b_gen, &b_gen);
+      let b_neg = point_neg(&b_gen);
+      let b_plus_neg = point_add(&b_gen, &b_neg);
+      let neg_neg = point_neg(&b_neg);
+      let l_minus_1 = scalar_from_vec(&l_minus_1_raw);
+      let order_ok = point_equal(&point_add(&point_scalar_base_mult(&l_minus_1), &b_gen), &id).declassify();
+
+      if b_ok && point_equal(&b_plus_b, &b_doubled).declassify() && point_matches_bytes(&b_plus_b, &exp_2b) && point_equal(&b_minus_b, &id).declassify() && point_equal(&b_plus_neg, &id).declassify() && point_equal(&neg_neg, &b_gen).declassify() && order_ok {
+        g_pass = g_pass + 1;
+      } else {
+        println!("FAIL: generator/add/sub/neg check");
+        g_fail = g_fail + 1;
+      }
+    } else if kind == 73u8 {
+      // 'I': TestInvalidEncodings.
+      let bad = r.hex_bytes();
+      r.next_line();
+      if pt_is_not_on_curve(point_from_bytes(&bad.slice(0, bad.len()))) {
+        i_pass = i_pass + 1;
+      } else {
+        println!("FAIL: invalid point encoding did not return NotOnCurve");
+        i_fail = i_fail + 1;
+      }
+    } else if kind == 78u8 {
+      // 'N': TestNonCanonicalPoints.
+      let enc = r.hex_bytes();
+      let canon = r.hex_bytes();
+      let exp_plus_b = r.hex_bytes();
+      r.next_line();
+      let r1 = point_from_bytes(&enc.slice(0, enc.len()));
+      let r2 = point_from_bytes(&canon.slice(0, canon.len()));
+      if r1.is_ok() && r2.is_ok() {
+        let p1 = r1.unwrap();
+        let p2 = r2.unwrap();
+        if point_equal(&p1, &p2).declassify() && point_and_t_match(&p1, &canon, &exp_plus_b, &b_gen) {
+          n_pass = n_pass + 1;
+        } else {
+          println!("FAIL: non-canonical point re-encoding or equality mismatch");
+          n_fail = n_fail + 1;
+        }
+      } else {
+        println!("FAIL: non-canonical point unexpectedly rejected");
+        n_fail = n_fail + 1;
+      }
+    } else if kind == 68u8 {
+      // 'D': TestScalarMultVsDalek, TestBaseMultVsDalek, TestVarTimeDoubleBaseMultVsDalek.
+      let d_sc_raw = r.hex_bytes();
+      let d_pt_exp = r.hex_bytes();
+      let d_pt_plus_b = r.hex_bytes();
+      let alt_p_raw = r.hex_bytes();
+      let exp_double = r.hex_bytes();
+      r.next_line();
+
+      let d_sc = scalar_from_vec(&d_sc_raw);
+      let alt_p = decode_point_ok(&alt_p_raw);
+      let z_raw = small_scalar_bytes(0u8);
+
+      let p_sm = point_scalar_mult(&d_sc, &b_gen);
+      let p_bm = point_scalar_base_mult(&d_sc);
+      let p_vt_a = point_var_time_double_scalar_base_mult(&d_sc_raw.slice(0, 32), &b_gen, &z_raw.slice(0, 32));
+      let p_vt_b = point_var_time_double_scalar_base_mult(&z_raw.slice(0, 32), &b_gen, &d_sc_raw.slice(0, 32));
+      let p_vt_both = point_var_time_double_scalar_base_mult(&d_sc_raw.slice(0, 32), &alt_p, &d_sc_raw.slice(0, 32));
+
+      if point_and_t_match(&p_sm, &d_pt_exp, &d_pt_plus_b, &b_gen) && point_and_t_match(&p_bm, &d_pt_exp, &d_pt_plus_b, &b_gen) && point_and_t_match(&p_vt_a, &d_pt_exp, &d_pt_plus_b, &b_gen) && point_and_t_match(&p_vt_b, &d_pt_exp, &d_pt_plus_b, &b_gen) && point_matches_bytes(&p_vt_both, &exp_double) {
+        d_pass = d_pass + 1;
+      } else {
+        println!("FAIL: dalek vector mismatch");
+        d_fail = d_fail + 1;
+      }
+    } else if kind == 65u8 {
+      // 'A': group add, sub, neg.
+      let p_raw = r.hex_bytes();
+      let q_raw = r.hex_bytes();
+      let exp_add = r.hex_bytes();
+      let exp_sub = r.hex_bytes();
+      let exp_neg = r.hex_bytes();
+      let exp_add_b = r.hex_bytes();
+      let exp_sub_b = r.hex_bytes();
+      let exp_neg_b = r.hex_bytes();
+      r.next_line();
+
+      let p = decode_point_ok(&p_raw);
+      let q = decode_point_ok(&q_raw);
+      let got_add = point_add(&p, &q);
+      let got_sub = point_sub(&p, &q);
+      let got_neg = point_neg(&p);
+
+      // Algebraic laws: p + q == q + p, p - q == p + (-q), (p + q) - q == p.
+      let laws_ok = point_equal(&got_add, &point_add(&q, &p)).declassify() && point_equal(&got_sub, &point_add(&p, &point_neg(&q))).declassify() && point_equal(&point_sub(&got_add, &q), &p).declassify();
+
+      if laws_ok && point_and_t_match(&got_add, &exp_add, &exp_add_b, &b_gen) && point_and_t_match(&got_sub, &exp_sub, &exp_sub_b, &b_gen) && point_and_t_match(&got_neg, &exp_neg, &exp_neg_b, &b_gen) {
+        a_pass = a_pass + 1;
+      } else {
+        println!("FAIL: group_ops mismatch");
+        a_fail = a_fail + 1;
+      }
+    } else if kind == 83u8 {
+      // 'S': TestScalarMultSmallScalars, TestScalarMultNonIdentityPoint, TestScalarMultMatchesBaseMult.
+      let sc_raw = r.hex_bytes();
+      let p_raw = r.hex_bytes();
+      let exp_sp = r.hex_bytes();
+      let exp_sp_b = r.hex_bytes();
+      let exp_sb = r.hex_bytes();
+      r.next_line();
+
+      let sc = scalar_from_vec(&sc_raw);
+      let p = decode_point_ok(&p_raw);
+      let got_sp = point_scalar_mult(&sc, &p);
+      let got_sb = point_scalar_base_mult(&sc);
+      let got_sb_via_sm = point_scalar_mult(&sc, &b_gen);
+
+      if point_and_t_match(&got_sp, &exp_sp, &exp_sp_b, &b_gen) && point_matches_bytes(&got_sb, &exp_sb) && point_equal(&got_sb, &got_sb_via_sm).declassify() {
+        s_pass = s_pass + 1;
+      } else {
+        println!("FAIL: scalar_mult mismatch");
+        s_fail = s_fail + 1;
+      }
+    } else if kind == 86u8 {
+      // 'V': TestVarTimeDoubleBaseMultMatchesBaseMult, large scalars >= L, torsion points,
+      // and TestNafLookupTable5 coverage.
+      let a_raw = r.hex_bytes();
+      let p_raw = r.hex_bytes();
+      let b_raw = r.hex_bytes();
+      let exp_res = r.hex_bytes();
+      let exp_res_b = r.hex_bytes();
+      r.next_line();
+
+      let p = decode_point_ok(&p_raw);
+      let got_vt = point_var_time_double_scalar_base_mult(&a_raw.slice(0, 32), &p, &b_raw.slice(0, 32));
+      let mut ok = point_and_t_match(&got_vt, &exp_res, &exp_res_b, &b_gen);
+      let a_sb = pt_to_secret(&a_raw);
+      let b_sb = pt_to_secret(&b_raw);
+      let a_res = scalar_from_canonical_bytes(&a_sb.slice(0, 32));
+      let b_res = scalar_from_canonical_bytes(&b_sb.slice(0, 32));
+      if a_res.is_ok() && b_res.is_ok() {
+        let a_sc = a_res.unwrap();
+        let b_sc = b_res.unwrap();
+        let ref_pt = point_add(&point_scalar_mult(&a_sc, &p), &point_scalar_base_mult(&b_sc));
+        ok = ok && point_equal(&got_vt, &ref_pt).declassify();
+      }
+
+      if ok {
+        v_pass = v_pass + 1;
+      } else {
+        println!("FAIL: double_mult mismatch");
+        v_fail = v_fail + 1;
+      }
+    } else if kind == 84u8 {
+      // 'T': TestScalarMultDistributesOverAdd.
+      let x_raw = r.hex_bytes();
+      let y_raw = r.hex_bytes();
+      let exp_xb = r.hex_bytes();
+      let exp_yb = r.hex_bytes();
+      let exp_xyb = r.hex_bytes();
+      r.next_line();
+
+      let x = scalar_from_vec(&x_raw);
+      let y = scalar_from_vec(&y_raw);
+      let xy = scalar_add(&x, &y);
+      let p = point_scalar_mult(&x, &b_gen);
+      let q = point_scalar_mult(&y, &b_gen);
+      let pq = point_add(&p, &q);
+      let r_pt = point_scalar_mult(&xy, &b_gen);
+
+      if point_matches_bytes(&p, &exp_xb) && point_matches_bytes(&q, &exp_yb) && point_matches_bytes(&r_pt, &exp_xyb) && point_equal(&pq, &r_pt).declassify() {
+        t_pass = t_pass + 1;
+      } else {
+        println!("FAIL: distributivity mismatch");
+        t_fail = t_fail + 1;
+      }
+    } else {
+      println!("FAIL: unknown record tag {}", kind);
+      failed = failed + 1;
+      r.next_line();
+    }
+  }
+
+  println!("generator: {} passed, {} failed.", g_pass, g_fail);
+  println!("invalid: {} passed, {} failed.", i_pass, i_fail);
+  println!("non_canonical: {} passed, {} failed.", n_pass, n_fail);
+  println!("dalek: {} passed, {} failed.", d_pass, d_fail);
+  println!("group_ops: {} passed, {} failed.", a_pass, a_fail);
+  println!("scalar_mult: {} passed, {} failed.", s_pass, s_fail);
+  println!("double_mult: {} passed, {} failed.", v_pass, v_fail);
+  println!("distributivity: {} passed, {} failed.", t_pass, t_fail);
+
+  failed = failed + g_fail + i_fail + n_fail + d_fail + a_fail + s_fail + v_fail + t_fail;
+
+  // Check public constant with a runtime zero so vxc cannot fold it at compile time.
+  let runtime_zero = if r.text.len() > 0 { 0 } else { 1 };
+  if EDWARDS25519_POINT_BYTES + runtime_zero != 32 {
+    println!("FAIL: wrong EDWARDS25519_POINT_BYTES");
+    failed = failed + 1;
+  }
+
+  if check_curve_constants_and_generator() {
+    println!("PASS: curve constants d and generator B on curve");
+  } else {
+    println!("FAIL: curve constants d and generator B on curve");
+    failed = failed + 1;
+  }
+
+  if check_tables_and_small_scalars() {
+    println!("PASS: lookup table consistency and small scalar checks");
+  } else {
+    println!("FAIL: lookup table consistency and small scalar checks");
+    failed = failed + 1;
+  }
+
+  if check_equal_and_bad_lengths() {
+    println!("PASS: point_equal and bad length checks");
+  } else {
+    println!("FAIL: point_equal and bad length checks");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}

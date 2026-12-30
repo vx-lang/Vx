@@ -1,0 +1,46 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Through a `&` borrow, a field of type `*mut T` reads as `*const T`, unless all of `T` is in a
+// `SharedCell`. A `&` borrow lets code change a `SharedCell`, so a pointer to one stays `*mut`,
+// and so does a pointer to an atomic, which is a `SharedCell` inside. `share` writes through both
+// pointers of a `&Shared`, and copies them into a new `Shared`, as the `clone` of a channel end
+// does. A `*mut` value in a `SharedCell` stays `*mut` too, so `get` on a `SharedCell<*mut i64>`
+// gives back the `*mut i64`.
+//
+// CHECK: {{^}}9{{$}}
+// CHECK-NEXT: {{^}}1{{$}}
+// CHECK-NEXT: {{^}}6{{$}}
+
+import core::cell;
+import core::sync::atomic;
+import std::alloc;
+
+struct Shared {
+  cell : *mut SharedCell<i64>,
+  count : *mut AtomicI64,
+}
+
+fn share(w : &Shared) -> Shared {
+  let c = w.cell;
+  unsafe { *(*c).get() = 9i64; }
+  let n = w.count;
+  unsafe { (&*n).fetch_add(1, AtomicOrdering::Relaxed); }
+  return Shared { cell : w.cell, count : w.count };
+}
+
+fn main() -> i32 {
+  let cell : *mut SharedCell<i64> = alloc(8, 8);
+  let count : *mut AtomicI64 = alloc(8, 8);
+  unsafe { *cell = SharedCell<i64>::new(0i64); *count = AtomicI64::new(0); }
+  let s = Shared { cell : cell, count : count };
+  let copy = share(&s);
+  println!("{}", unsafe { *(*copy.cell).get() });
+  println!("{}", unsafe { (&*copy.count).load(AtomicOrdering::Relaxed) });
+  let mut x = 5i64;
+  let held = SharedCell<*mut i64>::new((&mut x) as *mut i64);
+  let back : *mut i64 = unsafe { *held.get() };
+  unsafe { *back = 6i64; }
+  println!("{}", x);
+  return 0;
+}

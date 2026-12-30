@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5009` (9 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (23 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8103` (24 codes)
 
 ## Warnings
 
@@ -214,7 +214,7 @@ Raised where an operation needs an `unsafe` context and does not have one.
 | Code | Meaning |
 | --- | --- |
 | [`E5001`](/errors/E5001/) | Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements hold whatever the memory held, so the program says with `unsafe` that it writes each one before reading it. |
-| [`E5002`](/errors/E5002/) | An operation that only an `unsafe` block allows, outside one. An access through a raw pointer, `*p`, `p[i]`, `p.field` or a method call `p.f()`, is one: the compiler cannot know that the value is still at the address. So is `assume`. |
+| [`E5002`](/errors/E5002/) | An operation that only an `unsafe` block allows, outside one. An access through a raw pointer, `*p`, `p[i]`, `p.field` or a method call `p.f()`, is one: the compiler cannot know that the value is still at the address. So is `assume`, and so is a cast from a `*const` pointer to a `*mut` pointer, because a `*const T` can point to memory that a `&` borrow keeps unchanged. |
 | [`E5003`](/errors/E5003/) | Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the package writes into another file is in the package too. So is code that a macro of another package writes into a file of the package. A `.vxlib` file of the package is an error too, because vxc cannot check the compiled code in it. The program that uses the package gives the flag, so a new version of the package cannot add trusted code without an error. `vxc --audit` lists the trusted code of a program. |
 | [`E5004`](/errors/E5004/) | A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that takes a `Root` makes the capabilities of the program, so a second start would give them to code that did not get them. |
 | [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. A struct, an enum, a trait or a constant has a level too, and a file that the level does not reach cannot name it. A method of a trait impl has the level of its trait. |
@@ -314,9 +314,10 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8019`](/errors/E8019/) | The compiler cannot prove the invariant of a type in the file that declares the type. A function of that file assumes the invariant for each value of the type that it gets. At each `return`, the invariant must hold again for the value that the function returns, and for each value behind a `&mut` parameter. Each struct literal of the type must also give a value for which the invariant holds. Add a check, such as an `if` that stops the program, so that the compiler knows the invariant holds. |
 | [`E8020`](/errors/E8020/) | A call of a function with `without invariant` from another file. Such a function gets and gives back values whose invariant may not hold, so only the file that declares it can call it. Code in another file calls a function of that file without the clause. |
 | [`E8021`](/errors/E8021/) | A function that changes a `&` tensor parameter with an atomic operation, but has no `ensures atomic(t)` for it. An atomic operation is a call whose function says `atomic` for that argument, as the element atomics of `core::sync::atomic` do, or an `mlir!` block with `ensures : [atomic(t)]`. A task sees what a call does to a tensor only in the signature of the function. So the clause tells it that the call changes the tensor, and another task may then use the tensor only in atomic operations. |
+| [`E8022`](/errors/E8022/) | An `old(..)` that the prover cannot read. `old(p)` is the parameter `p` as it was where the function starts, so only an `ensures` can use it. It takes the name of one parameter, and the prover reads it only as an integer, such as `old(c).n` for a field `n : i32`. |
 | [`E8101`](/errors/E8101/) | A branch, a division, a shift amount or an index depends on a secret value. The time of each of these can depend on the value, so the time can show the secret. A value is secret when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables. Only `core::ct` reads that field. Compute both values and pick one with `ct_select`, or use masks. Call `declassify` first if the value can be public. |
 | [`E8103`](/errors/E8103/) | A function of `core::ct` returns a value that depends on a secret as a plain number or a `bool`. The value then leaves `core::ct` without the type that protects it. Return a `Secret<T>` or a `Choice`. Only `declassify`, which `vxc --audit` lists, gives the plain value. |
 
 ______________________________________________________________________
 
-228 diagnostics.
+229 diagnostics.

@@ -1,0 +1,73 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// `old(p)` in an `ensures` is the parameter `p` as it was where the function starts, so an
+// `ensures` can compare the new value of a field behind a `&mut` with its old value, `old(c).n`.
+// The prover proves each `ensures` below. `ensures_that_name_old_values_that_do_not_hold.vx` has
+// the proofs that it must refuse.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+struct Pair {
+  left : Counter,
+  right : Counter,
+}
+
+impl Counter {
+  fn add(self : &mut Counter, k : i32) -> void
+  requires 0i32 <= k && k < 10i32 && self.n < 100i32
+  ensures self.n == old(self).n + k {
+    self.n = self.n + k;
+  }
+}
+
+fn _bump(c : &mut Counter) -> void
+requires c.n < 100i32
+ensures c.n == old(c).n + 1i32 {
+  c.n = c.n + 1i32;
+}
+
+fn _set(c : &mut Counter) -> void
+ensures c.n == 7i32 {
+  c.n = 7i32;
+}
+
+// The call ends each fact about `c`, but the `requires` still holds for the old value.
+fn _the_requires_after_a_call(c : &mut Counter) -> void
+requires c.n < 100i32
+ensures old(c).n < 100i32 && c.n == 7i32 {
+  _set(c);
+}
+
+fn _a_mut_parameter(mut k : i64) -> i64
+requires k > 0i64
+ensures return == old(k) - 1i64 {
+  k = k - 1i64;
+  return k;
+}
+
+fn _a_branch(c : &mut Counter) -> void
+ensures c.n == old(c).n || c.n == c.cap {
+  if c.n > c.cap {
+    c.n = c.cap;
+  }
+}
+
+fn _a_field_of_a_field(p : &mut Pair) -> void
+requires p.left.n < 100i32
+ensures p.left.n == old(p).left.n + 1i32 && p.right.n == old(p).right.n {
+  p.left.n = p.left.n + 1i32;
+}
+
+fn _a_struct_by_value(c : Counter) -> i32
+ensures return == old(c).n {
+  return c.n;
+}
+
+fn main() -> i32 {
+  return 0;
+}

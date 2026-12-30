@@ -1,0 +1,166 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=SBDROP
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=SBWIPE
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=KEYGEN
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=KSBLOCK
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=SEAL
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=OPEN
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=SEALFN
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=OPENFN
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=XSEALFN
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=XOPENFN
+//
+// Sources: packages/vx_crypto/aead.vx, packages/vx_crypto/chacha20.vx.
+//
+// The checks read the LLVM IR with no `-O` option, where each function stays whole. They verify:
+// - `SecretBytes::drop` calls `SecretBytes::wipe`, which calls `core::reset`.
+// - `poly1305_key_from_cipher` calls `ChaCha20::keystream_block`, copies 32 bytes into
+//   `SecretBytes`, and drops the 64-byte block with no `declassify` in its own body.
+// - `ChaCha20::keystream_block` calls no `declassify`, `xor_key_stream`, `xor_in_place`,
+//   `xor_byte_public`, or `xor_word_public` in its own body. The checks do not inspect callees of
+//   `keystream_block`.
+// - `seal_with_cipher` and `open_with_cipher` drop the 32-byte Poly1305 key and the computed tag
+//   `SecretBytes` on every exit path.
+// - `seal`, `open`, `xseal`, and `xopen` call `seal_with_cipher` or `open_with_cipher` and drop
+//   `ChaCha20`.
+//
+// SBDROP-LABEL: define hidden void @"SecretBytes$drop"(
+// SBDROP-SAME: ptr noalias [[SB:%[0-9]+]])
+// SBDROP-NEXT: call void @"ref$mut$SecretBytes$wipe"(ptr [[SB]])
+// SBDROP-NEXT: ret void
+//
+// SBWIPE-LABEL: define hidden void @"ref$mut$SecretBytes$wipe"(
+// SBWIPE-NOT: {{^define }}
+// SBWIPE: call void @"reset$Secret$u8"(
+// SBWIPE-NOT: {{^define }}
+// SBWIPE: ret void
+//
+// KEYGEN-LABEL: define internal {{.*}}@poly1305_key_from_cipher(
+// KEYGEN-NOT: {{^define }}
+// KEYGEN-NOT: declassify
+// KEYGEN: call {{.*}}@"ref$mut$ChaCha20$keystream_block"(
+// KEYGEN-NOT: {{^define }}
+// KEYGEN-NOT: declassify
+// KEYGEN: call { ptr, i32, {} } @"SecretBytes$slice"(ptr [[BLOCK0:%[0-9]+]], i32 0, i32 32)
+// KEYGEN-NOT: {{^define }}
+// KEYGEN-NOT: declassify
+// KEYGEN: call { { ptr, i32, i32 } } @"SecretBytes::from_slice"(
+// KEYGEN-NOT: {{^define }}
+// KEYGEN-NOT: declassify
+// KEYGEN: call void @"SecretBytes$drop"(ptr [[BLOCK0]])
+// KEYGEN-NOT: {{^define }}
+// KEYGEN-NOT: declassify
+// KEYGEN: ret { i32,
+//
+// KSBLOCK-LABEL: define hidden {{.*}}@"ref$mut$ChaCha20$keystream_block"(
+// KSBLOCK-NOT: declassify
+// KSBLOCK-NOT: @"ref$mut$ChaCha20$xor_key_stream"
+// KSBLOCK-NOT: xor_in_place
+// KSBLOCK-NOT: @xor_byte_public
+// KSBLOCK-NOT: @xor_word_public
+// KSBLOCK-LABEL: {{^define }}
+//
+// SEAL-LABEL: define internal {{.*}}@seal_with_cipher(
+// SEAL-NOT: {{^define }}
+// SEAL: call {{.*}}@poly1305_key_from_cipher(
+// SEAL-NOT: {{^define }}
+// SEAL: call { ptr, i32, {} } @"SecretBytes$slice"(ptr [[OTK:%[0-9]+]], i32 0, i32 32)
+// SEAL-NOT: {{^define }}
+// SEAL: call {{.*}}@"ref$mut$ChaCha20$xor_key_stream"(
+// SEAL-NOT: {{^define }}
+// SEAL: call void @"SecretBytes$drop"(ptr [[OTK]])
+// SEAL-NOT: {{^define }}
+// SEAL: call {{.*}}@compute_tag(
+// SEAL-NOT: {{^define }}
+// SEAL: call void @"SecretBytes$drop"(ptr [[OTK]])
+// SEAL-NOT: {{^define }}
+// SEAL: call ptr @"SecretBytes$index"(ptr [[TAG:%[0-9]+]],
+// SEAL-NOT: {{^define }}
+// SEAL: call void @"SecretBytes$drop"(ptr [[TAG]])
+// SEAL-NOT: {{^define }}
+// SEAL: call void @"SecretBytes$drop"(ptr [[OTK]])
+// SEAL-NOT: {{^define }}
+// SEAL: ret { i32,
+//
+// OPEN-LABEL: define internal {{.*}}@open_with_cipher(
+// OPEN-NOT: {{^define }}
+// OPEN: call {{.*}}@poly1305_key_from_cipher(
+// OPEN-NOT: {{^define }}
+// OPEN: call { ptr, i32, {} } @"SecretBytes$slice"(ptr [[OTK:%[0-9]+]], i32 0, i32 32)
+// OPEN-NOT: {{^define }}
+// OPEN: call {{.*}}@compute_tag(
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[OTK]])
+// OPEN-NOT: {{^define }}
+// OPEN: call { i8 } @poly1305_tags_equal(ptr [[TAG:%[0-9]+]],
+// OPEN-NOT: {{^define }}
+// OPEN: call i1 @"Choice$declassify"(
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[TAG]])
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[OTK]])
+// OPEN-NOT: {{^define }}
+// OPEN: call {{.*}}@"ref$mut$ChaCha20$xor_key_stream"(
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[TAG]])
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[OTK]])
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[TAG]])
+// OPEN-NOT: {{^define }}
+// OPEN: call void @"SecretBytes$drop"(ptr [[OTK]])
+// OPEN-NOT: {{^define }}
+// OPEN: ret { i32,
+//
+// SEALFN-LABEL: define hidden {{.*}}@seal(
+// SEALFN-NOT: {{^define }}
+// SEALFN: call {{.*}}@seal_with_cipher(
+// SEALFN-NOT: {{^define }}
+// SEALFN: call void @"ChaCha20$drop"(
+//
+// OPENFN-LABEL: define hidden {{.*}}@open(
+// OPENFN-NOT: {{^define }}
+// OPENFN: call {{.*}}@open_with_cipher(
+// OPENFN-NOT: {{^define }}
+// OPENFN: call void @"ChaCha20$drop"(
+//
+// XSEALFN-LABEL: define hidden {{.*}}@xseal(
+// XSEALFN-NOT: {{^define }}
+// XSEALFN: call {{.*}}@seal_with_cipher(
+// XSEALFN-NOT: {{^define }}
+// XSEALFN: call void @"ChaCha20$drop"(
+//
+// XOPENFN-LABEL: define hidden {{.*}}@xopen(
+// XOPENFN-NOT: {{^define }}
+// XOPENFN: call {{.*}}@open_with_cipher(
+// XOPENFN-NOT: {{^define }}
+// XOPENFN: call void @"ChaCha20$drop"(
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::aead;
+import vx_crypto::chacha20;
+
+fn main(root : Root) -> i32 {
+  let key = SecretBytes::random(&root.entropy, AEAD_KEY_BYTES);
+  let nonce = root.entropy.bytes(CHACHA_NONCE_BYTES);
+  let xnonce = root.entropy.bytes(CHACHA_XNONCE_BYTES);
+  let pt = root.entropy.bytes(16);
+  let ad = root.entropy.bytes(8);
+
+  let ks = key.slice(0, key.len());
+  let ns = nonce.slice(0, nonce.len());
+  let xns = xnonce.slice(0, xnonce.len());
+  let pts = pt.slice(0, pt.len());
+  let ads = ad.slice(0, ad.len());
+
+  let ct = seal(&ks, &ns, &pts, &ads).unwrap();
+  let got = open(&ks, &ns, &ct.slice(0, ct.len()), &ads).unwrap();
+  let xct = xseal(&ks, &xns, &pts, &ads).unwrap();
+  let xgot = xopen(&ks, &xns, &xct.slice(0, xct.len()), &ads).unwrap();
+  println!("opened {} and {} bytes", got.len(), xgot.len());
+  return 0;
+}

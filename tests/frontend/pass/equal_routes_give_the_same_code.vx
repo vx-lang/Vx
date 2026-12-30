@@ -1,0 +1,42 @@
+//===- equal_routes_give_the_same_code.vx - Vx Compiler ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two topologies each declare a route from CPU_DRAM to TARGET, and the routes cost the same. Every
+// compile takes the route of `Alpha`, because its name comes first in the alphabet.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=RELAY_B
+// RUN: vxc %s -j 2 --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=RELAY_B
+// CHECK: "vx.transfer"{{.*}} space = "RELAY_A"
+// CHECK: "vx.transfer"{{.*}} space = "TARGET"
+
+Memory CPU_DRAM {}
+Memory RELAY_A {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+Memory RELAY_B {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+Memory TARGET {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+
+Topology Beta {
+  arch: nvptx64, memory: Memory::RELAY_B, visible: [Memory::RELAY_B, Memory::TARGET],
+  transfer Memory::CPU_DRAM -> Memory::RELAY_B : 10 GB/s,
+  transfer Memory::RELAY_B -> Memory::TARGET : 10 GB/s
+}
+Topology Alpha {
+  arch: nvptx64, memory: Memory::RELAY_A, visible: [Memory::RELAY_A, Memory::TARGET],
+  transfer Memory::CPU_DRAM -> Memory::RELAY_A : 10 GB/s,
+  transfer Memory::RELAY_A -> Memory::TARGET : 10 GB/s
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [1024]>::fill(1.0);
+  let _copy = transfer(t, Memory::TARGET);
+  return 0;
+}
