@@ -178,6 +178,13 @@ pub struct KeccakX4 {
   squeezing : bool,
 }
 
+// The four states can hold bytes of a key, as in `Keccak`, so the `Drop` wipes them.
+impl Drop for KeccakX4 {
+  fn drop(self : &mut KeccakX4) -> void {
+    self.lanes.wipe();
+  }
+}
+
 impl KeccakX4 {
   fn with_rate(rate : i32) -> KeccakX4 {
     let mut lanes = Vec<<4 x u64>>::with_capacity(25);
@@ -186,7 +193,10 @@ impl KeccakX4 {
       lanes.push(zero);
     }
     return KeccakX4 {
-      lanes : lanes, rate : rate, pos : 0, squeezing : false
+      lanes : lanes,
+      rate : rate,
+      pos : 0,
+      squeezing : false
     };
   }
 

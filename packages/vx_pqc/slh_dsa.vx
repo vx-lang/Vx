@@ -20,12 +20,13 @@
 // `keygen_internal` returns it as `SecretBytes`, which sets its bytes to 0 when the program frees
 // it. SHAKE256 takes plain bytes, so `declassify_bytes` turns the secret key into plain bytes
 // where the hashing starts, and `vxc --audit` lists it. Key generation and signing wipe that plain
-// copy with `Vec::wipe` before they return.
+// copy with `Vec::wipe` before they return, and `one_block` wipes the lanes that hashed the seed.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
 import core::marker;
 import core::num;
+import core::reset;
 import core::slice;
 import std::ct_bytes;
 import std::vec;
@@ -608,7 +609,9 @@ impl SlhHashes {
     s[end] = s[end] ^ u64::from(SHAKE_DOMAIN);
     s[16] = s[16] ^ 0x8000000000000000u64;
     keccak_f1600(&mut s);
-    return SlhValue::take(&s, w);
+    let out = SlhValue::take(&s, w);
+    s.wipe();
+    return out;
   }
 
   fn f(self : &SlhHashes, adrs : &SlhAddress, x : SlhValue) -> SlhValue {

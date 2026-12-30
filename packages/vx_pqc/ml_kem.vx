@@ -28,13 +28,14 @@
 // bytes into plain ones where that arithmetic starts, and `vxc --audit` lists it. Decapsulation
 // compares the ciphertexts with `ct_eq_bytes` and picks the shared secret with `ct_select_bytes`.
 //
-// Each function wipes its plain copies of secrets on the heap with `Vec::wipe` before it returns.
-// The copies on the stack stay, such as the tensors of K-PKE and the states of SHA-3.
+// Each function wipes its plain copies of secrets before it returns: a vector with `Vec::wipe`,
+// and a tensor with `wipe` of `core::reset`. The `Drop` of `Keccak` wipes each state of SHA-3.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::ct;
 import core::iter;
 import core::option;
+import core::reset;
 import core::slice;
 import std::ct_bytes;
 import std::entropy;
@@ -295,6 +296,9 @@ impl MlKem {
       poly_to_bytes(&s_hat[i as usize], &mut bytes);
       append_384_secret(dk, &bytes);
     }
+    s_hat.wipe();
+    f.wipe();
+    bytes.wipe();
     rho_sigma.wipe();
     return ek;
   }
@@ -328,6 +332,7 @@ impl MlKem {
       sample_noise(r, (k + i) as u8, self.eta2, &mut f);
       add_small(&mut u, &f);
       self.append_compressed(&mut c, &u, self.du);
+      u.wipe();
     }
     // v = NTT^-1(t-hat^T * y-hat) + e2 + mu, with e2 from the PRF number 2k.
     let mut v : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
@@ -342,6 +347,10 @@ impl MlKem {
     poly_from_msg(&msg, &mut f);
     add_reduced(&mut v, &f);
     self.append_compressed(&mut c, &v, self.dv);
+    y_hat.wipe();
+    f.wipe();
+    v.wipe();
+    msg.wipe();
     return c;
   }
 
@@ -375,6 +384,10 @@ impl MlKem {
     for i in 0..32 {
       m.push(msg[i]);
     }
+    s_hat.wipe();
+    bytes.wipe();
+    w.wipe();
+    msg.wipe();
     return m;
   }
 
@@ -400,6 +413,8 @@ impl MlKem {
       multiply_ntts_montgomery(&a, &x, &mut p);
       add_product(out, &p);
     }
+    x.wipe();
+    p.wipe();
   }
 
   // ByteEncode_d(Compress_d(f)) for d = du or dv, added to `out`.
@@ -585,6 +600,9 @@ ensures range(0, 256).all(| i : i64 | 0i16 <= out[i as usize] && out[i as usize]
     multiply_ntts_montgomery(&x, &y, &mut p);
     add_product(out, &p);
   }
+  x.wipe();
+  y.wipe();
+  p.wipe();
 }
 
 // 0 in each coefficient.
