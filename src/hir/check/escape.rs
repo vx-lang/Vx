@@ -59,8 +59,9 @@ impl<'a> TypeChecker<'a> {
         match stmt {
             Statement::LetDecl(decl) => {
                 self.check_escape_in_calls(&decl.expr);
-                let kept = match self.lookup(decl.name.as_ref()) {
-                    Some((ty, _)) => ty.clone(),
+                let declared = decl.local.and_then(|local| self.local_types.get(&local));
+                let kept = match declared {
+                    Some(ty) => ty.clone(),
                     None => self.check_expr_type_probe(&decl.expr),
                 };
                 self.check_values_of_ended_blocks(&decl.expr, UseOfTheValue::Kept(kept));
@@ -741,10 +742,12 @@ impl<'a> TypeChecker<'a> {
     /// `&mut` of that variable. The checks that take its name get it only while a later `let`
     /// does not hide that name.
     pub(crate) fn store_target_var_of(&self, lhs: &Expr) -> Option<crate::symbol::Symbol> {
-        self.store_target_use_of(lhs).map(|var| var.name)
+        let var = self.store_target_use_of(lhs)?;
+        (self.local_of(&var.name) == var.local).then_some(var.name)
     }
 
-    /// [`Self::store_target_var_of`] as a use of that variable, with its ID.
+    /// The variable that `lhs` writes, as [`Self::store_target_var_of`] finds it, as a use with
+    /// its ID. A later `let` can hide its name.
     fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
         let Expr::Dereference(d) = lhs else {
             return None;
@@ -753,7 +756,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let var = self.store_target_var_of_use(id)?;
-        (self.local_of(&var.name) == var.local).then(|| IdentifierExpr {
+        Some(IdentifierExpr {
             name: var.name.as_str().into(),
             span: id.span,
             local: var.local,
@@ -1509,10 +1512,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn check_expr_type_probe(&self, expr: &Expr) -> Type {
         match expr {
             // A name with an ID has the type of its local, also when a nearer variable of its name
-            // hides it, as in a fact of the prover. A local that no scope here has is found by
-            // its name.
+            // hides it, as in a fact of the prover, and after the scope of the local ends.
             Expr::Identifier(id) => (self.type_of_local(id))
-                .or_else(|| self.lookup(id.name.as_ref()).map(|(t, _)| t))
+                .or_else(|| self.local_types.get(&id.local?))
                 .cloned()
                 .unwrap_or(Type::Unknown),
             Expr::Borrow(b) => Type::Borrow {
@@ -1587,6 +1589,13 @@ impl<'a> TypeChecker<'a> {
                     .iter()
                     .find(|(f, _)| f.name == fc.name)
                     .map(|(f, _)| f.return_type.clone())
+                    .unwrap_or(Type::Unknown)
+            }
+
+            Expr::UnaryOp(u) if u.op == UnaryOp::Try => {
+                let inner = self.check_expr_type_probe(&u.expr);
+                crate::hir::check::tasks::result_parts(&inner)
+                    .map(|(ok, _)| ok)
                     .unwrap_or(Type::Unknown)
             }
             // Anything else: unknown, which the escape gate treats as "could hold one".

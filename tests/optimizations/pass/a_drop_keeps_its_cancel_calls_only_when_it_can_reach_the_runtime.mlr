@@ -11,7 +11,6 @@ module {
   func.func private @vx_sleep_until(i64) -> i32
   llvm.func @malloc(i64) -> !llvm.ptr
   llvm.func @free(!llvm.ptr)
-  func.func private @vx_string_drop(!llvm.ptr)
 
   func.func @frees(%p: !llvm.ptr) {
     llvm.call @free(%p) : (!llvm.ptr) -> ()
@@ -96,16 +95,6 @@ module {
     %c8 = arith.constant 8 : i64
     %p = llvm.call @malloc(%c8) : (i64) -> !llvm.ptr
     llvm.call @free(%p) : (!llvm.ptr) -> ()
-    call @vx_cancel_on() : () -> ()
-    return
-  }
-
-  // CHECK-LABEL: func.func @drop_of_a_string(
-  // CHECK-NEXT: call @vx_string_drop(
-  // CHECK-NEXT: return
-  func.func @drop_of_a_string(%p: !llvm.ptr, %limit: i64) {
-    call @vx_cancel_off(%limit) : (i64) -> ()
-    call @vx_string_drop(%p) : (!llvm.ptr) -> ()
     call @vx_cancel_on() : () -> ()
     return
   }

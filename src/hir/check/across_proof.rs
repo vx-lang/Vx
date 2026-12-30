@@ -165,11 +165,11 @@ struct Proof<'c> {
     /// The least and the greatest value of each loop index whose range is not numbers, from its
     /// type and from its range.
     type_ranges: HashMap<String, (i128, i128)>,
-    /// The most passes of a loop whose size is not a number, by key, for a launch check.
-    limits: HashMap<String, i128>,
-    /// The `across` loops whose size is not a number and whose range starts at a number: the key,
+    /// When set, each open `across` loop has at most this many passes.
+    most: Option<i128>,
+    /// The open `across` loops, whose size is not a number and whose range starts at a number:
     /// the position of the `across` clause, the start, and the type of the index.
-    open: Vec<(String, Span, i128, ElementType)>,
+    open: Vec<(Span, i128, ElementType)>,
     accesses: BTreeMap<String, Vec<Access>>,
     /// Tensors from outside the loop that the pass uses whole, not by element.
     whole: HashMap<String, Span>,
@@ -213,10 +213,10 @@ pub(crate) type LargestEnd = (Span, i128, ElementType);
 /// `level` names the loop's level in the message.
 ///
 /// An index of a loop whose size is not a number can have each value of its type, so arithmetic
-/// on it may wrap. When the proof fails, it runs again with fewer passes for each such `across`
-/// loop. If it then holds, the loops get the most passes that it allows, and the program checks
-/// each one at launch. Fewer passes only let more arithmetic fit its type: two indices that are
-/// the same in two passes stay the same, so a race stays an error.
+/// on it may wrap. When the proof fails, it runs again with two passes for each such `across`
+/// loop. If it fails again, this second error is the result, because the first one may come only
+/// from a wrap. If it holds, the loops get the most passes that it allows, and the program checks
+/// each one at launch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
@@ -236,7 +236,7 @@ pub(crate) fn across_loop_race(
     if matches!(range, Some((lo, hi)) if hi - lo <= 1) {
         return Ok(Vec::new());
     }
-    let prove = |limits: HashMap<String, i128>| {
+    let prove = |most: Option<i128>| {
         let mut p = Proof {
             contracts,
             effects,
@@ -251,7 +251,7 @@ pub(crate) fn across_loop_race(
             scopes: vec![HashMap::new()],
             ranges: HashMap::new(),
             type_ranges: HashMap::new(),
-            limits,
+            most,
             open: Vec::new(),
             accesses: BTreeMap::new(),
             whole: HashMap::new(),
@@ -273,22 +273,24 @@ pub(crate) fn across_loop_race(
         let error = p.error.take().or_else(|| p.check(&f.iter, level));
         (error, p.open)
     };
-    let (error, open) = prove(HashMap::new());
+    let (error, open) = prove(None);
     let Some(error) = error else {
         return Ok(Vec::new());
     };
-    // The proof holds for fewer passes, so the most passes that it allows is the largest `k`.
-    let holds = |k: i128| {
-        let limits = open.iter().map(|(key, ..)| (key.clone(), k)).collect();
-        prove(limits).0.is_none()
-    };
-    if open.is_empty() || !holds(1) {
+    if open.is_empty() {
         return Err(error);
     }
-    let (mut ok, mut bad) = (1i128, 1i128 << 64);
+    // One pass races with nothing, so try two. The first error can name a tensor whose index only
+    // wraps for a huge size, when the race is in the writes to another tensor.
+    let (error, open) = prove(Some(2));
+    if let Some(error) = error {
+        return Err(error);
+    }
+    // The most passes that the proof allows is the largest `k` for which it holds.
+    let (mut ok, mut bad) = (2i128, 1i128 << 64);
     while bad - ok > 1 {
         let mid = ok + (bad - ok) / 2;
-        if holds(mid) {
+        if prove(Some(mid)).0.is_none() {
             ok = mid;
         } else {
             bad = mid;
@@ -296,7 +298,7 @@ pub(crate) fn across_loop_race(
     }
     Ok(open
         .into_iter()
-        .map(|(_, at, start, ty)| (at, start + ok, ty))
+        .map(|(at, start, ty)| (at, start + ok, ty))
         .collect())
 }
 
@@ -374,8 +376,8 @@ impl Proof<'_> {
                     }
                     if let (Some(a), Some(start), Some(ty)) = (across, int(&r.start), &ty) {
                         let start = start as i128;
-                        self.open.push((key.clone(), a.span, start, ty.clone()));
-                        if let Some(&k) = self.limits.get(&key) {
+                        self.open.push((a.span, start, ty.clone()));
+                        if let Some(k) = self.most {
                             hi = hi.min(start + k - 1);
                         }
                     }

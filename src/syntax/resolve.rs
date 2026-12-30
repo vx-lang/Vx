@@ -176,9 +176,12 @@ impl Type {
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
             | Type::Distinct(inner)
-            | Type::DisjointRanges(inner)
-            | Type::Pinned(inner, _) => {
+            | Type::DisjointRanges(inner) => {
                 inner.resolve_names(scope);
+            }
+            Type::Pinned(inner, top) => {
+                inner.resolve_names(scope);
+                top.resolve_names(scope);
             }
             Type::GenericInstance(base, args) => {
                 base.resolve_names(scope);
@@ -203,7 +206,7 @@ impl Type {
                 }
                 ret_ty.resolve_names(scope);
             }
-            Type::Const(_) => {}
+            Type::Const(c) => c.resolve_names(scope),
             Type::Scalar(_) | Type::Simd(_, _) => {}
             Type::Unknown => {}
         }
@@ -223,18 +226,57 @@ impl Placement {
 impl Topology {
     pub fn resolve_names(&mut self, scope: &ResolutionScope) {
         match self {
-            Topology::NPU(e) | Topology::AccCore(e) => e.resolve_names(scope),
+            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => e.resolve_names(scope),
+            Topology::Custom(_, index) => {
+                if let Some(e) = index {
+                    e.resolve_names(scope);
+                }
+            }
             Topology::Slice(t, e1, e2) => {
                 t.resolve_names(scope);
                 e1.resolve_names(scope);
                 e2.resolve_names(scope);
             }
-            _ => {}
+            Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Current => {}
+        }
+    }
+}
+
+impl Pattern {
+    pub fn resolve_names(&mut self, scope: &ResolutionScope) {
+        match self {
+            Pattern::Wildcard | Pattern::Identifier(_, _) => {}
+            Pattern::Literal(e) => e.resolve_names(scope),
+            Pattern::Tuple(parts) => {
+                for part in parts {
+                    part.resolve_names(scope);
+                }
+            }
+            Pattern::EnumVariant {
+                type_args, payload, ..
+            } => {
+                for arg in type_args.iter_mut().flatten() {
+                    arg.resolve_names(scope);
+                }
+                for p in payload.iter_mut().flatten() {
+                    p.resolve_names(scope);
+                }
+            }
         }
     }
 }
 
 impl Expr {
+    /// Resolves the names in each type and expression that the program wrote.
+    ///
+    /// The type checker writes `AsCast::source_ty`, `MemberAccess::struct_ty`,
+    /// `Dereference::ty`, `StructInit::type_id` and `IndirectCall::target_func_ty`. This can run
+    /// before or after the type checker, so it does not change them.
     pub fn resolve_names(&mut self, scope: &ResolutionScope) {
         match self {
             Expr::EnumVariant(e) => {
@@ -245,7 +287,16 @@ impl Expr {
                     value.resolve_names(scope);
                 }
             }
-            Expr::Transfer(e) => e.expr.resolve_names(scope),
+            Expr::Transfer(e) => {
+                e.expr.resolve_names(scope);
+                if let Some(device) = &mut e.device {
+                    device.resolve_names(scope);
+                }
+            }
+            Expr::TransferPredicate(e) => {
+                e.from.resolve_names(scope);
+                e.to.resolve_names(scope);
+            }
             Expr::MemberAccess(e) => e.base.resolve_names(scope),
             Expr::UnaryOp(e) => e.expr.resolve_names(scope),
             Expr::Borrow(e) => e.expr.resolve_names(scope),
@@ -254,12 +305,24 @@ impl Expr {
                 for arg in e.owner_type_args.iter_mut().flatten() {
                     arg.resolve_names(scope);
                 }
+                for arg in e.type_args.iter_mut().flatten() {
+                    arg.resolve_names(scope);
+                }
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+            }
+            Expr::IndirectCall(e) => {
+                e.callee.resolve_names(scope);
                 for a in &mut e.args {
                     a.resolve_names(scope);
                 }
             }
             Expr::MethodCall(e) => {
                 e.base.resolve_names(scope);
+                for arg in e.type_args.iter_mut().flatten() {
+                    arg.resolve_names(scope);
+                }
                 for a in &mut e.args {
                     a.resolve_names(scope);
                 }
@@ -277,7 +340,22 @@ impl Expr {
                 e.lhs.resolve_names(scope);
                 e.rhs.resolve_names(scope);
             }
+            Expr::RelationalOp(e) => {
+                e.lhs.resolve_names(scope);
+                e.rhs.resolve_names(scope);
+            }
+            Expr::LogicalOp(e) => {
+                e.lhs.resolve_names(scope);
+                e.rhs.resolve_names(scope);
+            }
+            Expr::Range(e) => {
+                e.start.resolve_names(scope);
+                e.end.resolve_names(scope);
+            }
             Expr::StructInit(e) => {
+                for arg in &mut e.type_args {
+                    arg.resolve_names(scope);
+                }
                 for (_, ex) in &mut e.fields {
                     ex.resolve_names(scope);
                 }
@@ -317,6 +395,72 @@ impl Expr {
                     }
                 }
             }
+            Expr::Match(e) => {
+                e.expr.resolve_names(scope);
+                for arm in &mut e.arms {
+                    arm.pattern.resolve_names(scope);
+                    for s in &mut arm.body {
+                        s.resolve_names(scope);
+                    }
+                }
+            }
+            Expr::Grad(e) => {
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+            }
+            Expr::Vjp(e) => {
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+                e.cotangent.resolve_names(scope);
+            }
+            Expr::Jvp(e) => {
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+                e.tangent.resolve_names(scope);
+            }
+            Expr::VecMacro(e) => {
+                for a in &mut e.elements {
+                    a.resolve_names(scope);
+                }
+            }
+            Expr::Closure(e) => {
+                for (_, ty) in e.params.iter_mut().chain(&mut e.captures) {
+                    ty.resolve_names(scope);
+                }
+                if let Some(ty) = &mut e.ret_ty {
+                    ty.resolve_names(scope);
+                }
+                e.body.resolve_names(scope);
+            }
+            Expr::AsCast(e) => {
+                e.expr.resolve_names(scope);
+                e.target_ty.resolve_names(scope);
+            }
+            Expr::Print(e) => {
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+            }
+            Expr::Println(e) => {
+                for a in &mut e.args {
+                    a.resolve_names(scope);
+                }
+            }
+            Expr::SizeOf(e) => e.target_ty.resolve_names(scope),
+            // In a generic function, `returns : T` is parsed as a struct with the name `T`.
+            // `substitute_mlir_returns` replaces it only while it has no ID, so `returns` stays
+            // as it is. `ensures` is not resolved here.
+            Expr::InlineMlir(e) => {
+                for (_, input, _) in &mut e.inputs {
+                    input.resolve_names(scope);
+                }
+                for c in &mut e.clobbers {
+                    c.resolve_names(scope);
+                }
+            }
             Expr::Topology(e) => e.top.resolve_names(scope),
             Expr::SpawnOn(e) => {
                 e.top.resolve_names(scope);
@@ -327,7 +471,11 @@ impl Expr {
                     r.resolve_names(scope);
                 }
             }
-            _ => {}
+            Expr::Identifier(_)
+            | Expr::Number(_)
+            | Expr::StringLiteral(_)
+            | Expr::MemorySpace(_)
+            | Expr::MacroCall(_) => {}
         }
     }
 }
@@ -473,5 +621,390 @@ impl Program {
         for f in &mut self.functions {
             f.resolve_names(&scope);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POINT_ID: TypeId = TypeId {
+        words: [1, 2, 3, 4],
+    };
+
+    /// The type `fn(Point, Tensor<f32, [], Topology::Gpu[1]>) -> i32`. `Topology::Gpu` declares
+    /// `memory: Memory::HBM`, but the parser guesses the memory from the name `Gpu`. With
+    /// `resolved`, the type has the ID of `Point` and the declared memory.
+    fn written_type(resolved: bool) -> Type {
+        let mut place = Placement::on(Topology::declared_device("Gpu".into(), 1));
+        assert_eq!(place.space, MemorySpace::Custom("Gpu".into()));
+        if resolved {
+            place.space = MemorySpace::Custom("HBM".into());
+        }
+        Type::Function(
+            vec![
+                Type::Struct("Point".into(), resolved.then_some(POINT_ID)),
+                Type::Tensor(ElementType::F32, vec![], Some(place)),
+            ],
+            Box::new(Type::Scalar(ElementType::I32)),
+            false,
+        )
+    }
+
+    fn with_scope<R>(run: impl FnOnce(&ResolutionScope) -> R) -> R {
+        let table = SymbolTable::from([("Point".into(), POINT_ID)]);
+        let hbm = MemorySpace::Custom("HBM".into());
+        let gpu = crate::arch::TopologyDescriptor {
+            default_space: hbm.clone(),
+            visibility: vec![hbm],
+            arch: None,
+            transfers: Vec::new(),
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: Some(2),
+            isa: None,
+            features: None,
+        };
+        run(&ResolutionScope {
+            current: Some(&table),
+            current_path: None,
+            symbol_map: &SymbolMap::new(),
+            imports: ImportIndex {
+                leaf_to_module: HashMap::new(),
+                alias_to_module: HashMap::new(),
+            },
+            topologies: HashMap::from([(TopologyKind::Custom("Gpu".into()), gpu)]),
+        })
+    }
+
+    fn size_of(ty: &Type) -> Expr {
+        Expr::SizeOf(SizeOfExpr::new(ty.clone(), Span::default()))
+    }
+
+    fn number() -> Expr {
+        Expr::Number(NumberExpr::new("0".to_string(), None, Span::default()))
+    }
+
+    fn on_device(top: Topology) -> Expr {
+        Expr::Topology(TopologyExpr::new(top, Span::default()))
+    }
+
+    fn match_on(value: Expr, pattern: Pattern, body: Vec<Statement>) -> Expr {
+        let span = Span::default();
+        let arm = MatchArm {
+            pattern,
+            body,
+            span,
+        };
+        Expr::Match(MatchExpr::new(Box::new(value), vec![arm], span))
+    }
+
+    fn some_of(type_args: Option<Vec<Type>>, payload: Pattern) -> Pattern {
+        Pattern::EnumVariant {
+            enum_name: "Option".into(),
+            type_args,
+            variant_name: "Some".into(),
+            payload: Some(vec![payload]),
+        }
+    }
+
+    fn mlir_block(input: Expr, clobber: Expr, returns: Type) -> Expr {
+        Expr::InlineMlir(InlineMlirExpr {
+            inputs: vec![("%a".into(), input, "i32".to_string())],
+            clobbers: vec![clobber],
+            returns: Some(returns),
+            dialects: Vec::new(),
+            ensures: Vec::new(),
+            threads: None,
+            block_str: String::new(),
+            span: Span::default(),
+        })
+    }
+
+    /// Each expression with a type in one place. The function gets the type to write there.
+    type Case = (&'static str, fn(&Type) -> Expr);
+
+    const CASES: &[Case] = &[
+        ("sizeof", size_of),
+        ("type argument of a call", |t| {
+            let args = Some(vec![t.clone()]);
+            Expr::FunctionCall(FunctionCallExpr::new(
+                "f".into(),
+                args,
+                vec![],
+                Span::default(),
+            ))
+        }),
+        ("type argument of a method call", |t| {
+            Expr::MethodCall(MethodCallExpr::new(
+                Box::new(number()),
+                "m".into(),
+                Some(vec![t.clone()]),
+                vec![],
+                Span::default(),
+            ))
+        }),
+        ("type argument of a struct literal", |t| {
+            let mut init = StructInitExpr::new("Holder".into(), vec![], Span::default());
+            init.type_args = vec![t.clone()];
+            Expr::StructInit(init)
+        }),
+        ("device of a transfer", |t| {
+            let space = MemorySpace::CPUDRAM;
+            let mut e = TransferExpr::new(Box::new(number()), space, Span::default());
+            e.device = Some(Topology::GPU(Box::new(size_of(t))));
+            Expr::Transfer(e)
+        }),
+        ("first side of Reachable", |t| {
+            Expr::TransferPredicate(TransferPredicateExpr {
+                from: Topology::GPU(Box::new(size_of(t))),
+                to: Topology::CPU,
+                span: Span::default(),
+            })
+        }),
+        ("second side of Reachable", |t| {
+            Expr::TransferPredicate(TransferPredicateExpr {
+                from: Topology::CPU,
+                to: Topology::GPU(Box::new(size_of(t))),
+                span: Span::default(),
+            })
+        }),
+        ("function value of a call", |t| {
+            let callee = Box::new(size_of(t));
+            Expr::IndirectCall(IndirectCallExpr::new(callee, vec![], Span::default()))
+        }),
+        ("argument of a call of a function value", |t| {
+            let args = vec![size_of(t)];
+            Expr::IndirectCall(IndirectCallExpr::new(
+                Box::new(number()),
+                args,
+                Span::default(),
+            ))
+        }),
+        ("left side of <", |t| {
+            Expr::RelationalOp(RelationalOpExpr::new(
+                Box::new(size_of(t)),
+                RelationalOp::Lt,
+                Box::new(number()),
+                Span::default(),
+            ))
+        }),
+        ("right side of <", |t| {
+            Expr::RelationalOp(RelationalOpExpr::new(
+                Box::new(number()),
+                RelationalOp::Lt,
+                Box::new(size_of(t)),
+                Span::default(),
+            ))
+        }),
+        ("left side of &&", |t| {
+            Expr::LogicalOp(LogicalOpExpr::new(
+                Box::new(size_of(t)),
+                LogicalOp::And,
+                Box::new(number()),
+                Span::default(),
+            ))
+        }),
+        ("right side of &&", |t| {
+            Expr::LogicalOp(LogicalOpExpr::new(
+                Box::new(number()),
+                LogicalOp::And,
+                Box::new(size_of(t)),
+                Span::default(),
+            ))
+        }),
+        ("start of a range", |t| {
+            let (start, end) = (Box::new(size_of(t)), Box::new(number()));
+            Expr::Range(RangeExpr::new(start, end, Span::default()))
+        }),
+        ("end of a range", |t| {
+            let (start, end) = (Box::new(number()), Box::new(size_of(t)));
+            Expr::Range(RangeExpr::new(start, end, Span::default()))
+        }),
+        ("value of a match", |t| {
+            match_on(size_of(t), Pattern::Wildcard, vec![])
+        }),
+        ("body of a match arm", |t| {
+            let value = Some(size_of(t));
+            let span = Span::default();
+            let body = vec![Statement::Return(ReturnStmt { expr: value, span })];
+            match_on(number(), Pattern::Wildcard, body)
+        }),
+        ("literal pattern", |t| {
+            match_on(number(), Pattern::Literal(Box::new(size_of(t))), vec![])
+        }),
+        ("type argument of a pattern", |t| {
+            let pattern = some_of(Some(vec![t.clone()]), Pattern::Wildcard);
+            match_on(number(), pattern, vec![])
+        }),
+        ("pattern inside a pattern", |t| {
+            let inner = some_of(Some(vec![t.clone()]), Pattern::Wildcard);
+            match_on(number(), some_of(None, inner), vec![])
+        }),
+        ("argument of grad", |t| {
+            Expr::Grad(GradExpr::new("f".into(), vec![size_of(t)], Span::default()))
+        }),
+        ("argument of vjp", |t| {
+            let args = vec![size_of(t)];
+            Expr::Vjp(VjpExpr::new(
+                "f".into(),
+                args,
+                Box::new(number()),
+                Span::default(),
+            ))
+        }),
+        ("cotangent of vjp", |t| {
+            let cotangent = Box::new(size_of(t));
+            Expr::Vjp(VjpExpr::new("f".into(), vec![], cotangent, Span::default()))
+        }),
+        ("argument of jvp", |t| {
+            let args = vec![size_of(t)];
+            Expr::Jvp(JvpExpr::new(
+                "f".into(),
+                args,
+                Box::new(number()),
+                Span::default(),
+            ))
+        }),
+        ("tangent of jvp", |t| {
+            let tangent = Box::new(size_of(t));
+            Expr::Jvp(JvpExpr::new("f".into(), vec![], tangent, Span::default()))
+        }),
+        ("element of vec!", |t| {
+            Expr::VecMacro(VecMacroExpr::new(vec![size_of(t)], Span::default()))
+        }),
+        ("parameter of a closure", |t| {
+            let params = vec![("x".into(), t.clone())];
+            Expr::Closure(ClosureExpr::new(
+                params,
+                Box::new(number()),
+                Span::default(),
+            ))
+        }),
+        ("body of a closure", |t| {
+            Expr::Closure(ClosureExpr::new(
+                vec![],
+                Box::new(size_of(t)),
+                Span::default(),
+            ))
+        }),
+        ("capture of a closure", |t| {
+            let mut e = ClosureExpr::new(vec![], Box::new(number()), Span::default());
+            e.captures = vec![("x".into(), t.clone())];
+            Expr::Closure(e)
+        }),
+        ("return type of a closure", |t| {
+            let mut e = ClosureExpr::new(vec![], Box::new(number()), Span::default());
+            e.ret_ty = Some(t.clone());
+            Expr::Closure(e)
+        }),
+        ("value of a cast", |t| {
+            Expr::AsCast(AsCastExpr {
+                expr: Box::new(size_of(t)),
+                target_ty: Type::Scalar(ElementType::I64),
+                source_ty: None,
+                span: Span::default(),
+            })
+        }),
+        ("type of a cast", |t| {
+            Expr::AsCast(AsCastExpr {
+                expr: Box::new(number()),
+                target_ty: t.clone(),
+                source_ty: None,
+                span: Span::default(),
+            })
+        }),
+        ("argument of print", |t| {
+            Expr::Print(PrintExpr::new(vec![size_of(t)], Span::default()))
+        }),
+        ("argument of println", |t| {
+            Expr::Println(PrintlnExpr::new(vec![size_of(t)], Span::default()))
+        }),
+        ("input of an mlir! block", |t| {
+            mlir_block(size_of(t), number(), Type::Unknown)
+        }),
+        ("clobber of an mlir! block", |t| {
+            mlir_block(number(), size_of(t), Type::Unknown)
+        }),
+        ("index of a built-in GPU", |t| {
+            on_device(Topology::GPU(Box::new(size_of(t))))
+        }),
+        ("index of a declared topology", |t| {
+            on_device(Topology::Custom("Gpu".into(), Some(Box::new(size_of(t)))))
+        }),
+        ("type in Pinned", |t| {
+            size_of(&Type::Pinned(Box::new(t.clone()), Topology::CPU))
+        }),
+        ("device index in Pinned", |t| {
+            let top = Topology::GPU(Box::new(size_of(t)));
+            size_of(&Type::Pinned(Box::new(Type::Unknown), top))
+        }),
+        ("constant argument of a type", |t| {
+            size_of(&Type::Const(ConstArg::new(size_of(t))))
+        }),
+    ];
+
+    /// Each type that a program writes in an expression gets the ID of its struct and the memory
+    /// that its topology declares.
+    #[test]
+    fn a_type_in_each_expression_gets_its_struct_and_its_memory() {
+        let mut wrong = Vec::new();
+        for (place, expr_with) in CASES {
+            let mut expr = expr_with(&written_type(false));
+            let expected = expr_with(&written_type(true));
+            assert_ne!(expr, expected, "{place}: this case checks nothing");
+            with_scope(|scope| expr.resolve_names(scope));
+            if expr != expected {
+                wrong.push(*place);
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "types with no struct or memory: {wrong:?}"
+        );
+    }
+
+    /// In a generic function, `returns : T` names a type parameter, also when the program has a
+    /// struct with that name.
+    #[test]
+    fn the_return_type_of_an_mlir_block_does_not_change() {
+        let mut expr = mlir_block(number(), number(), written_type(false));
+        let before = expr.clone();
+        with_scope(|scope| expr.resolve_names(scope));
+        assert_eq!(expr, before);
+    }
+
+    /// The type checker writes these types, and name resolution can run after it.
+    #[test]
+    fn a_type_from_the_type_checker_does_not_change() {
+        let (ty, span) = (written_type(false), Span::default());
+        let mut member = MemberAccessExpr::new(Box::new(number()), "x".into(), span);
+        member.struct_ty = Some(ty.clone());
+        let mut pointee = DereferenceExpr::new(Box::new(number()), span);
+        pointee.ty = Some(ty.clone());
+        let mut indirect = IndirectCallExpr::new(Box::new(number()), vec![], span);
+        indirect.target_func_ty = Some(ty.clone());
+        let cast = AsCastExpr {
+            expr: Box::new(number()),
+            target_ty: Type::Scalar(ElementType::I64),
+            source_ty: Some(ty),
+            span,
+        };
+        let mut wrong = Vec::new();
+        for (field, mut expr) in [
+            ("struct_ty", Expr::MemberAccess(member)),
+            ("ty", Expr::Dereference(pointee)),
+            ("target_func_ty", Expr::IndirectCall(indirect)),
+            ("source_ty", Expr::AsCast(cast)),
+        ] {
+            let before = expr.clone();
+            with_scope(|scope| expr.resolve_names(scope));
+            if expr != before {
+                wrong.push(field);
+            }
+        }
+        assert!(wrong.is_empty(), "fields that changed: {wrong:?}");
     }
 }

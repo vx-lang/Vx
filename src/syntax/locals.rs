@@ -599,7 +599,13 @@ impl Numbering {
             Expr::UnaryOp(u) => self.expr(&mut u.expr),
             Expr::Borrow(b) => self.expr(&mut b.expr),
             Expr::Dereference(d) => self.expr(&mut d.expr),
-            Expr::UnsafeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
+            Expr::UnsafeBlock(b) => {
+                // A task takes each variable of `takes` at its `spawn`, before its body runs.
+                for taken in &mut b.takes {
+                    self.use_of(taken);
+                }
+                self.block_and_value(&mut b.stmts, b.ret.as_mut());
+            }
             Expr::ComptimeBlock(b) => self.block_and_value(&mut b.stmts, b.ret.as_mut()),
             Expr::SpawnOn(b) => {
                 self.topology(&mut b.top);
