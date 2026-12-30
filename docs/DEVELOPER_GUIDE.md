@@ -154,9 +154,10 @@ A Debian cross-GCC may report `/` from `-print-sysroot` while its target librari
 libraries. Programs that use dispatch need target-built versions.
 
 `--run` cross-links a declared foreign target and runs the program through the wrapper that
-`VX_RUN_WITH` names, such as `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"`. A foreign run
-without `VX_RUN_WITH` stops with an error naming the variable. `VX_RUN_WITH` also wraps a native
-program when it is set.
+`VX_RUN_WITH` names, such as `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"`. The target
+loader must also find the target runtime and MLIR libraries when the program starts; set
+`LD_LIBRARY_PATH` to name their directories. A foreign run without `VX_RUN_WITH` stops with an
+error naming the variable. `VX_RUN_WITH` also wraps a native program when it is set.
 
 ## What `vxc` can be asked to do
 
