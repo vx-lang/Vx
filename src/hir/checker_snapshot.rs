@@ -999,9 +999,8 @@ mod tests {
         Rc::make_mut(&mut c.string_literal_lets[outer]).insert(outer_s, 2);
         Rc::make_mut(&mut c.borrow.mutable_vars).insert(outer_id);
         Rc::make_mut(&mut c.borrow.bound_behind_ref).insert(outer_id);
-        let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: Rc::new([outer_local].into_iter().collect()),
+            changed_before: Rc::new([outer_id].into_iter().collect()),
             ..Default::default()
         });
         // The scope of the loop body.

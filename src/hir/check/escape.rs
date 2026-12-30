@@ -739,16 +739,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable that `lhs` writes, when `lhs` is `*r` and `r` is a local bound to
-    /// `&mut` of that variable. The checks that take its name get it only while a later `let`
-    /// does not hide that name.
-    pub(crate) fn store_target_var_of(&self, lhs: &Expr) -> Option<crate::symbol::Symbol> {
-        let var = self.store_target_use_of(lhs)?;
-        (self.local_of(&var.name) == var.local).then_some(var.name)
-    }
-
-    /// The variable that `lhs` writes, as [`Self::store_target_var_of`] finds it, as a use with
-    /// its ID. A later `let` can hide its name.
-    fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
+    /// `&mut` of that variable, as a use with its ID. A later `let` can hide its name.
+    pub(crate) fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
         let Expr::Dereference(d) = lhs else {
             return None;
         };
@@ -1158,7 +1150,12 @@ impl<'a> TypeChecker<'a> {
                     .iter()
                     .any(|var| !self.borrow.borrowed_by(var).is_empty());
                 if for_caller && (!records.is_empty() || passes_a_borrow) {
-                    self.borrow.held_until_return.insert(holder.to_string());
+                    self.borrow
+                        .held_until_return
+                        .insert(crate::hir::env::Holder {
+                            name: holder.to_string(),
+                            local,
+                        });
                 }
                 for (var, record) in records {
                     self.borrow.record(&var, record);
@@ -1280,15 +1277,6 @@ impl<'a> TypeChecker<'a> {
                 _ => return Vec::new(),
             };
         }
-    }
-
-    /// The variable that `name` finds here, as a holder of what a store puts in it.
-    pub(crate) fn store_holder(&self, name: &crate::symbol::Symbol) -> StoreHolder {
-        self.store_holder_of_use(&IdentifierExpr {
-            name: name.clone(),
-            span: crate::syntax::Span::default(),
-            local: self.local_of(name),
-        })
     }
 
     /// The variable of the use `id`, as a holder of what a store puts in it.

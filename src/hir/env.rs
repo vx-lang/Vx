@@ -857,8 +857,11 @@ pub(crate) enum AssignmentTarget {
         depth: usize,
     },
     /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
-    /// name for placement tracking without attaching borrows to it.
-    ValueOnly(crate::symbol::Symbol),
+    /// name and ID for placement tracking without attaching borrows to it.
+    ValueOnly {
+        name: crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+    },
     /// A `match` scrutinee expression, keeping unheld borrows alive at its scope depth until the
     /// match arms copy them onto pattern bindings.
     Scrutinee(usize),
@@ -867,7 +870,15 @@ pub(crate) enum AssignmentTarget {
 impl AssignmentTarget {
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
-            Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
+            Self::BorrowHolder { name, .. } | Self::ValueOnly { name, .. } => Some(name),
+            Self::None | Self::Scrutinee(_) => None,
+        }
+    }
+
+    /// The ID of the variable that the value goes into, when it goes into one.
+    pub(crate) fn local(&self) -> Option<crate::syntax::LocalId> {
+        match self {
+            Self::BorrowHolder { local, .. } | Self::ValueOnly { local, .. } => *local,
             Self::None | Self::Scrutinee(_) => None,
         }
     }
@@ -1694,8 +1705,15 @@ impl<'a> TypeChecker<'a> {
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
     pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
-        let previous = self.lookup(name).map(|_| self.store_holder(name));
-        let var = self.borrowed_var(name);
+        // The one question about the name itself: which variable it finds before the new `let`.
+        // The rest finds that variable by its ID.
+        let hidden = IdentifierExpr {
+            name: name.clone(),
+            span: crate::syntax::Span::default(),
+            local: self.local_of(name),
+        };
+        let previous = hidden.local.map(|_| self.store_holder_of_use(&hidden));
+        let var = self.borrowed_var_of_use(&hidden);
         self.borrow.shadow(var, self.scopes.len(), previous);
     }
 
@@ -1720,7 +1738,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The local that `name` is in the innermost scope that declares it.
-    pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
+    fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
     }
 
@@ -1773,17 +1791,6 @@ impl<'a> TypeChecker<'a> {
         crate::hir::borrow_cx::BorrowedVar {
             name: id.name.clone(),
             local: self.local_of_this_use(id),
-        }
-    }
-
-    /// What `name` finds here, as a key of the borrow table.
-    pub(crate) fn borrowed_var(&self, name: &str) -> crate::hir::borrow_cx::BorrowedVar {
-        match self.local_of(name) {
-            Some(local) => self.borrowed_local(local),
-            None => crate::hir::borrow_cx::BorrowedVar {
-                name: name.into(),
-                local: None,
-            },
         }
     }
 
@@ -2264,21 +2271,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Record that a linear variable has been moved out of.
-    ///
-    /// The binding stays. Marking rather than deleting is what lets the variable be given a
-    /// new value afterwards -- an assignment is a write, so whatever the name held before is
-    /// beside the point, and there has to be something left to write to.
-    ///
-    /// The mark goes in the same scope as the binding, so the two live and die together.
-    /// Putting it in the innermost scope instead made them come apart: the deletion reached
-    /// an outer scope and stayed, while the mark was thrown away the moment the block
-    /// closed. What was left was a name that was neither defined nor moved, reported as an
-    /// undefined variable two lines after its own declaration.
-    pub fn consume(&mut self, name: &str) {
-        self.consume_use(&IdentifierExpr::new(name.into(), Span::default()));
-    }
-
     /// The move of the variable that the use `id` names, found by its ID. The set of moved
     /// variables of its scope still holds names.
     pub(crate) fn consume_use(&mut self, id: &IdentifierExpr) {
@@ -2611,24 +2603,6 @@ impl<'a> TypeChecker<'a> {
     /// such as whether a variable hides a constant of that name.
     pub(crate) fn has_a_variable_named(&self, name: &str) -> bool {
         self.scopes.iter().any(|s| s.contains_key(name))
-    }
-
-    pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(var) = scope.get(name) {
-                return Some(&var.ty);
-            }
-        }
-        None
-    }
-
-    pub fn lookup_with_depth(&self, name: &str) -> Option<(&Type, &Topology, usize)> {
-        for (i, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some(ScopeVar { ty: (ty, top), .. }) = scope.get(name) {
-                return Some((ty, top, i));
-            }
-        }
-        None
     }
 
     /// The ID, the type and the index of the scope of the variable that the use `id` names,

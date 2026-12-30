@@ -1073,7 +1073,10 @@ impl<'a> TypeChecker<'a> {
             .as_ref()
             .is_some_and(|ann| matches!(ann, Type::Scalar(_)))
         {
-            AssignmentTarget::ValueOnly(name.clone())
+            AssignmentTarget::ValueOnly {
+                name: name.clone(),
+                local: Some(declared),
+            }
         } else {
             AssignmentTarget::BorrowHolder {
                 name: name.clone(),
@@ -3239,7 +3242,10 @@ impl<'a> TypeChecker<'a> {
         } in holders
         {
             if for_caller {
-                self.borrow.held_until_return.insert(holder.to_string());
+                self.borrow.held_until_return.insert(Holder {
+                    name: holder.to_string(),
+                    local,
+                });
             }
             if holder.as_ref() == target.name && local == target.local {
                 continue;
@@ -3619,22 +3625,27 @@ impl<'a> TypeChecker<'a> {
         let mut holders = Vec::new();
         if let Expr::Identifier(id) = &*lhs {
             self.current_assignment_target = if scalar_id {
-                AssignmentTarget::ValueOnly(id.name.clone())
+                AssignmentTarget::ValueOnly {
+                    name: id.name.clone(),
+                    local: id.local,
+                }
             } else {
                 self.borrow_holder_target(id)
             };
         } else if let Some((base, root_use)) =
             base.and_then(|base| Some((base, crate::hir::places::root_use_through(base)?.0)))
         {
-            let root = root_use.name.clone();
             if reference_free {
-                let name = if matches!(lhs, Expr::Dereference(_)) {
-                    self.store_target_var_of(lhs)
+                let target = if matches!(lhs, Expr::Dereference(_)) {
+                    self.store_target_use_of(lhs)
                 } else {
-                    Some(root)
+                    Some(root_use.clone())
                 };
-                self.current_assignment_target =
-                    name.map(AssignmentTarget::ValueOnly).unwrap_or_default();
+                self.current_assignment_target = (target.map(|t| AssignmentTarget::ValueOnly {
+                    name: t.name,
+                    local: t.local,
+                }))
+                .unwrap_or_default();
             } else {
                 if !self.speculating && op.is_none() {
                     holders = self.store_holders_through(base, root_use);
@@ -3656,7 +3667,10 @@ impl<'a> TypeChecker<'a> {
                 .and_then(|(e, _)| crate::hir::places::root_use_through(e))
             {
                 self.current_assignment_target = if reference_free {
-                    AssignmentTarget::ValueOnly(root_use.name.clone())
+                    AssignmentTarget::ValueOnly {
+                        name: root_use.name.clone(),
+                        local: root_use.local,
+                    }
                 } else {
                     self.borrow_holder_target(root_use)
                 };
@@ -3696,7 +3710,7 @@ impl<'a> TypeChecker<'a> {
                 reads_target |=
                     matches!(e, Expr::Identifier(i) if target.may_be_used_as(&i.name, i.local));
             });
-            let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
+            let held_until_return = self.borrow.held_until_return.contains(&target);
             if !held_until_return && !self.speculating {
                 if !reads_target {
                     // The end stays after the statement, also when an outer variable has the
