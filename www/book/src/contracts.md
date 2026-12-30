@@ -44,6 +44,37 @@ fn main() -> i32 {
 The condition may be written bare or in parentheses — `requires x > 0` and `requires (x > 0)` are
 the same.
 
+### The value where the function starts
+
+In an `ensures`, `old(p)` is the parameter `p` as it was when the function started. So an `ensures`
+can say how the function changes a value behind a `&mut`, such as `old(c).n`:
+
+```rust
+struct Counter {
+    n : i32,
+}
+
+fn bump(c : &mut Counter) -> void
+    requires c.n < 100
+    ensures c.n == old(c).n + 1
+{
+    c.n = c.n + 1;
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n : 1 };
+    bump(&mut c);
+    return c.n - 2;
+}
+```
+
+`old(..)` takes the name of one parameter, and the prover reads it only as an integer, such as
+`old(c).n` or `old(k)` for a `mut k : i64`. Anything else, or an `old` in a `requires`, is error
+E8022. A caller gets no fact from an `ensures` with `old(..)` yet.
+
+Verus writes `old(..)` in the same way. Eiffel, Ada (`X'Old`), JML, Dafny, Prusti and Kani also
+use the word `old`.
+
 ## invariant
 
 An `invariant` on a loop states something that is true on every turn.

@@ -1062,6 +1062,10 @@ pub enum DiagnosticCode {
     /// the function. So the clause tells it that the call changes the tensor, and another task
     /// may then use the tensor only in atomic operations.
     E8021,
+    /// An `old(..)` that the prover cannot read. `old(p)` is the parameter `p` as it was where
+    /// the function starts, so only an `ensures` can use it. It takes the name of one parameter,
+    /// and the prover reads it only as an integer, such as `old(c).n` for a field `n : i32`.
+    E8022,
     /// A branch, a division, a shift amount or an index depends on a secret value. The time of
     /// each of these can depend on the value, so the time can show the secret. A value is secret
     /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.
