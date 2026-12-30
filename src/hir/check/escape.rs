@@ -1315,7 +1315,7 @@ impl<'a> TypeChecker<'a> {
             if !reached.contains(&holder) {
                 pending.extend(
                     self.borrow
-                        .mut_borrowed_by(&holder, |name| self.store_holder(name)),
+                        .mut_borrowed_by(&holder, |var| self.store_holder_of_use(&var.as_use())),
                 );
                 reached.push(holder);
             }
