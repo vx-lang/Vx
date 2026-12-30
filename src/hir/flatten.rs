@@ -10404,6 +10404,8 @@ pub fn verify_hir_stream(worker: &LocalWorkerState) {
                     "HIR operand not dominated at instruction {i}"
                 );
             }
+            // A `Ret` with no type is a `return;`. It reads no operand, so it can come first.
+            Opcode::Ret if ins.type_idx.0 == NO_TYPE => {}
             // Unary: operand1 read.
             Opcode::Ret
             | Opcode::Cast
