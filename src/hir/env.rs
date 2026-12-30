@@ -1181,6 +1181,10 @@ pub struct TypeChecker<'a> {
     pub(crate) places_behind_references: crate::hir::check::reference_places::ReferencePlaces,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
+    /// The names of the values of the arguments before the last call that the checker checked,
+    /// for the `old(..)` in the `ensures` of its callee.
+    pub(crate) old_values_at_the_last_call:
+        Option<crate::hir::check::old_in_ensures::OldValuesAtACall>,
     /// The values that the function must give back with their invariant, at each `return`.
     pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     /// The function that the checker checks has `without invariant`.
@@ -1356,6 +1360,7 @@ impl<'a> TypeChecker<'a> {
             references_from_raw_pointers: std::collections::HashSet::new(),
             places_behind_references: Default::default(),
             old_values: crate::hir::check::old_values::OldValues::default(),
+            old_values_at_the_last_call: None,
             invariant_goals: Vec::new(),
             secret_reads: std::collections::HashSet::new(),
             without_invariant: false,

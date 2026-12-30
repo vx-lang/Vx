@@ -530,6 +530,9 @@ impl<'a> TypeChecker<'a> {
             references_from_raw_pointers,
             places_behind_references,
             old_values,
+            // The names of a call that a check rolled back name old values that are gone.
+            // `restore` drops them.
+            old_values_at_the_last_call: _,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
             // proved stay for the one warning of the compile.
@@ -789,6 +792,7 @@ impl<'a> TypeChecker<'a> {
         self.references_from_raw_pointers = references_from_raw_pointers;
         self.places_behind_references = places_behind_references;
         self.old_values.restore(old_values);
+        self.old_values_at_the_last_call = None;
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);

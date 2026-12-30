@@ -13,10 +13,17 @@
 // what it knew at the start after the facts about `p.f` end, for example after a call that gets
 // `p`. Each `return` proves the `ensures` with the name in place of `old(p).f`.
 //
+// At a call, the argument `a` of a `&mut` parameter `p` takes the place of `p`. Before the call
+// changes `a`, each fact about `a.f` names its value `$old_N`, as before an assignment to `a.f`.
+// After the call, the `ensures` is a fact with `$old_N` in place of `old(p).f`.
+//
 //===----------------------------------------------------------------------===//
 
 use crate::diagnostic::{DiagnosticCode, SourceSpan};
+use crate::hir::check::raw::{field_var_path, substitute_field};
+use crate::hir::check_state::Fact;
 use crate::hir::env::TypeChecker;
+use crate::symbol::Symbol;
 use crate::syntax::{
     ElementType, Expr, Function, FunctionCallExpr, IdentifierExpr, LocalId, MemberAccessExpr,
     RelationalOp, RelationalOpExpr, Span, Type,
@@ -47,6 +54,35 @@ fn with_root(e: &Expr, root: &Expr) -> Expr {
         }),
         _ => root.clone(),
     }
+}
+
+/// Each `old(p)` in `e` with the fields that `e` reads of it, as `old(c).n`.
+fn old_values_in(e: &Expr) -> Vec<&Expr> {
+    let mut found = Vec::new();
+    crate::syntax::visit_expr_pruned(e, &mut |e| {
+        let old = old_call_under_fields(e).is_some();
+        if old {
+            found.push(e);
+        }
+        !old
+    });
+    found
+}
+
+/// The parameter `p` of `old(p)`, when `call` names one parameter.
+fn parameter_of(call: &FunctionCallExpr) -> Option<&IdentifierExpr> {
+    match &call.args[..] {
+        [Expr::Identifier(p)] => Some(p),
+        _ => None,
+    }
+}
+
+/// The names that the check of the last call gave to the values of its arguments before the
+/// call, for the `old(p).f` in the `ensures` of the callee, by the text of `p.f`.
+pub(crate) struct OldValuesAtACall {
+    span: Span,
+    callee: Symbol,
+    names: Vec<(String, Expr)>,
 }
 
 /// `clause` with `name` in place of each expression that reads as `place`. `None` when `clause`
@@ -160,5 +196,123 @@ impl TypeChecker<'_> {
         self.add_facts(copies);
         names.push((text, name.clone()));
         Some(name)
+    }
+}
+
+impl TypeChecker<'_> {
+    /// Before the call `call` changes its arguments: gives each `a.f` that an `old(p).f` of an
+    /// `ensures` of the callee reads a name, where `a` is the argument of the `&mut` parameter
+    /// `p`. Each fact about `a.f` names the value with it, as before an assignment to `a.f`, so
+    /// the fact stays when the call ends the facts about `a`.
+    pub(crate) fn name_the_old_values_at_a_call(&mut self, call: &Expr) {
+        self.old_values_at_the_last_call = None;
+        let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(call) else {
+            return;
+        };
+        // In the arguments of another call, an earlier argument can read `a.f` before this call
+        // changes it. The `requires` of the other call would then read the new value.
+        if self.fact_change_frames.len() != 1 {
+            return;
+        }
+        let Some((params, _, ensures)) = self.declared_callee(call) else {
+            return;
+        };
+        if params.len() != call.args.len() || ensures.iter().all(|e| old_values_in(e).is_empty()) {
+            return;
+        }
+        let (params, ensures) = (params.to_vec(), ensures.to_vec());
+        let mut names: Vec<(String, Expr)> = Vec::new();
+        for old in ensures.iter().flat_map(old_values_in) {
+            let Some(p) = old_call_under_fields(old).and_then(parameter_of) else {
+                continue;
+            };
+            let Some(i) = params.iter().position(|(q, _)| *q == p.name) else {
+                continue;
+            };
+            let Some(text) =
+                crate::hir::prover::to_source(&with_root(old, &Expr::Identifier(p.clone())))
+            else {
+                continue;
+            };
+            if !matches!(params[i].1, Type::Borrow { is_mut: true, .. })
+                || names.iter().any(|(t, _)| *t == text)
+            {
+                continue;
+            }
+            let arg = self.argument_place(&call.args[i]).clone();
+            if let Some(name) = self.name_the_value_before_a_call(&with_root(old, &arg)) {
+                names.push((text, name));
+            }
+        }
+        self.old_values_at_the_last_call = Some(OldValuesAtACall {
+            span: call.span,
+            callee: call.name.clone(),
+            names,
+        });
+    }
+
+    /// Gives the value of the integer field `place`, such as `c.n` or `h.counter.n`, a new name
+    /// `$old_N` in each fact. Returns the name, or `None` when `place` is not such a field.
+    fn name_the_value_before_a_call(&mut self, place: &Expr) -> Option<Expr> {
+        crate::hir::prover::to_source(place)?;
+        let place = self.with_local_ids(place.clone());
+        let (root, path) = field_var_path(&place).filter(|(_, path)| !path.is_empty())?;
+        let int = match self.check_expr_type_probe(&place) {
+            Type::Scalar(int) if int.int_bits().is_some() && int != ElementType::Bool => int,
+            _ => return None,
+        };
+        // A raw pointer keeps no facts about the fields behind it.
+        if matches!(
+            self.lookup_local(&root.as_use()),
+            Some((Type::Pointer(..), _))
+        ) {
+            return None;
+        }
+        let old = self.old_values.new_name(&int, &place);
+        self.consteval
+            .constraints
+            .rewrite_naming(&root.name, |fact| {
+                fact.mentions_var(&root)
+                    .then(|| Fact::new(substitute_field(fact, &root, &path, &old)))
+            });
+        Some(old)
+    }
+
+    /// `clause`, an `ensures` of the callee of `call`, with each `old(p).f` in the form that a
+    /// fact after the call reads: the name of the value before the call for a `&mut` parameter
+    /// `p`, and `p.f` for another parameter, which the callee cannot change. `None` when an
+    /// `old(..)` has no such form.
+    pub(crate) fn with_the_old_values_of_the_call(
+        &self,
+        clause: &Expr,
+        call: &FunctionCallExpr,
+        params: &[(Symbol, Type)],
+    ) -> Option<Expr> {
+        let names = match &self.old_values_at_the_last_call {
+            Some(at)
+                if at.span == call.span && at.callee == call.name && at.span != Span::default() =>
+            {
+                &at.names[..]
+            }
+            _ => &[],
+        };
+        let mut clause = clause.clone();
+        let mut named = true;
+        crate::syntax::visit_expr_mut_pruned(&mut clause, &mut |e| {
+            let Some(p) = old_call_under_fields(e).and_then(parameter_of).cloned() else {
+                return true;
+            };
+            let by_value = (params.iter().find(|(q, _)| *q == p.name))
+                .is_some_and(|(_, ty)| !matches!(ty, Type::Borrow { is_mut: true, .. }));
+            let place = with_root(e, &Expr::Identifier(p));
+            let text = crate::hir::prover::to_source(&place);
+            match names.iter().find(|(t, _)| Some(t) == text.as_ref()) {
+                _ if by_value => *e = place,
+                Some((_, name)) => *e = name.clone(),
+                None => named = false,
+            }
+            false
+        });
+        named.then_some(clause)
     }
 }
