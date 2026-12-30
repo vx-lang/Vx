@@ -4308,13 +4308,12 @@ impl<'a> TypeChecker<'a> {
                 Expr::MethodCall(_) => false,
                 Expr::Borrow(b) => {
                     if part == ValuePart::Into {
-                        if let Some((root, path)) = Self::extract_base_and_path(&b.expr) {
-                            let through_a_reference = crate::hir::places::root_use(&b.expr)
-                                .is_some_and(|r| {
-                                    self.is_reference_var(&self.borrowed_var_of_use(r))
-                                });
-                            if path.is_empty() || !through_a_reference {
-                                places.push((root, path));
+                        if let Some((_, path)) = Self::extract_base_and_path(&b.expr) {
+                            let root = crate::hir::places::root_use(&b.expr)
+                                .expect("a place with a name has a root");
+                            let var = self.borrowed_var_of_use(root);
+                            if path.is_empty() || !self.is_reference_var(&var) {
+                                places.push((root.clone(), var, path));
                             }
                         }
                     }
@@ -4326,12 +4325,12 @@ impl<'a> TypeChecker<'a> {
         );
         let mut added = self.borrow.added_copies_since(before);
         let mut ended = Vec::new();
-        for (root, path) in places {
+        for (root, var, path) in places {
             // A call that returns a reference coarsens the borrow path with `[*]`.
             let mut coarsened = path.clone();
             crate::hir::places::push_whole(&mut coarsened);
             let Some(at) = added.iter().position(|(base, r)| {
-                base.name.as_ref() == root
+                *base == var
                     && r.is_held_by(&holder)
                     && (r.path == path || r.path == coarsened)
                     && r.carried_from.is_none()
@@ -4342,11 +4341,10 @@ impl<'a> TypeChecker<'a> {
             let was_coarsened = added[at].1.path == coarsened && path != coarsened;
             ended.push(added.swap_remove(at));
             let depth = self.target_borrow_depth(Some(&holder));
+            let source = self.holder_of_use(&root);
             if was_coarsened {
-                let source = self.visible_holder(&root);
                 self.copy_borrows_through_to_coarsened_tracked(&source, Some(&holder), depth);
             } else {
-                let source = self.visible_holder(&root);
                 self.copy_borrows_through_to_tracked(&source, Some(&holder), depth);
             }
         }

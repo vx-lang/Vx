@@ -1776,15 +1776,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The variable that `name` finds here, as a holder: the source of a copy, or a holder whose
-    /// borrows the checker looks up. In the value of `let r = r.f`, `r` is the outer `r`.
-    pub(crate) fn visible_holder(&self, name: &str) -> Holder {
-        Holder {
-            name: name.to_string(),
-            local: self.local_of(name),
-        }
-    }
-
     /// What `name` finds here, as a key of the borrow table.
     pub(crate) fn borrowed_var(&self, name: &str) -> crate::hir::borrow_cx::BorrowedVar {
         match self.local_of(name) {
