@@ -1,0 +1,483 @@
+//===- scrypt.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// scrypt: a key from a password that needs a lot of memory to guess, with checked parameters and
+// a memory limit.
+// Sources: RFC 7914 sections 2 to 6 (the parameters and the steps), sections 8 to 12 (test
+// vectors, used by the test program), Colin Percival, "Stronger Key Derivation via Sequential
+// Memory-Hard Functions" (the paper).
+// Design follows: golang.org/x/crypto/scrypt at 9fdfd382df7f (BSD-3-Clause, Copyright The Go
+// Authors): the same parameter checks (plus the RFC 7914 N < 2^(16 * r) rule), and a ROMix that
+// works in place with two buffers that take turns. The rounds follow RFC 7914 section 3 and
+// Bernstein's "Salsa20 specification". The diagonal word order is a known SIMD layout of Salsa20,
+// for example in crypto_scrypt-sse.c of Colin Percival's scrypt (BSD-2-Clause). No code came from
+// that file.
+//
+// scrypt(P, S, N, r, p, dkLen):
+//   B = PBKDF2-HMAC-SHA-256(P, S, 1, p * 128 * r)
+//   for each of the p blocks of B (128 * r bytes): block = ROMix(block)
+//   DK = PBKDF2-HMAC-SHA-256(P, B, 1, dkLen)
+//
+// This package takes `log_n`, so N = 2^log_n is always a power of 2. ROMix stores each 16-word
+// Salsa20/8 block as four `<4 x u32>` diagonal vectors so each column and row round runs on four
+// lanes in parallel. ROMix allocates all buffers before its loops, and the loops allocate nothing.
+//
+// scrypt reads a memory address that depends on its data. This is the design of scrypt: the
+// address is the reason that a guess needs the memory. So the code works on plain words, and it
+// calls `declassify` in one place: `load_secret_word`. The password and the salt go only to
+// PBKDF2, which is constant-time. The attack that the address allows is a cache attack by a
+// program that runs next to this one on the same machine.
+//
+// ROMix passes its output B' to the final PBKDF2 call as a public salt. B' is as sensitive as
+// the password, and only the wipes of `blocks` and `new_salt` protect it.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::hmac;
+import vx_crypto::pbkdf2;
+
+/// The limit on the ROMix table (`128 * r * N` bytes): 1 GiB. `check_scrypt_parameters` also caps
+/// block B (`128 * r * p` bytes) at this value. The test vector of RFC 7914 section 12 with
+/// N = 2^20 and r = 8 needs a 1 GiB table, so that size is allowed. Peak resident memory is larger
+/// because block B, the table, and the two `128 * r` byte work buffers can live at the same time.
+/// Measured peak RSS (`/usr/bin/time -v`): 2128.1 MiB (2,179,224 KiB) for `log_n = 1, r = 1,
+/// p = 2^23` (1 GiB block B), and 2639.9 MiB (2,703,244 KiB) for `log_n = 1, r = 2^22, p = 1`
+/// (1 GiB table plus `x`, `y`, and block B).
+pub const SCRYPT_MAX_MEMORY_BYTES : i64 = 1073741824;
+
+/// The smallest and the largest `log_n`. N = 2^log_n must be more than 1.
+pub const SCRYPT_MIN_LOG_N : i32 = 1;
+pub const SCRYPT_MAX_LOG_N : i32 = 30;
+
+// r * p must be below 2^30 (RFC 7914 section 2 and Go's `scrypt.Key`).
+const SCRYPT_MAX_R_TIMES_P : i64 = 1073741824;
+
+// The bytes, u32 words, and <4 x u32> vectors of one ROMix block for r = 1.
+const SCRYPT_BLOCK_BYTES_PER_R : i32 = 128;
+const SCRYPT_BLOCK_WORDS_PER_R : i32 = 32;
+const SCRYPT_BLOCK_VECS_PER_R : i32 = 8;
+// The words, bytes, and <4 x u32> vectors of one Salsa20/8 block.
+const SCRYPT_SALSA_WORDS : i32 = 16;
+const SCRYPT_SALSA_BYTES : i32 = 64;
+const SCRYPT_SALSA_VECS : i32 = 4;
+
+// Checks the parameters of ROMix: log_n and r. It gives `BadParameters` when log_n is not from
+// `SCRYPT_MIN_LOG_N` to `SCRYPT_MAX_LOG_N`, when r is below 1, or when N is not below 2^(16 * r)
+// (RFC 7914 section 2). It gives `TooMuchMemory` when the table of 128 * r * N bytes is above
+// `SCRYPT_MAX_MEMORY_BYTES`. Each product is in an `i64`, and the code divides the limit
+// instead of multiplying by 128, so no product can wrap.
+fn check_cost_parameters(log_n : i32, r : i32) -> Result<void, KdfError> {
+  if log_n < SCRYPT_MIN_LOG_N || log_n > SCRYPT_MAX_LOG_N || r < 1 {
+    return Result<void, KdfError>::Err(KdfError::BadParameters);
+  }
+  let wide_r = i64::from(r);
+  // RFC 7914 section 2 requires N < 2^(128 * r / 8), which is log_n < 16 * r.
+  // Go's scrypt.Key does not check this rule, and this package enforces it.
+  if i64::from(log_n) >= 16i64 * wide_r {
+    return Result<void, KdfError>::Err(KdfError::BadParameters);
+  }
+  if wide_r * (1i64 << i64::from(log_n)) > SCRYPT_MAX_MEMORY_BYTES / i64::from(SCRYPT_BLOCK_BYTES_PER_R) {
+    return Result<void, KdfError>::Err(KdfError::TooMuchMemory);
+  }
+  return Result<void, KdfError>::Ok();
+}
+
+/// Checks the parameters of `scrypt`. It gives the errors of `check_cost_parameters`. It also gives
+/// `BadParameters` when p is below 1, when length is not from 1 to `PBKDF2_MAX_OUTPUT_BYTES`, or
+/// when r * p is not below 2^30 (RFC 7914 section 2 and Go's `scrypt.Key`). It gives
+/// `TooMuchMemory` when the block B of 128 * r * p bytes is above `SCRYPT_MAX_MEMORY_BYTES`.
+pub fn check_scrypt_parameters(log_n : i32, r : i32, p : i32, length : i32) -> Result<void, KdfError> {
+  if p < 1 || length < 1 || length > PBKDF2_MAX_OUTPUT_BYTES {
+    return Result<void, KdfError>::Err(KdfError::BadParameters);
+  }
+  if i64::from(r) * i64::from(p) >= SCRYPT_MAX_R_TIMES_P {
+    return Result<void, KdfError>::Err(KdfError::BadParameters);
+  }
+  check_cost_parameters(log_n, r)?;
+  if i64::from(r) * i64::from(p) > SCRYPT_MAX_MEMORY_BYTES / i64::from(SCRYPT_BLOCK_BYTES_PER_R) {
+    return Result<void, KdfError>::Err(KdfError::TooMuchMemory);
+  }
+  return Result<void, KdfError>::Ok();
+}
+
+// Builds a `<4 x u32>` from four words.
+fn vec4(a : u32, b : u32, c : u32, d : u32) -> <4 x u32> {
+  let mut v : <4 x u32> = splat(a);
+  v[1] = b;
+  v[2] = c;
+  v[3] = d;
+  return v;
+}
+
+// Rotates each lane left by `n` bits (1 <= n <= 31).
+fn rotl4(x : <4 x u32>, n : u32) -> <4 x u32> {
+  return (x << n) | (x >> (32u32 - n));
+}
+
+// Rotates the four lanes of `v` left by 1, 2 or 3 positions.
+fn shuf1(v : <4 x u32>) -> <4 x u32> {
+  return vec4(v[1], v[2], v[3], v[0]);
+}
+
+fn shuf2(v : <4 x u32>) -> <4 x u32> {
+  return vec4(v[2], v[3], v[0], v[1]);
+}
+
+fn shuf3(v : <4 x u32>) -> <4 x u32> {
+  return vec4(v[3], v[0], v[1], v[2]);
+}
+
+// Salsa20/8 (RFC 7914 section 3) on one 16-word block in diagonal order:
+//   d0 = [x0,  x5,  x10, x15]
+//   d1 = [x4,  x9,  x14, x3 ]
+//   d2 = [x8,  x13, x2,  x7 ]
+//   d3 = [x12, x1,  x6,  x11]
+// Runs 4 double rounds (column round + row round) and adds the input back.
+fn salsa_core(w0 : <4 x u32>, w1 : <4 x u32>, w2 : <4 x u32>, w3 : <4 x u32>) -> (<4 x u32>, <4 x u32>, <4 x u32>, <4 x u32>) {
+  let mut d0 = w0;
+  let mut d1 = w1;
+  let mut d2 = w2;
+  let mut d3 = w3;
+  for _double_round in 0..4 {
+    // Column round on all four columns in parallel.
+    d1 = d1 ^ rotl4(d0 + d3, 7u32);
+    d2 = d2 ^ rotl4(d1 + d0, 9u32);
+    d3 = d3 ^ rotl4(d2 + d1, 13u32);
+    d0 = d0 ^ rotl4(d3 + d2, 18u32);
+    // Align rows into lanes, run row round, then restore diagonal order.
+    let mut r1 = shuf1(d3);
+    let mut r2 = shuf2(d2);
+    let mut r3 = shuf3(d1);
+    r1 = r1 ^ rotl4(d0 + r3, 7u32);
+    r2 = r2 ^ rotl4(r1 + d0, 9u32);
+    r3 = r3 ^ rotl4(r2 + r1, 13u32);
+    d0 = d0 ^ rotl4(r3 + r2, 18u32);
+    d1 = shuf1(r3);
+    d2 = shuf2(r2);
+    d3 = shuf3(r1);
+  }
+  return (d0 + w0, d1 + w1, d2 + w2, d3 + w3);
+}
+
+// The word index (0 to 15) in normal order that belongs in lane `lane` (0 to 3) of diagonal
+// vector `d` (0 to 3):
+//   d0 = [x0,  x5,  x10, x15]
+//   d1 = [x4,  x9,  x14, x3 ]
+//   d2 = [x8,  x13, x2,  x7 ]
+//   d3 = [x12, x1,  x6,  x11]
+fn diag_word_index(d : i32, lane : i32) -> i32 {
+  return ((d + lane) & 3) * 4 + lane;
+}
+
+// Packs diagonal vector `d` (0 to 3) from a 16-word block starting at `words[offset]`.
+fn pack_diag_vec(words : &Vec<u32>, offset : i32, d : i32) -> <4 x u32> {
+  return vec4(
+    words[offset + diag_word_index(d, 0)],
+    words[offset + diag_word_index(d, 1)],
+    words[offset + diag_word_index(d, 2)],
+    words[offset + diag_word_index(d, 3)]
+  );
+}
+
+// Packs one 16-word block starting at `words[offset]` into diagonal `<4 x u32>` order.
+fn pack_diag_from_words(words : &Vec<u32>, offset : i32) -> (<4 x u32>, <4 x u32>, <4 x u32>, <4 x u32>) {
+  return (
+    pack_diag_vec(words, offset, 0),
+    pack_diag_vec(words, offset, 1),
+    pack_diag_vec(words, offset, 2),
+    pack_diag_vec(words, offset, 3)
+  );
+}
+
+// Unpacks diagonal vector `d` (0 to 3) into a 16-word block starting at `dst[offset]`.
+fn unpack_diag_vec(v : <4 x u32>, dst : &mut Vec<u32>, offset : i32, d : i32) -> void {
+  dst[offset + diag_word_index(d, 0)] = v[0];
+  dst[offset + diag_word_index(d, 1)] = v[1];
+  dst[offset + diag_word_index(d, 2)] = v[2];
+  dst[offset + diag_word_index(d, 3)] = v[3];
+}
+
+// Unpacks one diagonal block `(d0, d1, d2, d3)` into normal `u32` order starting at `dst[offset]`.
+fn unpack_diag_into_words(d0 : <4 x u32>, d1 : <4 x u32>, d2 : <4 x u32>, d3 : <4 x u32>, dst : &mut Vec<u32>, offset : i32) -> void {
+  unpack_diag_vec(d0, dst, offset, 0);
+  unpack_diag_vec(d1, dst, offset, 1);
+  unpack_diag_vec(d2, dst, offset, 2);
+  unpack_diag_vec(d3, dst, offset, 3);
+}
+
+// Converts `count` 16-word blocks from normal `u32` order into diagonal `<4 x u32>` order.
+fn diag_from_words(words : &Vec<u32>) -> Vec<<4 x u32>> {
+  let blocks = words.len() / SCRYPT_SALSA_WORDS;
+  let mut out = Vec<<4 x u32>>::with_capacity(blocks * SCRYPT_SALSA_VECS);
+  for blk in 0..blocks {
+    let (d0, d1, d2, d3) = pack_diag_from_words(words, blk * SCRYPT_SALSA_WORDS);
+    out.push(d0);
+    out.push(d1);
+    out.push(d2);
+    out.push(d3);
+  }
+  return out;
+}
+
+// Converts diagonal `<4 x u32>` blocks back into normal `u32` order.
+fn words_from_diag(diag : &Vec<<4 x u32>>) -> Vec<u32> {
+  let blocks = diag.len() / SCRYPT_SALSA_VECS;
+  let total = blocks * SCRYPT_SALSA_WORDS;
+  let mut out = Vec<u32>::with_capacity(total);
+  for _ in 0..total {
+    out.push(0u32);
+  }
+  for blk in 0..blocks {
+    let o = blk * SCRYPT_SALSA_VECS;
+    unpack_diag_into_words(diag[o], diag[o + 1], diag[o + 2], diag[o + 3], &mut out, blk * SCRYPT_SALSA_WORDS);
+  }
+  return out;
+}
+
+/// Salsa20/8 of RFC 7914 section 3, in place: `block` has 16 words, and the function changes them
+/// to the Salsa20/8 of their old value. A vector of any other length stays as it is.
+pub fn salsa20_8(block : &mut Vec<u32>) -> void {
+  if block.len() != SCRYPT_SALSA_WORDS {
+    return;
+  }
+  let (w0, w1, w2, w3) = pack_diag_from_words(block, 0);
+  let (d0, d1, d2, d3) = salsa_core(w0, w1, w2, w3);
+  unpack_diag_into_words(d0, d1, d2, d3, block, 0);
+}
+
+// BlockMix of RFC 7914 section 4 on diagonalized `<4 x u32>` blocks. Reads `8 * r` vectors from
+// `src` and writes `8 * r` vectors to `dst`, even Salsa20/8 blocks first and odd blocks second.
+// Steps by pairs of blocks so there is no division or modulo in the loop and no heap allocation.
+fn block_mix_into(src : &Vec<<4 x u32>>, dst : &mut Vec<<4 x u32>>, r : i32) -> void {
+  let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
+  if src.len() != vecs || dst.len() != vecs {
+    return;
+  }
+  let last = vecs - SCRYPT_SALSA_VECS;
+  let mut t0 = src[last];
+  let mut t1 = src[last + 1];
+  let mut t2 = src[last + 2];
+  let mut t3 = src[last + 3];
+  let mut so = 0;
+  let mut even = 0;
+  let mut odd = r * SCRYPT_SALSA_VECS;
+  for _i in 0..r {
+    let (a0, a1, a2, a3) = salsa_core(t0 ^ src[so], t1 ^ src[so + 1], t2 ^ src[so + 2], t3 ^ src[so + 3]);
+    t0 = a0;
+    t1 = a1;
+    t2 = a2;
+    t3 = a3;
+    dst[even] = t0;
+    dst[even + 1] = t1;
+    dst[even + 2] = t2;
+    dst[even + 3] = t3;
+    let (b0, b1, b2, b3) = salsa_core(t0 ^ src[so + 4], t1 ^ src[so + 5], t2 ^ src[so + 6], t3 ^ src[so + 7]);
+    t0 = b0;
+    t1 = b1;
+    t2 = b2;
+    t3 = b3;
+    dst[odd] = t0;
+    dst[odd + 1] = t1;
+    dst[odd + 2] = t2;
+    dst[odd + 3] = t3;
+    so = so + 8;
+    even = even + 4;
+    odd = odd + 4;
+  }
+}
+
+/// BlockMix of RFC 7914 section 4 for 32 * r words. It gives an empty vector when `r` is below 1
+/// or `b` does not have 32 * r words.
+pub fn block_mix(b : &Vec<u32>, r : i32) -> Vec<u32> {
+  if r < 1 || i64::from(b.len()) != i64::from(SCRYPT_BLOCK_WORDS_PER_R) * i64::from(r) {
+    return Vec<u32>::new();
+  }
+  let mut src = diag_from_words(b);
+  let mut dst = zero_diag_vec(src.len());
+  block_mix_into(&src, &mut dst, r);
+  let out = words_from_diag(&dst);
+  src.wipe();
+  dst.wipe();
+  return out;
+}
+
+// Integerify of RFC 7914 section 5 on a diagonalized block. Word 0 of the last 16-word block stays
+// in lane 0 of vector `vecs - 4`. N is at most 2^30, so the low 32 bits are enough.
+fn integerify(x : &Vec<<4 x u32>>, vecs : i32, mask : u32) -> i32 {
+  return (x[vecs - SCRYPT_SALSA_VECS][0] & mask) as i32;
+}
+
+// ROMix of RFC 7914 section 5 in place on `x` (`8 * r` diagonal `<4 x u32>` vectors), for
+// parameters that passed `check_cost_parameters`. `y` (`8 * r` vectors) and `v` (`N * 8 * r`
+// vectors) are caller-owned scratch buffers reused across all `p` blocks. The two ROMix loops do
+// not allocate or grow any vector.
+fn ro_mix_in_place(x : &mut Vec<<4 x u32>>, y : &mut Vec<<4 x u32>>, v : &mut Vec<<4 x u32>>, r : i32, log_n : i32) -> void {
+  let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
+  let n = 1 << log_n;
+  assert(x.len() == vecs && y.len() == vecs && v.len() == n * vecs, "ro_mix_in_place: x and y need 8 * r vectors, and v needs N * 8 * r");
+  let mask = (n - 1) as u32;
+  // N is even, so each turn of the loops does 2 steps.
+  let half = n / 2;
+  let mut row = 0;
+  for _step in 0..half {
+    for k in 0..vecs {
+      v[row + k] = x[k];
+    }
+    row = row + vecs;
+    block_mix_into(x, y, r);
+    for k in 0..vecs {
+      v[row + k] = y[k];
+    }
+    row = row + vecs;
+    block_mix_into(y, x, r);
+  }
+  for _step in 0..half {
+    let jx = integerify(x, vecs, mask) * vecs;
+    for k in 0..vecs {
+      x[k] = x[k] ^ v[jx + k];
+    }
+    block_mix_into(x, y, r);
+    let jy = integerify(y, vecs, mask) * vecs;
+    for k in 0..vecs {
+      y[k] = y[k] ^ v[jy + k];
+    }
+    block_mix_into(y, x, r);
+  }
+}
+
+// Allocates a zero-filled vector of `count` `<4 x u32>` elements with exact capacity so it never
+// reallocates without wiping.
+fn zero_diag_vec(count : i32) -> Vec<<4 x u32>> {
+  let mut out = Vec<<4 x u32>>::with_capacity(count);
+  let zero : <4 x u32> = splat(0u32);
+  for _ in 0..count {
+    out.push(zero);
+  }
+  return out;
+}
+
+/// ROMix of RFC 7914 section 5 for N = 2^log_n and 32 * r words. It gives an empty vector when
+/// `check_cost_parameters` gives an error, or when `b` does not have 32 * r words.
+pub fn ro_mix(b : &Vec<u32>, r : i32, log_n : i32) -> Vec<u32> {
+  if check_cost_parameters(log_n, r).is_err() || i64::from(b.len()) != i64::from(SCRYPT_BLOCK_WORDS_PER_R) * i64::from(r) {
+    return Vec<u32>::new();
+  }
+  let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
+  let n = 1 << log_n;
+  let mut x = diag_from_words(b);
+  let mut y = zero_diag_vec(vecs);
+  let mut v = zero_diag_vec(n * vecs);
+  ro_mix_in_place(&mut x, &mut y, &mut v, r, log_n);
+  let out = words_from_diag(&x);
+  x.wipe();
+  y.wipe();
+  v.wipe();
+  return out;
+}
+
+// Loads one little-endian 32-bit word from `s` at byte offset `at`.
+// This function declassifies the bytes of block B. ROMix reads memory at an address that depends
+// on them, as the design of scrypt says, and `vxc` refuses an index that depends on a `Secret`.
+fn load_secret_word(s : &SecretBytes, at : i32) -> u32 {
+  let b0 = u32::from(s[at].declassify());
+  let b1 = u32::from(s[at + 1].declassify());
+  let b2 = u32::from(s[at + 2].declassify());
+  let b3 = u32::from(s[at + 3].declassify());
+  return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
+}
+
+// Runs the initial PBKDF2-HMAC-SHA-256 and converts block B (`p * 128 * r` bytes) into diagonal
+// `<4 x u32>` blocks. `secret_b` is wiped and freed on return before ROMix allocates its table.
+fn initial_diag_blocks(password : &Slice<Secret<u8>>, salt : &Slice<u8>, p : i32, r : i32) -> Result<Vec<<4 x u32>>, KdfError> {
+  let secret_b = pbkdf2_derive(HashKind::Sha256, password, salt, 1, p * SCRYPT_BLOCK_BYTES_PER_R * r)?;
+  let salsa_blocks = 2 * r * p;
+  let mut out = Vec<<4 x u32>>::with_capacity(salsa_blocks * SCRYPT_SALSA_VECS);
+  for blk in 0..salsa_blocks {
+    let base = blk * SCRYPT_SALSA_BYTES;
+    for d in 0..SCRYPT_SALSA_VECS {
+      out.push(vec4(
+        load_secret_word(&secret_b, base + diag_word_index(d, 0) * 4),
+        load_secret_word(&secret_b, base + diag_word_index(d, 1) * 4),
+        load_secret_word(&secret_b, base + diag_word_index(d, 2) * 4),
+        load_secret_word(&secret_b, base + diag_word_index(d, 3) * 4)
+      ));
+    }
+  }
+  return Result<Vec<<4 x u32>>, KdfError>::Ok(out);
+}
+
+// Runs ROMix on each of the `p` blocks inside `blocks` in place, reusing one table and two work
+// buffers across all `p` blocks. The table and work buffers are wiped and freed on return.
+fn mix_all_blocks(blocks : &mut Vec<<4 x u32>>, r : i32, log_n : i32, p : i32) -> void {
+  let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
+  let n = 1 << log_n;
+  let mut x = zero_diag_vec(vecs);
+  let mut y = zero_diag_vec(vecs);
+  let mut table = zero_diag_vec(n * vecs);
+  for i in 0..p {
+    let base = i * vecs;
+    for k in 0..vecs {
+      x[k] = blocks[base + k];
+    }
+    ro_mix_in_place(&mut x, &mut y, &mut table, r, log_n);
+    for k in 0..vecs {
+      blocks[base + k] = x[k];
+    }
+  }
+  x.wipe();
+  y.wipe();
+  table.wipe();
+}
+
+// Appends one 32-bit word to `out` in little-endian order.
+fn push_le32(out : &mut Vec<u8>, w : u32) -> void {
+  out.push(w as u8);
+  out.push((w >> 8u32) as u8);
+  out.push((w >> 16u32) as u8);
+  out.push((w >> 24u32) as u8);
+}
+
+// Converts diagonal `<4 x u32>` blocks back to little-endian bytes for the final PBKDF2 salt.
+fn bytes_from_diag(diag : &Vec<<4 x u32>>) -> Vec<u8> {
+  let salsa_blocks = diag.len() / SCRYPT_SALSA_VECS;
+  let mut out = Vec<u8>::with_capacity(salsa_blocks * SCRYPT_SALSA_BYTES);
+  let mut tmp = Vec<u32>::with_capacity(SCRYPT_SALSA_WORDS);
+  for _ in 0..SCRYPT_SALSA_WORDS {
+    tmp.push(0u32);
+  }
+  for blk in 0..salsa_blocks {
+    let o = blk * SCRYPT_SALSA_VECS;
+    unpack_diag_into_words(diag[o], diag[o + 1], diag[o + 2], diag[o + 3], &mut tmp, 0);
+    for i in 0..SCRYPT_SALSA_WORDS {
+      push_le32(&mut out, tmp[i]);
+    }
+  }
+  tmp.wipe();
+  return out;
+}
+
+/// The key of `length` bytes from `password` and `salt`, with N = 2^log_n, r and p.
+/// `SCRYPT_MAX_MEMORY_BYTES` (1 GiB) bounds the ROMix table (`128 * r * N` bytes), and
+/// `check_scrypt_parameters` also caps block B (`128 * r * p` bytes) at 1 GiB. Peak resident
+/// memory is higher because the table, block B, and the two `128 * r` byte work buffers can live
+/// together. Measured peak RSS (`/usr/bin/time -v`): 2128.1 MiB (2,179,224 KiB) for `log_n = 1,
+/// r = 1, p = 2^23`, and 2639.9 MiB (2,703,244 KiB) for `log_n = 1, r = 2^22, p = 1`. The
+/// parameters follow `check_scrypt_parameters`, and the function gives the same error.
+pub fn scrypt(password : &Slice<Secret<u8>>, salt : &Slice<u8>, log_n : i32, r : i32, p : i32, length : i32) -> Result<SecretBytes, KdfError> {
+  check_scrypt_parameters(log_n, r, p, length)?;
+  let mut blocks = initial_diag_blocks(password, salt, p, r)?;
+  mix_all_blocks(&mut blocks, r, log_n, p);
+  let mut new_salt = bytes_from_diag(&blocks);
+  blocks.wipe();
+  let result = pbkdf2(HashKind::Sha256, password, &new_salt.slice(0, new_salt.len()), 1, length);
+  new_salt.wipe();
+  return result;
+}

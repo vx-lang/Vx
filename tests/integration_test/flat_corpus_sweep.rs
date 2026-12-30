@@ -287,8 +287,12 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx", // needs --package
         "frontend/pass/packages/vx_crypto_chacha20.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scrypt.vx",      // needs --package
+        "frontend/pass/packages/vx_crypto_scrypt_at_its_memory_limit.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
         "frontend/pass/packages/vx_pqc_hybrid.vx",         // needs --package

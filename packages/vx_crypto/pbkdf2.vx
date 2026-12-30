@@ -1,0 +1,134 @@
+//===- pbkdf2.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// PBKDF2: a key from a password, with HMAC as the pseudorandom function.
+// Sources: RFC 8018 section 5.2 (the steps), RFC 7914 section 11 (test vectors),
+// golang.org/x/crypto at 9fdfd382df7f (pbkdf2/pbkdf2_test.go "sha256TestVectors", BSD-3-Clause,
+// Copyright The Go Authors), Wycheproof at cb2308fa39a7 (Apache-2.0, pbkdf2_hmacsha256_test and
+// pbkdf2_hmacsha512_test). The test program for scrypt reads all of them.
+// Design follows: the interface of golang.org/x/crypto/pbkdf2 at 9fdfd382df7f (BSD-3-Clause,
+// Copyright The Go Authors): one function with a password, a salt, a count and a length. The code
+// itself comes from RFC 8018 section 5.2 only.
+//
+// DK = T_1 || T_2 || ... and T_i = U_1 xor U_2 xor ... xor U_c, where U_1 = HMAC(P, S || INT(i))
+// and U_j = HMAC(P, U_(j-1)). INT(i) is the number i in 4 bytes, the highest byte first.
+//
+// The code gives each U_j to the next HMAC as plain bytes, so it calls `declassify` in one place:
+// `copy_plain_bytes`. Only a SHA-2 hash reads those bytes. SHA-2 has no branch and no index on its
+// input, so the hash takes the same time for each value. Nothing else reads them.
+//
+// Each PBKDF2 round recomputes the HMAC key state, and a saved key state waits on Vx #6087.
+//===----------------------------------------------------------------------===//
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::hmac;
+
+/// What can go wrong with PBKDF2 and scrypt. The enum has no data, so `==` works on it.
+pub enum KdfError {
+  // A number is out of its range: for example, an iteration count below 1.
+  BadParameters,
+  // The memory that scrypt needs is more than `SCRYPT_MAX_MEMORY_BYTES`.
+  TooMuchMemory,
+}
+
+impl Copy for KdfError {}
+
+/// The most bytes that public `pbkdf2` or `scrypt` gives, 4 MiB. RFC 8018 allows (2^32 - 1)
+/// blocks of the hash, which makes no sense as a derived key.
+pub const PBKDF2_MAX_OUTPUT_BYTES : i32 = 4194304;
+
+// The most bytes that the package-internal helper `pbkdf2_derive` gives, 1 GiB. scrypt calls it
+// for block B of 128 * r * p bytes, up to `SCRYPT_MAX_MEMORY_BYTES`.
+const PBKDF2_MAX_INTERNAL_BYTES : i32 = 1073741824;
+
+// The length of INT(i) in RFC 8018 section 5.2, in bytes.
+const PBKDF2_COUNTER_BYTES : i32 = 4;
+
+// Writes the block number INT(i) into the 4-byte buffer `out`, the highest byte first. Works for
+// every positive `i` in `i32`, including block numbers of 2^24 and above.
+fn write_block_number(out : &mut Vec<u8>, i : i32) -> void {
+  let n = i as u32;
+  out[0] = (n >> 24u32) as u8;
+  out[1] = (n >> 16u32) as u8;
+  out[2] = (n >> 8u32) as u8;
+  out[3] = n as u8;
+}
+
+// Copies the bytes of `s` into `dst` as plain bytes, for the next HMAC.
+// This function declassifies the bytes. Only a SHA-2 hash reads them, and SHA-2 has no branch and
+// no index on its input, so the hash takes the same time for each value.
+fn copy_plain_bytes(s : &SecretBytes, dst : &mut Vec<u8>) -> void {
+  for i in 0..s.len() {
+    dst[i] = s[i].declassify();
+  }
+}
+
+// Package-internal PBKDF2 helper allowing output up to `PBKDF2_MAX_INTERNAL_BYTES` (1 GiB).
+// `scrypt` calls it for its initial `128 * r * p` byte block B, which can exceed
+// `PBKDF2_MAX_OUTPUT_BYTES`.
+pkg fn pbkdf2_derive(kind : HashKind, password : &Slice<Secret<u8>>, salt : &Slice<u8>, iterations : i32, length : i32) -> Result<SecretBytes, KdfError> {
+  if iterations < 1 || length < 1 || length > PBKDF2_MAX_INTERNAL_BYTES {
+    return Result<SecretBytes, KdfError>::Err(KdfError::BadParameters);
+  }
+  let hash_bytes = output_bytes(kind);
+  let blocks = (length - 1) / hash_bytes + 1;
+  // One HMAC state and reused buffers for all blocks and rounds.
+  let mut mac = Hmac::new(kind, password);
+  let mut out = Vec<Secret<u8>>::with_capacity(length);
+  let mut counter = Vec<u8>::with_capacity(PBKDF2_COUNTER_BYTES);
+  for _ in 0..PBKDF2_COUNTER_BYTES {
+    counter.push(0u8);
+  }
+  let mut total = Vec<Secret<u8>>::with_capacity(hash_bytes);
+  let mut plain = Vec<u8>::with_capacity(hash_bytes);
+  for _ in 0..hash_bytes {
+    total.push(secret(0u8));
+    plain.push(0u8);
+  }
+  for block in 1..blocks + 1 {
+    mac.reset();
+    mac.update(salt).unwrap();
+    write_block_number(&mut counter, block);
+    mac.update(&counter.slice(0, PBKDF2_COUNTER_BYTES)).unwrap();
+    // U_1. `total` holds T_i: the xor of U_1 to U_c.
+    let mut u = mac.finish().unwrap();
+    for k in 0..hash_bytes {
+      total[k] = u[k];
+    }
+    for _round in 1..iterations {
+      copy_plain_bytes(&u, &mut plain);
+      mac.reset();
+      mac.update(&plain.slice(0, hash_bytes)).unwrap();
+      // The old `u` is dropped here, and its drop sets its bytes to 0.
+      u = mac.finish().unwrap();
+      for k in 0..hash_bytes {
+        total[k] = total[k] ^ u[k];
+      }
+    }
+    let remaining = length - out.len();
+    let take = if remaining < hash_bytes { remaining } else { hash_bytes };
+    for k in 0..take {
+      out.push(total[k]);
+    }
+  }
+  plain.wipe();
+  total.wipe();
+  return Result<SecretBytes, KdfError>::Ok(SecretBytes::from_vec(out));
+}
+
+/// The key of `length` bytes from `password` and `salt` after `iterations` rounds of HMAC with the
+/// hash `kind`. It gives `BadParameters` when `iterations` is below 1, or when `length` is below 1
+/// or above `PBKDF2_MAX_OUTPUT_BYTES`. The salt can have any length, also 0.
+pub fn pbkdf2(kind : HashKind, password : &Slice<Secret<u8>>, salt : &Slice<u8>, iterations : i32, length : i32) -> Result<SecretBytes, KdfError> {
+  if iterations < 1 || length < 1 || length > PBKDF2_MAX_OUTPUT_BYTES {
+    return Result<SecretBytes, KdfError>::Err(KdfError::BadParameters);
+  }
+  return pbkdf2_derive(kind, password, salt, iterations, length);
+}
