@@ -1,0 +1,74 @@
+//===- a_from_call_with_several_impls_picks_one_by_the_argument_type.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Celsius` has four `From` impls, so a call `Celsius::from(x)` picks one by the type of `x`.
+// Each call here gives a different number, so a wrong impl prints a wrong number. With `-j 2`,
+// a struct literal argument and a generic struct argument were refused with E3036. A reference
+// argument was refused in every compile.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}a struct literal: 100{{$}}
+// CHECK: {{^}}a reference: 10{{$}}
+// CHECK: {{^}}a generic struct: 5{{$}}
+// CHECK: {{^}}a number: 7{{$}}
+
+import core::convert;
+
+struct Fahrenheit {
+  degrees : i32,
+}
+
+struct Kelvin {
+  degrees : i32,
+}
+
+struct Reading<T> {
+  value : T,
+}
+
+struct Celsius {
+  degrees : i32,
+}
+
+impl From<Fahrenheit> for Celsius {
+  fn from(f : Fahrenheit) -> Celsius {
+    return Celsius { degrees: (f.degrees - 32) * 5 / 9 };
+  }
+}
+
+impl From<&Kelvin> for Celsius {
+  fn from(k : &Kelvin) -> Celsius {
+    return Celsius { degrees: k.degrees - 273 };
+  }
+}
+
+impl From<Reading<Fahrenheit>> for Celsius {
+  fn from(r : Reading<Fahrenheit>) -> Celsius {
+    return Celsius { degrees: (r.value.degrees - 32) * 5 / 9 };
+  }
+}
+
+impl From<i32> for Celsius {
+  fn from(d : i32) -> Celsius {
+    return Celsius { degrees: d };
+  }
+}
+
+fn main() -> i32 {
+  let hot = Celsius::from(Fahrenheit { degrees: 212 });
+  println!("a struct literal: {}", hot.degrees);
+  let k = Kelvin { degrees: 283 };
+  let cool = Celsius::from(&k);
+  println!("a reference: {}", cool.degrees);
+  let cold = Celsius::from(Reading { value: Fahrenheit { degrees: 41 } });
+  println!("a generic struct: {}", cold.degrees);
+  let mild = Celsius::from(7);
+  println!("a number: {}", mild.degrees);
+  return 0;
+}
