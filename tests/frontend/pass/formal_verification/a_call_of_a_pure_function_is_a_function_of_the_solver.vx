@@ -9,7 +9,7 @@
 // QUERY-DAG: (set-logic QF_UFLIA)
 // QUERY-DAG: (set-logic QF_UFNIA)
 // QUERY-DAG: (declare-fun |$fn:small| (Int) Int)
-// QUERY-DAG: (assert (= |$call_0| (|$fn:small| |i|)))
+// QUERY-DAG: (assert (= |$call_0| (|$fn:small| |i@{{[0-9]+}}|)))
 // ONCE-NOT: $fn:once
 
 fn small(x : i64) -> u8 {

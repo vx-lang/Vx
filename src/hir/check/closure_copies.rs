@@ -19,40 +19,44 @@ use super::super::*;
 #[derive(Clone)]
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
-    closure: String,
+    closure: crate::hir::env::Holder,
     /// The copied variable.
     local: crate::syntax::LocalId,
     line: usize,
 }
 
 impl TypeChecker<'_> {
-    /// The closure in `let closure = |..| ..` at `at` copied `copied`, the captures that it does
-    /// not move.
+    /// The closure in `let closure = |..| ..` at `at` copied the variables `copied`, the captures
+    /// that it does not move.
     pub(crate) fn note_closure_copies(
         &mut self,
-        closure: String,
-        copied: &[String],
+        closure: crate::hir::env::Holder,
+        copied: &[crate::syntax::LocalId],
         at: &crate::syntax::Span,
     ) {
-        for name in copied {
-            if let Some(local) = self.local_of(name) {
-                self.closure_copies.push(ClosureCopy {
-                    closure: closure.clone(),
-                    local,
-                    line: at.line,
-                });
-            }
+        for &local in copied {
+            self.closure_copies.push(ClosureCopy {
+                closure: closure.clone(),
+                local,
+                line: at.line,
+            });
         }
     }
 
-    /// W1034: the program writes `name`, and a closure that copied `name` is used later.
-    pub(crate) fn warn_write_to_closure_copy(&mut self, name: &str, at: &crate::syntax::Span) {
+    /// W1034: the program writes the variable of `root`, and a closure that copied it is used
+    /// later.
+    pub(crate) fn warn_write_to_closure_copy(
+        &mut self,
+        root: &crate::syntax::IdentifierExpr,
+        at: &crate::syntax::Span,
+    ) {
         if self.speculating || self.closure_copies.is_empty() {
             return;
         }
-        let Some(local) = self.local_of(name) else {
+        let Some(local) = self.local_of_use(root) else {
             return;
         };
+        let name = &root.name;
         let Some(c) = (self.closure_copies.iter())
             .find(|c| c.local == local && self.borrow.is_variable_used_after(&c.closure))
         else {
@@ -62,7 +66,7 @@ impl TypeChecker<'_> {
             "the closure in '{}' copied '{name}' on line {}, so the closure does not see this \
              write. A later release makes this an error. Write '{name}' before the closure, or \
              copy the value into a new variable for the closure",
-            c.closure, c.line
+            c.closure.name, c.line
         );
         self.errors.warn(
             crate::diagnostic::DiagnosticCode::W1034,

@@ -85,8 +85,8 @@ pub(crate) struct Tail<'c> {
     pub counted: usize,
     /// The body of the outer loop of a group, which lowers only its inner loop, by its address.
     pub outer_body: Option<usize>,
-    /// The variable of the outer loop of a group, and its range.
-    pub group: Option<(crate::symbol::Symbol, syntax::RangeExpr)>,
+    /// A use of the variable of the outer loop of a group, and its range.
+    pub group: Option<(syntax::IdentifierExpr, syntax::RangeExpr)>,
     /// The range of the loop whose passes count.
     pub range: syntax::RangeExpr,
     pub count: Value<'c, 'c>,
@@ -1077,7 +1077,7 @@ pub(crate) fn lower_count<'c>(
             let (start, _, b) = gen.generate_expr(&r.start, b)?;
             block = b;
             let groups = binary(gen, block, "arith.subi", end, start)?;
-            (groups, Some((o.iter.as_str().into(), r)))
+            (groups, Some((o.index_use(), r)))
         }
         None => (constant(gen, block, 1)?, None),
     };
@@ -1278,8 +1278,8 @@ fn arrive<'c>(
         .flag
         .ok_or_else(|| LowerError::from("an arrival with no flag".to_string()))?;
     let group = match group_of {
-        Some((name, r)) => {
-            let id = Expr::Identifier(syntax::IdentifierExpr::new(name, r.span));
+        Some((index, r)) => {
+            let id = Expr::Identifier(index);
             let (outer, _, b) = gen.generate_expr(&id, block)?;
             let (start, _, b) = gen.generate_expr(&r.start, b)?;
             block = b;

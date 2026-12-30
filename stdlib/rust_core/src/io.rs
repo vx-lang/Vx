@@ -256,6 +256,20 @@ pub extern "C" fn vx_print_str(piece: *const libc::c_char) -> i32 {
     0
 }
 
+/// Print the `len` bytes at `ptr`. The code generators call it to print a Vx `String`, whose
+/// bytes are UTF-8 and have no NUL at the end.
+#[no_mangle]
+pub extern "C" fn vx_print_bytes(ptr: *const u8, len: i32) -> i32 {
+    assert!(len >= 0, "vx_print_bytes: negative length {len}");
+    if len == 0 {
+        return 0;
+    }
+    assert!(!ptr.is_null(), "vx_print_bytes: null bytes");
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    lines::print(&String::from_utf8_lossy(bytes));
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn vx_println() -> i32 {
     lines::print("\n");

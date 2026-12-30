@@ -1,0 +1,63 @@
+//===- a_call_of_a_later_closure_of_the_same_name_does_not_use_the_first.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure that changes `x` holds `x` until its last use. Here a later `let f` gives the name
+// `f` to a second closure, and a branch or a loop calls it. That call does not use the first
+// closure, so the condition can read `x`.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5 6 3{{$}}
+
+fn in_an_if() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  let f = || 5;
+  if x > 0 {
+    return f();
+  }
+  return 0;
+}
+
+fn in_a_match() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  let f = || 6;
+  let y = match x {
+    2 => {
+      f()
+    }
+    _ => {
+      0
+    }
+  };
+  return y;
+}
+
+fn in_a_while_loop() -> i32 {
+  let mut x = 1;
+  let f = || {
+    x += 1;
+  };
+  f();
+  let f = || 1;
+  while x < 3 {
+    x += f();
+  }
+  return x;
+}
+
+fn main() -> i32 {
+  println!("{} {} {}", in_an_if(), in_a_match(), in_a_while_loop());
+  return 0;
+}

@@ -1,0 +1,660 @@
+//===- linked_list.vx - Vx Standard Library ------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `LinkedList<T>` is a doubly linked list. Its nodes live in two vectors and point at each other
+// by index, so this file needs no `unsafe`. A `ListRef<T>` names one node. It holds the generation
+// of its slot, so a handle to a removed node never names the node that takes the slot next. The
+// method names follow Rust's `LinkedList`.
+
+import core::convert;
+import core::default;
+import core::iter::traits;
+import core::marker;
+import core::mem;
+import core::option;
+import std::vec;
+
+const LINKED_LIST_NO_NODE : i32 = -1;
+
+/// The place of a node in a `LinkedList<T>`.
+///
+/// A `ListRef` holds an index and a generation, so it holds no borrow of its list. A handle from
+/// another list can name a node of this list when both lists have a live node at the same index
+/// and generation, as an `ArenaRef` can.
+pub struct ListRef<T> {
+  index : i32,
+  generation : u64,
+}
+
+impl<T> Copy for ListRef<T> {}
+
+struct ListLink {
+  prev : i32,
+  next : i32,
+  generation : u64,
+}
+
+impl Copy for ListLink {}
+
+/// Stops the program for a `ListRef` that names no live node of this list.
+fn list_no_node(method : *const i8) -> ! {
+  eprintln!("LinkedList::{}: the handle names no node of this list", method);
+  panic("LinkedList: the handle names no node of this list");
+}
+
+/// A doubly linked list of `T` stored in two vectors linked by index.
+///
+/// Live nodes form one chain from `head` to `tail` through `next` and backwards through `prev`.
+/// Free slots form a chain from `free` through `next`. Freeing a slot adds 1 to its generation,
+/// so old handles to that slot never match again.
+pub struct LinkedList<T> {
+  values : Vec<Option<T>>,
+  links : Vec<ListLink>,
+  head : i32,
+  tail : i32,
+  free : i32,
+  len : i32,
+}
+
+impl<T> LinkedList<T> {
+  /// An empty list.
+  pub fn new() -> LinkedList<T> {
+    return LinkedList<T> {
+      values : Vec<Option<T>>::new(),
+      links : Vec<ListLink>::new(),
+      head : LINKED_LIST_NO_NODE,
+      tail : LINKED_LIST_NO_NODE,
+      free : LINKED_LIST_NO_NODE,
+      len : 0
+    };
+  }
+
+  /// An empty list with room for `capacity` nodes before it has to grow.
+  ///
+  /// # Panics
+  ///
+  /// When `capacity` is negative.
+  pub fn with_capacity(capacity : i32) -> LinkedList<T> {
+    return LinkedList<T> {
+      values : Vec<Option<T>>::with_capacity(capacity),
+      links : Vec<ListLink>::with_capacity(capacity),
+      head : LINKED_LIST_NO_NODE,
+      tail : LINKED_LIST_NO_NODE,
+      free : LINKED_LIST_NO_NODE,
+      len : 0
+    };
+  }
+
+  /// How many nodes the list holds.
+  pub fn len(self : &LinkedList<T>) -> i32 {
+    return self.len;
+  }
+
+  /// Whether the list holds no nodes.
+  pub fn is_empty(self : &LinkedList<T>) -> bool {
+    return self.len == 0;
+  }
+
+  fn make_ref(self : &LinkedList<T>, idx : i32) -> ListRef<T> {
+    return ListRef<T> {
+      index : idx,
+      generation : self.links.get(idx).generation
+    };
+  }
+
+  fn alloc_slot(self : &mut LinkedList<T>, value : T) -> i32 {
+    if self.free != LINKED_LIST_NO_NODE {
+      let idx = self.free;
+      self.free = self.links.get(idx).next;
+      self.values.set(idx, Option<T>::Some(value));
+      self.links[idx].prev = LINKED_LIST_NO_NODE;
+      self.links[idx].next = LINKED_LIST_NO_NODE;
+      return idx;
+    }
+    let idx = self.values.len();
+    self.values.push(Option<T>::Some(value));
+    self.links.push(ListLink {
+      prev : LINKED_LIST_NO_NODE,
+      next : LINKED_LIST_NO_NODE,
+      generation : 0u64
+    });
+    return idx;
+  }
+
+  fn free_slot(self : &mut LinkedList<T>, idx : i32) -> T {
+    let val = self.values[idx].take().unwrap();
+    let next_gen = self.links.get(idx).generation + 1u64;
+    self.links[idx] = ListLink {
+      prev : LINKED_LIST_NO_NODE,
+      next : self.free,
+      generation : next_gen
+    };
+    self.free = idx;
+    return val;
+  }
+
+  fn unlink(self : &mut LinkedList<T>, idx : i32) -> void {
+    let link = self.links.get(idx);
+    if link.prev != LINKED_LIST_NO_NODE {
+      self.links[link.prev].next = link.next;
+    } else {
+      self.head = link.next;
+    }
+    if link.next != LINKED_LIST_NO_NODE {
+      self.links[link.next].prev = link.prev;
+    } else {
+      self.tail = link.prev;
+    }
+    self.links[idx].prev = LINKED_LIST_NO_NODE;
+    self.links[idx].next = LINKED_LIST_NO_NODE;
+  }
+
+  fn link_front(self : &mut LinkedList<T>, idx : i32) -> void {
+    let old_head = self.head;
+    self.links[idx].prev = LINKED_LIST_NO_NODE;
+    self.links[idx].next = old_head;
+    if old_head != LINKED_LIST_NO_NODE {
+      self.links[old_head].prev = idx;
+    } else {
+      self.tail = idx;
+    }
+    self.head = idx;
+  }
+
+  fn link_back(self : &mut LinkedList<T>, idx : i32) -> void {
+    let old_tail = self.tail;
+    self.links[idx].prev = old_tail;
+    self.links[idx].next = LINKED_LIST_NO_NODE;
+    if old_tail != LINKED_LIST_NO_NODE {
+      self.links[old_tail].next = idx;
+    } else {
+      self.head = idx;
+    }
+    self.tail = idx;
+  }
+
+  /// Drops every value front to back and leaves the list empty.
+  ///
+  /// The slots stay available for reuse, and their generations increase by 1 so old handles
+  /// never match again.
+  pub fn clear(self : &mut LinkedList<T>) -> void {
+    let mut cur = self.head;
+    self.head = LINKED_LIST_NO_NODE;
+    self.tail = LINKED_LIST_NO_NODE;
+    self.len = 0;
+    while cur != LINKED_LIST_NO_NODE {
+      let next = self.links.get(cur).next;
+      let val = self.free_slot(cur);
+      drop(val);
+      cur = next;
+    }
+  }
+
+  /// Pushes `value` onto the front of the list and returns its handle.
+  pub fn push_front(self : &mut LinkedList<T>, value : T) -> ListRef<T> {
+    let idx = self.alloc_slot(value);
+    self.link_front(idx);
+    self.len = self.len + 1;
+    return self.make_ref(idx);
+  }
+
+  /// Pushes `value` onto the back of the list and returns its handle.
+  pub fn push_back(self : &mut LinkedList<T>, value : T) -> ListRef<T> {
+    let idx = self.alloc_slot(value);
+    self.link_back(idx);
+    self.len = self.len + 1;
+    return self.make_ref(idx);
+  }
+
+  /// Removes the front value and returns it, or `None` when the list is empty.
+  pub fn pop_front(self : &mut LinkedList<T>) -> Option<T> {
+    if self.head == LINKED_LIST_NO_NODE {
+      return Option<T>::None();
+    }
+    let idx = self.head;
+    self.unlink(idx);
+    self.len = self.len - 1;
+    return Option<T>::Some(self.free_slot(idx));
+  }
+
+  /// Removes the back value and returns it, or `None` when the list is empty.
+  pub fn pop_back(self : &mut LinkedList<T>) -> Option<T> {
+    if self.tail == LINKED_LIST_NO_NODE {
+      return Option<T>::None();
+    }
+    let idx = self.tail;
+    self.unlink(idx);
+    self.len = self.len - 1;
+    return Option<T>::Some(self.free_slot(idx));
+  }
+
+  /// A reference to the front value, or `None` when the list is empty.
+  pub fn front(self : &LinkedList<T>) -> Option<&T> {
+    if self.head == LINKED_LIST_NO_NODE {
+      return Option<&T>::None();
+    }
+    return self.values.get_ref(self.head).as_ref();
+  }
+
+  /// A reference to the back value, or `None` when the list is empty.
+  pub fn back(self : &LinkedList<T>) -> Option<&T> {
+    if self.tail == LINKED_LIST_NO_NODE {
+      return Option<&T>::None();
+    }
+    return self.values.get_ref(self.tail).as_ref();
+  }
+
+  /// A mutable reference to the front value, or `None` when the list is empty.
+  pub fn front_mut(self : &mut LinkedList<T>) -> Option<&mut T> {
+    if self.head == LINKED_LIST_NO_NODE {
+      return Option<&mut T>::None();
+    }
+    return self.values[self.head].as_mut();
+  }
+
+  /// A mutable reference to the back value, or `None` when the list is empty.
+  pub fn back_mut(self : &mut LinkedList<T>) -> Option<&mut T> {
+    if self.tail == LINKED_LIST_NO_NODE {
+      return Option<&mut T>::None();
+    }
+    return self.values[self.tail].as_mut();
+  }
+
+  /// The handle of the front node, or `None` when the list is empty.
+  pub fn first(self : &LinkedList<T>) -> Option<ListRef<T>> {
+    if self.head == LINKED_LIST_NO_NODE {
+      return Option<ListRef<T>>::None();
+    }
+    return Option<ListRef<T>>::Some(self.make_ref(self.head));
+  }
+
+  /// The handle of the back node, or `None` when the list is empty.
+  pub fn last(self : &LinkedList<T>) -> Option<ListRef<T>> {
+    if self.tail == LINKED_LIST_NO_NODE {
+      return Option<ListRef<T>>::None();
+    }
+    return Option<ListRef<T>>::Some(self.make_ref(self.tail));
+  }
+
+  /// Whether `r` names a live node of this list.
+  ///
+  /// A handle from another list returns `true` when this list has a live node at the same index
+  /// and generation.
+  pub fn contains_ref(self : &LinkedList<T>, r : ListRef<T>) -> bool {
+    if r.index < 0 || r.index >= self.links.len() {
+      return false;
+    }
+    if self.values.get_ref(r.index).is_none() {
+      return false;
+    }
+    return self.links.get(r.index).generation == r.generation;
+  }
+
+  /// A reference to the value at `r`.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn get(self : &LinkedList<T>, r : ListRef<T>) -> &T {
+    if !self.contains_ref(r) {
+      list_no_node("get");
+    }
+    match self.values.get_ref(r.index) {
+      Option<T>::Some(v) => {
+        return v;
+      },
+      Option<T>::None() => {
+        list_no_node("get");
+      }
+    }
+  }
+
+  /// A mutable reference to the value at `r`.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn get_mut(self : &mut LinkedList<T>, r : ListRef<T>) -> &mut T {
+    if !self.contains_ref(r) {
+      list_no_node("get_mut");
+    }
+    match &mut self.values[r.index] {
+      Option<T>::Some(v) => {
+        return v;
+      },
+      Option<T>::None() => {
+        list_no_node("get_mut");
+      }
+    }
+  }
+
+  /// Removes the node at `r` and returns its value.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn remove(self : &mut LinkedList<T>, r : ListRef<T>) -> T {
+    if !self.contains_ref(r) {
+      list_no_node("remove");
+    }
+    self.unlink(r.index);
+    self.len = self.len - 1;
+    return self.free_slot(r.index);
+  }
+
+  /// Inserts `value` directly before `r` and returns the new handle.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn insert_before(self : &mut LinkedList<T>, r : ListRef<T>, value : T) -> ListRef<T> {
+    if !self.contains_ref(r) {
+      list_no_node("insert_before");
+    }
+    let idx = self.alloc_slot(value);
+    let target = r.index;
+    let before = self.links.get(target).prev;
+    self.links[idx].prev = before;
+    self.links[idx].next = target;
+    self.links[target].prev = idx;
+    if before != LINKED_LIST_NO_NODE {
+      self.links[before].next = idx;
+    } else {
+      self.head = idx;
+    }
+    self.len = self.len + 1;
+    return self.make_ref(idx);
+  }
+
+  /// Inserts `value` directly after `r` and returns the new handle.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn insert_after(self : &mut LinkedList<T>, r : ListRef<T>, value : T) -> ListRef<T> {
+    if !self.contains_ref(r) {
+      list_no_node("insert_after");
+    }
+    let idx = self.alloc_slot(value);
+    let target = r.index;
+    let after = self.links.get(target).next;
+    self.links[idx].prev = target;
+    self.links[idx].next = after;
+    self.links[target].next = idx;
+    if after != LINKED_LIST_NO_NODE {
+      self.links[after].prev = idx;
+    } else {
+      self.tail = idx;
+    }
+    self.len = self.len + 1;
+    return self.make_ref(idx);
+  }
+
+  /// Moves the node at `r` to the front of the list. Does nothing when `r` is already at the
+  /// front.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn move_to_front(self : &mut LinkedList<T>, r : ListRef<T>) -> void {
+    if !self.contains_ref(r) {
+      list_no_node("move_to_front");
+    }
+    if self.head == r.index {
+      return;
+    }
+    self.unlink(r.index);
+    self.link_front(r.index);
+  }
+
+  /// Moves the node at `r` to the back of the list. Does nothing when `r` is already at the
+  /// back.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn move_to_back(self : &mut LinkedList<T>, r : ListRef<T>) -> void {
+    if !self.contains_ref(r) {
+      list_no_node("move_to_back");
+    }
+    if self.tail == r.index {
+      return;
+    }
+    self.unlink(r.index);
+    self.link_back(r.index);
+  }
+
+  /// The handle of the node after `r`, or `None` when `r` is the last node.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn next(self : &LinkedList<T>, r : ListRef<T>) -> Option<ListRef<T>> {
+    if !self.contains_ref(r) {
+      list_no_node("next");
+    }
+    let idx = self.links.get(r.index).next;
+    if idx == LINKED_LIST_NO_NODE {
+      return Option<ListRef<T>>::None();
+    }
+    return Option<ListRef<T>>::Some(self.make_ref(idx));
+  }
+
+  /// The handle of the node before `r`, or `None` when `r` is the first node.
+  ///
+  /// # Panics
+  ///
+  /// When `r` names no live node of this list.
+  pub fn prev(self : &LinkedList<T>, r : ListRef<T>) -> Option<ListRef<T>> {
+    if !self.contains_ref(r) {
+      list_no_node("prev");
+    }
+    let idx = self.links.get(r.index).prev;
+    if idx == LINKED_LIST_NO_NODE {
+      return Option<ListRef<T>>::None();
+    }
+    return Option<ListRef<T>>::Some(self.make_ref(idx));
+  }
+
+  /// An iterator over references to the values, front to back.
+  pub fn iter(self : &LinkedList<T>) -> ListIter<T> {
+    return ListIter<T> {
+      list : self,
+      front : self.head,
+      back : self.tail,
+      remaining : self.len
+    };
+  }
+
+  /// An iterator over mutable references to the values, front to back.
+  pub fn iter_mut(self : &mut LinkedList<T>) -> ListIterMut<T> {
+    let h = self.head;
+    let t = self.tail;
+    let n = self.len;
+    return ListIterMut<T> {
+      list : self,
+      front : h,
+      back : t,
+      remaining : n
+    };
+  }
+}
+
+impl<T> Drop for LinkedList<T> {
+  /// Drops every value front to back, then lets the vectors release their buffers.
+  fn drop(self : &mut LinkedList<T>) -> void {
+    self.clear();
+  }
+}
+
+impl<T> Default for LinkedList<T> {
+  /// An empty `LinkedList`, as `new` makes.
+  fn default() -> LinkedList<T> {
+    return LinkedList<T>::new();
+  }
+}
+
+impl<T> IntoIterator for LinkedList<T> {
+  type Item = T;
+  type IntoIter = ListIntoIter<T>;
+
+  /// An iterator that owns the list and hands out its values from either end.
+  fn into_iter(self : LinkedList<T>) -> ListIntoIter<T> {
+    return ListIntoIter<T> { list : self };
+  }
+}
+
+impl<T> FromIterator<T> for LinkedList<T> {
+  /// A new `LinkedList` holding every item `iter` has left, pushed onto the back.
+  fn from_iter<I : Iterator>(iter : I) -> LinkedList<T> {
+    let mut out = LinkedList<T>::new();
+    let mut it = iter;
+    loop {
+      let step = it.next();
+      if step.is_none() {
+        break;
+      }
+      let _r = out.push_back(step.unwrap());
+    }
+    return out;
+  }
+}
+
+impl<T> Extend<T> for LinkedList<T> {
+  /// Appends every item `iter` has left to the back of the list.
+  fn extend<I : Iterator>(self : &mut LinkedList<T>, iter : I) -> i32 {
+    let mut it = iter;
+    loop {
+      let step = it.next();
+      if step.is_none() {
+        break;
+      }
+      let _r = self.push_back(step.unwrap());
+    }
+    return 0;
+  }
+
+  /// Appends one item to the back of the list.
+  fn extend_one(self : &mut LinkedList<T>, item : T) -> i32 {
+    let _r = self.push_back(item);
+    return 0;
+  }
+}
+
+/// An iterator over references to a `LinkedList<T>`'s values.
+pub struct ListIter<T> {
+  list : &LinkedList<T>,
+  front : i32,
+  back : i32,
+  remaining : i32,
+}
+
+impl<T> Iterator for ListIter<T> {
+  type Item = &T;
+
+  /// A reference to the next value from the front, or `None` once the two ends meet.
+  fn next(self : &mut ListIter<T>) -> Option<&T> {
+    if self.remaining == 0 {
+      return Option<&T>::None();
+    }
+    let idx = self.front;
+    self.front = self.list.links.get(idx).next;
+    self.remaining = self.remaining - 1;
+    return self.list.values.get_ref(idx).as_ref();
+  }
+}
+
+impl<T> DoubleEndedIterator for ListIter<T> {
+  /// A reference to the next value from the back, or `None` once the two ends meet.
+  fn next_back(self : &mut ListIter<T>) -> Option<&T> {
+    if self.remaining == 0 {
+      return Option<&T>::None();
+    }
+    let idx = self.back;
+    self.back = self.list.links.get(idx).prev;
+    self.remaining = self.remaining - 1;
+    return self.list.values.get_ref(idx).as_ref();
+  }
+}
+
+impl<T> ExactSizeIterator for ListIter<T> {
+  /// How many values are left between the two ends.
+  fn len(self : &ListIter<T>) -> i64 {
+    return i64::from(self.remaining);
+  }
+}
+
+/// An iterator over mutable references to a `LinkedList<T>`'s values.
+pub struct ListIterMut<T> {
+  list : &mut LinkedList<T>,
+  front : i32,
+  back : i32,
+  remaining : i32,
+}
+
+impl<T> Iterator for ListIterMut<T> {
+  type Item = &mut T;
+
+  /// A mutable reference to the next value from the front, or `None` once the two ends meet.
+  fn next(self : &mut ListIterMut<T>) -> Option<&mut T> {
+    if self.remaining == 0 {
+      return Option<&mut T>::None();
+    }
+    let idx = self.front;
+    self.front = self.list.links.get(idx).next;
+    self.remaining = self.remaining - 1;
+    return self.list.values[idx].as_mut();
+  }
+}
+
+impl<T> DoubleEndedIterator for ListIterMut<T> {
+  /// A mutable reference to the next value from the back, or `None` once the two ends meet.
+  fn next_back(self : &mut ListIterMut<T>) -> Option<&mut T> {
+    if self.remaining == 0 {
+      return Option<&mut T>::None();
+    }
+    let idx = self.back;
+    self.back = self.list.links.get(idx).prev;
+    self.remaining = self.remaining - 1;
+    return self.list.values[idx].as_mut();
+  }
+}
+
+impl<T> ExactSizeIterator for ListIterMut<T> {
+  /// How many values are left between the two ends.
+  fn len(self : &ListIterMut<T>) -> i64 {
+    return i64::from(self.remaining);
+  }
+}
+
+/// An iterator that owns a `LinkedList<T>` and hands out its values from either end.
+pub struct ListIntoIter<T> {
+  list : LinkedList<T>,
+}
+
+impl<T> Iterator for ListIntoIter<T> {
+  type Item = T;
+
+  /// The next value from the front, or `None` when no values are left.
+  fn next(self : &mut ListIntoIter<T>) -> Option<T> {
+    return self.list.pop_front();
+  }
+}
+
+impl<T> DoubleEndedIterator for ListIntoIter<T> {
+  /// The next value from the back, or `None` when no values are left.
+  fn next_back(self : &mut ListIntoIter<T>) -> Option<T> {
+    return self.list.pop_back();
+  }
+}
+
+impl<T> ExactSizeIterator for ListIntoIter<T> {
+  /// How many values are left in the list.
+  fn len(self : &ListIntoIter<T>) -> i64 {
+    return i64::from(self.list.len());
+  }
+}

@@ -2171,7 +2171,7 @@ fn lower_task_block<'c>(
                     ))
                 })
                 .collect();
-            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts)
+            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts, this.ret.as_deref())
                 || leaves_the_block(&this.stmts, false)
                 || leaves_the_block(&tail, false);
             let needs_exits = exits || this.fails_as.is_some();
@@ -4200,6 +4200,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         let FunctionCallExpr {
             owner_type_args: _,
             name,
+            local,
             args,
             type_args,
             by_the_compiler,
@@ -4812,10 +4813,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         }
 
         // A local that holds a function pointer hides a function of the same name, as it does in
-        // the checker.
-        let local_fn = gen.value_named(name).is_some()
+        // the checker. The numbering pass gives the call the ID of that local.
+        let callee_value = local.and_then(|l| gen.env.get(&l).copied());
+        let callee_type = local.and_then(|l| gen.ast_env.get(&l));
+        let local_fn = callee_value.is_some()
             && matches!(
-                gen.ast_type_named(name),
+                callee_type,
                 Some(syntax::Type::Function(..) | syntax::Type::Closure(..))
             );
         if let (false, Some((ret_ty, arg_tys))) = (local_fn, gen.functions.get(name).cloned()) {
@@ -4841,9 +4844,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 .add_attributes(&[(Identifier::new(gen.context, "callee"), name_attr.into())]);
             let reference = gen.returns_reference(name);
             finish_call(gen, current_b, builder, ret_ty, ret_slot, reference)
-        } else if let Some((ptr_val, func_ty)) = gen.value_named(name) {
+        } else if let Some((ptr_val, func_ty)) = callee_value {
+            let callee_type = local.and_then(|l| gen.ast_env.get(&l)).cloned();
             let is_closure = func_ty == closure_pair_ty(gen);
-            let params = match gen.ast_type_named(name) {
+            let params = match &callee_type {
                 Some(syntax::Type::Function(params, ..) | syntax::Type::Closure(params, _)) => {
                     params.clone()
                 }
@@ -4854,7 +4858,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let (actual_func_ty, ret_ty, reference, slotted) = if func_ty == gen.ptr_ty
                 || is_closure
             {
-                let ret = match gen.ast_type_named(name) {
+                let ret = match &callee_type {
                     Some(syntax::Type::Function(_, ret, _)) if !is_closure => ret.as_ref().clone(),
                     Some(syntax::Type::Closure(_, ret)) if is_closure => ret.as_ref().clone(),
                     _ => panic!("Missing signature for function pointer '{}'", name),
@@ -6240,58 +6244,58 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                 continue;
             }
 
-            let mut arg_ty = arg_ty;
             let mut arg_val = arg_val;
-            // A reference to a `String`, such as `&s` or `v.get_ref(0)`, is a pointer to it.
-            // The `String` is read through it, and printed as below.
-            let string_ty =
-                melior::ir::Type::parse(gen.context, r#"!llvm.struct<"String", (ptr)>"#)
-                    .ok_or_else(|| LowerError::from("the type of a String".to_string()))?;
-            let to_a_string = matches!(gen.infer_ast_type(arg),
-                Some(syntax::Type::Borrow { inner, .. })
-                    if matches!(&*inner, syntax::Type::Struct(n, _) if n.as_ref() == "String"));
-            if arg_ty == gen.ptr_ty && to_a_string {
-                let ty = string_ty;
-                arg_val = block
-                    .append_operation(
-                        OperationBuilder::new("llvm.load", gen.loc())
-                            .add_operands(&[arg_val])
-                            .add_results(&[ty])
-                            .build()?,
-                    )
-                    .result(0)?
-                    .into();
-                arg_ty = string_ty;
+            // A `String` prints its bytes: the `data` and `len` fields of its `bytes`, a
+            // `Vec<u8>`. A reference to a `String`, such as `&s` or `v.get_ref(0)`, is a pointer
+            // to it, and the `String` is read through it.
+            let string_ast_ty = match gen.infer_ast_type(arg) {
+                Some(syntax::Type::Borrow { inner, .. }) => Some(*inner),
+                Some(t) => Some(t),
+                None => None,
             }
-            if arg_ty == string_ty {
-                // A `String` prints through a NUL-terminated copy of its contents, freed after.
-                let handle = block
-                    .append_operation(
-                        OperationBuilder::new("llvm.extractvalue", gen.loc())
-                            .add_operands(&[arg_val])
-                            .add_results(&[gen.ptr_ty])
-                            .add_attributes(&[(
-                                Identifier::new(gen.context, "position"),
-                                Attribute::parse(gen.context, "array<i64: 0>").unwrap(),
-                            )])
-                            .build()?,
-                    )
-                    .result(0)?
-                    .into();
-                let c_str = super::call_runtime_fn(
-                    gen,
-                    block,
-                    "vx_string_as_c_str",
-                    &[(handle, gen.ptr_ty)],
-                    gen.ptr_ty,
-                )?;
+            .filter(|t| matches!(t, syntax::Type::Struct(n, _) if n.as_ref() == "String"));
+            if let Some(string_ast_ty) = string_ast_ty {
+                let string_ty = gen.lower_type(&string_ast_ty)?;
+                if arg_ty == gen.ptr_ty {
+                    arg_val = block
+                        .append_operation(
+                            OperationBuilder::new("llvm.load", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[string_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into();
+                } else if arg_ty != string_ty {
+                    return Err(LowerError::from(format!(
+                        "print expected a String, not a value of type {arg_ty}"
+                    )));
+                }
+                let field = |position: &str, ty: Type<'c>| -> Result<Value<'c, 'c>, LowerError> {
+                    Ok(block
+                        .append_operation(
+                            OperationBuilder::new("llvm.extractvalue", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[ty])
+                                .add_attributes(&[(
+                                    Identifier::new(gen.context, "position"),
+                                    Attribute::parse(gen.context, position).ok_or_else(|| {
+                                        LowerError::from("a field position of a String".to_string())
+                                    })?,
+                                )])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into())
+                };
+                let data = field("array<i64: 0, 0>", gen.ptr_ty)?;
+                let len = field("array<i64: 0, 1>", gen.i32_ty)?;
                 let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
-                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, ptr_ty)], i32_ty)?;
                 super::call_runtime_fn(
                     gen,
                     block,
-                    "vx_string_free_c_str",
-                    &[(c_str, ptr_ty)],
+                    "vx_print_bytes",
+                    &[(data, ptr_ty), (len, i32_ty)],
                     i32_ty,
                 )?;
                 continue;

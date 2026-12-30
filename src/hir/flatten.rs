@@ -32,8 +32,8 @@ use crate::session::LocalWorkerState;
 use crate::symbol::Symbol;
 use crate::syntax::scalar_of;
 use crate::syntax::{
-    BinaryOp, Dim, ElementType, Expr, Function, IdentifierExpr, LocalId, LocalInfo, LogicalOp,
-    NumberExpr, RelationalOp, Statement, Type, UnaryOp,
+    BinaryOp, Dim, ElementType, Expr, Function, IdentifierExpr, LocalId, LogicalOp, NumberExpr,
+    RelationalOp, Statement, Type, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -173,9 +173,15 @@ fn comptime_survivor(e: &crate::syntax::IfExpr) -> Option<&[Statement]> {
 /// Whether the body of a `tasks` block has a `return`, `break` or `continue` that leaves it.
 /// The checker puts a wait for the tasks before each one. A wait of a `tasks` block inside
 /// this one also counts.
-pub(crate) fn has_tasks_exit(stmts: &[Statement]) -> bool {
+pub(crate) fn has_tasks_exit(stmts: &[Statement], ret: Option<&Expr>) -> bool {
     let mut found = false;
-    crate::syntax::visit_exprs(stmts, &mut |e| found |= crate::syntax::is_tasks_wait(e));
+    let mut check = |e: &Expr| found |= crate::syntax::is_tasks_wait(e);
+
+    crate::syntax::visit_exprs(stmts, &mut check);
+    if let Some(expr) = ret {
+        crate::syntax::visit_expr(expr, &mut check);
+    }
+
     found
 }
 
@@ -197,8 +203,8 @@ enum PrintPiece {
     /// A float with this many decimals, from a `{:.N}`.
     Fixed(Val, u8),
     Value(Val),
-    /// A NUL-terminated copy of a `String`, which the runtime made and printing frees.
-    StringCopy(Val),
+    /// The bytes of a `String`: a pointer to them and their count.
+    StringBytes(Val, Val),
 }
 
 fn extents_agree(x: &str, y: &str) -> bool {
@@ -498,8 +504,6 @@ struct RegionLaunch<'a> {
 enum Undo {
     /// A local that the block declares. Its binding and its type end with the block.
     Declared(LocalId),
-    /// The local that a name found before the block declared another local of that name.
-    Name(Symbol, Option<LocalId>),
     /// The binding of an outer local before the block replaced it.
     Binding(LocalId, Option<Binding>),
 }
@@ -547,7 +551,15 @@ struct TaskBody {
 /// Lookups return `Some(None)` for untyped inner bindings so callers do not fall through to outer ones.
 #[derive(Default)]
 struct InferLocals {
-    entries: Vec<(Symbol, Option<LoweredTy>, Option<Type>)>,
+    entries: Vec<InferLocal>,
+}
+
+/// A variable that a `let` or a pattern declares in the expression whose type is inferred.
+struct InferLocal {
+    name: Symbol,
+    local: Option<LocalId>,
+    lowered: Option<LoweredTy>,
+    ast: Option<Type>,
 }
 
 impl InferLocals {
@@ -559,30 +571,42 @@ impl InferLocals {
         self.entries.truncate(mark);
     }
 
-    fn push(&mut self, name: Symbol, lowered: Option<LoweredTy>, ast: Option<Type>) {
-        self.entries.push((name, lowered, ast));
+    fn push(
+        &mut self,
+        name: Symbol,
+        local: Option<LocalId>,
+        lowered: Option<LoweredTy>,
+        ast: Option<Type>,
+    ) {
+        self.entries.push(InferLocal {
+            name,
+            local,
+            lowered,
+            ast,
+        });
     }
 
-    fn lookup_lowered(&self, name: &Symbol) -> Option<Option<&LoweredTy>> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, ty, _)| ty.as_ref())
+    /// The variable that a use of `name` with the local `local` names. A use with a local finds
+    /// that local. A use with no local finds the nearest variable of its name.
+    fn find(&self, name: &Symbol, local: Option<LocalId>) -> Option<&InferLocal> {
+        (self.entries.iter().rev()).find(|e| match local {
+            Some(_) => e.local == local,
+            None => &e.name == name,
+        })
     }
 
-    fn lookup_ast(&self, name: &Symbol) -> Option<Option<&Type>> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, _, ty)| ty.as_ref())
+    fn lookup_lowered(&self, name: &Symbol, local: Option<LocalId>) -> Option<Option<&LoweredTy>> {
+        self.find(name, local).map(|e| e.lowered.as_ref())
+    }
+
+    fn lookup_ast(&self, name: &Symbol, local: Option<LocalId>) -> Option<Option<&Type>> {
+        self.find(name, local).map(|e| e.ast.as_ref())
     }
 }
 
 fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
     match pat {
-        crate::syntax::Pattern::Identifier(n, _) => locals.push(n.clone(), None, None),
+        crate::syntax::Pattern::Identifier(n, l) => locals.push(n.clone(), *l, None, None),
         crate::syntax::Pattern::EnumVariant {
             payload: Some(pats),
             ..
@@ -604,9 +628,6 @@ struct Lowerer<'r> {
     code: Vec<HirInstruction>,
     types: Vec<TypeId>,
     scope: HashMap<LocalId, Binding>,
-    /// The local that each name finds here. It is for a use that has no ID, and for a name that
-    /// a call, a task or a type holds.
-    names: HashMap<Symbol, LocalId>,
     /// The slots whose value cannot change, with that value: the slot of a local that is not
     /// `mut`, such as a parameter whose address is taken. A device region uses the value, because
     /// it cannot read a stack slot of the host.
@@ -635,7 +656,7 @@ struct Lowerer<'r> {
     region_cancels_on_err: Option<Type>,
     /// The variables that the next task region moves or copies. The region starts with a
     /// `TaskTakes` for each one that is in a slot.
-    region_takes: Vec<Symbol>,
+    region_takes: Vec<IdentifierExpr>,
     /// Tensor-type side table `GID -> (element, shape)`, recorded as tensor-typed values are emitted.
     /// Tensor GIDs are content hashes, so codegen recovers a tensor's memref shape from here rather
     /// than by inverting the GID (which is impossible). Committed onto the worker.
@@ -692,8 +713,9 @@ struct Lowerer<'r> {
     /// Base locals whose address must be **materialized** — a borrow of them *escapes* (a call arg, a
     /// return, a struct field, or a reference local used as anything but `*r`). Such a local lives in an
     /// addressable `Slot` so `&x` has a real pointer to yield. This refines the old "any `&x` slots x"
-    /// rule (§9): a `&x` that only feeds a local `*r` never materializes — its base stays a register and
-    /// the reference is a `Binding::Place` (§5 Example A). Computed by the escape pre-pass. (#230/#275)
+    /// rule (§9): a `&x` that only feeds value reads `*r` does not materialize. Its base stays a
+    /// register and the reference is a `Binding::Place` (§5 Example A). `RefUseScan` lists the uses
+    /// of `*r` that escape. Computed by the escape pre-pass. (#230/#275)
     materialized: HashSet<LocalId>,
     /// Locals reassigned after their `let` (`x = ..`, `x += ..`). A *scalar* such local needs a memory
     /// slot to carry its new value across a block boundary — but **only when the function has control
@@ -701,6 +723,9 @@ struct Lowerer<'r> {
     /// step-2 refinement (§3.2): a non-mutated scalar keeps a register even under control flow, where
     /// the old function-global rule slotted *every* local. (#230)
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. For a vector, a lane write gives the local a
+    /// new value, so a vector in this set needs a slot as a local in `mutated` does.
+    index_written: HashSet<LocalId>,
     /// Whether the function has control flow (`if`/`loop`/`for`/`match`/logical op) — the precondition
     /// for the mutated-scalar slot rule above. Distinct from `memory` (which also turns on for an
     /// aggregate param / struct construction to drive the block model): a mutated scalar in a
@@ -776,7 +801,7 @@ enum PendingDrop {
     /// payload held. The struct or the enum owned it.
     Tensor {
         reg: Register,
-        flag: Option<Symbol>,
+        flag: Option<IdentifierExpr>,
         field: bool,
         /// For a field: the dispatch id of the device memory its type names.
         placed: Option<u32>,
@@ -794,7 +819,6 @@ impl<'r> Lowerer<'r> {
             code: Vec::new(),
             types: Vec::new(),
             scope: HashMap::new(),
-            names: HashMap::new(),
             fixed_slots: HashMap::new(),
             registry,
             memory: false,
@@ -825,6 +849,7 @@ impl<'r> Lowerer<'r> {
             ret_void: false,
             materialized: HashSet::new(),
             mutated: HashSet::new(),
+            index_written: HashSet::new(),
             has_control_flow: false,
             place_bindings: HashSet::new(),
             pending_place_write: None,
@@ -1245,12 +1270,11 @@ impl<'r> Lowerer<'r> {
                     last.imm = u64::from(decimals) + 1;
                 }
             }
-            // A NUL-terminated copy of a `String`, freed once it is printed.
-            PrintPiece::StringCopy(c) => {
-                self.emit_print(c.clone())?;
+            // The runtime prints the bytes in place. A `String` has no NUL at the end.
+            PrintPiece::StringBytes(data, len) => {
                 self.emit_runtime_call(
-                    "vx_string_free_c_str",
-                    &[c.reg],
+                    "vx_print_bytes",
+                    &[data.reg, len.reg],
                     LoweredTy::Scalar(ElementType::I32),
                 )
                 .ok_or(Decline::TypeNotModelled {
@@ -1268,31 +1292,24 @@ impl<'r> Lowerer<'r> {
         if let Expr::StringLiteral(sl) = arg {
             return Ok(PrintPiece::Text(sl.value.to_string()));
         }
-        // A `String` value prints its bytes: the runtime hands out a C copy of the handle in
-        // the `ptr` field, `vx_print_str` prints it, and the copy is freed. The runtime's entry
-        // points are the ones `std::string` declares, so a program that has not brought them
-        // into scope declines.
+        // A `String` value prints its bytes: the `data` and `len` fields of its `bytes`, a
+        // `Vec<u8>`. `vx_print_bytes` is the entry point that `std::string` declares, so a program
+        // that has not brought it into scope declines.
         let is_string = self.infer_ast_type(arg).is_some_and(
             |t| matches!(deref_to_pointee(&t), Type::Struct(n, _) if n.as_ref() == "String"),
         );
         if is_string {
             let (base, gid) = self.lower_agg_base(arg)?;
-            let access = self
-                .layout_of(&gid)
-                .and_then(|d| d.fields.iter().position(|f| f.name.as_ref() == "ptr"))
-                .map(encode_field_index)
-                .ok_or(Decline::TypeNotModelled {
-                    what: "a String with no ptr field",
-                })?;
-            let handle =
-                self.emit_typed(Opcode::FieldLoad, base, Register(0), LoweredTy::Ptr, access);
-            let missing = Decline::TypeNotModelled {
-                what: "a String print without std::string's runtime entry points in scope",
+            let (access, fty) = self.field_of(&gid, "bytes")?;
+            let FieldTy::Nominal(vec_gid) = fty else {
+                return Err(Decline::TypeNotModelled {
+                    what: "a String whose bytes field is not a Vec",
+                });
             };
-            let c = self
-                .emit_runtime_call("vx_string_as_c_str", &[handle.reg], LoweredTy::Ptr)
-                .ok_or(missing)?;
-            return Ok(PrintPiece::StringCopy(c));
+            let vec = self.emit_field_addr(base, vec_gid, access);
+            let data = self.load_field(vec, &vec_gid, "data")?;
+            let len = self.load_field(vec, &vec_gid, "len")?;
+            return Ok(PrintPiece::StringBytes(data, len));
         }
         Ok(PrintPiece::Value(
             self.lower_expr(Self::print_operand(arg))?,
@@ -1406,7 +1423,7 @@ impl<'r> Lowerer<'r> {
             }
             PendingDrop::Tensor {
                 reg: v.reg,
-                flag: d.flag.clone(),
+                flag: d.flag_use(),
                 field: true,
                 placed: placed_id(d),
             }
@@ -1438,7 +1455,7 @@ impl<'r> Lowerer<'r> {
             };
             PendingDrop::Tensor {
                 reg,
-                flag: d.flag.clone(),
+                flag: d.flag_use(),
                 field: from_payload,
                 placed: placed_id(d),
             }
@@ -1482,7 +1499,7 @@ impl<'r> Lowerer<'r> {
             self.emit_effect(Opcode::TensorDrop, reg, Register(0), field_bit);
             return Ok(());
         };
-        let moved = match self.binding_named(&flag).cloned() {
+        let moved = match self.binding_of(&flag).cloned() {
             Some(Binding::Reg(v)) => v.reg,
             Some(Binding::Slot { reg, ty }) => {
                 self.emit_typed(Opcode::SlotLoad, reg, Register(0), ty, 0)
@@ -1554,12 +1571,6 @@ impl<'r> Lowerer<'r> {
                         self.scope.remove(&local);
                         self.ast_types.remove(&local);
                     }
-                    Undo::Name(name, Some(local)) => {
-                        self.names.insert(name, local);
-                    }
-                    Undo::Name(name, None) => {
-                        self.names.remove(&name);
-                    }
                     Undo::Binding(local, Some(b)) => {
                         self.scope.insert(local, b);
                     }
@@ -1572,19 +1583,12 @@ impl<'r> Lowerer<'r> {
     }
 
     /// Declares `local`, the binder of `name`, with its type. Call it after the value of a `let`
-    /// is lowered: from here on, a use of `name` with no ID finds this local.
+    /// is lowered: from here on, a use with the ID `local` finds it.
     fn declare(&mut self, name: &Symbol, local: Option<LocalId>, ty: Option<Type>) -> LocalId {
         let local = local.unwrap_or_else(|| panic!("the binder of `{name}` has no ID"));
         if let Some(frame) = self.block_frames.last_mut() {
-            if !frame
-                .iter()
-                .any(|u| matches!(u, Undo::Name(n, _) if n == name))
-            {
-                frame.push(Undo::Name(name.clone(), self.names.get(name).copied()));
-            }
             frame.push(Undo::Declared(local));
         }
-        self.names.insert(name.clone(), local);
         match ty {
             Some(t) => self.ast_types.insert(local, t),
             None => self.ast_types.remove(&local),
@@ -1600,34 +1604,30 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    /// The local that the use `id` reads: its ID, or for a use with no ID, the local that its
-    /// name finds here.
+    /// The local that the use `id` reads. A use with no ID names no local: `check_locals`
+    /// asserts that after the checker.
     fn local_of(&self, id: &IdentifierExpr) -> Option<LocalId> {
-        id.local.or_else(|| self.names.get(&id.name).copied())
+        id.local
     }
 
     fn binding_of(&self, id: &IdentifierExpr) -> Option<&Binding> {
         self.scope.get(&self.local_of(id)?)
     }
 
-    fn binding_named(&self, name: &Symbol) -> Option<&Binding> {
-        self.scope.get(self.names.get(name)?)
-    }
-
-    /// What a drop frees. A drop can name a local that a later `let` hid.
+    /// What a drop of a variable frees: the variable itself, or the one whose lifetime ends. A
+    /// later `let` can hide its name, so only its ID finds it.
     fn binding_of_drop(&self, d: &crate::syntax::DropStmt) -> Option<&Binding> {
-        match d.local {
-            Some(local) => self.scope.get(&local),
-            None => self.binding_named(&d.name),
-        }
+        let local = (d.local).unwrap_or_else(|| panic!("the drop of `{}` holds no local", d.name));
+        self.scope.get(&local)
     }
 
     fn ast_type_of(&self, id: &IdentifierExpr) -> Option<&Type> {
         self.ast_types.get(&self.local_of(id)?)
     }
 
-    fn ast_type_named(&self, name: &Symbol) -> Option<&Type> {
-        self.ast_types.get(self.names.get(name)?)
+    /// The type of the local that a call of a local calls.
+    fn ast_type_of_call(&self, fc: &crate::syntax::FunctionCallExpr) -> Option<&Type> {
+        self.ast_types.get(&fc.local?)
     }
 
     /// `starts_lifetime`: a struct's slot starts its lifetime here, for a `let` the checker ends.
@@ -1658,10 +1658,15 @@ impl<'r> Lowerer<'r> {
         let needs_slot = match &v.ty {
             LoweredTy::Aggregate(_) => true,
             // Code that lane 0 alone runs keeps each name in a slot, which later code can read.
-            LoweredTy::Scalar(_) | LoweredTy::Ptr | LoweredTy::Vector { .. } => {
+            LoweredTy::Scalar(_) | LoweredTy::Ptr => {
                 materialized
                     || (self.has_control_flow && self.mutated.contains(&local))
                     || self.across.on_lane0
+            }
+            // A lane write `v[i] = x` gives a vector a new value, as `v = ..` does.
+            LoweredTy::Vector { .. } => {
+                let changes = self.mutated.contains(&local) || self.index_written.contains(&local);
+                materialized || (self.has_control_flow && changes) || self.across.on_lane0
             }
             _ => self.memory,
         };
@@ -2176,9 +2181,9 @@ impl<'r> Lowerer<'r> {
                 };
                 let mem_id = crate::arch::memory_space_dispatch_id(&t.space) as u32 as u64;
                 // Where the value is now, which its type says.
-                let source = self
-                    .infer_ast_type(&t.expr)
-                    .map_or(0, |ty| crate::arch::source_topology_id(&ty) as u32);
+                let source = self.infer_ast_type(&t.expr).map_or(0, |ty| {
+                    crate::arch::source_topology_id(&ty, |p| p.space.clone()) as u32
+                });
                 let shared = if t.shared {
                     crate::bytecode::TRANSFER_SHARED
                 } else {
@@ -2419,15 +2424,10 @@ impl<'r> Lowerer<'r> {
                     )),
                 }
             }),
-            // `sizeof<T>()`: a compile-time constant `i64` of `T`'s byte size. Scalars/pointers get
-            // their precise size (as the AST codegen does), and an *aggregate* gets its **real layout
-            // size** from the registry — NOT the oracle's `SizeOfExpr::lower` `_ => 8` fallback, which
-            // is a genuine bug: an element buffer sized by `sizeof<Vec<i32>>()` would under-allocate
-            // (`8` vs the real `16`) and write structs out of bounds (UB that only "works" by heap
-            // slack). So for `Vec<struct>` the flat path is deliberately *more correct* than the
-            // oracle and is validated **standalone** (the oracle can't be a reference for a construct
-            // it mis-sizes). Any other unmodelled non-scalar still falls back to `8`, matching the
-            // oracle where it isn't demonstrably broken. (#242)
+            // `sizeof<T>()` is a constant `i64` that holds the byte size of `T`. `sizeof_bytes` gives
+            // the size of scalars, pointers, tensors and vectors. A struct or an enum with a payload
+            // takes the size of its layout. An enum without a payload lowers to a scalar and takes
+            // that scalar's size. Any other type, such as `void` or a function type, gives 8.
             Expr::SizeOf(s) => {
                 // The checker refuses a call that leaves a type parameter unbound, so one here
                 // is an instance that slipped through; its size has no right answer.
@@ -2442,6 +2442,12 @@ impl<'r> Lowerer<'r> {
                     .or_else(|| match self.lower_ty_synth(&s.target_ty) {
                         Some(LoweredTy::Aggregate(g)) => {
                             self.layout_of(&g).map(|d| d.size_bytes as u64)
+                        }
+                        Some(LoweredTy::Scalar(e))
+                            if base_nominal_layout_id(&s.target_ty, self.registry)
+                                .is_some_and(|id| self.registry.is_payload_free_enum(id)) =>
+                        {
+                            sizeof_bytes(&Type::Scalar(e))
                         }
                         _ => None,
                     })
@@ -2822,7 +2828,7 @@ impl<'r> Lowerer<'r> {
                 Some(LoweredTy::Scalar(ElementType::Bool))
             }
             Expr::Identifier(id) => {
-                if let Some(ty) = locals.lookup_lowered(&id.name) {
+                if let Some(ty) = locals.lookup_lowered(&id.name, id.local) {
                     return ty.cloned();
                 }
                 match self.binding_of(id)? {
@@ -2831,6 +2837,22 @@ impl<'r> Lowerer<'r> {
                     // A place read as a value has no value type here — decline the inference. (#275)
                     Binding::Place { .. } => None,
                 }
+            }
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. This mirrors `lower_array`, so a
+            // match arm's array value names the buffer type it lowers to.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let LoweredTy::Scalar(elem) = self.infer_expr_ty_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()])
+                    .into_iter()
+                    .map(|n| n.to_string())
+                    .collect();
+                Some(LoweredTy::Tensor { elem, shape })
             }
             Expr::BinaryOp(b) if b.op == BinaryOp::MatMul => {
                 let LoweredTy::Tensor { elem, shape: ls } =
@@ -2894,6 +2916,16 @@ impl<'r> Lowerer<'r> {
                     _ => LoweredTy::Scalar(elem),
                 })
             }
+            // `Tensor::new`, `Tensor::uninit` and `Tensor::fill` write the whole result type,
+            // placement included, so a match arm can name the buffer type it produces.
+            Expr::FunctionCall(fc)
+                if matches!(
+                    fc.name.as_ref(),
+                    "Tensor::new" | "Tensor::uninit" | "Tensor::fill"
+                ) =>
+            {
+                self.lower_ty_synth(fc.type_args.as_ref()?.first()?)
+            }
             Expr::FunctionCall(fc) => {
                 if let Some(h) = crate::syntax::task_join_handle(e) {
                     return self.infer_expr_ty_in(h, locals);
@@ -2903,6 +2935,9 @@ impl<'r> Lowerer<'r> {
                     self.registry.fn_sigs.contains_key("splat"),
                 ) {
                     return self.lower_ty_synth(&Type::Simd(elem.clone(), lanes));
+                }
+                if fc.local.is_some() {
+                    return None;
                 }
                 let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
                 self.lower_ty_synth(&ret_ty)
@@ -2988,7 +3023,7 @@ impl<'r> Lowerer<'r> {
                         .infer_expr_ty_in(&l.expr, locals)
                         .or_else(|| ast_ty.as_ref().and_then(|t| self.lower_ty_synth(t))),
                 };
-                locals.push(l.name.clone(), lty, ast_ty);
+                locals.push(l.name.clone(), l.local, lty, ast_ty);
             }
         }
     }
@@ -3005,8 +3040,8 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n, _) => {
-                locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
+            crate::syntax::Pattern::Identifier(n, l) => {
+                locals.push(n.clone(), *l, subj_lty.cloned(), subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
@@ -3032,7 +3067,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, l) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3060,7 +3095,7 @@ impl<'r> Lowerer<'r> {
                         let lty = raw_ast.as_ref().and_then(|ty| self.lower_ty_synth(ty));
                         (lty, raw_ast)
                     };
-                    locals.push(n.clone(), payload_lty, payload_ast);
+                    locals.push(n.clone(), *l, payload_lty, payload_ast);
                 }
             }
         }
@@ -3120,7 +3155,7 @@ impl<'r> Lowerer<'r> {
                     .ty_ann
                     .clone()
                     .or_else(|| self.infer_ast_type_in(&l.expr, locals));
-                locals.push(l.name.clone(), None, ty);
+                locals.push(l.name.clone(), l.local, None, ty);
             }
         }
     }
@@ -3153,7 +3188,7 @@ impl<'r> Lowerer<'r> {
     fn infer_ast_type_in(&self, e: &Expr, locals: &mut InferLocals) -> Option<Type> {
         match e {
             Expr::Identifier(id) => {
-                if let Some(ty) = locals.lookup_ast(&id.name) {
+                if let Some(ty) = locals.lookup_ast(&id.name, id.local) {
                     return ty.cloned();
                 }
                 self.ast_type_of(id).cloned()
@@ -3271,23 +3306,20 @@ impl<'r> Lowerer<'r> {
             {
                 fc.type_args.as_ref().and_then(|a| a.first()).cloned()
             }
-            Expr::FunctionCall(fc) => self
-                .registry
-                .fn_sigs
-                .get(fc.name.as_ref())
-                .map(|s| s.ret_ty.clone())
-                .or_else(|| {
-                    let ty = match locals.lookup_ast(&fc.name) {
-                        Some(t) => t?,
-                        None => self.ast_type_named(&fc.name)?,
-                    };
-                    match ty {
-                        Type::Function(_, ret, _) | Type::Closure(_, ret) => {
-                            Some(ret.as_ref().clone())
-                        }
-                        _ => None,
-                    }
-                }),
+            // A call of a local, a function pointer or a closure, hides a function of its name.
+            Expr::FunctionCall(fc) => {
+                let Some(local) = fc.local else {
+                    return (self.registry.fn_sigs.get(fc.name.as_ref())).map(|s| s.ret_ty.clone());
+                };
+                let ty = match locals.lookup_ast(&fc.name, fc.local) {
+                    Some(t) => t?,
+                    None => self.ast_types.get(&local)?,
+                };
+                match ty {
+                    Type::Function(_, ret, _) | Type::Closure(_, ret) => Some(ret.as_ref().clone()),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -3331,8 +3363,8 @@ impl<'r> Lowerer<'r> {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
             | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
-            crate::syntax::Pattern::Identifier(n, _) => {
-                locals.push(n.clone(), None, subj_ast.cloned());
+            crate::syntax::Pattern::Identifier(n, l) => {
+                locals.push(n.clone(), *l, None, subj_ast.cloned());
             }
             crate::syntax::Pattern::EnumVariant {
                 enum_name,
@@ -3358,7 +3390,7 @@ impl<'r> Lowerer<'r> {
                     )
                 })();
                 for (idx, pat) in pats.iter().enumerate() {
-                    let crate::syntax::Pattern::Identifier(n, _) = pat else {
+                    let crate::syntax::Pattern::Identifier(n, l) = pat else {
                         push_unknown_pattern_bindings(pat, locals);
                         continue;
                     };
@@ -3382,7 +3414,7 @@ impl<'r> Lowerer<'r> {
                     } else {
                         raw_ast
                     };
-                    locals.push(n.clone(), None, payload_ast);
+                    locals.push(n.clone(), *l, None, payload_ast);
                 }
             }
         }
@@ -3712,21 +3744,7 @@ impl<'r> Lowerer<'r> {
         // A data-carrying enum match (`match o { Option<i32>::Some(v) => .. None => .. }`, #242): the
         // subject is a `{ tag, payload }` aggregate, dispatched on its tag field. Detected from the
         // first `EnumVariant` pattern naming an enum with a payload-carrying variant.
-        if let Some(pattern_ty) = m.arms.iter().find_map(|a| match &a.pattern {
-            crate::syntax::Pattern::EnumVariant {
-                enum_name,
-                type_args,
-                ..
-            } => {
-                let has_payload = self
-                    .registry
-                    .enum_data
-                    .get(enum_name.as_ref())
-                    .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()));
-                has_payload.then(|| pattern_enum_type(enum_name, type_args))
-            }
-            _ => None,
-        }) {
+        if let Some(pattern_ty) = match_data_enum_type(m, self.registry) {
             // The subject retains concrete type arguments even when patterns still name generic parameters.
             // Else the pattern's own type, which can carry the arguments (`Option<i32>::None()`).
             let enum_ty = self.infer_ast_type(&m.expr).unwrap_or(pattern_ty);
@@ -4301,11 +4319,9 @@ impl<'r> Lowerer<'r> {
             return false;
         };
         crate::syntax::is_abort_or_panic(fc)
-            || self
-                .registry
-                .fn_sigs
-                .get(fc.name.as_ref())
-                .is_some_and(|sig| crate::syntax::is_never_ty(&sig.ret_ty))
+            || (fc.local.is_none()
+                && (self.registry.fn_sigs.get(fc.name.as_ref()))
+                    .is_some_and(|sig| crate::syntax::is_never_ty(&sig.ret_ty)))
     }
 
     /// Lower a short-circuit logical op (`a && b`, `a || b`) to the same branch skeleton the AST
@@ -4965,7 +4981,7 @@ impl<'r> Lowerer<'r> {
         let group = match outer {
             Some(o) => {
                 let (_, groups) = self.lower_trip(o)?;
-                Some((o.iter.as_str().into(), range(o)?, groups))
+                Some((o.index_use(), range(o)?, groups))
             }
             None => None,
         };
@@ -5034,7 +5050,8 @@ impl<'r> Lowerer<'r> {
             across: false,
             max_registers: 0,
         };
-        let exits = kind == crate::syntax::TaskBlockKind::Tasks && has_tasks_exit(&u.stmts);
+        let exits = kind == crate::syntax::TaskBlockKind::Tasks
+            && has_tasks_exit(&u.stmts, u.ret.as_deref());
         if !exits {
             self.region_cancels_on_err = u.cancels_on_err.clone();
             let task = kind == crate::syntax::TaskBlockKind::Spawn;
@@ -5317,8 +5334,8 @@ impl<'r> Lowerer<'r> {
             Register(0),
             imm,
         );
-        for name in &takes {
-            match self.binding_named(name) {
+        for taken in &takes {
+            match self.binding_of(taken) {
                 Some(Binding::Slot { reg, .. }) => {
                     let reg = *reg;
                     self.emit_effect(Opcode::TaskTakes, reg, Register(0), 0);
@@ -5331,7 +5348,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // A reference that has no address in memory: the task reads what it names.
                 Some(Binding::Place { .. }) => {}
-                None => panic!("the task takes '{name}', which has no binding"),
+                None => panic!("the task takes '{}', which has no binding", taken.name),
             }
         }
         if launch.across {
@@ -5714,7 +5731,7 @@ impl<'r> Lowerer<'r> {
         let Expr::Identifier(id) = root else {
             return None;
         };
-        let ty = if let Some(lty) = locals.lookup_lowered(&id.name) {
+        let ty = if let Some(lty) = locals.lookup_lowered(&id.name, id.local) {
             lty?.clone()
         } else {
             match self.binding_of(id)? {
@@ -5917,7 +5934,6 @@ impl<'r> Lowerer<'r> {
     fn inline_transfer_body(&mut self, body: &Function, src: Val, dst: Val) -> Lowered<()> {
         let saved_scope = self.scope.clone();
         let saved_types = self.ast_types.clone();
-        let saved_names = self.names.clone();
         // The body has no reference that is a place (see `try_lower`).
         let saved_places = std::mem::take(&mut self.place_bindings);
         // The facts of the loops around the site are about locals of this function.
@@ -5951,7 +5967,6 @@ impl<'r> Lowerer<'r> {
         self.block_frames.truncate(depth);
         self.scope = saved_scope;
         self.ast_types = saved_types;
-        self.names = saved_names;
         self.place_bindings = saved_places;
         self.range_loops = saved_ranges;
         self.overlap_clauses = saved_clauses;
@@ -7057,7 +7072,7 @@ impl<'r> Lowerer<'r> {
                 (format!("{name}_call"), Some(env_ptr))
             }
             (None | Some(Type::Function(..)), Expr::Identifier(id))
-                if self.registry.fn_sigs.contains_key(id.name.as_ref()) =>
+                if id.local.is_none() && self.registry.fn_sigs.contains_key(id.name.as_ref()) =>
             {
                 (id.name.to_string(), None)
             }
@@ -7534,7 +7549,7 @@ impl<'r> Lowerer<'r> {
             Binding::Slot {
                 reg,
                 ty: LoweredTy::Aggregate(gid),
-            } if matches!(self.ast_type_named(&fc.name), Some(Type::Closure(..))) => {
+            } if matches!(self.ast_type_of_call(fc), Some(Type::Closure(..))) => {
                 env = Some(self.load_field(reg, &gid, "env")?.reg);
                 self.load_field(reg, &gid, "func")?
             }
@@ -7548,7 +7563,7 @@ impl<'r> Lowerer<'r> {
             }
         };
         let callee_ty = self
-            .ast_type_named(&fc.name)
+            .ast_type_of_call(fc)
             .ok_or(Decline::TypeNotModelled {
                 what: "an indirect callee with no recorded AST type",
             })?
@@ -7813,9 +7828,12 @@ impl<'r> Lowerer<'r> {
                 what: site.rank_mismatch(),
             });
         }
-        // Every position the two disagree on has to be one the destination leaves open.
+        // Every position the two disagree on has to be one the destination leaves open. An
+        // argument can also bring a run-time extent to a fixed one: the type of the argument names
+        // a variable, and the checker gave the `const` extent of the callee its value.
         for (w, h) in want_shape.iter().zip(have_shape) {
-            if w != h && w != DYN_DIM {
+            let narrows = matches!(site, ExtentSite::Argument) && h == DYN_DIM;
+            if w != h && w != DYN_DIM && !narrows {
                 return Err(Decline::TypeNotModelled {
                     what: site.extent_mismatch(),
                 });
@@ -7832,17 +7850,18 @@ impl<'r> Lowerer<'r> {
         {
             return self.lower_expr(&fc.args[0]);
         }
-        // An indirect call: the callee name is a local holding a function pointer (a fn-pointer
-        // parameter, or a `Closure1`'s loaded `func` field), not a registered function. (#242)
-        // Such a local hides a function of the same name, as it does in the checker.
-        let local_fn = matches!(
-            self.ast_type_named(&fc.name),
-            Some(Type::Function(..) | Type::Closure(..))
-        );
-        if local_fn || !self.registry.fn_sigs.contains_key(fc.name.as_ref()) {
-            if let Some(binding) = self.binding_named(&fc.name).cloned() {
-                return self.lower_indirect_call(fc, binding);
-            }
+        // An indirect call: the call holds the local of its callee, which holds a function
+        // pointer (a fn-pointer parameter, or a `Closure1`'s loaded `func` field). Such a local
+        // hides a function of the same name, as it does in the checker.
+        if let Some(local) = fc.local {
+            let binding = self
+                .scope
+                .get(&local)
+                .cloned()
+                .ok_or(Decline::TypeNotModelled {
+                    what: "a call of a local that has no value here",
+                })?;
+            return self.lower_indirect_call(fc, binding);
         }
         let sig = match self.registry.fn_sigs.get(fc.name.as_ref()) {
             Some(s) => s.clone(),
@@ -8182,6 +8201,14 @@ impl<'r> Lowerer<'r> {
                 .ok_or(Decline::Unsupported {
                     what: "a lane index that is not a number",
                 })?;
+                // In a function with branches or loops, the new vector must reach code in other
+                // blocks, and only a slot carries it there.
+                debug_assert!(
+                    !self.has_control_flow || !matches!(self.binding_of(id), Some(Binding::Reg(_))),
+                    "the vector `{}` has a lane write in a function with control flow, \
+                     but it is held in a register and not in a slot",
+                    id.name.as_ref()
+                );
                 let old = self.lower_expr(&ix.base)?;
                 let x = self.lower_value_for(lhs, rhs)?;
                 let new = self.emit_typed(
@@ -8606,13 +8633,7 @@ impl<'r> Lowerer<'r> {
                 // re-`Alloca` and store the slot *pointer*, not the value). A payload-free variant is a
                 // scalar and falls through to the general path. (#242)
                 if let Expr::EnumVariant(ev) = &l.expr {
-                    let base = ev.enum_name.as_ref();
-                    let is_data = self
-                        .registry
-                        .enum_data
-                        .get(base)
-                        .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()));
-                    if is_data {
+                    if is_data_enum(ev.enum_name.as_ref(), self.registry) {
                         let slot = self.lower_enum_construct(ev, true)?;
                         let local = self.declare(&l.name, l.local, let_ast_ty);
                         self.scope.insert(
@@ -9198,16 +9219,17 @@ fn try_lower<'r>(
     // Local-usage pre-pass (#230): one syntactic walk collecting the locals whose address is taken
     // (`&x`) and those reassigned (`x = ..`), so `bind_local` can slot exactly the locals that need it.
     // Must run before params bind, since a param can be address-taken or reassigned too.
-    let uses = analyze_local_uses(&func.body, &func.locals);
+    let uses = analyze_local_uses(&func.body, registry);
     lw.materialized = uses.materialized;
     lw.mutated = uses.mutated;
+    lw.index_written = uses.index_written;
     lw.place_bindings = uses.place_bindings;
     lw.overlap_clauses = overlap_clauses(func, &lw.mutated);
     // A transfer site copies in the body of its `impl Transfer` lowering. That body's locals live
     // in this function, so they need the same slots they would get here.
     let bodies = lw.transfer_bodies_in(&func.body)?;
     for body in &bodies {
-        let body_uses = analyze_local_uses(&body.body, &body.locals);
+        let body_uses = analyze_local_uses(&body.body, registry);
         if !body_uses.place_bindings.is_empty() {
             return Err(Decline::Unsupported {
                 what: "a reference local in a user transfer lowering",
@@ -9215,6 +9237,7 @@ fn try_lower<'r>(
         }
         lw.materialized.extend(body_uses.materialized);
         lw.mutated.extend(body_uses.mutated);
+        lw.index_written.extend(body_uses.index_written);
     }
     // Control flow drives the block model (entry block + branch skeletons) and is the precondition for
     // slotting a *mutated* scalar (it must cross a block boundary). An aggregate param or a struct
@@ -9529,18 +9552,19 @@ fn expr_constructs_struct(e: &Expr) -> bool {
 /// slot to carry the value across a block boundary under control flow — §3.2 step 2).
 ///
 /// The place-vs-materialize split is the #275 refinement of the old "any `&x` slots x" rule: a `&x`
-/// that only feeds a local `*r` never needs a real address, so its base stays a register and the
-/// reference is a symbolic `Binding::Place` (Example A). A borrow that *escapes* — a call argument, a
-/// return, a struct field, or a reference local used as anything but `*r` — still materializes.
+/// that only feeds value reads `*r` needs no real address, so its base stays a register and the
+/// reference is a symbolic `Binding::Place` (Example A). A borrow that *escapes* still materializes:
+/// a call argument, a return, a struct field, or a reference local used as `RefUseScan` describes.
 ///
-/// Missing a fact is *safe*: an under-collected escape leaves a base a register, and the borrow that
-/// actually escapes then hits the `Expr::Borrow` arm with a non-slot base and **declines** to the AST
-/// oracle (the MLIR verifier is the backstop) — never a silent miscompile. The walk still covers every
-/// form the flat subset lowers, to avoid needless declines. Body-local, no fixpoint (§3.4).
+/// Both passes share one walker that matches every statement and expression exhaustively, so a new
+/// AST form cannot skip the walk silently. Body-local, with no fixpoint across functions (§3.4).
 #[derive(Default)]
 struct LocalUses {
     materialized: HashSet<LocalId>,
     mutated: HashSet<LocalId>,
+    /// Locals written through an index, `x[i] = ..`. The scan does not know types, so this holds
+    /// tensors and pointers too. Only a vector needs a slot for it.
+    index_written: HashSet<LocalId>,
     /// Ref-locals realized as symbolic `Binding::Place`s — a `let r = &<lvalue>` whose reference does
     /// not escape. A scalar place (`&x`, empty path — Example A) additionally requires immutability,
     /// read-only use, and an un-materialized base; a field place (`&[mut] p.x` — Example B/C) has no
@@ -9548,26 +9572,12 @@ struct LocalUses {
     place_bindings: HashSet<LocalId>,
 }
 
-/// The locals that a use can read: its own, or for a use with no ID, each local of its name.
-struct UseLocals {
-    by_name: HashMap<Symbol, Vec<LocalId>>,
-}
+/// The locals that a use can read: its own. A use with no ID names no local.
+struct UseLocals;
 
 impl UseLocals {
-    fn new(locals: &[LocalInfo]) -> Self {
-        let mut by_name: HashMap<Symbol, Vec<LocalId>> = HashMap::new();
-        for (i, l) in locals.iter().enumerate() {
-            let id = LocalId(u32::try_from(i).expect("fewer than 2^32 locals"));
-            by_name.entry(l.name.clone()).or_default().push(id);
-        }
-        UseLocals { by_name }
-    }
-
     fn of(&self, id: &IdentifierExpr) -> Vec<LocalId> {
-        match id.local {
-            Some(local) => vec![local],
-            None => self.by_name.get(&id.name).cloned().unwrap_or_default(),
-        }
+        id.local.into_iter().collect()
     }
 }
 
@@ -9670,26 +9680,28 @@ fn reduce_place_alias(stores: &[(usize, LocalId, Vec<Symbol>)]) -> Vec<(usize, u
         .collect()
 }
 
-/// `locals` are the locals of the function of `stmts`.
-fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
-    let uses = UseLocals::new(locals);
+/// What `stmts` does with its locals: each use finds its local by its ID.
+fn analyze_local_uses(stmts: &[Statement], registry: &ImmutableGlobalRegistry) -> LocalUses {
+    let uses = UseLocals;
     // Pass 1: direct reassignments, `let r = &<lvalue>` place candidates, and every *other* (raw)
     // borrow base.
     let mut scan = BorrowScan {
         uses: &uses,
         mutated: HashSet::new(),
+        index_written: HashSet::new(),
         place_candidates: HashMap::new(),
         raw_borrowed: HashSet::new(),
     };
-    scan.block(stmts);
+    walk_block(&mut scan, stmts);
     // Pass 2: which candidate ref-locals escape (used as anything but `*r`) or are written through.
     let mut refs = RefUseScan {
         uses: &uses,
         candidates: &scan.place_candidates,
+        registry,
         escaping: HashSet::new(),
         written: HashSet::new(),
     };
-    refs.block(stmts);
+    walk_block(&mut refs, stmts);
     // A base is materialized if it is raw-borrowed, or if a *scalar* candidate over it cannot be a
     // place (mutable, escaping, or written — Example A is immutable read-only). A field candidate's base
     // is an aggregate that is already addressable, so it never forces materialization this way.
@@ -9719,7 +9731,186 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
     LocalUses {
         materialized,
         mutated: scan.mutated,
+        index_written: scan.index_written,
         place_bindings,
+    }
+}
+
+/// One pass of `analyze_local_uses` over a function body. `walk_block` visits every statement and
+/// expression. The pass itself acts only in the hooks.
+trait LocalScan {
+    /// Called for each `let`. Returns true when the hook scanned the value of the `let`.
+    fn on_let(&mut self, _l: &crate::syntax::LetDeclStmt) -> bool {
+        false
+    }
+
+    /// Called for `lhs = rhs` and, with `compound`, for `lhs += rhs` and the like. Returns true when
+    /// the hook scanned `lhs`.
+    fn on_assign(&mut self, lhs: &Expr, rhs: &Expr, compound: bool) -> bool;
+
+    /// Called for each expression before its parts. Returns true when the walk must skip the parts.
+    fn on_expr(&mut self, e: &Expr) -> bool;
+}
+
+fn walk_block(scan: &mut impl LocalScan, stmts: &[Statement]) {
+    for s in stmts {
+        match s {
+            Statement::LetDecl(l) => {
+                if !scan.on_let(l) {
+                    walk_expr(scan, &l.expr);
+                }
+            }
+            Statement::Assign(a) => {
+                if !scan.on_assign(&a.lhs, &a.rhs, false) {
+                    walk_expr(scan, &a.lhs);
+                }
+                walk_expr(scan, &a.rhs);
+            }
+            Statement::CompoundAssign(a) => {
+                if !scan.on_assign(&a.lhs, &a.rhs, true) {
+                    walk_expr(scan, &a.lhs);
+                }
+                walk_expr(scan, &a.rhs);
+            }
+            Statement::Return(r) => {
+                if let Some(e) = &r.expr {
+                    walk_expr(scan, e);
+                }
+            }
+            Statement::ExprStmt(e) => walk_expr(scan, &e.expr),
+            Statement::ForLoop(f) => {
+                walk_expr(scan, &f.iterable);
+                walk_block(scan, &f.body);
+            }
+            Statement::Loop(l) => walk_block(scan, &l.body),
+            Statement::Assert(a) => walk_expr(scan, &a.expr),
+            Statement::Break(_)
+            | Statement::Continue(_)
+            | Statement::MacroCall(_)
+            | Statement::Drop(_)
+            | Statement::Error(_) => {}
+        }
+    }
+}
+
+fn walk_expr(scan: &mut impl LocalScan, e: &Expr) {
+    if scan.on_expr(e) {
+        return;
+    }
+    match e {
+        Expr::Borrow(b) => walk_expr(scan, &b.expr),
+        Expr::Dereference(d) => walk_expr(scan, &d.expr),
+        Expr::BinaryOp(b) => {
+            walk_expr(scan, &b.lhs);
+            walk_expr(scan, &b.rhs);
+        }
+        Expr::RelationalOp(r) => {
+            walk_expr(scan, &r.lhs);
+            walk_expr(scan, &r.rhs);
+        }
+        Expr::LogicalOp(l) => {
+            walk_expr(scan, &l.lhs);
+            walk_expr(scan, &l.rhs);
+        }
+        Expr::UnaryOp(un) => walk_expr(scan, &un.expr),
+        Expr::AsCast(c) => walk_expr(scan, &c.expr),
+        Expr::FunctionCall(fc) => fc.args.iter().for_each(|a| walk_expr(scan, a)),
+        Expr::IndirectCall(ic) => {
+            walk_expr(scan, &ic.callee);
+            ic.args.iter().for_each(|a| walk_expr(scan, a));
+        }
+        Expr::MethodCall(mc) => {
+            walk_expr(scan, &mc.base);
+            mc.args.iter().for_each(|a| walk_expr(scan, a));
+        }
+        Expr::MemberAccess(m) => walk_expr(scan, &m.base),
+        Expr::IndexAccess(ix) => {
+            walk_expr(scan, &ix.base);
+            walk_expr(scan, &ix.index);
+        }
+        Expr::Array(arr) => arr.elements.iter().for_each(|el| walk_expr(scan, el)),
+        // A `for` bound can assign a local or use `*r`.
+        Expr::Range(r) => {
+            walk_expr(scan, &r.start);
+            walk_expr(scan, &r.end);
+        }
+        Expr::If(i) => {
+            walk_expr(scan, &i.cond);
+            walk_block(scan, &i.then_block);
+            if let Some(eb) = &i.else_block {
+                walk_block(scan, eb);
+            }
+        }
+        Expr::Match(m) => {
+            walk_expr(scan, &m.expr);
+            m.arms.iter().for_each(|arm| walk_block(scan, &arm.body));
+        }
+        Expr::UnsafeBlock(ub) => {
+            walk_block(scan, &ub.stmts);
+            if let Some(r) = &ub.ret {
+                walk_expr(scan, r);
+            }
+        }
+        Expr::ComptimeBlock(c) => {
+            walk_block(scan, &c.stmts);
+            if let Some(r) = &c.ret {
+                walk_expr(scan, r);
+            }
+        }
+        // A `spawn on(..) { .. }` body lowers *inline*, into the same basic blocks as the
+        // rest of the function (`lower_spawn`), so a local reassigned in there is reassigned
+        // here -- and needs a slot for exactly the same reason. Not descending was a
+        // miscompile: `spawn on(NPU[0]) { for i { let mut sum = 0.0; for k { sum += ..; } o[i] = sum; } }`
+        // left `sum` a register, the accumulation rebound it inside the inner loop, and the
+        // store after that loop read a value defined in a block it is not dominated by.
+        // tests/backend/pass/npu_fusion_overhead.vx is that program.
+        Expr::SpawnOn(sp) => {
+            walk_block(scan, &sp.stmts);
+            if let Some(r) = &sp.ret {
+                walk_expr(scan, r);
+            }
+        }
+        Expr::TaskBlock(tb) => {
+            walk_block(scan, &tb.stmts);
+            if let Some(r) = &tb.ret {
+                walk_expr(scan, r);
+            }
+        }
+        // A borrow inside an aggregate literal (`Holder { r : &x }`, a reference-typed field — #275)
+        // escapes into the aggregate, so its base must materialize. A reference local named there
+        // escapes too. The walk descends into the field and payload values to find both.
+        Expr::StructInit(si) => si.fields.iter().for_each(|(_, e)| walk_expr(scan, e)),
+        Expr::EnumVariant(ev) => {
+            if let Some(p) = &ev.payload {
+                p.iter().for_each(|e| walk_expr(scan, e));
+            }
+        }
+        Expr::Print(p) => p.args.iter().for_each(|a| walk_expr(scan, a)),
+        Expr::Println(p) => p.args.iter().for_each(|a| walk_expr(scan, a)),
+        Expr::Transfer(t) => walk_expr(scan, &t.expr),
+        Expr::Grad(g) => g.args.iter().for_each(|a| walk_expr(scan, a)),
+        Expr::Vjp(v) => {
+            v.args.iter().for_each(|a| walk_expr(scan, a));
+            walk_expr(scan, &v.cotangent);
+        }
+        Expr::Jvp(j) => {
+            j.args.iter().for_each(|a| walk_expr(scan, a));
+            walk_expr(scan, &j.tangent);
+        }
+        Expr::InlineMlir(m) => {
+            m.inputs.iter().for_each(|(_, e, _)| walk_expr(scan, e));
+            m.clobbers.iter().for_each(|e| walk_expr(scan, e));
+        }
+        Expr::VecMacro(v) => v.elements.iter().for_each(|e| walk_expr(scan, e)),
+        Expr::Closure(c) => walk_expr(scan, &c.body),
+        Expr::Identifier(_)
+        | Expr::Number(_)
+        | Expr::StringLiteral(_)
+        | Expr::TransferPredicate(_)
+        | Expr::MemorySpace(_)
+        | Expr::Topology(_)
+        | Expr::MacroCall(_)
+        | Expr::SizeOf(_) => {}
     }
 }
 
@@ -9728,174 +9919,70 @@ fn analyze_local_uses(stmts: &[Statement], locals: &[LocalInfo]) -> LocalUses {
 struct BorrowScan<'a> {
     uses: &'a UseLocals,
     mutated: HashSet<LocalId>,
+    index_written: HashSet<LocalId>,
     place_candidates: HashMap<LocalId, Candidate>,
     raw_borrowed: HashSet<LocalId>,
 }
 
-impl BorrowScan<'_> {
-    fn block(&mut self, stmts: &[Statement]) {
-        for s in stmts {
-            match s {
-                // `let r = &[mut] <lvalue>` is a place candidate — record it and do *not* count the
-                // borrow as raw. The lvalue is an identifier (scalar place) or a member chain rooted at
-                // one (field place). Any other initializer is scanned normally.
-                Statement::LetDecl(l) => {
-                    if let Expr::Borrow(b) = &l.expr {
-                        // A base with no ID can be one of several locals, so it is not a
-                        // candidate.
-                        if let Some(base) = place_root(&b.expr).and_then(|id| id.local) {
-                            self.place_candidates.insert(
-                                l.local.expect("a `let` has an ID"),
-                                Candidate {
-                                    base,
-                                    is_field: matches!(&*b.expr, Expr::MemberAccess(_)),
-                                    is_mut: b.is_mut,
-                                },
-                            );
-                            continue;
-                        }
-                    }
-                    self.expr(&l.expr);
-                }
-                Statement::Return(r) => {
-                    if let Some(e) = &r.expr {
-                        self.expr(e);
-                    }
-                }
-                Statement::ExprStmt(e) => self.expr(&e.expr),
-                Statement::Assign(a) => {
-                    // `c = a @ b` fills the tensor `c` in place, and gives `c` no new value.
-                    let fills =
-                        matches!(&a.rhs, Expr::BinaryOp(b) if matches!(b.op, BinaryOp::MatMul));
-                    if let (Expr::Identifier(id), false) = (&a.lhs, fills) {
-                        self.mutated.extend(self.uses.of(id));
-                    }
-                    self.expr(&a.lhs);
-                    self.expr(&a.rhs);
-                }
-                Statement::CompoundAssign(a) => {
-                    if let Expr::Identifier(id) = &a.lhs {
-                        self.mutated.extend(self.uses.of(id));
-                    }
-                    self.expr(&a.lhs);
-                    self.expr(&a.rhs);
-                }
-                Statement::ForLoop(f) => {
-                    self.expr(&f.iterable);
-                    self.block(&f.body);
-                }
-                Statement::Loop(l) => self.block(&l.body),
-                Statement::Assert(a) => self.expr(&a.expr),
-                _ => {}
-            }
-        }
+impl LocalScan for BorrowScan<'_> {
+    // `let r = &[mut] <lvalue>` is a place candidate — record it and do *not* count the borrow as
+    // raw. The lvalue is an identifier (scalar place) or a member chain rooted at one (field place).
+    fn on_let(&mut self, l: &crate::syntax::LetDeclStmt) -> bool {
+        let Expr::Borrow(b) = &l.expr else {
+            return false;
+        };
+        // A base with no ID can be one of several locals, so it is not a candidate.
+        let Some(base) = place_root(&b.expr).and_then(|id| id.local) else {
+            return false;
+        };
+        self.place_candidates.insert(
+            l.local.expect("a `let` has an ID"),
+            Candidate {
+                base,
+                is_field: matches!(&*b.expr, Expr::MemberAccess(_)),
+                is_mut: b.is_mut,
+            },
+        );
+        true
     }
 
-    fn expr(&mut self, e: &Expr) {
-        match e {
-            // A borrow reached here (not a `let r = &<lvalue>` candidate) is a raw/escaping borrow: its
-            // root base must be materialized.
-            Expr::Borrow(b) => {
-                if let Some(base) = place_root(&b.expr) {
-                    self.raw_borrowed.extend(self.uses.of(base));
-                }
-                self.expr(&b.expr);
-            }
-            Expr::Dereference(d) => self.expr(&d.expr),
-            Expr::BinaryOp(b) => {
-                self.expr(&b.lhs);
-                self.expr(&b.rhs);
-            }
-            Expr::RelationalOp(r) => {
-                self.expr(&r.lhs);
-                self.expr(&r.rhs);
-            }
-            Expr::LogicalOp(l) => {
-                self.expr(&l.lhs);
-                self.expr(&l.rhs);
-            }
-            Expr::UnaryOp(un) => self.expr(&un.expr),
-            Expr::AsCast(c) => self.expr(&c.expr),
-            Expr::FunctionCall(fc) => fc.args.iter().for_each(|a| self.expr(a)),
-            Expr::IndirectCall(ic) => {
-                self.expr(&ic.callee);
-                ic.args.iter().for_each(|arg| self.expr(arg));
-            }
-            Expr::MethodCall(mc) => {
-                self.expr(&mc.base);
-                mc.args.iter().for_each(|a| self.expr(a));
-            }
-            Expr::MemberAccess(m) => self.expr(&m.base),
-            Expr::IndexAccess(ix) => {
-                self.expr(&ix.base);
-                self.expr(&ix.index);
-            }
-            Expr::Array(arr) => arr.elements.iter().for_each(|el| self.expr(el)),
-            // A `for` bound can assign a local, and the local then needs a slot for the same
-            // reason `spawn on` below needs one. Pass 2 has no arm: no program was found where
-            // its missing one changes the answer.
-            Expr::Range(r) => {
-                self.expr(&r.start);
-                self.expr(&r.end);
-            }
-            Expr::If(i) => {
-                self.expr(&i.cond);
-                self.block(&i.then_block);
-                if let Some(eb) = &i.else_block {
-                    self.block(eb);
-                }
-            }
-            Expr::Match(m) => {
-                self.expr(&m.expr);
-                m.arms.iter().for_each(|arm| self.block(&arm.body));
-            }
-            Expr::UnsafeBlock(ub) => {
-                self.block(&ub.stmts);
-                if let Some(r) = &ub.ret {
-                    self.expr(r);
-                }
-            }
-            Expr::ComptimeBlock(c) => {
-                self.block(&c.stmts);
-                if let Some(r) = &c.ret {
-                    self.expr(r);
-                }
-            }
-            // A `spawn on(..) { .. }` body lowers *inline*, into the same basic blocks as the
-            // rest of the function (`lower_spawn`), so a local reassigned in there is reassigned
-            // here -- and needs a slot for exactly the same reason. Not descending was a
-            // miscompile: `spawn on(NPU[0]) { for i { let mut sum = 0.0; for k { sum += ..; } o[i] = sum; } }`
-            // left `sum` a register, the accumulation rebound it inside the inner loop, and the
-            // store after that loop read a value defined in a block it is not dominated by.
-            // tests/backend/pass/npu_fusion_overhead.vx is that program.
-            Expr::SpawnOn(sp) => {
-                self.block(&sp.stmts);
-                if let Some(r) = &sp.ret {
-                    self.expr(r);
-                }
-            }
-            // A borrow inside an aggregate literal (`Holder { r : &x }`, a reference-typed field — #275)
-            // escapes into the aggregate, so its base must materialize. Descend into the field/payload
-            // values so the `&x` is seen (else `x` stays a register and the `&x` declines at lowering).
-            Expr::StructInit(si) => si.fields.iter().for_each(|(_, e)| self.expr(e)),
-            Expr::EnumVariant(ev) => {
-                if let Some(p) = &ev.payload {
-                    p.iter().for_each(|e| self.expr(e));
-                }
-            }
-            Expr::Print(p) => p.args.iter().for_each(|a| self.expr(a)),
-            Expr::Println(p) => p.args.iter().for_each(|a| self.expr(a)),
-            _ => {}
+    fn on_assign(&mut self, lhs: &Expr, rhs: &Expr, compound: bool) -> bool {
+        // `c = a @ b` fills the tensor `c` in place, and gives `c` no new value.
+        let fills =
+            !compound && matches!(rhs, Expr::BinaryOp(b) if matches!(b.op, BinaryOp::MatMul));
+        if let (Expr::Identifier(id), false) = (lhs, fills) {
+            self.mutated.extend(self.uses.of(id));
         }
+        if !compound {
+            if let Expr::IndexAccess(ix) = lhs {
+                if let Expr::Identifier(id) = &*ix.base {
+                    self.index_written.extend(self.uses.of(id));
+                }
+            }
+        }
+        false
+    }
+
+    fn on_expr(&mut self, e: &Expr) -> bool {
+        // A borrow reached here (not a `let r = &<lvalue>` candidate) is a raw/escaping borrow: its
+        // root base must be materialized.
+        if let Expr::Borrow(b) = e {
+            if let Some(base) = place_root(&b.expr) {
+                self.raw_borrowed.extend(self.uses.of(base));
+            }
+        }
+        false
     }
 }
 
 /// Pass-2 scan: classify each place-candidate ref-local. A ref `r` **escapes** if it appears as
-/// anything but the operand of a `*r` (a call arg, a return, an rvalue, a re-borrow); it is **written**
-/// if `*r = ..`. Either disqualifies its base from staying a register.
+/// anything but the operand of a `*r` (a call arg, a return, an rvalue). `*r` escapes too when it is
+/// the operand of a borrow or the subject of a `match` on a data enum. `r` is **written** if
+/// `*r = ..`. Either disqualifies its base from staying a register.
 struct RefUseScan<'a> {
     uses: &'a UseLocals,
     candidates: &'a HashMap<LocalId, Candidate>,
+    registry: &'a ImmutableGlobalRegistry,
     escaping: HashSet<LocalId>,
     written: HashSet<LocalId>,
 }
@@ -9908,138 +9995,49 @@ impl RefUseScan<'_> {
         found
     }
 
-    /// `*r = v` writes through the candidate `r`, which is not an escape. Any other place is
-    /// scanned normally.
-    fn write_through(&mut self, lhs: &Expr) {
-        if let Some(r) = deref_ident(lhs) {
-            let found = self.candidates_of(r);
+    fn mark_escape(&mut self, id: &IdentifierExpr) {
+        let found = self.candidates_of(id);
+        self.escaping.extend(found);
+    }
+
+    /// The lowerer cannot use a place as the whole of `e`, so `r` escapes when `e` is `*r`.
+    fn mark_deref_escape(&mut self, e: &Expr) {
+        if let Some(id) = deref_ident(e) {
+            self.mark_escape(id);
+        }
+    }
+}
+
+impl LocalScan for RefUseScan<'_> {
+    /// `*r = v` and `*r += v` write through the candidate `r`, which is not an escape.
+    fn on_assign(&mut self, lhs: &Expr, _rhs: &Expr, _compound: bool) -> bool {
+        if let Some(id) = deref_ident(lhs) {
+            let found = self.candidates_of(id);
             if !found.is_empty() {
                 self.written.extend(found);
-                return;
+                return true;
             }
         }
-        self.expr(lhs);
+        false
     }
 
-    fn block(&mut self, stmts: &[Statement]) {
-        for s in stmts {
-            match s {
-                // `*r = v` writes through the ref; the deref-lhs is a write use (not an escape), the rhs
-                // is scanned normally.
-                Statement::Assign(a) => {
-                    self.write_through(&a.lhs);
-                    self.expr(&a.rhs);
-                }
-                Statement::CompoundAssign(a) => {
-                    self.write_through(&a.lhs);
-                    self.expr(&a.rhs);
-                }
-                Statement::LetDecl(l) => self.expr(&l.expr),
-                Statement::Return(r) => {
-                    if let Some(e) = &r.expr {
-                        self.expr(e);
-                    }
-                }
-                Statement::ExprStmt(e) => self.expr(&e.expr),
-                Statement::ForLoop(f) => {
-                    self.expr(&f.iterable);
-                    self.block(&f.body);
-                }
-                Statement::Loop(l) => self.block(&l.body),
-                Statement::Assert(a) => self.expr(&a.expr),
-                _ => {}
-            }
-        }
-    }
-
-    fn expr(&mut self, e: &Expr) {
+    fn on_expr(&mut self, e: &Expr) -> bool {
         match e {
-            // `*r` is the one non-escaping use — do not descend into `r`. Any *other* mention of a
-            // ref-local is an escape.
-            Expr::Dereference(d) => {
-                if let Expr::Identifier(id) = &*d.expr {
-                    if !self.candidates_of(id).is_empty() {
-                        return;
-                    }
-                }
-                self.expr(&d.expr);
+            // `*r` does not escape when it is only a value read, so the walk skips `r`. Any other
+            // mention of a ref-local is an escape. The arms below handle `*r` as a whole value.
+            Expr::Dereference(_) => {
+                return deref_ident(e).is_some_and(|id| !self.candidates_of(id).is_empty());
             }
-            Expr::Identifier(id) => {
-                let found = self.candidates_of(id);
-                self.escaping.extend(found);
+            Expr::Identifier(id) => self.mark_escape(id),
+            Expr::Borrow(b) => self.mark_deref_escape(&b.expr),
+            // A `match` on a data enum reads the tag and the payload through a pointer. A `match`
+            // on a number or on an enum without data reads only the value.
+            Expr::Match(m) if match_data_enum_type(m, self.registry).is_some() => {
+                self.mark_deref_escape(&m.expr);
             }
-            Expr::Borrow(b) => self.expr(&b.expr),
-            Expr::BinaryOp(b) => {
-                self.expr(&b.lhs);
-                self.expr(&b.rhs);
-            }
-            Expr::RelationalOp(r) => {
-                self.expr(&r.lhs);
-                self.expr(&r.rhs);
-            }
-            Expr::LogicalOp(l) => {
-                self.expr(&l.lhs);
-                self.expr(&l.rhs);
-            }
-            Expr::UnaryOp(un) => self.expr(&un.expr),
-            Expr::AsCast(c) => self.expr(&c.expr),
-            Expr::FunctionCall(fc) => fc.args.iter().for_each(|a| self.expr(a)),
-            Expr::IndirectCall(ic) => {
-                self.expr(&ic.callee);
-                ic.args.iter().for_each(|arg| self.expr(arg));
-            }
-            Expr::MethodCall(mc) => {
-                self.expr(&mc.base);
-                mc.args.iter().for_each(|a| self.expr(a));
-            }
-            Expr::MemberAccess(m) => self.expr(&m.base),
-            Expr::IndexAccess(ix) => {
-                self.expr(&ix.base);
-                self.expr(&ix.index);
-            }
-            Expr::Array(arr) => arr.elements.iter().for_each(|el| self.expr(el)),
-            Expr::If(i) => {
-                self.expr(&i.cond);
-                self.block(&i.then_block);
-                if let Some(eb) = &i.else_block {
-                    self.block(eb);
-                }
-            }
-            Expr::Match(m) => {
-                self.expr(&m.expr);
-                m.arms.iter().for_each(|arm| self.block(&arm.body));
-            }
-            Expr::UnsafeBlock(ub) => {
-                self.block(&ub.stmts);
-                if let Some(r) = &ub.ret {
-                    self.expr(r);
-                }
-            }
-            Expr::ComptimeBlock(c) => {
-                self.block(&c.stmts);
-                if let Some(r) = &c.ret {
-                    self.expr(r);
-                }
-            }
-            // A spawn body lowers inline, so a ref used in it is used here — same reason as pass 1.
-            Expr::SpawnOn(sp) => {
-                self.block(&sp.stmts);
-                if let Some(r) = &sp.ret {
-                    self.expr(r);
-                }
-            }
-            // A ref-local mentioned inside an aggregate literal escapes into it (a non-`*r` use), so it
-            // can't stay a symbolic place — descend to catch it, matching pass 1. (#275)
-            Expr::StructInit(si) => si.fields.iter().for_each(|(_, e)| self.expr(e)),
-            Expr::EnumVariant(ev) => {
-                if let Some(p) = &ev.payload {
-                    p.iter().for_each(|e| self.expr(e));
-                }
-            }
-            Expr::Print(p) => p.args.iter().for_each(|a| self.expr(a)),
-            Expr::Println(p) => p.args.iter().for_each(|a| self.expr(a)),
             _ => {}
         }
+        false
     }
 }
 
@@ -10138,6 +10136,31 @@ fn substitute_generics(fty: &Type, generics: &[Symbol], args: &[Type]) -> Type {
     fty.substitute(&mapping)
 }
 
+/// Whether the enum `name` has a variant that carries data. A value of such an enum is a
+/// `{ tag, payload }` aggregate, and a value of any other enum is its `i32` tag.
+fn is_data_enum(name: &str, registry: &ImmutableGlobalRegistry) -> bool {
+    registry
+        .enum_data
+        .get(name)
+        .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()))
+}
+
+/// The enum type of `m` when any arm matches a variant of an enum that carries data.
+fn match_data_enum_type(
+    m: &crate::syntax::MatchExpr,
+    registry: &ImmutableGlobalRegistry,
+) -> Option<Type> {
+    m.arms.iter().find_map(|a| match &a.pattern {
+        crate::syntax::Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            ..
+        } => is_data_enum(enum_name.as_ref(), registry)
+            .then(|| pattern_enum_type(enum_name, type_args)),
+        _ => None,
+    })
+}
+
 /// The layout GID of the aggregate a (borrow/pointer-to-)nominal type names, resolving a
 /// monomorphized generic instance to its base nominal (`&mut Vec<i32>` / `Vec<i32>` -> the `Vec`
 /// layout GID). Uses the attached GID when name resolution modelled it, else resolves by name (a
@@ -10153,16 +10176,17 @@ fn agg_gid_of_ty(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<TypeId
             .aggregate_identities()
             .resolve_base(base.as_ref().into())
         {
-            if registry
-                .enum_data
-                .get(&name)
-                .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()))
-            {
+            if is_data_enum(&name, registry) {
                 return enum_instance_gid(declaration, args, registry.aggregate_identities());
             }
         }
     }
-    let nominal = match pointee {
+    base_nominal_layout_id(pointee, registry)
+}
+
+/// The registry layout ID of `ty`, or of `base` for `GenericInstance(base, _)`.
+fn base_nominal_layout_id(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<TypeId> {
+    let nominal = match ty {
         Type::GenericInstance(base, _) => base.as_ref(),
         other => other,
     };

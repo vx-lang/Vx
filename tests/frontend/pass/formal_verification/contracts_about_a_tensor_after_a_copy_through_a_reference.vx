@@ -8,8 +8,8 @@
 // The name of a raw pointer is its address, so `*p = a` gives no such fact.
 // `contracts_about_a_tensor_after_a_copy_through_a_reference_that_do_not_hold.vx` has the proofs
 // that the prover must refuse.
-// QUERY: (assert (= |b| |a|))
-// POINTER-NOT: (= |p| |a|)
+// QUERY: (assert (= |b@{{[0-9]+}}| |a@{{[0-9]+}}|))
+// POINTER-NOT: (= |p@{{[0-9]+}}| |a@{{[0-9]+}}|)
 
 import core::iter;
 import core::ptr;

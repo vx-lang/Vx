@@ -1,0 +1,798 @@
+//===- chacha20.vx - Vx Crypto --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// ChaCha20 and XChaCha20 stream ciphers, the ChaCha20 block function, and HChaCha20.
+//
+// Sources:
+// - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.1 to 2.4.
+// - draft-irtf-cfrg-xchacha-03, sections 2.2 and 2.3.
+// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause),
+// chacha20/chacha_generic.go.
+//
+// Keys, round states, and buffered keystream bytes stay in `Secret` values so vxc forbids
+// branches and indexes that depend on them. Only the XOR of keystream with caller data is
+// declassified to produce the public cipher output. `Drop` wipes the key and buffer.
+//===----------------------------------------------------------------------===//
+
+import core::cmp;
+import core::convert;
+import core::ct;
+import core::marker;
+import core::num;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// Length of a ChaCha20 or XChaCha20 key in bytes.
+pub const CHACHA_KEY_BYTES : i32 = 32;
+
+/// Length of an RFC 8439 ChaCha20 nonce in bytes.
+pub const CHACHA_NONCE_BYTES : i32 = 12;
+
+/// Length of an XChaCha20 nonce in bytes.
+pub const CHACHA_XNONCE_BYTES : i32 = 24;
+
+/// Length of one ChaCha20 keystream block in bytes.
+pub const CHACHA_BLOCK_BYTES : i32 = 64;
+
+// Four 64-byte blocks processed together in the hot loop.
+const CHACHA_FOUR_BLOCK_BYTES : i32 = 256;
+
+// Length of an HChaCha20 nonce in bytes (draft-irtf-cfrg-xchacha-03 section 2.2).
+const CHACHA_HNONCE_BYTES : i32 = 16;
+
+// Maximum number of 64-byte blocks under a 32-bit counter (2^32).
+const CHACHA_MAX_BLOCKS : u64 = 4294967296u64;
+
+// The four constant words of the ChaCha20 state: "expand 32-byte k" in little-endian.
+const CHACHA_SIGMA0 : u32 = 0x61707865u32;
+const CHACHA_SIGMA1 : u32 = 0x3320646Eu32;
+const CHACHA_SIGMA2 : u32 = 0x79622D32u32;
+const CHACHA_SIGMA3 : u32 = 0x6B206574u32;
+
+/// Errors returned by ChaCha20, XChaCha20, and HChaCha20 operations.
+pub enum ChaChaError {
+  BadKeyLength,
+  BadNonceLength,
+  CounterOverflow,
+  CounterDecrease,
+}
+
+impl Copy for ChaChaError {}
+
+// Four secret 32-bit words from four consecutive ChaCha20 blocks, structured for SLP vectorization.
+struct W4 {
+  v0 : Secret<u32>,
+  v1 : Secret<u32>,
+  v2 : Secret<u32>,
+  v3 : Secret<u32>,
+}
+
+impl Copy for W4 {}
+
+fn splat4(x : Secret<u32>) -> W4 {
+  return W4 { v0 : x, v1 : x, v2 : x, v3 : x };
+}
+
+fn add4(a : W4, b : W4) -> W4 {
+  return W4 {
+    v0 : a.v0 + b.v0,
+    v1 : a.v1 + b.v1,
+    v2 : a.v2 + b.v2,
+    v3 : a.v3 + b.v3,
+  };
+}
+
+fn xor_rotl4(a : W4, b : W4, n : u32) -> W4 {
+  return W4 {
+    v0 : (a.v0 ^ b.v0).rotate_left(n),
+    v1 : (a.v1 ^ b.v1).rotate_left(n),
+    v2 : (a.v2 ^ b.v2).rotate_left(n),
+    v3 : (a.v3 ^ b.v3).rotate_left(n),
+  };
+}
+
+// One ChaCha20 quarter round on four secret words (RFC 8439 section 2.1).
+fn qr_secret(a : Secret<u32>, b : Secret<u32>, c : Secret<u32>, d : Secret<u32>) -> (Secret<u32>, Secret<u32>, Secret<u32>, Secret<u32>) {
+  let a1 = a + b;
+  let d1 = (d ^ a1).rotate_left(16u32);
+  let c1 = c + d1;
+  let b1 = (b ^ c1).rotate_left(12u32);
+  let a2 = a1 + b1;
+  let d2 = (d1 ^ a2).rotate_left(8u32);
+  let c2 = c1 + d2;
+  let b2 = (b1 ^ c2).rotate_left(7u32);
+  return (a2, b2, c2, d2);
+}
+
+// One ChaCha20 quarter round across four parallel blocks.
+fn qr4(a : W4, b : W4, c : W4, d : W4) -> (W4, W4, W4, W4) {
+  let a1 = add4(a, b);
+  let d1 = xor_rotl4(d, a1, 16u32);
+  let c1 = add4(c, d1);
+  let b1 = xor_rotl4(b, c1, 12u32);
+  let a2 = add4(a1, b1);
+  let d2 = xor_rotl4(d1, a2, 8u32);
+  let c2 = add4(c1, d2);
+  let b2 = xor_rotl4(b1, c2, 7u32);
+  return (a2, b2, c2, d2);
+}
+
+// Runs 20 ChaCha20 rounds (10 column-plus-diagonal double rounds) in place on 16 state values.
+macro_rules run_rounds {
+  (
+    $qr : ident ,
+    $x0 : ident , $x1 : ident , $x2 : ident , $x3 : ident ,
+    $x4 : ident , $x5 : ident , $x6 : ident , $x7 : ident ,
+    $x8 : ident , $x9 : ident , $x10 : ident , $x11 : ident ,
+    $x12 : ident , $x13 : ident , $x14 : ident , $x15 : ident
+  ) => {
+    for _round in 0..10 {
+      let (a0, a4, a8, a12) = $qr($x0, $x4, $x8, $x12);
+      let (a1, a5, a9, a13) = $qr($x1, $x5, $x9, $x13);
+      let (a2, a6, a10, a14) = $qr($x2, $x6, $x10, $x14);
+      let (a3, a7, a11, a15) = $qr($x3, $x7, $x11, $x15);
+      let (b0, b5, b10, b15) = $qr(a0, a5, a10, a15);
+      let (b1, b6, b11, b12) = $qr(a1, a6, a11, a12);
+      let (b2, b7, b8, b13) = $qr(a2, a7, a8, a13);
+      let (b3, b4, b9, b14) = $qr(a3, a4, a9, a14);
+      $x0 = b0;
+      $x1 = b1;
+      $x2 = b2;
+      $x3 = b3;
+      $x4 = b4;
+      $x5 = b5;
+      $x6 = b6;
+      $x7 = b7;
+      $x8 = b8;
+      $x9 = b9;
+      $x10 = b10;
+      $x11 = b11;
+      $x12 = b12;
+      $x13 = b13;
+      $x14 = b14;
+      $x15 = b15;
+    }
+  };
+}
+
+// Reads four public bytes at `off` as a little-endian `u32`.
+fn load_le32_public(s : &Slice<u8>, off : i32) -> u32 {
+  return u32::from(s[off]) | (u32::from(s[off + 1]) << 8u32)
+  | (u32::from(s[off + 2]) << 16u32) | (u32::from(s[off + 3]) << 24u32);
+}
+
+// Reads four public bytes from a `Vec<u8>` at `off` as a little-endian `u32`.
+fn load_le32_vec(v : &Vec<u8>, off : i32) -> u32 {
+  return u32::from(v[off]) | (u32::from(v[off + 1]) << 8u32)
+  | (u32::from(v[off + 2]) << 16u32) | (u32::from(v[off + 3]) << 24u32);
+}
+
+// Reads four secret bytes at `off` as a little-endian `Secret<u32>`.
+fn load_le32_secret(s : &Slice<Secret<u8>>, off : i32) -> Secret<u32> {
+  return s[off].to_u32() | s[off + 1].to_u32().shift_left(8u32)
+  | s[off + 2].to_u32().shift_left(16u32) | s[off + 3].to_u32().shift_left(24u32);
+}
+
+// Appends a secret 32-bit word as four little-endian secret bytes.
+fn push_le32_secret(out : &mut Vec<Secret<u8>>, w : Secret<u32>) -> void {
+  out.push(w.to_u8());
+  out.push(w.shift_right(8u32).to_u8());
+  out.push(w.shift_right(16u32).to_u8());
+  out.push(w.shift_right(24u32).to_u8());
+}
+
+// XORs a secret keystream word with four bytes of caller data and returns the public output word.
+fn xor_word_public(ks : Secret<u32>, data : u32) -> u32 {
+  // The keystream word is secret. Its XOR with caller data is the public output requested by the
+  // caller, so this declassify exposes only that output.
+  return (ks ^ secret(data)).declassify();
+}
+
+// XORs a secret keystream byte with one byte of caller data and returns the public output byte.
+fn xor_byte_public(ks : Secret<u8>, data : u8) -> u8 {
+  // The keystream byte is secret. Its XOR with caller data is the public output requested by the
+  // caller, so this declassify exposes only that output.
+  return (ks ^ secret(data)).declassify();
+}
+
+// Appends a public 32-bit word to `dst` in little-endian order.
+fn push_le32_public(dst : &mut Vec<u8>, w : u32) -> void {
+  dst.push(w as u8);
+  dst.push((w >> 8u32) as u8);
+  dst.push((w >> 16u32) as u8);
+  dst.push((w >> 24u32) as u8);
+}
+
+// XORs four bytes in `data` at `off` in place with secret keystream word `ks`.
+fn xor_store_word(data : &mut Vec<u8>, off : i32, ks : Secret<u32>) -> void {
+  let w = xor_word_public(ks, load_le32_vec(data, off));
+  data[off] = w as u8;
+  data[off + 1] = (w >> 8u32) as u8;
+  data[off + 2] = (w >> 16u32) as u8;
+  data[off + 3] = (w >> 24u32) as u8;
+}
+
+// XORs word `word_off` of four consecutive 64-byte blocks in `data` starting at `pos`.
+fn xor_store4(data : &mut Vec<u8>, pos : i32, word_off : i32, w : W4) -> void {
+  xor_store_word(data, pos + word_off, w.v0);
+  xor_store_word(data, pos + CHACHA_BLOCK_BYTES + word_off, w.v1);
+  xor_store_word(data, pos + 2 * CHACHA_BLOCK_BYTES + word_off, w.v2);
+  xor_store_word(data, pos + 3 * CHACHA_BLOCK_BYTES + word_off, w.v3);
+}
+
+// Appends one 64-byte block of `src` XORed with 16 secret keystream words to `dst`.
+fn xor_push_block(
+  dst : &mut Vec<u8>,
+  src : &Slice<u8>,
+  pos : i32,
+  w0 : Secret<u32>, w1 : Secret<u32>, w2 : Secret<u32>, w3 : Secret<u32>,
+  w4 : Secret<u32>, w5 : Secret<u32>, w6 : Secret<u32>, w7 : Secret<u32>,
+  w8 : Secret<u32>, w9 : Secret<u32>, w10 : Secret<u32>, w11 : Secret<u32>,
+  w12 : Secret<u32>, w13 : Secret<u32>, w14 : Secret<u32>, w15 : Secret<u32>
+) -> void {
+  push_le32_public(dst, xor_word_public(w0, load_le32_public(src, pos)));
+  push_le32_public(dst, xor_word_public(w1, load_le32_public(src, pos + 4)));
+  push_le32_public(dst, xor_word_public(w2, load_le32_public(src, pos + 8)));
+  push_le32_public(dst, xor_word_public(w3, load_le32_public(src, pos + 12)));
+  push_le32_public(dst, xor_word_public(w4, load_le32_public(src, pos + 16)));
+  push_le32_public(dst, xor_word_public(w5, load_le32_public(src, pos + 20)));
+  push_le32_public(dst, xor_word_public(w6, load_le32_public(src, pos + 24)));
+  push_le32_public(dst, xor_word_public(w7, load_le32_public(src, pos + 28)));
+  push_le32_public(dst, xor_word_public(w8, load_le32_public(src, pos + 32)));
+  push_le32_public(dst, xor_word_public(w9, load_le32_public(src, pos + 36)));
+  push_le32_public(dst, xor_word_public(w10, load_le32_public(src, pos + 40)));
+  push_le32_public(dst, xor_word_public(w11, load_le32_public(src, pos + 44)));
+  push_le32_public(dst, xor_word_public(w12, load_le32_public(src, pos + 48)));
+  push_le32_public(dst, xor_word_public(w13, load_le32_public(src, pos + 52)));
+  push_le32_public(dst, xor_word_public(w14, load_le32_public(src, pos + 56)));
+  push_le32_public(dst, xor_word_public(w15, load_le32_public(src, pos + 60)));
+}
+
+// Writes one 64-byte ChaCha20 keystream block into `out` from pre-loaded key and nonce words.
+fn append_block_words(
+  out : &mut Vec<Secret<u8>>,
+  k0 : Secret<u32>, k1 : Secret<u32>, k2 : Secret<u32>, k3 : Secret<u32>,
+  k4 : Secret<u32>, k5 : Secret<u32>, k6 : Secret<u32>, k7 : Secret<u32>,
+  ctr : u32,
+  n0 : u32,
+  n1 : u32,
+  n2 : u32
+) -> void {
+  let c0 = secret(CHACHA_SIGMA0);
+  let c1 = secret(CHACHA_SIGMA1);
+  let c2 = secret(CHACHA_SIGMA2);
+  let c3 = secret(CHACHA_SIGMA3);
+  let c12 = secret(ctr);
+  let c13 = secret(n0);
+  let c14 = secret(n1);
+  let c15 = secret(n2);
+  let mut x0 = c0;
+  let mut x1 = c1;
+  let mut x2 = c2;
+  let mut x3 = c3;
+  let mut x4 = k0;
+  let mut x5 = k1;
+  let mut x6 = k2;
+  let mut x7 = k3;
+  let mut x8 = k4;
+  let mut x9 = k5;
+  let mut x10 = k6;
+  let mut x11 = k7;
+  let mut x12 = c12;
+  let mut x13 = c13;
+  let mut x14 = c14;
+  let mut x15 = c15;
+  run_rounds!(qr_secret, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+  push_le32_secret(out, x0 + c0);
+  push_le32_secret(out, x1 + c1);
+  push_le32_secret(out, x2 + c2);
+  push_le32_secret(out, x3 + c3);
+  push_le32_secret(out, x4 + k0);
+  push_le32_secret(out, x5 + k1);
+  push_le32_secret(out, x6 + k2);
+  push_le32_secret(out, x7 + k3);
+  push_le32_secret(out, x8 + k4);
+  push_le32_secret(out, x9 + k5);
+  push_le32_secret(out, x10 + k6);
+  push_le32_secret(out, x11 + k7);
+  push_le32_secret(out, x12 + c12);
+  push_le32_secret(out, x13 + c13);
+  push_le32_secret(out, x14 + c14);
+  push_le32_secret(out, x15 + c15);
+}
+
+// Writes one 64-byte ChaCha20 keystream block for `key`, `n0..n2`, and `ctr` into `out`.
+fn write_key_block(
+  out : &mut Vec<Secret<u8>>, key : &Vec<Secret<u32>>, ctr : u32, n0 : u32, n1 : u32, n2 : u32
+) -> void {
+  append_block_words(out, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], ctr, n0, n1, n2);
+}
+
+// Computes 4 parallel ChaCha20 keystream blocks for `ctr..ctr+3` into `$y0..$y15`.
+macro_rules blocks4_state {
+  (
+    $c0 : ident , $c1 : ident , $c2 : ident , $c3 : ident ,
+    $c4 : ident , $c5 : ident , $c6 : ident , $c7 : ident ,
+    $c8 : ident , $c9 : ident , $c10 : ident , $c11 : ident ,
+    $c13 : ident , $c14 : ident , $c15 : ident , $ctr : ident ,
+    $y0 : ident , $y1 : ident , $y2 : ident , $y3 : ident ,
+    $y4 : ident , $y5 : ident , $y6 : ident , $y7 : ident ,
+    $y8 : ident , $y9 : ident , $y10 : ident , $y11 : ident ,
+    $y12 : ident , $y13 : ident , $y14 : ident , $y15 : ident
+  ) => {
+    let c12 = W4 {
+      v0 : secret($ctr),
+      v1 : secret($ctr.wrapping_add(1u32)),
+      v2 : secret($ctr.wrapping_add(2u32)),
+      v3 : secret($ctr.wrapping_add(3u32)),
+    };
+    let mut $y0 = $c0;
+    let mut $y1 = $c1;
+    let mut $y2 = $c2;
+    let mut $y3 = $c3;
+    let mut $y4 = $c4;
+    let mut $y5 = $c5;
+    let mut $y6 = $c6;
+    let mut $y7 = $c7;
+    let mut $y8 = $c8;
+    let mut $y9 = $c9;
+    let mut $y10 = $c10;
+    let mut $y11 = $c11;
+    let mut $y12 = c12;
+    let mut $y13 = $c13;
+    let mut $y14 = $c14;
+    let mut $y15 = $c15;
+    run_rounds!(qr4, $y0, $y1, $y2, $y3, $y4, $y5, $y6, $y7, $y8, $y9, $y10, $y11, $y12, $y13, $y14, $y15);
+    $y0 = add4($y0, $c0);
+    $y1 = add4($y1, $c1);
+    $y2 = add4($y2, $c2);
+    $y3 = add4($y3, $c3);
+    $y4 = add4($y4, $c4);
+    $y5 = add4($y5, $c5);
+    $y6 = add4($y6, $c6);
+    $y7 = add4($y7, $c7);
+    $y8 = add4($y8, $c8);
+    $y9 = add4($y9, $c9);
+    $y10 = add4($y10, $c10);
+    $y11 = add4($y11, $c11);
+    $y12 = add4($y12, c12);
+    $y13 = add4($y13, $c13);
+    $y14 = add4($y14, $c14);
+    $y15 = add4($y15, $c15);
+  };
+}
+
+// Loads the 15 counter-independent W4 state words for 4 parallel ChaCha20 blocks.
+macro_rules init_w4_consts {
+  (
+    $key : ident , $n0 : ident , $n1 : ident , $n2 : ident ,
+    $c0 : ident , $c1 : ident , $c2 : ident , $c3 : ident ,
+    $c4 : ident , $c5 : ident , $c6 : ident , $c7 : ident ,
+    $c8 : ident , $c9 : ident , $c10 : ident , $c11 : ident ,
+    $c13 : ident , $c14 : ident , $c15 : ident
+  ) => {
+    let $c0 = splat4(secret(CHACHA_SIGMA0));
+    let $c1 = splat4(secret(CHACHA_SIGMA1));
+    let $c2 = splat4(secret(CHACHA_SIGMA2));
+    let $c3 = splat4(secret(CHACHA_SIGMA3));
+    let $c4 = splat4($key[0]);
+    let $c5 = splat4($key[1]);
+    let $c6 = splat4($key[2]);
+    let $c7 = splat4($key[3]);
+    let $c8 = splat4($key[4]);
+    let $c9 = splat4($key[5]);
+    let $c10 = splat4($key[6]);
+    let $c11 = splat4($key[7]);
+    let $c13 = splat4(secret($n0));
+    let $c14 = splat4(secret($n1));
+    let $c15 = splat4(secret($n2));
+  };
+}
+
+// Processes as many 256-byte (4-block) chunks as fit in `src[start_pos..]` and appends to `dst`.
+fn xor_stream_chunks4(
+  key : &Vec<Secret<u32>>, n0 : u32, n1 : u32, n2 : u32,
+  start_ctr : u32, src : &Slice<u8>, start_pos : i32, dst : &mut Vec<u8>
+) -> (i32, u32, bool) {
+  init_w4_consts!(key, n0, n1, n2, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c13, c14, c15);
+  let n = src.len();
+  let mut pos = start_pos;
+  let mut ctr = start_ctr;
+  let mut overflow = false;
+  loop {
+    blocks4_state!(
+      c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c13, c14, c15, ctr,
+      y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15
+    );
+    xor_push_block(
+      dst, src, pos,
+      y0.v0, y1.v0, y2.v0, y3.v0, y4.v0, y5.v0, y6.v0, y7.v0,
+      y8.v0, y9.v0, y10.v0, y11.v0, y12.v0, y13.v0, y14.v0, y15.v0
+    );
+    xor_push_block(
+      dst, src, pos + CHACHA_BLOCK_BYTES,
+      y0.v1, y1.v1, y2.v1, y3.v1, y4.v1, y5.v1, y6.v1, y7.v1,
+      y8.v1, y9.v1, y10.v1, y11.v1, y12.v1, y13.v1, y14.v1, y15.v1
+    );
+    xor_push_block(
+      dst, src, pos + 2 * CHACHA_BLOCK_BYTES,
+      y0.v2, y1.v2, y2.v2, y3.v2, y4.v2, y5.v2, y6.v2, y7.v2,
+      y8.v2, y9.v2, y10.v2, y11.v2, y12.v2, y13.v2, y14.v2, y15.v2
+    );
+    xor_push_block(
+      dst, src, pos + 3 * CHACHA_BLOCK_BYTES,
+      y0.v3, y1.v3, y2.v3, y3.v3, y4.v3, y5.v3, y6.v3, y7.v3,
+      y8.v3, y9.v3, y10.v3, y11.v3, y12.v3, y13.v3, y14.v3, y15.v3
+    );
+    overflow = ctr == 0xFFFFFFFCu32;
+    ctr = ctr.wrapping_add(4u32);
+    pos = pos + CHACHA_FOUR_BLOCK_BYTES;
+    if n - pos < CHACHA_FOUR_BLOCK_BYTES {
+      break;
+    }
+  }
+  return (pos, ctr, overflow);
+}
+
+// Processes as many 256-byte (4-block) chunks as fit in `data[start_pos..]` in place.
+fn xor_inplace_chunks4(
+  key : &Vec<Secret<u32>>, n0 : u32, n1 : u32, n2 : u32,
+  start_ctr : u32, data : &mut Vec<u8>, start_pos : i32
+) -> (i32, u32, bool) {
+  init_w4_consts!(key, n0, n1, n2, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c13, c14, c15);
+  let n = data.len();
+  let mut pos = start_pos;
+  let mut ctr = start_ctr;
+  let mut overflow = false;
+  loop {
+    blocks4_state!(
+      c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c13, c14, c15, ctr,
+      y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15
+    );
+    xor_store4(data, pos, 0, y0);
+    xor_store4(data, pos, 4, y1);
+    xor_store4(data, pos, 8, y2);
+    xor_store4(data, pos, 12, y3);
+    xor_store4(data, pos, 16, y4);
+    xor_store4(data, pos, 20, y5);
+    xor_store4(data, pos, 24, y6);
+    xor_store4(data, pos, 28, y7);
+    xor_store4(data, pos, 32, y8);
+    xor_store4(data, pos, 36, y9);
+    xor_store4(data, pos, 40, y10);
+    xor_store4(data, pos, 44, y11);
+    xor_store4(data, pos, 48, y12);
+    xor_store4(data, pos, 52, y13);
+    xor_store4(data, pos, 56, y14);
+    xor_store4(data, pos, 60, y15);
+    overflow = ctr == 0xFFFFFFFCu32;
+    ctr = ctr.wrapping_add(4u32);
+    pos = pos + CHACHA_FOUR_BLOCK_BYTES;
+    if n - pos < CHACHA_FOUR_BLOCK_BYTES {
+      break;
+    }
+  }
+  return (pos, ctr, overflow);
+}
+
+/// Applies the ChaCha20 quarter round (RFC 8439 sections 2.1 and 2.2) to words `a`, `b`, `c`,
+/// and `d` of `state`.
+pub fn quarter_round(state : &mut Vec<u32>, a : i32, b : i32, c : i32, d : i32) -> void {
+  let mut va = state[a];
+  let mut vb = state[b];
+  let mut vc = state[c];
+  let mut vd = state[d];
+  va = va.wrapping_add(vb);
+  vd = (vd ^ va).rotate_left(16u32);
+  vc = vc.wrapping_add(vd);
+  vb = (vb ^ vc).rotate_left(12u32);
+  va = va.wrapping_add(vb);
+  vd = (vd ^ va).rotate_left(8u32);
+  vc = vc.wrapping_add(vd);
+  vb = (vb ^ vc).rotate_left(7u32);
+  state[a] = va;
+  state[b] = vb;
+  state[c] = vc;
+  state[d] = vd;
+}
+
+/// Computes one 64-byte ChaCha20 keystream block for `key`, `nonce`, and `counter`
+/// (RFC 8439 section 2.3).
+pub fn block(key : &Slice<Secret<u8>>, nonce : &Slice<u8>, counter : u32) -> Result<SecretBytes, ChaChaError> {
+  if key.len() != CHACHA_KEY_BYTES {
+    return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadKeyLength);
+  }
+  if nonce.len() != CHACHA_NONCE_BYTES {
+    return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadNonceLength);
+  }
+  let mut out = Vec<Secret<u8>>::with_capacity(CHACHA_BLOCK_BYTES);
+  append_block_words(
+    &mut out,
+    load_le32_secret(key, 0), load_le32_secret(key, 4),
+    load_le32_secret(key, 8), load_le32_secret(key, 12),
+    load_le32_secret(key, 16), load_le32_secret(key, 20),
+    load_le32_secret(key, 24), load_le32_secret(key, 28),
+    counter,
+    load_le32_public(nonce, 0), load_le32_public(nonce, 4), load_le32_public(nonce, 8)
+  );
+  return Result<SecretBytes, ChaChaError>::Ok(SecretBytes::from_vec(out));
+}
+
+/// Derives a 32-byte subkey from a 32-byte `key` and a 16-byte `nonce` using HChaCha20
+/// (draft-irtf-cfrg-xchacha-03 section 2.2).
+pub fn hchacha20(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<SecretBytes, ChaChaError> {
+  if key.len() != CHACHA_KEY_BYTES {
+    return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadKeyLength);
+  }
+  if nonce.len() != CHACHA_HNONCE_BYTES {
+    return Result<SecretBytes, ChaChaError>::Err(ChaChaError::BadNonceLength);
+  }
+  let mut x0 = secret(CHACHA_SIGMA0);
+  let mut x1 = secret(CHACHA_SIGMA1);
+  let mut x2 = secret(CHACHA_SIGMA2);
+  let mut x3 = secret(CHACHA_SIGMA3);
+  let mut x4 = load_le32_secret(key, 0);
+  let mut x5 = load_le32_secret(key, 4);
+  let mut x6 = load_le32_secret(key, 8);
+  let mut x7 = load_le32_secret(key, 12);
+  let mut x8 = load_le32_secret(key, 16);
+  let mut x9 = load_le32_secret(key, 20);
+  let mut x10 = load_le32_secret(key, 24);
+  let mut x11 = load_le32_secret(key, 28);
+  let mut x12 = secret(load_le32_public(nonce, 0));
+  let mut x13 = secret(load_le32_public(nonce, 4));
+  let mut x14 = secret(load_le32_public(nonce, 8));
+  let mut x15 = secret(load_le32_public(nonce, 12));
+  run_rounds!(qr_secret, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15);
+  let mut out = Vec<Secret<u8>>::with_capacity(CHACHA_KEY_BYTES);
+  push_le32_secret(&mut out, x0);
+  push_le32_secret(&mut out, x1);
+  push_le32_secret(&mut out, x2);
+  push_le32_secret(&mut out, x3);
+  push_le32_secret(&mut out, x12);
+  push_le32_secret(&mut out, x13);
+  push_le32_secret(&mut out, x14);
+  push_le32_secret(&mut out, x15);
+  return Result<SecretBytes, ChaChaError>::Ok(SecretBytes::from_vec(out));
+}
+
+/// Stateful ChaCha20 or XChaCha20 stream cipher.
+///
+/// The cipher keeps the unused tail of the current 64-byte block so repeated calls produce the
+/// same stream as one call. `Drop` wipes the key words and buffered keystream bytes.
+pub struct ChaCha20 {
+  // Eight secret 32-bit key words.
+  key : Vec<Secret<u32>>,
+  // Three public 32-bit nonce words.
+  n0 : u32,
+  n1 : u32,
+  n2 : u32,
+  // Counter of the next block to generate. Wraps to 0 when `overflow` becomes true.
+  counter : u32,
+  // True once block 2^32 - 1 has been generated, so no further blocks can be produced.
+  overflow : bool,
+  // 64-byte keystream buffer for the current partial block. When `buf_len > 0`, the unused
+  // bytes are `buf[CHACHA_BLOCK_BYTES - buf_len .. CHACHA_BLOCK_BYTES]`.
+  buf : Vec<Secret<u8>>,
+  buf_len : i32,
+}
+
+impl Drop for ChaCha20 {
+  fn drop(self : &mut ChaCha20) -> void {
+    self.key.wipe();
+    self.buf.wipe();
+  }
+}
+
+impl ChaCha20 {
+  fn from_parts(key : Vec<Secret<u32>>, n0 : u32, n1 : u32, n2 : u32) -> ChaCha20 {
+    return ChaCha20 {
+      key : key,
+      n0 : n0,
+      n1 : n1,
+      n2 : n2,
+      counter : 0u32,
+      overflow : false,
+      buf : Vec<Secret<u8>>::with_capacity(CHACHA_BLOCK_BYTES),
+      buf_len : 0,
+    };
+  }
+
+  fn load_key_words(key : &Slice<Secret<u8>>) -> Vec<Secret<u32>> {
+    let mut k = Vec<Secret<u32>>::with_capacity(8);
+    for i in 0..8 {
+      k.push(load_le32_secret(key, 4 * i));
+    }
+    return k;
+  }
+
+  /// Creates a ChaCha20 cipher for a 32-byte key and a 12-byte nonce (RFC 8439 section 2.4).
+  /// Any other nonce length returns `BadNonceLength`.
+  pub fn new(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError> {
+    if key.len() != CHACHA_KEY_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadKeyLength);
+    }
+    if nonce.len() != CHACHA_NONCE_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadNonceLength);
+    }
+    return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
+      ChaCha20::load_key_words(key),
+      load_le32_public(nonce, 0), load_le32_public(nonce, 4), load_le32_public(nonce, 8)
+    ));
+  }
+
+  /// Creates an XChaCha20 cipher for a 32-byte key and a 24-byte nonce
+  /// (draft-irtf-cfrg-xchacha-03 section 2.3). Any other nonce length returns `BadNonceLength`.
+  pub fn new_x(key : &Slice<Secret<u8>>, nonce : &Slice<u8>) -> Result<ChaCha20, ChaChaError> {
+    if key.len() != CHACHA_KEY_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadKeyLength);
+    }
+    if nonce.len() != CHACHA_XNONCE_BYTES {
+      return Result<ChaCha20, ChaChaError>::Err(ChaChaError::BadNonceLength);
+    }
+    let subkey = hchacha20(key, &nonce.slice(0, CHACHA_HNONCE_BYTES))?;
+    let sk_slice = subkey.slice(0, CHACHA_KEY_BYTES);
+    return Result<ChaCha20, ChaChaError>::Ok(ChaCha20::from_parts(
+      ChaCha20::load_key_words(&sk_slice),
+      0u32, load_le32_public(nonce, 16), load_le32_public(nonce, 20)
+    ));
+  }
+
+  /// Sets the 32-bit block counter and drops any buffered keystream bytes.
+  ///
+  /// Returns `CounterDecrease` if `counter` is lower than the next block counter or if the
+  /// cipher already generated the last block (2^32 - 1).
+  pub fn set_counter(self : &mut ChaCha20, counter : u32) -> Result<void, ChaChaError> {
+    if self.overflow || counter < self.counter {
+      return Result<void, ChaChaError>::Err(ChaChaError::CounterDecrease);
+    }
+    self.counter = counter;
+    self.buf_len = 0;
+    return Result<void, ChaChaError>::Ok();
+  }
+
+  // Checks whether `n` bytes can be produced without advancing past block 2^32 - 1.
+  fn check_capacity(self : &ChaCha20, n : i32) -> Result<void, ChaChaError> {
+    if n <= self.buf_len {
+      return Result<void, ChaChaError>::Ok();
+    }
+    let rem = (n - self.buf_len) as u64;
+    let blocks_needed = (rem + 63u64) / 64u64;
+    if self.overflow || u64::from(self.counter) + blocks_needed > CHACHA_MAX_BLOCKS {
+      return Result<void, ChaChaError>::Err(ChaChaError::CounterOverflow);
+    }
+    return Result<void, ChaChaError>::Ok();
+  }
+
+  // Returns the current block counter and advances it by one, setting `overflow` after
+  // block 2^32 - 1. Caller must ensure `self.overflow` is false.
+  fn take_counter(self : &mut ChaCha20) -> u32 {
+    let ctr = self.counter;
+    self.overflow = ctr == 0xFFFFFFFFu32;
+    self.counter = ctr.wrapping_add(1u32);
+    return ctr;
+  }
+
+  // Generates one 64-byte keystream block for `self.counter` into `self.buf` and advances the
+  // counter. Caller must ensure `self.overflow` is false.
+  fn fill_buf(self : &mut ChaCha20) -> void {
+    let ctr = self.take_counter();
+    self.buf.clear();
+    write_key_block(&mut self.buf, &self.key, ctr, self.n0, self.n1, self.n2);
+    self.buf_len = CHACHA_BLOCK_BYTES;
+  }
+
+  /// Generates the next 64-byte keystream block as `SecretBytes`, advances the block counter, and
+  /// drops any unused partial-block buffer.
+  ///
+  /// Returns `CounterOverflow` if the cipher already generated block 2^32 - 1.
+  ///
+  /// Only `vx_crypto::aead` calls this `pkg fn`. It calls it on a new cipher at counter 0 with an
+  /// empty buffer, so no test reaches the `self.overflow` branch or drops a non-empty buffer at
+  /// `self.buf_len = 0`. A test program outside `vx_crypto` cannot call a `pkg fn`. Those lines
+  /// guard future package callers that call `keystream_block` on a used cipher.
+  pkg fn keystream_block(self : &mut ChaCha20) -> Result<SecretBytes, ChaChaError> {
+    if self.overflow {
+      return Result<SecretBytes, ChaChaError>::Err(ChaChaError::CounterOverflow);
+    }
+    self.buf_len = 0;
+    let ctr = self.take_counter();
+    let mut out = Vec<Secret<u8>>::with_capacity(CHACHA_BLOCK_BYTES);
+    write_key_block(&mut out, &self.key, ctr, self.n0, self.n1, self.n2);
+    return Result<SecretBytes, ChaChaError>::Ok(SecretBytes::from_vec(out));
+  }
+
+  /// XORs each byte of `src` with the keystream and appends the result to `dst`.
+  ///
+  /// Returns `CounterOverflow` and appends nothing if the input requires a block past 2^32 - 1.
+  pub fn xor_key_stream(self : &mut ChaCha20, src : &Slice<u8>, dst : &mut Vec<u8>) -> Result<void, ChaChaError> {
+    let n = src.len();
+    if n == 0 {
+      return Result<void, ChaChaError>::Ok();
+    }
+    self.check_capacity(n)?;
+    dst.reserve(n);
+
+    let mut pos = 0;
+    if self.buf_len > 0 {
+      let take = n.min(self.buf_len);
+      let start = CHACHA_BLOCK_BYTES - self.buf_len;
+      for i in 0..take {
+        dst.push(xor_byte_public(self.buf[start + i], src[i]));
+      }
+      self.buf_len = self.buf_len - take;
+      pos = take;
+    }
+
+    if n - pos >= CHACHA_FOUR_BLOCK_BYTES {
+      let (new_pos, new_ctr, ov) = xor_stream_chunks4(
+        &self.key, self.n0, self.n1, self.n2, self.counter, src, pos, dst
+      );
+      pos = new_pos;
+      self.counter = new_ctr;
+      self.overflow = ov;
+    }
+
+    while pos < n {
+      self.fill_buf();
+      let take = (n - pos).min(CHACHA_BLOCK_BYTES);
+      for i in 0..take {
+        dst.push(xor_byte_public(self.buf[i], src[pos + i]));
+      }
+      self.buf_len = CHACHA_BLOCK_BYTES - take;
+      pos = pos + take;
+    }
+
+    return Result<void, ChaChaError>::Ok();
+  }
+
+  /// XORs each byte of `data` in place with the keystream.
+  ///
+  /// Returns `CounterOverflow` and leaves `data` unchanged if the input requires a block
+  /// past 2^32 - 1.
+  pub fn xor_in_place(self : &mut ChaCha20, data : &mut Vec<u8>) -> Result<void, ChaChaError> {
+    let n = data.len();
+    if n == 0 {
+      return Result<void, ChaChaError>::Ok();
+    }
+    self.check_capacity(n)?;
+
+    let mut pos = 0;
+    if self.buf_len > 0 {
+      let take = n.min(self.buf_len);
+      let start = CHACHA_BLOCK_BYTES - self.buf_len;
+      for i in 0..take {
+        data[i] = xor_byte_public(self.buf[start + i], data[i]);
+      }
+      self.buf_len = self.buf_len - take;
+      pos = take;
+    }
+
+    if n - pos >= CHACHA_FOUR_BLOCK_BYTES {
+      let (new_pos, new_ctr, ov) = xor_inplace_chunks4(
+        &self.key, self.n0, self.n1, self.n2, self.counter, data, pos
+      );
+      pos = new_pos;
+      self.counter = new_ctr;
+      self.overflow = ov;
+    }
+
+    while pos < n {
+      self.fill_buf();
+      let take = (n - pos).min(CHACHA_BLOCK_BYTES);
+      for i in 0..take {
+        data[pos + i] = xor_byte_public(self.buf[i], data[pos + i]);
+      }
+      self.buf_len = CHACHA_BLOCK_BYTES - take;
+      pos = pos + take;
+    }
+
+    return Result<void, ChaChaError>::Ok();
+  }
+}

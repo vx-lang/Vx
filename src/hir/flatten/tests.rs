@@ -1265,6 +1265,22 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
     );
 }
 
+#[rstest::rstest]
+#[case::enum_without_payload("enum Color { Red, Blue }", "Color", 4)]
+#[case::generic_enum_without_payload("enum Color<T> { Red, Blue }", "Color<u8>", 4)]
+#[case::enum_with_payload("enum Color { Red, Blue(i64) }", "Color", 16)]
+#[case::struct_named_token("struct Token<T> { data: *const T }", "Token<u8>", 8)]
+#[case::enum_named_token("enum Token<T> { A, B }", "Token<i64>", 4)]
+#[case::verified_reference("", "Verified<Ref<i32, Memory::CPU_DRAM>>", 8)]
+fn sizeof_is_the_stored_size(#[case] declaration: &str, #[case] ty: &str, #[case] size: u64) {
+    let (ok, worker) = lower_with_registry(
+        &format!("{declaration} fn size() -> i64 {{ return sizeof<{ty}>(); }}"),
+        "size",
+    );
+    assert!(ok);
+    assert_eq!(op_imm(&worker, Opcode::Const), Some(size));
+}
+
 #[test]
 fn enum_layouts_canonicalize_nominal_spellings() {
     let (ok, worker) = lower_with_registry(
@@ -2066,7 +2082,8 @@ fn indirect_call_borrow_materializes_its_argument() {
         "the indirect call has one borrowed argument"
     );
 
-    let uses = analyze_local_uses(&function.body, &function.locals);
+    let registry = registry_of("");
+    let uses = analyze_local_uses(&function.body, &registry);
 
     assert!(
         uses.materialized.contains(&local_named(&function, "x")),
@@ -2080,7 +2097,8 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
         "fn f() -> i32 { let x = 10; let r = &x; let read = |p : &i32| *p; return (read)(r); }",
     );
 
-    let uses = analyze_local_uses(&function.body, &function.locals);
+    let registry = registry_of("");
+    let uses = analyze_local_uses(&function.body, &registry);
 
     assert!(
         !uses.place_bindings.contains(&local_named(&function, "r")),
@@ -3009,6 +3027,47 @@ fn a_borrowed_vector_set_by_an_if_gets_a_slot_that_has_an_address() {
     verify_hir_stream(&w);
 }
 
+#[test]
+fn a_vector_with_a_lane_written_in_an_if_gets_a_slot() {
+    // `v[2] = 3` is the only change to `v`, and it happens in the `if`. The new value of `v` must
+    // reach the `return` after the `if`, so `v` needs a slot, as it would for `v = ...`.
+    let (did, w) = lower_with_registry(
+        "fn make(n : i32) -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           if n > 16 { v[2] = 3u64; }\n\
+           return v;\n\
+         }",
+        "make",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "`v` is read back from its slot after the `if`"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_vector_with_a_lane_written_in_a_loop_gets_a_slot() {
+    // Each pass of the loop reads the value of `v` that the pass before it wrote.
+    let (did, w) = lower_with_registry(
+        "fn count() -> <4 x u64> {\n\
+           let mut v : <4 x u64> = splat(0u64);\n\
+           for _i in 0..4 { v[1] = v[1] + 1u64; }\n\
+           return v;\n\
+         }",
+        "count",
+    );
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::Alloca), 1, "`v` gets a slot");
+    assert!(
+        count(&w, Opcode::SlotLoad) >= 1,
+        "each pass reads `v` from its slot"
+    );
+    verify_hir_stream(&w);
+}
+
 fn borrow_memref_slot(name: &str, ty: LoweredTy) {
     let registry = registry_of("");
     let mut lowerer = Lowerer::new(&registry);
@@ -3017,11 +3076,11 @@ fn borrow_memref_slot(name: &str, ty: LoweredTy) {
     lowerer
         .scope
         .insert(local, Binding::Slot { reg: slot.reg, ty });
+    let mut use_of =
+        crate::syntax::IdentifierExpr::new(name.into(), crate::syntax::Span::default());
+    use_of.local = Some(local);
     let borrow = Expr::Borrow(crate::syntax::BorrowExpr::new(
-        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
-            name.into(),
-            crate::syntax::Span::default(),
-        ))),
+        Box::new(Expr::Identifier(use_of)),
         false,
         crate::syntax::Span::default(),
     ));
@@ -4414,6 +4473,55 @@ fn value_producing_spawn_yields_through_its_end() {
 }
 
 #[test]
+fn has_tasks_exit_reads_a_wait_in_the_trailing_expression() {
+    let wait = match crate::syntax::tasks_wait_stmt(crate::syntax::Span::default()) {
+        Statement::ExprStmt(stmt) => stmt.expr,
+        _ => unreachable!("a tasks wait is an expression statement"),
+    };
+    assert!(
+        has_tasks_exit(&[], Some(&wait)),
+        "a wait in the trailing expression leaves the tasks block"
+    );
+    assert!(!has_tasks_exit(&[], None));
+}
+
+#[test]
+fn a_return_in_a_trailing_nested_tasks_block_leaves_both_regions() {
+    let (lowered, w) = lower_with_registry(
+        "fn nested() -> i32 {\n\
+         tasks {\n\
+           tasks {\n\
+             return 2;\n\
+           }\n\
+         }\n\
+         return 0;\n\
+         }",
+        "nested",
+    );
+    assert!(lowered, "the nested tasks return must lower");
+    let ends: Vec<usize> = w
+        .local_hir_stream
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ins)| (ins.opcode == Opcode::SpawnEnd).then_some(i))
+        .collect();
+    assert_eq!(ends.len(), 2, "the function has two tasks regions");
+    assert!(
+        !w.local_hir_stream[ends[0] + 1..ends[1]]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the inner exit handler must leave the outer region, not return inside it"
+    );
+    assert!(
+        w.local_hir_stream[ends[1] + 1..]
+            .iter()
+            .any(|ins| ins.opcode == Opcode::Ret),
+        "the function returns after both tasks regions end"
+    );
+    verify_hir_stream(&w);
+}
+
+#[test]
 fn lowers_params_arithmetic_and_return() {
     let f = parse_fn("fn add(a: i32, b: i32) -> i32 { return a + b; }");
     let mut w = worker();
@@ -4760,7 +4868,7 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
         elem: ElementType::U32,
         lanes: 4,
     };
-    // The uses below have no IDs, so they find these locals by their names.
+    // The uses below hold the IDs of these locals.
     let vector_local = lowerer.declare(&"vector".into(), Some(crate::syntax::LocalId(0)), None);
     let scalar_local = lowerer.declare(&"scalar".into(), Some(crate::syntax::LocalId(1)), None);
     lowerer.scope.insert(
@@ -4778,10 +4886,15 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
         }),
     );
     let id = |name: &str| {
-        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
-            name.into(),
-            crate::syntax::Span::default(),
-        )))
+        let mut use_of =
+            crate::syntax::IdentifierExpr::new(name.into(), crate::syntax::Span::default());
+        // `unknown` names no local, so its use holds no ID.
+        use_of.local = match name {
+            "vector" => Some(vector_local),
+            "scalar" => Some(scalar_local),
+            _ => None,
+        };
+        Box::new(Expr::Identifier(use_of))
     };
     let mut product = crate::syntax::BinaryOpExpr::new(
         id(lhs),
@@ -4797,4 +4910,297 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
             lanes: 4,
         })
     ));
+}
+
+fn local_uses(func: &Function) -> LocalUses {
+    let registry = registry_of("enum Option<T> { Some(T), None } enum Color { Red, Blue }");
+    analyze_local_uses(&func.body, &registry)
+}
+
+#[test]
+fn a_reference_used_as_a_whole_value_gets_a_pointer() {
+    // In each function, `*r` is the operand of a borrow or the subject of a `match` on an enum
+    // with data. The lowerer needs a pointer for `r` there, so `r` is not a place.
+    for (what, use_of_r) in [
+        (
+            "a match on an `Option`",
+            "let y = match *r { Option<i32>::Some(v) => { v }, Option<i32>::None() => { 0 } };",
+        ),
+        ("a borrow", "let y = read(&*r);"),
+    ] {
+        let src =
+            format!("fn f(x : Option<i32>) -> i32 {{\n let r = &x;\n {use_of_r}\n return y;\n}}");
+        let f = parse_fn(&src);
+        let uses = local_uses(&f);
+        assert!(
+            !uses.place_bindings.contains(&local_named(&f, "r")),
+            "`r` in {what} is not a place"
+        );
+    }
+    // A value read, a field read and a built-in method call lower `*r` through its place, so `r`
+    // stays a place.
+    for (what, use_of_r) in [
+        ("a value read", "let y = *r + 1;"),
+        ("a field read", "let y = (*r).a;"),
+        ("a built-in method call", "let y = (*r).map(double);"),
+    ] {
+        let src =
+            format!("fn f() -> i32 {{\n let x = 1;\n let r = &x;\n {use_of_r}\n return y;\n}}");
+        let f = parse_fn(&src);
+        let uses = local_uses(&f);
+        assert!(
+            uses.place_bindings.contains(&local_named(&f, "r")),
+            "`r` in {what} stays a place"
+        );
+    }
+}
+
+#[test]
+fn a_match_on_a_number_or_a_plain_enum_through_a_reference_keeps_the_reference_a_place() {
+    // `match *r` on a number or on an enum without data reads only the value of `*r`. So `r`
+    // stays a place.
+    for (what, src) in [
+        (
+            "a number",
+            "fn f(n : i32) -> i32 {\n\
+               let x = n;\n\
+               let r = &x;\n\
+               return match *r { 1 => { 10 }, _ => { 20 } };\n\
+             }",
+        ),
+        (
+            "an enum without data",
+            "fn f(x : Color) -> i32 {\n\
+               let r = &x;\n\
+               return match *r { Color::Red => { 10 }, Color::Blue => { 20 } };\n\
+             }",
+        ),
+    ] {
+        let f = parse_fn(src);
+        let uses = local_uses(&f);
+        assert!(
+            uses.place_bindings.contains(&local_named(&f, "r")),
+            "`r` is a place ({what})"
+        );
+    }
+    let (did, w) = lower_with_registry(
+        "fn f(n : i32) -> i32 {\n\
+           let x = n;\n\
+           let r = &x;\n\
+           let mut s = 0;\n\
+           match *r { 1 => { s = 5; }, _ => { s = 7; } }\n\
+           let y = match *r { 1 => { 10 }, _ => { 20 } };\n\
+           return s + y;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function with a `match` on a number lowers");
+    let address_taken = w
+        .local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count();
+    assert_eq!(address_taken, 0, "no slot has an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn a_field_read_or_vector_map_through_a_reference_keeps_the_reference_a_place() {
+    let field_src = "struct Pair { a : i64, b : i64 }\n\
+         fn f() -> i64 {\n\
+           let pair = Pair { a : 31i64, b : 40i64 };\n\
+           let p : &Pair = &pair;\n\
+           let q = (*p).a;\n\
+           return q;\n\
+         }";
+    let (did, w) = lower_with_registry(field_src, "f");
+    assert!(did, "the function lowers");
+    assert_eq!(count(&w, Opcode::FieldLoad), 1, "`(*p).a` reads one field");
+    assert_eq!(
+        count(&w, Opcode::Cast),
+        0,
+        "`p` stays a place, so no pointer cast runs"
+    );
+    verify_hir_stream(&w);
+
+    let map_src = "fn double(x : f32) -> f32 { return x * 2.0; }\n\
+         fn f(v : <4 x f32>) -> <4 x f32> {\n\
+           let r = &v;\n\
+           return (*r).map(double);\n\
+         }";
+    let (did, w) = lower_with_registry(map_src, "f");
+    assert!(did, "the vector map lowers");
+    let address_taken = w
+        .local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count();
+    assert_eq!(address_taken, 0, "`r` stays a place, so `v` gets no slot");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn only_the_borrowed_one_of_two_variables_with_the_same_name_gets_an_address() {
+    // The loop variable `t` and the later `let t` are two locals with different IDs. Only the
+    // loop variable is borrowed, so only one slot has an address.
+    let (did, w) = lower_with_registry(
+        "fn read(p : &i32) -> i32 { return *p; }\n\
+         fn f(c : bool) -> i32 {\n\
+           let mut total = 0;\n\
+           for t in 0..2 { total += read(&t); }\n\
+           let t = if c { 5 } else { 7 };\n\
+           return total + t;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function lowers");
+    let address_taken = w
+        .local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count();
+    assert_eq!(address_taken, 1, "only the loop variable gets an address");
+    verify_hir_stream(&w);
+
+    // Parameter `r` and inner `let r = &t` have different IDs, so neither forces an address.
+    let (did, w) = lower_with_registry(
+        "fn f(r : &i32, c : bool) -> i32 {\n\
+           let mut total = *r;\n\
+           let t = if c { 5 } else { 7 };\n\
+           if c { let r = &t; total += *r; }\n\
+           return total + t;\n\
+         }",
+        "f",
+    );
+    assert!(did, "the function with parameter `r` lowers");
+    let address_taken = w
+        .local_hir_stream
+        .iter()
+        .filter(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN)
+        .count();
+    assert_eq!(address_taken, 0, "no slot gets an address");
+    verify_hir_stream(&w);
+}
+
+#[test]
+fn the_escape_walk_visits_range_transfer_autodiff_and_inline_mlir() {
+    for (what, src) in [
+        (
+            "a `for` range",
+            "fn f() -> i32 {\n\
+               let x = 3;\n\
+               let r = &x;\n\
+               let mut s = 0;\n\
+               for i in 0..read(r) { s += i; }\n\
+               return s;\n\
+             }",
+        ),
+        (
+            "a `transfer` operand",
+            "fn f() -> i32 {\n\
+               let x = 3;\n\
+               let r = &x;\n\
+               return transfer(read(r), Memory::CPU_DRAM);\n\
+             }",
+        ),
+        (
+            "a `grad` argument",
+            "fn f() -> f64 {\n\
+               let x = 3.0;\n\
+               let r = &x;\n\
+               return grad(square, read(r));\n\
+             }",
+        ),
+        (
+            "a `vjp` cotangent",
+            "fn f() -> f64 {\n\
+               let x = 3.0;\n\
+               let r = &x;\n\
+               return vjp(square, 1.0, read(r));\n\
+             }",
+        ),
+        (
+            "a `jvp` tangent",
+            "fn f() -> f64 {\n\
+               let x = 3.0;\n\
+               let r = &x;\n\
+               return jvp(square, 1.0, read(r));\n\
+             }",
+        ),
+        (
+            "an inline `mlir!` input",
+            "fn f() -> i32 {\n\
+               let x : i32 = 1;\n\
+               let r = &x;\n\
+               return mlir!(inputs : (%a = read(r) : i32), returns : i32, dialects : [\"math\"]) {\n\
+                 %r = math.ctpop %a : i32\n\
+                 macro.yield %r : i32\n\
+               };\n\
+             }",
+        ),
+    ] {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        let mut prog = parser.parse().expect("parse failed");
+        let macros = crate::parser::MacroTable::new(std::slice::from_ref(&prog));
+        let traits = crate::resolver::collect_trait_defaults(std::iter::once(&prog));
+        crate::parser::MacroExpander::new(&macros, &traits)
+            .expand_module(&mut prog)
+            .expect("macro expansion failed");
+        let mut f = prog.functions.into_iter().next().expect("expected one fn");
+        crate::syntax::locals::number_locals(&mut f);
+        let uses = local_uses(&f);
+        assert!(
+            !uses.place_bindings.contains(&local_named(&f, "r")),
+            "`r` in {what} escapes"
+        );
+        assert!(
+            uses.materialized.contains(&local_named(&f, "x")),
+            "`x` in {what} gets an address"
+        );
+    }
+}
+
+/// A drop of a variable reaches the flattener with the variable's ID. A drop with no ID stops
+/// it, rather than freeing whichever variable its name finds.
+#[test]
+#[should_panic(expected = "the drop of `t` holds no local")]
+fn a_drop_with_no_local_stops_the_flattener() {
+    lower_with_registry_after(
+        "fn f() -> i64 { let t = Tensor<f32, [4]>::fill(1.0); return 1; }",
+        "f",
+        |f| {
+            let mut found = false;
+            for s in &mut f.body {
+                if let Statement::Drop(d) = s {
+                    if d.name.as_ref() == "t" && d.expr.is_none() {
+                        d.local = None;
+                        found = true;
+                    }
+                }
+            }
+            assert!(found, "the checker drops `t`");
+        },
+    );
+}
+
+/// A use reaches the flattener with the ID of its variable. A use with no ID finds no variable,
+/// so the flattener declines the function, rather than finding a variable by the use's name.
+#[test]
+fn a_use_with_no_local_finds_no_variable() {
+    let src = "fn f(x : i64) -> i64 { return x; }";
+    let (lowered, _) = lower_with_registry(src, "f");
+    assert!(lowered, "the function lowers when its use holds the ID");
+    let (lowered, _) = lower_with_registry_after(src, "f", |f| {
+        let Some(Statement::Return(crate::syntax::ReturnStmt {
+            expr: Some(Expr::Identifier(x)),
+            ..
+        })) = f.body.last_mut()
+        else {
+            panic!("the body ends with `return x`");
+        };
+        x.local = None;
+    });
+    assert!(!lowered, "a use with no ID found a variable");
 }

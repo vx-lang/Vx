@@ -284,7 +284,7 @@ fn flat_emission_order(functions: &[crate::syntax::Function]) -> Vec<usize> {
         order.push(i);
         let mut uses = std::collections::HashSet::new();
         for stmt in &functions[i].body {
-            crate::hir::TypeChecker::extract_uses_stmt(stmt, &mut uses);
+            crate::hir::TypeChecker::extract_use_names_stmt(stmt, &mut uses);
         }
         let mut uses: Vec<_> = uses.into_iter().collect();
         uses.sort();
@@ -544,7 +544,7 @@ pub(crate) enum WaitingDrop<'c> {
     /// a struct being dropped.
     Tensor {
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: bool,
         /// For a field in a device memory: the topology whose plugin frees it.
         placed: Option<i32>,
@@ -616,14 +616,15 @@ impl<'c> MeliorGenerator<'c> {
         self.declare(&name.into(), Some(local))
     }
 
-    /// The local that `id` names: its own ID, or for a use with no ID, the local of its name.
+    /// The local that `id` names: its own ID. A use with no ID names a function, a constant or a
+    /// static, never a local in scope.
     pub(crate) fn local_of(&self, id: &syntax::IdentifierExpr) -> Option<LocalId> {
-        id.local.or_else(|| self.names.get(&id.name).copied())
-    }
-
-    /// The local that `name` finds at this point of the function.
-    pub(crate) fn local_named(&self, name: &str) -> Option<LocalId> {
-        self.names.get(name).copied()
+        assert!(
+            id.local.is_some() || !self.names.contains_key(&id.name),
+            "the use of `{}` has no ID, but a local of that name is in scope",
+            id.name
+        );
+        id.local
     }
 
     /// The value of the local that `id` names, and its MLIR type.
@@ -634,19 +635,9 @@ impl<'c> MeliorGenerator<'c> {
         self.env.get(&self.local_of(id)?).copied()
     }
 
-    /// The value of the local that `name` finds, and its MLIR type.
-    pub(crate) fn value_named(&self, name: &str) -> Option<(Value<'c, 'c>, Type<'c>)> {
-        self.env.get(&self.local_named(name)?).copied()
-    }
-
     /// The type of the local that `id` names.
     pub(crate) fn ast_type_of(&self, id: &syntax::IdentifierExpr) -> Option<&syntax::Type> {
         self.ast_env.get(&self.local_of(id)?)
-    }
-
-    /// The type of the local that `name` finds.
-    pub(crate) fn ast_type_named(&self, name: &str) -> Option<&syntax::Type> {
-        self.ast_env.get(&self.local_named(name)?)
     }
 
     /// Whether the value of `local` in `env` is the slot that holds it.
@@ -943,6 +934,27 @@ impl<'c> MeliorGenerator<'c> {
                         .unwrap();
                 block.append_operation(fill_op);
                 return Ok(dst);
+            }
+        }
+
+        // Two memrefs in the same memory space, with one element type and rank, are the same
+        // buffer; only the static extents differ. `Tensor::fill` on a static type lowers to the
+        // dynamic form, while a match merge block takes its type from the annotation.
+        if is_any_memref(from_ty) && is_any_memref(to_ty) {
+            if let (Ok(from), Ok(to)) = (MemRefType::try_from(from_ty), MemRefType::try_from(to_ty))
+            {
+                if from.element() == to.element()
+                    && from.rank() == to.rank()
+                    && memory_space(from_ty) == memory_space(to_ty)
+                {
+                    let cast_op =
+                        melior::ir::operation::OperationBuilder::new("memref.cast", self.loc())
+                            .add_operands(&[val])
+                            .add_results(&[to_ty])
+                            .build()
+                            .unwrap();
+                    return Ok(block.append_operation(cast_op).result(0)?.into());
+                }
             }
         }
 
@@ -2206,17 +2218,17 @@ impl<'c> MeliorGenerator<'c> {
         d: &syntax::stmt::DropStmt,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
-        // A drop can name a local that a later `let` hid.
-        let local = d.local.or_else(|| self.local_named(&d.name));
+        // A drop finds its variable by its ID, because a later `let` can hide its name. The
+        // drop of an old value behind a reference has its place in `expr`, and no ID.
+        let local = d.local;
         if d.ends_lifetime {
-            let (value, _) = local
-                .and_then(|l| self.env.get(&l).copied())
-                .ok_or_else(|| {
-                    LowerError::from(format!(
-                        "the end of the lifetime of an unknown name {}",
-                        d.name
-                    ))
-                })?;
+            let local = local.expect("a drop that ends a lifetime holds the ID of its variable");
+            let (value, _) = self.env.get(&local).copied().ok_or_else(|| {
+                LowerError::from(format!(
+                    "the end of the lifetime of an unknown name {}",
+                    d.name
+                ))
+            })?;
             // A struct that is not `mut` and not borrowed is a value with no slot.
             if !self.started_slots.contains(&Self::slot_key(value)) {
                 return Ok(Some(block));
@@ -2239,7 +2251,7 @@ impl<'c> MeliorGenerator<'c> {
         // The tensor itself, or a tensor field of a struct being dropped.
         let place = d.expr.as_deref().cloned().unwrap_or_else(|| {
             let mut id = syntax::IdentifierExpr::new(d.name.clone(), d.span);
-            id.local = local;
+            id.local = Some(local.expect("a drop of a variable holds the ID of its variable"));
             Expr::Identifier(id)
         });
         let (buffer, ty, block) = self.generate_expr(&place, block)?;
@@ -2249,7 +2261,7 @@ impl<'c> MeliorGenerator<'c> {
         }
         let drop = WaitingDrop::Tensor {
             buffer,
-            flag: d.flag.clone(),
+            flag: d.flag_use(),
             field: d.expr.is_some() || local.is_some_and(|l| self.payload_tensors.contains(&l)),
             placed: d.placement.as_ref().and_then(|p| self.placed_topology(p)),
         };
@@ -2331,14 +2343,14 @@ impl<'c> MeliorGenerator<'c> {
     pub(crate) fn emit_drop(
         &mut self,
         buffer: melior::ir::Value<'c, 'c>,
-        flag: Option<crate::symbol::Symbol>,
+        flag: Option<syntax::IdentifierExpr>,
         field: Option<Option<i32>>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Result<(), LowerError> {
         let mut operands = vec![buffer];
-        if let Some(flag) = flag {
-            let name = Expr::Identifier(syntax::IdentifierExpr::new(flag, self.current_span));
-            let (moved, _, _) = self.generate_expr(&name, block)?;
+        if let Some(mut flag) = flag {
+            flag.span = self.current_span;
+            let (moved, _, _) = self.generate_expr(&Expr::Identifier(flag), block)?;
             operands.push(moved);
         }
         let mut op = melior::ir::operation::OperationBuilder::new("vx.drop", self.loc())
@@ -3069,13 +3081,20 @@ impl<'c> MeliorGenerator<'c> {
         )) {
             return None;
         }
-        let space = match p.written() {
+        Some(crate::arch::memory_space_dispatch_id(
+            &self.placement_space(p),
+        ))
+    }
+
+    /// The memory that `p` places a tensor in. Name resolution did not run on this AST, so when
+    /// the source names a device, `p.space` is only the guess of the parser.
+    pub(crate) fn placement_space(&self, p: &syntax::Placement) -> syntax::MemorySpace {
+        match p.written() {
             syntax::Written::Device => {
                 crate::arch::topology_default_space(&p.topology, &self.topologies)
             }
             syntax::Written::Space => p.space.clone(),
-        };
-        Some(crate::arch::memory_space_dispatch_id(&space))
+        }
     }
 
     pub(crate) fn enum_payload_type(&self, name: &str) -> Option<Type<'c>> {
@@ -3726,6 +3745,31 @@ impl<'c> MeliorGenerator<'c> {
             Expr::If(i) => self
                 .infer_ast_block_in(&i.then_block, locals)
                 .or_else(|| self.infer_ast_block_in(i.else_block.as_deref()?, locals)),
+            // A bare array literal is a rank-1 tensor of scalar elements, and a nested
+            // initializer list has one dimension per level. The checker types both as
+            // `Tensor`, so recovering that here lets an arm or an unannotated binding name
+            // the type its value has.
+            Expr::Array(arr) => {
+                let first = arr.initializer_values().first().copied()?;
+                let syntax::Type::Scalar(elem) = self.infer_ast_type_in(first, locals)? else {
+                    return None;
+                };
+                let shape = arr
+                    .initializer_shape()
+                    .unwrap_or_else(|| vec![arr.elements.len()]);
+                let dims: Vec<syntax::Dim> = shape
+                    .into_iter()
+                    .map(|n| {
+                        syntax::Dim::Static(Expr::Number(syntax::NumberExpr {
+                            written: None,
+                            value: n.to_string().into(),
+                            ty: Some(syntax::ElementType::I32),
+                            span: syntax::Span::default(),
+                        }))
+                    })
+                    .collect();
+                Some(syntax::Type::Tensor(elem, dims, None))
+            }
             // A `match` that gives a value has the type of an arm's last expression.
             Expr::Match(m) => {
                 let scrutinee = self.infer_ast_type_in(&m.expr, locals);
@@ -4384,6 +4428,18 @@ mod tests {
         assert_eq!(gen.infer_ast_type(&Expr::FunctionCall(call)), Some(vector));
     }
 
+    /// A use with no ID names no local, so a use with no ID of a local in scope stops the code
+    /// generator. The code generator does not find the local by the name of the use.
+    #[test]
+    #[should_panic(expected = "the use of `x` has no ID, but a local of that name is in scope")]
+    fn a_use_with_no_id_of_a_local_in_scope_stops_the_code_generator() {
+        let context = context();
+        let mut gen = MeliorGenerator::new(&context, String::new());
+        gen.declare_new("x");
+        let use_ = crate::syntax::IdentifierExpr::new("x".into(), crate::syntax::Span::default());
+        gen.local_of(&use_);
+    }
+
     #[rstest::rstest]
     #[case("scalar", "vector")]
     #[case("vector", "unknown")]
@@ -4396,15 +4452,17 @@ mod tests {
         let context = context();
         let mut gen = MeliorGenerator::new(&context, String::new());
         let vector = Type::Simd(U32, 4);
+        let mut locals = std::collections::HashMap::new();
         for (name, ty) in [("vector", vector.clone()), ("scalar", Type::Scalar(U32))] {
             let local = gen.declare_new(name);
             gen.ast_env.insert(local, ty);
+            locals.insert(name, local);
         }
+        // "unknown" names no local, so its use has no ID.
         let id = |name: &str| {
-            Box::new(Expr::Identifier(IdentifierExpr::new(
-                name.into(),
-                Span::default(),
-            )))
+            let mut use_ = IdentifierExpr::new(name.into(), Span::default());
+            use_.local = locals.get(name).copied();
+            Box::new(Expr::Identifier(use_))
         };
         let mut product = BinaryOpExpr::new(id(lhs), BinaryOp::Mul, id(rhs), Span::default());
         product.operand_ty = Some(U32);

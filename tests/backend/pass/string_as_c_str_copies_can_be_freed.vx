@@ -8,9 +8,8 @@
 // `String::as_c_str` returns a copy that the caller owns, and `String::free_c_str` releases
 // it. A copy stays valid after its string drops, until the caller releases it.
 //
-// The checks show that `main` calls `free_c_str` on each copy, and that `free_c_str` calls
-// `vx_string_free_c_str`. They do not show that the memory is released, because no RUN line
-// runs a leak checker.
+// The checks show that `main` calls `free_c_str` on each copy. They do not show that the memory
+// is released, because no RUN line runs a leak checker.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
@@ -23,11 +22,11 @@
 // CHECK-LABEL: func.func @main(
 // CHECK: call @i32$to_string(
 // CHECK: %[[COPY:.*]] = call @String$as_c_str(
-// CHECK: call @String$drop(
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK: call @vx_print_str(%[[COPY]])
 // CHECK: call @"String::free_c_str"(%[[COPY]])
 // CHECK-LABEL: func.func @"String::free_c_str"(
-// CHECK-NEXT: call @vx_string_free_c_str(%arg0)
+// CHECK: call @dealloc(%arg0,
 import std::string;
 
 fn main() -> i32 {

@@ -1,0 +1,31 @@
+// `keep(&mut h, q)` stores `q`, a borrow of `v`, in the vector `h`. The call is in the value of
+// a new `let h`, which is a number. The borrow goes to the outer `h`, so the push to `v` is an
+// error while the outer `h` is in use.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn keep(out : &mut Vec<&i64>, x : &i64) -> void {
+  out.push(x);
+}
+
+fn main() -> i32 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(1i64);
+  let w = 5i64;
+  let mut h : Vec<&i64> = Vec::new();
+  h.push(&w);
+  let q = v.get_ref(0);
+  if true {
+    let h = if true {
+      keep(&mut h, q);
+      5i64
+    } else {
+      6i64
+    };
+    println!("{}", h);
+  }
+  v.push(2i64);
+  return *h[1] as i32;
+}

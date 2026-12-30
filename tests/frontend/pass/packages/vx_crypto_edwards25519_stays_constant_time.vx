@@ -1,0 +1,57 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir -o %t.ll
+// RUN: FileCheck %s --check-prefix=SELECT < %t.ll
+// RUN: FileCheck %s --check-prefix=SCALARMULT < %t.ll
+// RUN: FileCheck %s --check-prefix=BASEMULT < %t.ll
+// RUN: FileCheck %s --check-prefix=RADIX16 < %t.ll
+//
+// Checks that the constant-time scalar multiplication path in `vx_crypto::edwards25519` and
+// `vx_crypto::scalar25519` calls no `declassify`, and that `point_scalar_mult` wipes `digits`.
+// The checks read LLVM IR with no `-O` option so each function stays whole.
+//
+// Sources: packages/vx_crypto/edwards25519.vx, packages/vx_crypto/scalar25519.vx.
+//
+// SELECT-LABEL: define internal {{.*}}@proj_lookup_table_select(
+// SELECT-NOT: declassify
+// SELECT-LABEL: {{^(define |declare |attributes )}}
+//
+// SCALARMULT-LABEL: define hidden {{.*}}@point_scalar_mult(
+// SCALARMULT-NOT: {{^(define |declare |attributes )}}
+// SCALARMULT-NOT: declassify
+// SCALARMULT: call {{.*}}@scalar_signed_radix16(
+// SCALARMULT-NOT: {{^(define |declare |attributes )}}
+// SCALARMULT-NOT: declassify
+// SCALARMULT: call void @"Vec$Secret$i8$wipe$Secret$i8"(
+// SCALARMULT-NOT: declassify
+// SCALARMULT-LABEL: {{^(define |declare |attributes )}}
+//
+// BASEMULT-LABEL: define hidden {{.*}}@point_scalar_base_mult(
+// BASEMULT-NOT: {{^(define |declare |attributes )}}
+// BASEMULT-NOT: declassify
+// BASEMULT: call {{.*}}@point_scalar_mult(
+// BASEMULT-NOT: declassify
+// BASEMULT-LABEL: {{^(define |declare |attributes )}}
+//
+// RADIX16-LABEL: define hidden {{.*}}@scalar_signed_radix16(
+// RADIX16-NOT: declassify
+// RADIX16-LABEL: {{^(define |declare |attributes )}}
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::edwards25519;
+import vx_crypto::scalar25519;
+
+fn main(root : Root) -> i32 {
+  let raw = SecretBytes::random(&root.entropy, SCALAR25519_UNIFORM_BYTES);
+  let s = scalar_from_uniform_bytes(&raw.slice(0, SCALAR25519_UNIFORM_BYTES)).unwrap();
+  let g = point_generator();
+  let p1 = point_scalar_mult(&s, &g);
+  let p2 = point_scalar_base_mult(&s);
+  let out1 = point_to_bytes(&p1);
+  let out2 = point_to_bytes(&p2);
+  println!("points {} and {} bytes", out1.len(), out2.len());
+  return 0;
+}

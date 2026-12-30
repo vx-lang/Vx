@@ -1,0 +1,19 @@
+// RUN: vxc --audit --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s > %t.audit 2>&1
+// RUN: awk '/field25519.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=FIELD
+// RUN: awk '/scalar25519.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=SCALAR
+// RUN: awk '/edwards25519.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=EDWARDS
+// RUN: awk '/\/ed25519.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=SIGN
+//
+// `vxc --audit` lists each call of `declassify`. This test counts the calls in each Ed25519 module,
+// so a new `declassify` anywhere on the signing path fails it, even when every answer stays right.
+// A change of a count needs a reason in packages/vx_crypto/README.md, which lists each call.
+//
+// FIELD: {{^0$}}
+// SCALAR: {{^1$}}
+// EDWARDS: {{^1$}}
+// SIGN: {{^6$}}
+import vx_crypto::ed25519;
+
+fn main() -> i32 {
+  return 0;
+}

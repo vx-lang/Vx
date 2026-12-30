@@ -1136,13 +1136,15 @@ pub struct MonoState {
     pub closures_that_change_captures: TrackedMap<Symbol, Symbol>,
     /// Nesting depth of each open closure literal, innermost last.
     pub closure_depths: Vec<usize>,
-    /// Variables each open closure literal captured, innermost last.
-    pub closure_captures_stack: Vec<HashMap<Symbol, Type>>,
+    /// Variables each open closure literal captured, by their IDs, with their names and types.
+    /// Innermost last.
+    pub closure_captures_stack: Vec<HashMap<crate::syntax::LocalId, (Symbol, Type)>>,
     /// Each use, in the body of each open closure literal, of a variable that the closure
     /// captured: its name and its span. Innermost last.
     pub closure_capture_uses: Vec<Vec<(Symbol, crate::syntax::Span)>>,
     /// The borrows of each closure literal that is not the value of a `let`, by its struct name.
-    pub closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
+    pub(crate) closure_literal_borrows:
+        HashMap<Symbol, Vec<(crate::hir::borrow_cx::BorrowedVar, bool)>>,
     /// How many generic instantiations are open around the call being checked.
     ///
     /// `f<N - 1>()` whose base case is never reached instantiates a new `f` every time

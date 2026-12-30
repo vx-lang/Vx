@@ -1,0 +1,85 @@
+//===- the_left_operand_writes_what_the_right_operand_reads_through_a_reference.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// An operator runs its left operand first, then its right one. Here the right operand reads `x`
+// through the reference `r`, so the borrow of `r` is in use while the left operand writes `x`.
+// Each refused function gets E4003 at that `&mut x`. When the reference is read first, or points
+// at another variable, there is no error.
+
+fn bump(x : &mut i64) -> i64 {
+  *x = *x + 1i64;
+  return *x;
+}
+
+struct W {
+  r : &i64,
+}
+
+fn add() -> i64 {
+  let mut x = 1i64;
+  let r = &x;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:15: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  return bump(&mut x) + *r;
+}
+
+fn compare() -> bool {
+  let mut x = 1i64;
+  let r = &x;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:15: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  return bump(&mut x) == *r;
+}
+
+fn both() -> bool {
+  let mut x = 1i64;
+  let r = &x;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:15: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  return bump(&mut x) > 0i64 && *r > 0i64;
+}
+
+fn range() -> i64 {
+  let mut x = 1i64;
+  let r = &x;
+  let mut s = 0i64;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:17: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  for i in bump(&mut x)..*r {
+    s = s + i;
+  }
+  return s;
+}
+
+fn a_struct_holds_the_reference() -> i64 {
+  let mut x = 1i64;
+  let w = W { r : &x };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:15: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  return bump(&mut x) + *w.r;
+}
+
+fn an_operator_inside_another() -> i64 {
+  let mut x = 1i64;
+  let r = &x;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:15: Cannot borrow 'x' as mutable because it is also borrowed as immutable.
+  return bump(&mut x) * 2i64 + *r;
+}
+
+fn the_reference_is_read_first() -> i64 {
+  let mut x = 1i64;
+  let r = &x;
+  return *r + bump(&mut x);
+}
+
+fn the_reference_points_at_another_variable() -> i64 {
+  let mut x = 1i64;
+  let y = 3i64;
+  let r = &y;
+  return bump(&mut x) + *r;
+}
+
+fn main() -> i32 {
+  return (add() + range()) as i32;
+}
