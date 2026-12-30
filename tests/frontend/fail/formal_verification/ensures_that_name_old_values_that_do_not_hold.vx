@@ -4,9 +4,9 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_call_ends_the_new_value' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_caller_of_bump' cannot prove postcondition
 //
-// `old(e)` is the value of `e` where the function starts, not where the `ensures` is proved.
-// A call that changes `c` changes `c.n`, but not `old(c.n)`. A caller gets no fact from an
-// `ensures` with `old(..)` yet. So the prover refuses each `ensures` below.
+// `old(c).n` is the value of `c.n` where the function starts, not where the prover checks the
+// `ensures`. A call that changes `c` changes `c.n`, but not `old(c).n`. A caller gets no fact
+// from an `ensures` with `old(..)` yet. So the prover refuses each `ensures` below.
 
 struct Counter {
   n : i32,
@@ -15,13 +15,13 @@ struct Counter {
 
 fn _bump(c : &mut Counter) -> void
 requires c.n < 100i32
-ensures c.n == old(c.n) + 1i32 {
+ensures c.n == old(c).n + 1i32 {
   c.n = c.n + 1i32;
 }
 
 fn _the_old_value_is_not_the_new_one(c : &mut Counter) -> void
 requires c.n < 100i32
-ensures c.n == old(c.n) {
+ensures c.n == old(c).n {
   c.n = c.n + 1i32;
 }
 
@@ -31,7 +31,7 @@ fn _set(c : &mut Counter) -> void {
 
 fn _a_call_ends_the_new_value(c : &mut Counter) -> void
 requires c.n == 3i32
-ensures c.n == old(c.n) {
+ensures c.n == old(c).n {
   _set(c);
 }
 

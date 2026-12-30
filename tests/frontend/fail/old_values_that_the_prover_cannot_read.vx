@@ -1,15 +1,15 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+17]]:10: `old(..)` names the value at the start of the function, so only an `ensures` can use it
-// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+21]]:16: `old(e)` needs one `e` that is a number: a parameter or a field of a parameter
-// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+25]]:19: `old(e)` needs one `e`
-// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+29]]:16: `old(e)` needs one `e`
-// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+33]]:19: `old(e)` needs one `e`
-// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+38]]:19: `old(e)` needs one `e`
+// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+21]]:16: `old(..)` takes the name of one parameter, as in `old(c).n`
+// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+25]]:16: `old(..)` takes the name of one parameter
+// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+29]]:19: `old(..)` takes the name of one parameter
+// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+34]]:19: the prover can read `old(..)` only as an integer, such as `old(c).n` for a field `n : i32`
+// CHECK: Error[E8022] at {{.*}}.vx:[[@LINE+39]]:19: the prover can read `old(..)` only as an integer
 //
-// `old(e)` is the value of `e` where the function starts. Only an `ensures` can use it, and `e`
-// is one number: a parameter, or a field of a parameter. Each function below breaks one of these
-// rules.
+// `old(p)` is the parameter `p` as it was where the function starts. Only an `ensures` can use it,
+// it takes one parameter, and the prover reads it only as an integer, such as `old(c).n`. Each
+// function below breaks one of these rules.
 
 struct Counter {
   n : i32,
@@ -17,23 +17,18 @@ struct Counter {
 }
 
 fn _in_a_requires(c : &mut Counter) -> void
-requires old(c.n) < 100i32 {
+requires old(c).n < 100i32 {
   c.n = 1i32;
 }
 
-fn _of_a_sum(c : &mut Counter) -> void
-ensures c.n == old(c.n + 1i32) {
+fn _of_a_field(c : &mut Counter) -> void
+ensures c.n == old(c.n) {
   c.n = 1i32;
 }
 
-fn _of_a_struct(c : Counter) -> i32
-ensures return == old(c).n {
-  return c.n;
-}
-
-fn _of_two_numbers(c : &mut Counter) -> void
-ensures c.n == old(c.n, c.cap) {
-  c.n = 1i32;
+fn _of_two_parameters(c : &mut Counter, d : &mut Counter) -> void
+ensures c.n == old(c, d).n {
+  c.n = d.n;
 }
 
 fn _of_a_local() -> i64
@@ -42,9 +37,16 @@ ensures return == old(q) {
   return q;
 }
 
-fn _of_a_cast(c : &mut Counter) -> i64
-ensures return == old(c.n as i64) {
-  return c.n as i64;
+fn _of_a_bool(mut b : bool) -> bool
+ensures return == old(b) {
+  b = !b;
+  return b;
+}
+
+fn _of_a_float(mut x : f64) -> f64
+ensures return == old(x) {
+  x = x + 1.0;
+  return x;
 }
 
 fn main() -> i32 {

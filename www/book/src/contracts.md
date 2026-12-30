@@ -46,8 +46,8 @@ the same.
 
 ### The value where the function starts
 
-In an `ensures`, `old(e)` is the value of `e` when the function starts. So an `ensures` can say how
-the function changes a value behind a `&mut`:
+In an `ensures`, `old(p)` is the parameter `p` as it was when the function started. So an `ensures`
+can say how the function changes a value behind a `&mut`, such as `old(c).n`:
 
 ```rust
 struct Counter {
@@ -56,7 +56,7 @@ struct Counter {
 
 fn bump(c : &mut Counter) -> void
     requires c.n < 100
-    ensures c.n == old(c.n) + 1
+    ensures c.n == old(c).n + 1
 {
     c.n = c.n + 1;
 }
@@ -68,8 +68,12 @@ fn main() -> i32 {
 }
 ```
 
-`e` must be a number: a parameter, or a field of a parameter. An `old` in a `requires`, or an `old`
-of anything else, is error E8022. A caller gets no fact from an `ensures` with `old(..)` yet.
+`old(..)` takes the name of one parameter, and the prover reads it only as an integer, such as
+`old(c).n` or `old(k)` for a `mut k : i64`. Anything else, or an `old` in a `requires`, is error
+E8022. A caller gets no fact from an `ensures` with `old(..)` yet.
+
+Verus writes `old(..)` in the same way. Eiffel, Ada (`X'Old`), JML, Dafny, Prusti and Kani also
+use the word `old`.
 
 ## invariant
 
