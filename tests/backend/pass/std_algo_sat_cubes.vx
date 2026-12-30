@@ -29,11 +29,12 @@
 // - contradiction: x1 and not x1. Unit propagation finds a false clause before any split, so the
 //   only cube is the empty one. The solver keeps the clause after the contradiction too.
 // - reset: a solver gets the clauses that another one kept after its `reset`, and no earlier ones.
-// - proofs: with `enable_proof`, each `Unsat` answer has an LRAT proof that the checker of this
-//   file accepts. The checker shares no code with the solver. Of 200 random formulas, 155 have no
-//   solution. On 77 of them, the task of the whole problem is off, so each proof joins the proofs
-//   of the cubes, on 4 tasks. On the other 78, the proof is the proof of the task of the whole
-//   problem, on 1 task. 5 pigeons in 4 holes, and x1 and not x1, get joined proofs too.
+// - proofs: with `enable_proof`, each `Unsat` answer has an LRAT proof. `step_holds` of
+//   `tests::modules::sat_formulas_and_proof_checker` accepts each step. The checker shares no code
+//   with the solver. Of 200 random formulas, 155 have no solution. On 77 of them, the task of the
+//   whole problem is off, so each proof joins the proofs of the cubes, on 4 tasks. On the other
+//   78, the proof is the proof of the task of the whole problem, on 1 task. 5 pigeons in 4 holes,
+//   and x1 and not x1, get joined proofs too.
 //
 // EXPECT: star: cubes=2 first=1 last=-1;
 // EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
@@ -48,38 +49,9 @@
 import std::algo::sat;
 import std::algo::sat_cubes;
 import std::vec;
+import tests::modules::sat_formulas_and_proof_checker;
 
-fn clause1(a : i32) -> Vec<i32> {
-  let mut c = Vec<i32>::new();
-  c.push(a);
-  return c;
-}
-
-fn clause2(a : i32, b : i32) -> Vec<i32> {
-  let mut c = clause1(a);
-  c.push(b);
-  return c;
-}
-
-fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
-  let mut d = clause2(a, b);
-  d.push(c);
-  return d;
-}
-
-struct Formula {
-  clauses : Vec<Vec<i32>>,
-}
-
-impl Formula {
-  fn new() -> Formula {
-    return Formula { clauses : Vec<Vec<i32>>::new() };
-  }
-
-  fn add(self : &mut Formula, c : Vec<i32>) -> void {
-    self.clauses.push(c);
-  }
-
+extern impl Formula {
   // A solver of the clauses that keeps them, as `CubeSolver::solve` needs.
   fn solver(self : &Formula) -> Solver {
     let mut s = Solver::new();
@@ -88,16 +60,6 @@ impl Formula {
       s.add_clause(&self.clauses[i]);
     }
     return s;
-  }
-
-  // Whether the assignment `mask` makes each clause true. Bit `v - 1` is the value of variable `v`.
-  fn holds_for(self : &Formula, mask : i32) -> bool {
-    for i in 0..self.clauses.len() {
-      if !literals_hold(&self.clauses[i], mask, false) {
-        return false;
-      }
-    }
-    return true;
   }
 
   // Whether the values of a model make each clause true.
@@ -119,40 +81,6 @@ impl Formula {
     }
     return true;
   }
-}
-
-// With `all` false: whether one literal of `lits` holds for the assignment `mask`. With `all`
-// true: whether each literal holds.
-fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
-  for k in 0..lits.len() {
-    let x = lits.get(k);
-    let v = if x > 0 { x } else { -x };
-    let value = ((mask >> (v - 1)) & 1) == 1;
-    let holds = value == (x > 0);
-    if holds && !all {
-      return true;
-    }
-    if !holds && all {
-      return false;
-    }
-  }
-  return all;
-}
-
-// The next number of a linear congruential generator.
-fn next_random(state : &mut u64) -> u64 {
-  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
-  return *state;
-}
-
-// A random literal of variables 1 to `n`.
-fn random_literal(state : &mut u64, n : i32) -> i32 {
-  let r = next_random(state);
-  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
-  if ((r >> 32u64) & 1u64) == 1u64 {
-    return -v;
-  }
-  return v;
 }
 
 // `m` random clauses of three literals, of variables 1 to 10.
@@ -182,98 +110,6 @@ fn star() -> Formula {
   return f;
 }
 
-// n + 1 pigeons in n holes, with at most one pigeon in each hole. It has no solution.
-// Variable i * n + j + 1 says that pigeon i is in hole j.
-fn pigeons(n : i32) -> Formula {
-  let mut f = Formula::new();
-  for i in 0..(n + 1) {
-    let mut c = Vec<i32>::new();
-    for j in 0..n {
-      c.push(i * n + j + 1);
-    }
-    f.add(c);
-  }
-  for j in 0..n {
-    for i in 0..(n + 1) {
-      for k in (i + 1)..(n + 1) {
-        f.add(clause2(-(i * n + j + 1), -(k * n + j + 1)));
-      }
-    }
-  }
-  return f;
-}
-
-// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
-// for each variable, from 1.
-fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
-  if x > 0 {
-    return value.get(x);
-  }
-  return -value.get(-x);
-}
-
-// Makes literal `x` true, and remembers its variable in `touched`.
-fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
-  if x > 0 {
-    value.set(x, 1i8);
-    touched.push(x);
-  } else {
-    value.set(-x, -1i8);
-    touched.push(-x);
-  }
-}
-
-// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
-// by unit propagation. The check makes each literal of the step false. Then each hint must force
-// one literal, until a hint has only false literals. Each hint must be older than the step.
-fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
-  let mut touched = Vec<i32>::new();
-  let mut holds = false;
-  for i in 0..lits.len() {
-    let x = lits.get(i);
-    if literal_value(value, x) == 1i8 {
-      // The step has a literal and its negation, so it always holds.
-      holds = true;
-    } else {
-      assign(value, -x, &mut touched);
-    }
-  }
-  let mut i = 0;
-  while !holds && i < hints.len() {
-    let h = hints.get(i);
-    i += 1;
-    if h < 1 || h >= id {
-      break;
-    }
-    let mut open = 0;
-    let mut unit = 0;
-    let mut satisfied = false;
-    for k in 0..known[h - 1].len() {
-      let x = known[h - 1].get(k);
-      let v = literal_value(value, x);
-      if v == 1i8 {
-        satisfied = true;
-      }
-      if v == 0i8 && x != unit {
-        open += 1;
-        unit = x;
-      }
-    }
-    if satisfied || open > 1 {
-      break;
-    }
-    if open == 0 {
-      holds = true;
-    } else {
-      assign(value, unit, &mut touched);
-    }
-  }
-  for k in 0..touched.len() {
-    value.set(touched.get(k), 0i8);
-  }
-  return holds;
-}
-
 // Whether the proof of `cs` shows that the clauses of `f`, of variables 1 to `n`, have no
 // solution: each step follows from older clauses, and the last step is the empty clause.
 fn proof_is_valid(f : &Formula, n : i32, cs : &CubeSolver) -> bool {
@@ -287,11 +123,7 @@ fn proof_is_valid(f : &Formula, n : i32, cs : &CubeSolver) -> bool {
   }
   let mut known = Vec<Vec<i32>>::new();
   for i in 0..m {
-    let mut c = Vec<i32>::new();
-    for k in 0..f.clauses[i].len() {
-      c.push(f.clauses[i].get(k));
-    }
-    known.push(c);
+    known.push(copy_clause(&f.clauses[i]));
   }
   let mut value = Vec<i8>::new();
   for _v in 0..(n + 1) {

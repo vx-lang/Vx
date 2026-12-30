@@ -1,0 +1,70 @@
+//===- across_loops_with_two_tensors_or_two_block_loops_get_launch_checks.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// These kernels compile, because no two blocks write the same element up to a largest loop size.
+// So the program checks the end of each `across` loop before the launch.
+//
+// In the first two kernels, the first blocks write `out_a` and the other blocks write `out_b`.
+// `b * 8 + 6` fits an `i32` up to `b = 2^28 - 1`, so the largest end is 2^28 (268435456).
+//
+// RUN: vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --host default --machine fleet/h100-sxm.vx --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FOUR --implicit-check-not="so an index of the loop wraps"
+// FOUR-COUNT-4: so an index of the loop wraps
+
+// CHECK-DAG: cf.assert {{.*}}"the end of the `across` loop at line [[#@LINE+3]] is larger than 268435456,
+pub fn blocks_of_a_from_a_variable(out_a : &mut Tensor<f32, [?], Memory::HBM>, rows_a : i32, out_b : &mut Tensor<f32, [?], Memory::HBM>, rows_b : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(rows_a + 7) / 8 + (rows_b + 7) / 8 across blocks {
+      let blocks_a : i32 = (rows_a + 7) / 8;
+      for w in 0..4 across lanes {
+        if b * 8 + w * 2 < rows_a {
+          out_a[b * 8 + w * 2] = 1.0;
+        }
+        if b >= blocks_a && (b - blocks_a) * 8 + w * 2 < rows_b {
+          out_b[(b - blocks_a) * 8 + w * 2] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// CHECK-DAG: cf.assert {{.*}}"the end of the `across` loop at line [[#@LINE+3]] is larger than 268435456,
+pub fn blocks_of_a_in_the_index(out_a : &mut Tensor<f32, [?], Memory::HBM>, rows_a : i32, out_b : &mut Tensor<f32, [?], Memory::HBM>, rows_b : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(rows_a + 7) / 8 + (rows_b + 7) / 8 across blocks {
+      for w in 0..4 across lanes {
+        if b * 8 + w * 2 < rows_a {
+          out_a[b * 8 + w * 2] = 1.0;
+        }
+        if b >= (rows_a + 7) / 8 && (b - (rows_a + 7) / 8) * 8 + w * 2 < rows_b {
+          out_b[(b - (rows_a + 7) / 8) * 8 + w * 2] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Each `b` has 256 elements. With `c` below 256, no two blocks write the same one. The compiler
+// gives both loops the same largest end.
+// CHECK-DAG: cf.assert {{.*}}"the end of the `across` loop at line [[#@LINE+4]] is larger than 256,
+// CHECK-DAG: cf.assert {{.*}}"the end of the `across` loop at line [[#@LINE+4]] is larger than 256,
+pub fn two_block_loops(o : &mut Tensor<f32, [?], Memory::HBM>, n : i32, m : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      for c in 0..m across blocks {
+        o[b * 256 + c] = 1.0;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
