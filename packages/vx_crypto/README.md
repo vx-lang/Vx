@@ -1,8 +1,8 @@
 # vx_crypto
 
 CPU cryptography in Vx. The package gives ChaCha20, XChaCha20, HChaCha20, Poly1305,
-ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, scrypt, and the
-BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions.
+ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, scrypt, the
+BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions, and Ed25519 signatures.
 
 ## Modules
 
@@ -17,6 +17,10 @@ BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions.
 | `scrypt.vx` | scrypt memory-hard key derivation function, plus Salsa20/8, BlockMix, and ROMix helpers | RFC 7914 sections 2 to 6 |
 | `blake2b.vx` | BLAKE2b hash and MAC, one-shot and streaming, and the BLAKE2Xb extendable output function | RFC 7693 sections 2 and 3, BLAKE2X note |
 | `blake2s.vx` | BLAKE2s hash and MAC, one-shot and streaming, and the BLAKE2Xs extendable output function | RFC 7693 sections 2 and 3, BLAKE2X note |
+| `ed25519.vx` | Ed25519, Ed25519ctx, and Ed25519ph signatures | RFC 8032 section 5.1 |
+| `edwards25519.vx` | Points of the edwards25519 curve, for `ed25519.vx` | RFC 8032 section 5.1 |
+| `scalar25519.vx` | Scalars modulo the group order L, for `ed25519.vx` | RFC 8032 section 5.1 |
+| `field25519.vx` | Arithmetic in GF(2^255 - 19), for `ed25519.vx` | RFC 8032 section 5.1 |
 
 ## Public interface
 
@@ -171,6 +175,37 @@ forge 24-byte-nonce messages under the same key.
 | `blake2s_add_counter` | `pub fn blake2s_add_counter(t0 : u32, t1 : u32, inc : u32) -> (u32, u32)` | Adds to the 64-bit byte counter (public so that tests reach the carry into the high word) |
 | `Blake2Xs::new` | `pub fn new(length : u16, key : &Slice<Secret<u8>>) -> Result<Blake2Xs, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `65535` gives `TooLong`, as in Go |
 
+### `vx_crypto::ed25519`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `ED25519_SEED_BYTES` | `pub const ED25519_SEED_BYTES : i32 = 32` | Private key seed length in bytes |
+| `ED25519_PUBLIC_KEY_BYTES` | `pub const ED25519_PUBLIC_KEY_BYTES : i32 = 32` | Public key length in bytes |
+| `ED25519_PRIVATE_KEY_BYTES` | `pub const ED25519_PRIVATE_KEY_BYTES : i32 = 64` | Seed followed by the public key, as Go and libsodium store it |
+| `ED25519_SIGNATURE_BYTES` | `pub const ED25519_SIGNATURE_BYTES : i32 = 64` | Signature length in bytes |
+| `ED25519_MAX_CONTEXT_BYTES` | `pub const ED25519_MAX_CONTEXT_BYTES : i32 = 255` | Longest Ed25519ctx or Ed25519ph context |
+| `ED25519PH_HASH_BYTES` | `pub const ED25519PH_HASH_BYTES : i32 = 64` | Length of the SHA-512 hash that Ed25519ph signs |
+| `Ed25519Error` | `pub enum Ed25519Error { BadSeedLength, BadPrivateKeyLength, PrivateKeyMismatch, BadPublicKeyLength, BadPublicKey, BadSignatureLength, BadHashLength, BadContextLength, InvalidSignature }` | Errors from key parsing, signing, and verification |
+| `Ed25519PrivateKey::from_seed` | `pub fn from_seed(seed : &Slice<Secret<u8>>) -> Result<Ed25519PrivateKey, Ed25519Error>` | Private key from a 32-byte seed, which the caller gets with `&Entropy` |
+| `Ed25519PrivateKey::from_bytes` | `pub fn from_bytes(key : &Slice<Secret<u8>>) -> Result<Ed25519PrivateKey, Ed25519Error>` | Private key from 64 bytes. Gives `PrivateKeyMismatch` when the public half does not match the seed |
+| `Ed25519PrivateKey::seed`, `to_bytes`, `public_key` | `pub fn public_key(self : &Ed25519PrivateKey) -> Vec<u8>` | The seed and the 64-byte form as `SecretBytes`, and the public key |
+| `ed25519_sign` | `pub fn ed25519_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>) -> Vec<u8>` | 64-byte Ed25519 signature of `msg` |
+| `ed25519_verify` | `pub fn ed25519_verify(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>) -> Result<void, Ed25519Error>` | Checks a signature with Go's rules |
+| `ed25519ctx_sign`, `ed25519ctx_verify` | `pub fn ed25519ctx_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error>` | Ed25519ctx with a context of 0 to 255 bytes |
+| `ed25519ph_sign`, `ed25519ph_verify` | `pub fn ed25519ph_sign(key : &Ed25519PrivateKey, hash : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error>` | Ed25519ph of a 64-byte SHA-512 hash, with a context of 0 to 255 bytes |
+
+Verification follows Go's `crypto/ed25519`: it checks `[S]B = R + [k]A` without the cofactor,
+refuses an `S` of L or more and an `R` that is not in canonical form, and accepts a public key whose
+encoding is not canonical. `k` is the hash of the signature and key bytes as given. Two
+implementations that differ on these rules accept different signatures, and the edge-case vectors
+in the tests pin them.
+
+`edwards25519.vx`, `scalar25519.vx`, and `field25519.vx` are public so that their tests can reach
+them, but apps use `ed25519.vx`. `field25519.vx` keeps fiat-crypto's bounds in two types: `Fe`
+(tight) and `FeLoose` (loose). `fe_add`, `fe_sub`, and `fe_opp` take `Fe` and give `FeLoose`, and
+`fe_carry_mul` and `fe_carry_square` take `FeLoose` and give `Fe`, so a chain of additions that
+fiat's proof does not cover does not compile.
+
 ## Sealing and opening a message
 
 Give `vxc` the folder of the package with `--package`:
@@ -223,6 +258,49 @@ It prints:
 ciphertext: 18 bytes, plaintext: 2 bytes
 ```
 
+## Signing a message
+
+<!-- vx-doctest: run -->
+
+```vx
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::ed25519;
+
+fn main(root : Root) -> i32 {
+  let seed = SecretBytes::random(&root.entropy, ED25519_SEED_BYTES);
+  let key = Ed25519PrivateKey::from_seed(&seed.slice(0, seed.len())).unwrap();
+  let public_key = key.public_key();
+  let mut msg = Vec<u8>::new();
+  msg.push(104u8);
+  msg.push(105u8);
+
+  let sig = ed25519_sign(&key, &msg.slice(0, msg.len()));
+  let ok = ed25519_verify(
+    &public_key.slice(0, public_key.len()),
+    &msg.slice(0, msg.len()),
+    &sig.slice(0, sig.len())
+  ).is_ok();
+  println!("signature: {} bytes, verified: {}", sig.len(), ok);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+signature: 64 bytes, verified: true
+```
+
+The test command needs both packages:
+`--package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc`, because `ed25519.vx`
+uses SHA-512 from `vx_pqc`.
+
 ## Security properties
 
 - **No trusted code.** None of the files in `packages/vx_crypto` use `unsafe`, `mlir!`, or `extern`.
@@ -249,6 +327,15 @@ ciphertext: 18 bytes, plaintext: 2 bytes
     `b2s_declassify_public_digest`), only in the unkeyed one-shot hashes of public bytes
     (`blake2b_hash`, `blake2b_512` and the others), where no key and no secret input entered the
     state. Keyed digests, `finish` and the XOF `read` return `SecretBytes`.
+  - `field25519.vx`: zero calls.
+  - `scalar25519.vx`: one call in `scalar_from_canonical_bytes`, for whether the bytes are below L,
+    which is the public result of the call.
+  - `edwards25519.vx`: one call in `point_from_bytes`, for whether the public bytes are a point.
+  - `ed25519.vx`: six calls. `sha512_absorb_secret` gives the seed, the prefix, and R to
+    `vx_pqc::sha2`, which takes plain bytes and has no branch and no index on its input, and wipes
+    the plain copy at once. The public key and the signature are outputs. `from_bytes` gives out
+    only whether the public half matches. Verification declassifies `k`, a hash of public data, and
+    whether R matches.
   - `scrypt.vx`: four calls in `load_secret_word` (one per byte of a 32-bit word) to declassify
     block `B` for ROMix. ROMix indexes its lookup table by an address that depends on the data of
     `B`, which is the design of scrypt, and `vxc` rejects an index on a `Secret`. ROMix then passes
@@ -275,7 +362,15 @@ ciphertext: 18 bytes, plaintext: 2 bytes
   and a panic runs no `Drop`. `Hmac` wipes its key block in `Drop`, `HkdfReader` drops its `Hmac`
   and `SecretBytes`, and `pbkdf2.vx` and `scrypt.vx` wipe their temporary plain buffers and ROMix
   buffers before return. `Blake2b`, `Blake2s`, `Blake2Xb`, and `Blake2Xs` wipe their state words
-  and buffers in `finish` and in `Drop`. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
+  and buffers in `finish` and in `Drop`. `Ed25519PrivateKey` wipes its seed and prefix and `Scalar`
+  wipes its bytes in `Drop`, and IR tests check these wipes and the temporary buffers of signing.
+  The `Sha512` states of `vx_pqc` keep the seed, the prefix, and the nonce digest after signing,
+  because `vx_pqc::sha2` cannot wipe them yet (#6087). With the public signature, the nonce digest
+  gives the secret scalar. The `Point` and `Fe` copies on the stack are not wiped.
+- **Ed25519 constant time.** Signing multiplies the base point with signed 4-bit digits and picks
+  each table entry with a `Choice` over all 8 entries. An IR test checks that this path calls no
+  `declassify`. Another test counts the `declassify` calls in each Ed25519 module, so a new
+  one fails it. Verification uses public data only, and its time depends on the public scalars. `vx_pqc::sha2` states hold key-derived bytes and do not yet support wiping.
 
 ## Sources and licenses
 
@@ -286,7 +381,7 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | RFC 8439, *ChaCha20 and Poly1305 for IETF Protocols* | June 2018 | IETF Trust | Specification and test vectors (sections 2.1 to 2.8 and Appendix A) |
 | `draft-irtf-cfrg-xchacha-03` | March 2020 | IETF Trust | HChaCha20, XChaCha20, and XChaCha20-Poly1305 specification and test vectors (sections 2.2, 2.3, Appendix A.2.2, and Appendix A.3.1) |
 | `golang.org/x/crypto` | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `chacha20`, `internal/poly1305`, and `chacha20poly1305` |
-| `C2SP/wycheproof` | `cb2308fa39a7` | Apache-2.0 | Test vectors in `chacha20_poly1305_test.json` (325 cases) and `xchacha20_poly1305_test.json` (315 cases) |
+| `C2SP/wycheproof` | `cb2308fa39a7` | Apache-2.0 | Test vectors in `chacha20_poly1305_test.json` (325 cases), `xchacha20_poly1305_test.json` (315 cases), and `ed25519_test.json` (210 cases) |
 | RFC 2104, *HMAC: Keyed-Hashing for Message Authentication* | February 1997 | IETF Trust | HMAC specification (section 2) |
 | FIPS 198-1, *The Keyed-Hash Message Authentication Code (HMAC)* | July 2008 | Public domain (NIST) | HMAC steps (section 4) |
 | RFC 4231, *Identifiers and Test Vectors for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512* | December 2005 | IETF Trust | HMAC-SHA-2 test vectors (sections 4.2 to 4.8) |
@@ -299,6 +394,13 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | BLAKE2X note by Aumasson, Neves, Wilcox-O'Hearn, and Winnerlein | `blake2x.pdf` on blake2.net | Specification only, no text or code copied | BLAKE2Xb and BLAKE2Xs parameter blocks |
 | `golang.org/x/crypto` (`blake2b`, `blake2s`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `blake2b` and `blake2s` |
 | `BLAKE2/BLAKE2` | `ed1974ea8343` | CC0-1.0, OpenSSL, or Apache-2.0 | Test vectors in `blake2b-kat.txt`, `blake2s-kat.txt`, and `blake2-kat.json` |
+| RFC 8032, *Edwards-Curve Digital Signature Algorithm (EdDSA)* | January 2017 | IETF Trust | Ed25519, Ed25519ctx, and Ed25519ph (section 5.1), the Python code of section 6 (for test vectors), and test vectors (sections 7.1 to 7.3) |
+| `mit-plv/fiat-crypto` (`fiat-c/src/curve25519_32.c`) | `88d4884b1206` | MIT, Apache-2.0, or BSD-1-Clause | Field arithmetic of `field25519.vx`, ported function by function |
+| `golang/go` (`crypto/internal/fips140/edwards25519`, `crypto/internal/fips140/ed25519`, `crypto/ed25519`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design of the point, scalar, and signature code, and parity tests including `testdata/sign.input.gz` |
+| `golang.org/x/crypto` (`ed25519/internal/edwards25519`) | `c4a91bd4f524` | BSD-3-Clause (Copyright The Go Authors) | `ScReduce` and `ScMulAdd`, Go ports of ref10 (SUPERCOP, public domain) |
+| `filippo.io/mostly-harmless/ed25519vectors` | `30a2d7243a94` | BSD-3-Clause (Copyright 2019 Google LLC) | 768 edge-case vectors of Go's `TestEd25519Vectors` |
+| `C2SP/CCTV` (`ed25519/ed25519vectors.json`) | `b88c4b206254` | BSD-3-Clause | 914 edge-case vectors and the list of low-order encodings |
+| `draft-irtf-cfrg-ristretto255-decaf448-00` | Appendix A.4 | IETF Trust | `SqrtRatio` test vectors, through Go's `TestSqrtRatio` |
 | `C2SP/wycheproof` (KDF suites) | `cb2308fa39a7` | Apache-2.0 | Test vectors in `hmac_sha256_test.json` (174 cases), `hmac_sha512_test.json` (174 cases), `hkdf_sha256_test.json` (86 cases), `hkdf_sha512_test.json` (83 cases), `pbkdf2_hmacsha256_test.json` (60 cases), and `pbkdf2_hmacsha512_test.json` (58 cases) |
 
 ## Tests
@@ -320,6 +422,15 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), `golang.org/x/crypto` (`hashes`, `hashes128`, `hashes2X`, the unknown-length XOF vectors, and `TestSelfTest`), 132 extra vectors from Python's `hashlib`, and 4 long BLAKE2X vectors past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
 | `blake2s.vx` (past 4 GiB) | 2 Python `hashlib.blake2s` vectors at 2^32 bytes (carry in `finish`) and 2^32 + 65 bytes (keyed, carry in `update` and `update_secret`) | `vx_crypto_blake2s_past_4_gib.vx` |
 | `blake2b.vx`, `blake2s.vx` | LLVM IR check that `Blake2b::drop`, `Blake2b::finish`, `Blake2s::drop`, and `Blake2s::finish` wipe `h` and `buf`, and `Blake2Xb::drop` and `Blake2Xs::drop` wipe `root` and `out_buf` | `vx_crypto_blake2_wipes_its_state.vx` |
+| `field25519.vx` | Go's `field` tests, every operation against Python integers on random and edge values, limbs at fiat-crypto's tight and loose bounds, and `sqrt_ratio` against the ristretto draft and by its properties | `vx_crypto_field25519.vx` |
+| `scalar25519.vx` | Go's scalar tests, Go's clamping and NAF vectors, and Python integers near 0, L, 2^252, 2^253, and 2^256 | `vx_crypto_scalar25519.vx` |
+| `scalar25519.vx` | LLVM IR check that `Scalar::drop` and the scalar arithmetic wipe their buffers | `vx_crypto_scalar25519_wipes_its_state.vx` |
+| `field25519.vx`, `scalar25519.vx` | Each check of a bad input stops the program with its own message | `vx_crypto_curve25519_parts_stop_on_bad_input.vx` |
+| `edwards25519.vx` | Go's edwards25519 tests (with the dalek vectors), torsion points, the low-order encodings of C2SP CCTV, and scalars up to 2^255 - 1, against Python | `vx_crypto_edwards25519.vx` |
+| `edwards25519.vx` | LLVM IR check that the constant-time multiply calls no `declassify` and wipes its digits | `vx_crypto_edwards25519_stays_constant_time.vx` |
+| `ed25519.vx` | RFC 8032 (7.1 to 7.3), Go's `crypto/ed25519` tests and its 128 golden signatures, Wycheproof (210 cases), Go's 768 and C2SP's 914 edge-case vectors, contexts of 128 and 255 bytes, edge cases under ctx and ph, and each exact error | `vx_crypto_ed25519.vx` |
+| `ed25519.vx` | LLVM IR check that the private key and signing wipe their secrets | `vx_crypto_ed25519_wipes_its_state.vx` |
+| `field25519.vx`, `scalar25519.vx`, `edwards25519.vx`, `ed25519.vx` | The number of `declassify` calls that `vxc --audit` lists in each module: 0, 1, 1, and 6 | `vx_crypto_ed25519_declassify_count.vx` |
 | `scrypt.vx` (1 GiB limits) | 2 OpenSSL-generated 1 GiB limit vectors (`log_n = 1, r = 1, p = 2^23` and `log_n = 1, r = 2^22, p = 1`) | `vx_crypto_scrypt_at_its_memory_limit.vx` |
 
 Run each vector test from the repository root:
@@ -357,7 +468,17 @@ env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   --package vx_pqc=packages/vx_pqc \
   tests/frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx --run < packages/vx_crypto/tests/vectors/blake2_limits.txt
+
+for name in field25519 scalar25519 edwards25519 ed25519; do
+  env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+    --package vx_pqc=packages/vx_pqc \
+    tests/frontend/pass/packages/vx_crypto_$name.vx --run < packages/vx_crypto/tests/vectors/$name.txt
+done
 ```
+
+The Ed25519 IR tests and the stop test build their program or its IR once, into the scratch path
+`%t`, and then check it once for each prefix. Run their `// RUN:` lines with `%s` set to the test
+file and `%t` set to a scratch path, as the test suite does.
 
 Run the four LLVM IR wipe tests from the repository root with `mlir-translate` and `FileCheck`
 from the LLVM `bin` folder on `PATH` (for example after `source config.local`):
@@ -416,4 +537,8 @@ python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py --limits > packages/vx_crypto/tests/vectors/scrypt_limits.txt
 python3 -I packages/vx_crypto/tests/vectors/blake2.py /path/to/blake2-ref /path/to/go-crypto > packages/vx_crypto/tests/vectors/blake2.txt
 python3 -I packages/vx_crypto/tests/vectors/blake2.py --limits > packages/vx_crypto/tests/vectors/blake2_limits.txt
+python3 -I packages/vx_crypto/tests/vectors/field25519.py > packages/vx_crypto/tests/vectors/field25519.txt
+python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/tests/vectors/scalar25519.txt
+python3 -I packages/vx_crypto/tests/vectors/edwards25519.py > packages/vx_crypto/tests/vectors/edwards25519.txt
+python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
 ```

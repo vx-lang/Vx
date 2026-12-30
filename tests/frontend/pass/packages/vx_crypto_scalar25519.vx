@@ -1,0 +1,654 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/scalar25519.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Sources:
+// - RFC 8032, sections 5.1 and 5.1.5.
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   crypto/internal/fips140/edwards25519/scalar_test.go.
+// - packages/vx_crypto/tests/vectors/scalar25519.py (Python exact integer oracle).
+//
+// Tests `vx_crypto::scalar25519` against vectors read from standard input: canonical encoding
+// checks around L, 64-byte uniform reductions, RFC 8032 clamping (including Go's three
+// libsodium.js vectors), scalar arithmetic and algebraic laws, constant-time equality across all
+// 32 byte positions, signed radix-16 digits and width-w non-adjacent form.
+//
+// parity: go:edwards25519/TestScalarSetCanonicalBytes
+// parity: go:edwards25519/TestScalarSetUniformBytes
+// parity: go:edwards25519/TestScalarSetBytesWithClamping
+// parity: go:edwards25519/TestScalarMultiplyDistributesOverAdd
+// parity: go:edwards25519/TestScalarAddLikeSubNeg
+// parity: go:edwards25519/TestScalarNonAdjacentForm
+// parity: go:edwards25519/TestScalarEqual
+//
+// Not in the parity list:
+// - TestScalarGenerate: tests Go's quick.Check random generator.
+// - TestScalarAliasing: tests Go's pointer aliasing when output aliases input. Vx returns values.
+//
+// CHECK: canonical: 90 vectors passed, 0 failed.
+// CHECK: uniform: 113 vectors passed, 0 failed.
+// CHECK: clamping: 37 vectors passed, 0 failed.
+// CHECK: arithmetic: 80 triples passed, 0 failed.
+// CHECK: radix16: 38 vectors passed, 0 failed.
+// CHECK: naf: 71 vectors passed, 0 failed.
+// CHECK: PASS: scalar_zero, scalar_one and scalar_equal checks
+// CHECK: PASS: bad length errors
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::scalar25519;
+
+const SCALAR25519_TEST_SPACE : u8 = 32u8;
+const SCALAR25519_TEST_NEWLINE : u8 = 10u8;
+const SCALAR25519_TEST_HASH : u8 = 35u8;
+const SCALAR25519_TEST_COMMA : u8 = 44u8;
+const SCALAR25519_TEST_MINUS : u8 = 45u8;
+
+struct ScalarRecords {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_nibble(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl ScalarRecords {
+  fn word(self : &mut ScalarRecords) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == SCALAR25519_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != SCALAR25519_TEST_SPACE && self.text[self.at] != SCALAR25519_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn tag(self : &mut ScalarRecords) -> u8 {
+    let (start, end) = self.word();
+    if start >= end {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn int_word(self : &mut ScalarRecords) -> i32 {
+    let (start, end) = self.word();
+    let mut neg = false;
+    let mut i = start;
+    if i < end && self.text[i] == SCALAR25519_TEST_MINUS {
+      neg = true;
+      i = i + 1;
+    }
+    let mut val = 0;
+    while i < end {
+      val = val * 10 + i32::from(self.text[i] - 48u8);
+      i = i + 1;
+    }
+    if neg {
+      return 0 - val;
+    }
+    return val;
+  }
+
+  fn hex_bytes(self : &mut ScalarRecords) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_nibble(self.text[i]) * 16u8 + hex_nibble(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn csv_i8(self : &mut ScalarRecords) -> Vec<i8> {
+    let (start, end) = self.word();
+    let mut out = Vec<i8>::new();
+    let mut i = start;
+    while i < end {
+      let mut neg = false;
+      if self.text[i] == SCALAR25519_TEST_MINUS {
+        neg = true;
+        i = i + 1;
+      }
+      let mut val = 0;
+      while i < end && self.text[i] != SCALAR25519_TEST_COMMA {
+        val = val * 10 + i32::from(self.text[i] - 48u8);
+        i = i + 1;
+      }
+      if neg {
+        val = 0 - val;
+      }
+      out.push(val as i8);
+      if i < end && self.text[i] == SCALAR25519_TEST_COMMA {
+        i = i + 1;
+      }
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut ScalarRecords) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != SCALAR25519_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &ScalarRecords) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn to_public(v : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn bytes_equal(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_bad_length(r : Result<Scalar, ScalarError>) -> bool {
+  match r {
+    Result<Scalar, ScalarError>::Ok(_s) => {
+      return false;
+    }
+    Result<Scalar, ScalarError>::Err(e) => {
+      match e {
+        ScalarError::BadLength => {
+          return true;
+        }
+        ScalarError::NotCanonical => {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+fn is_not_canonical(r : Result<Scalar, ScalarError>) -> bool {
+  match r {
+    Result<Scalar, ScalarError>::Ok(_s) => {
+      return false;
+    }
+    Result<Scalar, ScalarError>::Err(e) => {
+      match e {
+        ScalarError::BadLength => {
+          return false;
+        }
+        ScalarError::NotCanonical => {
+          return true;
+        }
+      }
+    }
+  }
+}
+
+fn scalar_is_canonical_output(s : &Scalar) -> bool {
+  let raw = scalar_to_bytes(s);
+  let sb = SecretBytes::from_vec(raw);
+  let slice = sb.slice(0, sb.len());
+  return scalar_from_canonical_bytes(&slice).is_ok();
+}
+
+// Reconstructs the 32-byte little-endian integer from 64 signed radix-16 digits and checks
+// that it equals `expected` with zero final carry.
+fn check_radix16_sum(digits : &Vec<i8>, expected : &Vec<u8>) -> bool {
+  if digits.len() != 64 || expected.len() != 32 {
+    return false;
+  }
+  let mut carry = 0;
+  for k in 0..32 {
+    let v = i32::from(digits[2 * k]) + 16 * i32::from(digits[2 * k + 1]) + carry;
+    let q = v >> 8;
+    let rem = v - (q << 8);
+    if (rem as u8) != expected[k] {
+      return false;
+    }
+    carry = q;
+  }
+  return carry == 0;
+}
+
+// Reconstructs the 32-byte little-endian integer from 256 signed binary NAF digits and checks
+// that it equals `expected` with zero final carry.
+fn check_naf_sum(naf : &Vec<i8>, expected : &Vec<u8>) -> bool {
+  if naf.len() != 256 || expected.len() != 32 {
+    return false;
+  }
+  let mut carry = 0;
+  for k in 0..32 {
+    let mut v = carry;
+    for b in 0..8 {
+      v = v + i32::from(naf[8 * k + b]) * (1 << b);
+    }
+    let q = v >> 8;
+    let rem = v - (q << 8);
+    if (rem as u8) != expected[k] {
+      return false;
+    }
+    carry = q;
+  }
+  return carry == 0;
+}
+
+fn check_naf_invariants(naf : &Vec<i8>, w : i32) -> bool {
+  if naf.len() != 256 {
+    return false;
+  }
+  let max_abs = (1 << (w - 1)) - 1;
+  for i in 0..256 {
+    let d = i32::from(naf[i]);
+    if d != 0 {
+      if (d & 1) == 0 {
+        return false;
+      }
+      if d < 0 - max_abs || d > max_abs {
+        return false;
+      }
+      let mut j = i + 1;
+      while j < i + w && j < 256 {
+        if naf[j] != 0i8 {
+          return false;
+        }
+        j = j + 1;
+      }
+    }
+  }
+  return true;
+}
+
+fn check_bad_lengths() -> bool {
+  let mut lengths = Vec<i32>::new();
+  lengths.push(0);
+  lengths.push(1);
+  lengths.push(31);
+  lengths.push(33);
+  lengths.push(64);
+  for idx in 0..lengths.len() {
+    let len = lengths[idx];
+    let mut v = Vec<u8>::with_capacity(len);
+    for _i in 0..len {
+      v.push(0u8);
+    }
+    let sb = to_secret(&v);
+    let sl = sb.slice(0, sb.len());
+    if !is_bad_length(scalar_from_canonical_bytes(&sl)) {
+      return false;
+    }
+    if !is_bad_length(scalar_from_bytes_with_clamping(&sl)) {
+      return false;
+    }
+  }
+  let mut u_lengths = Vec<i32>::new();
+  u_lengths.push(0);
+  u_lengths.push(32);
+  u_lengths.push(63);
+  u_lengths.push(65);
+  for idx in 0..u_lengths.len() {
+    let len = u_lengths[idx];
+    let mut v = Vec<u8>::with_capacity(len);
+    for _i in 0..len {
+      v.push(0u8);
+    }
+    let sb = to_secret(&v);
+    let sl = sb.slice(0, sb.len());
+    if !is_bad_length(scalar_from_uniform_bytes(&sl)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_zero_one_equal() -> bool {
+  let zero = scalar_zero();
+  let one = scalar_one();
+  let minus_one = scalar_neg(&one);
+
+  let z_bytes = to_public(&scalar_to_bytes(&zero));
+  let o_bytes = to_public(&scalar_to_bytes(&one));
+  if z_bytes.len() != 32 || o_bytes.len() != 32 {
+    return false;
+  }
+  for i in 0..32 {
+    if z_bytes[i] != 0u8 {
+      return false;
+    }
+    let want = if i == 0 { 1u8 } else { 0u8 };
+    if o_bytes[i] != want {
+      return false;
+    }
+  }
+
+  // Go's TestScalarEqual: 1 != -1, -1 == -1, 0 == 0, 1 + (-1) == 0.
+  if scalar_equal(&one, &minus_one).declassify() {
+    return false;
+  }
+  if !scalar_equal(&minus_one, &minus_one).declassify() {
+    return false;
+  }
+  if !scalar_equal(&zero, &zero).declassify() {
+    return false;
+  }
+  if scalar_equal(&zero, &one).declassify() {
+    return false;
+  }
+  let sum = scalar_add(&one, &minus_one);
+  if !scalar_equal(&sum, &zero).declassify() {
+    return false;
+  }
+
+  // Flip 0x01, 0x80 and 0xff at bytes 0..31, and every bit below L (0x01..0x10) at byte 31.
+  // Because L = 2^252 + ..., canonical scalars have byte 31 <= 0x10 (bits 5..7 are always 0).
+  let mut base = Vec<u8>::with_capacity(32);
+  for i in 0..31 {
+    base.push(((i * 7 + 3) & 255) as u8);
+  }
+  base.push(0x05u8);
+  let base_sb = to_secret(&base);
+  let base_s = scalar_from_canonical_bytes(&base_sb.slice(0, 32)).unwrap();
+  let mut masks = Vec<u8>::with_capacity(3);
+  masks.push(0x01u8);
+  masks.push(0x80u8);
+  masks.push(0xffu8);
+  for pos in 0..31 {
+    for m_idx in 0..3 {
+      let mut mod_v = Vec<u8>::with_capacity(32);
+      for i in 0..32 {
+        mod_v.push(base[i]);
+      }
+      mod_v[pos] = mod_v[pos] ^ masks[m_idx];
+      let mod_sb = to_secret(&mod_v);
+      let mod_s = scalar_from_canonical_bytes(&mod_sb.slice(0, 32)).unwrap();
+      if scalar_equal(&base_s, &mod_s).declassify() {
+        return false;
+      }
+    }
+  }
+  let mut base31 = Vec<u8>::with_capacity(32);
+  for _i in 0..32 {
+    base31.push(0u8);
+  }
+  base31[0] = 0x2au8;
+  let base31_sb = to_secret(&base31);
+  let base31_s = scalar_from_canonical_bytes(&base31_sb.slice(0, 32)).unwrap();
+  let mut masks31 = Vec<u8>::with_capacity(6);
+  masks31.push(0x01u8);
+  masks31.push(0x02u8);
+  masks31.push(0x04u8);
+  masks31.push(0x08u8);
+  masks31.push(0x0fu8);
+  masks31.push(0x10u8);
+  for m_idx in 0..6 {
+    let mut mod_v = Vec<u8>::with_capacity(32);
+    for i in 0..32 {
+      mod_v.push(base31[i]);
+    }
+    mod_v[31] = mod_v[31] ^ masks31[m_idx];
+    let mod_sb = to_secret(&mod_v);
+    let mod_s = scalar_from_canonical_bytes(&mod_sb.slice(0, 32)).unwrap();
+    if scalar_equal(&base31_s, &mod_s).declassify() {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = ScalarRecords { text : text, at : 0 };
+  let mut failed = 0;
+
+  let mut c_pass = 0;
+  let mut c_fail = 0;
+  let mut u_pass = 0;
+  let mut u_fail = 0;
+  let mut k_pass = 0;
+  let mut k_fail = 0;
+  let mut m_pass = 0;
+  let mut m_fail = 0;
+  let mut r_pass = 0;
+  let mut r_fail = 0;
+  let mut n_pass = 0;
+  let mut n_fail = 0;
+
+  while !r.at_end() {
+    let ch = r.text[r.at];
+    if ch == SCALAR25519_TEST_HASH || ch == SCALAR25519_TEST_NEWLINE {
+      r.next_line();
+      continue;
+    }
+    let kind = r.tag();
+    if kind == 67u8 {
+      // 'C': canonical check (go:edwards25519/TestScalarSetCanonicalBytes)
+      let valid = r.int_word();
+      let raw = r.hex_bytes();
+      r.next_line();
+      let sb = to_secret(&raw);
+      let res = scalar_from_canonical_bytes(&sb.slice(0, sb.len()));
+      if valid == 1 {
+        if res.is_ok() {
+          let s = res.unwrap();
+          let back = to_public(&scalar_to_bytes(&s));
+          let back_sb = to_secret(&back);
+          let res2 = scalar_from_canonical_bytes(&back_sb.slice(0, back_sb.len()));
+          if bytes_equal(&raw, &back) && res2.is_ok() && scalar_equal(&s, &res2.unwrap()).declassify() {
+            c_pass = c_pass + 1;
+          } else {
+            println!("FAIL: canonical round-trip mismatch");
+            c_fail = c_fail + 1;
+          }
+        } else {
+          println!("FAIL: canonical vector unexpectedly rejected");
+          c_fail = c_fail + 1;
+        }
+      } else {
+        if is_not_canonical(res) {
+          c_pass = c_pass + 1;
+        } else {
+          println!("FAIL: non-canonical vector did not return NotCanonical");
+          c_fail = c_fail + 1;
+        }
+      }
+    } else if kind == 85u8 {
+      // 'U': uniform reduction (go:edwards25519/TestScalarSetUniformBytes)
+      let inp = r.hex_bytes();
+      let exp = r.hex_bytes();
+      r.next_line();
+      let sb = to_secret(&inp);
+      let res = scalar_from_uniform_bytes(&sb.slice(0, sb.len()));
+      if res.is_ok() {
+        let s = res.unwrap();
+        let got = to_public(&scalar_to_bytes(&s));
+        if bytes_equal(&got, &exp) && scalar_is_canonical_output(&s) {
+          u_pass = u_pass + 1;
+        } else {
+          println!("FAIL: uniform reduction mismatch");
+          u_fail = u_fail + 1;
+        }
+      } else {
+        println!("FAIL: uniform reduction returned Err");
+        u_fail = u_fail + 1;
+      }
+    } else if kind == 75u8 {
+      // 'K': clamping (go:edwards25519/TestScalarSetBytesWithClamping)
+      let inp = r.hex_bytes();
+      let exp = r.hex_bytes();
+      r.next_line();
+      let sb = to_secret(&inp);
+      let res = scalar_from_bytes_with_clamping(&sb.slice(0, sb.len()));
+      if res.is_ok() {
+        let s = res.unwrap();
+        let got = to_public(&scalar_to_bytes(&s));
+        if bytes_equal(&got, &exp) && scalar_is_canonical_output(&s) {
+          k_pass = k_pass + 1;
+        } else {
+          println!("FAIL: clamping mismatch");
+          k_fail = k_fail + 1;
+        }
+      } else {
+        println!("FAIL: clamping returned Err");
+        k_fail = k_fail + 1;
+      }
+    } else if kind == 77u8 {
+      // 'M': arithmetic + distributivity + add/sub/neg laws
+      let a_raw = r.hex_bytes();
+      let b_raw = r.hex_bytes();
+      let c_raw = r.hex_bytes();
+      let exp_ma = r.hex_bytes();
+      let exp_ad = r.hex_bytes();
+      let exp_sb = r.hex_bytes();
+      let exp_ng = r.hex_bytes();
+      let exp_ml = r.hex_bytes();
+      r.next_line();
+      let a_sb = to_secret(&a_raw);
+      let b_sb = to_secret(&b_raw);
+      let c_sb = to_secret(&c_raw);
+      let a = scalar_from_canonical_bytes(&a_sb.slice(0, 32)).unwrap();
+      let b = scalar_from_canonical_bytes(&b_sb.slice(0, 32)).unwrap();
+      let c = scalar_from_canonical_bytes(&c_sb.slice(0, 32)).unwrap();
+
+      let ma = scalar_mul_add(&a, &b, &c);
+      let ad = scalar_add(&a, &b);
+      let sb = scalar_sub(&a, &b);
+      let ng = scalar_neg(&a);
+      let ml = scalar_mul(&a, &b);
+
+      // Go's TestScalarMultiplyDistributesOverAdd: (a + b) * c == a * c + b * c
+      let lhs_dist = scalar_mul(&ad, &c);
+      let rhs_dist = scalar_add(&scalar_mul(&a, &c), &scalar_mul(&b, &c));
+      let dist_ok = scalar_equal(&lhs_dist, &rhs_dist).declassify() && scalar_is_canonical_output(&lhs_dist) && scalar_is_canonical_output(&rhs_dist);
+
+      // Go's TestScalarAddLikeSubNeg: a - b == (-b) + a
+      let neg_b_plus_a = scalar_add(&scalar_neg(&b), &a);
+      let sub_neg_ok = scalar_equal(&sb, &neg_b_plus_a).declassify() && scalar_is_canonical_output(&sb);
+
+      let exact_ok = bytes_equal(&to_public(&scalar_to_bytes(&ma)), &exp_ma) && bytes_equal(&to_public(&scalar_to_bytes(&ad)), &exp_ad) && bytes_equal(&to_public(&scalar_to_bytes(&sb)), &exp_sb) && bytes_equal(&to_public(&scalar_to_bytes(&ng)), &exp_ng) && bytes_equal(&to_public(&scalar_to_bytes(&ml)), &exp_ml) && scalar_is_canonical_output(&ma) && scalar_is_canonical_output(&ad) && scalar_is_canonical_output(&ng) && scalar_is_canonical_output(&ml);
+
+      if exact_ok && dist_ok && sub_neg_ok {
+        m_pass = m_pass + 1;
+      } else {
+        println!("FAIL: arithmetic triple mismatch");
+        m_fail = m_fail + 1;
+      }
+    } else if kind == 82u8 {
+      // 'R': signed radix-16 digits
+      let a_raw = r.hex_bytes();
+      let exp_digits = r.csv_i8();
+      r.next_line();
+      let a_sb = to_secret(&a_raw);
+      let a = scalar_from_canonical_bytes(&a_sb.slice(0, 32)).unwrap();
+      let got_sec = scalar_signed_radix16(&a);
+      let mut got = Vec<i8>::with_capacity(got_sec.len());
+      let mut ok = got_sec.len() == 64 && exp_digits.len() == 64;
+      for i in 0..got_sec.len() {
+        let d = got_sec[i].declassify();
+        if d < -8i8 || d > 7i8 {
+          ok = false;
+        }
+        if ok && d != exp_digits[i] {
+          ok = false;
+        }
+        got.push(d);
+      }
+      if ok && check_radix16_sum(&got, &a_raw) {
+        r_pass = r_pass + 1;
+      } else {
+        println!("FAIL: radix-16 mismatch");
+        r_fail = r_fail + 1;
+      }
+    } else if kind == 78u8 {
+      // 'N': non-adjacent form (go:edwards25519/TestScalarNonAdjacentForm)
+      let w = r.int_word();
+      let a_raw = r.hex_bytes();
+      let exp_naf = r.csv_i8();
+      r.next_line();
+      let got = scalar_non_adjacent_form(&a_raw.slice(0, a_raw.len()), w);
+      let mut ok = got.len() == 256 && exp_naf.len() == 256 && check_naf_invariants(&got, w) && check_naf_sum(&got, &a_raw);
+      for i in 0..256 {
+        if ok && got[i] != exp_naf[i] {
+          ok = false;
+        }
+      }
+      if ok {
+        n_pass = n_pass + 1;
+      } else {
+        println!("FAIL: NAF mismatch for w={}", w);
+        n_fail = n_fail + 1;
+      }
+    } else {
+      println!("FAIL: unknown record tag {}", kind);
+      failed = failed + 1;
+      r.next_line();
+    }
+  }
+
+  println!("canonical: {} vectors passed, {} failed.", c_pass, c_fail);
+  println!("uniform: {} vectors passed, {} failed.", u_pass, u_fail);
+  println!("clamping: {} vectors passed, {} failed.", k_pass, k_fail);
+  println!("arithmetic: {} triples passed, {} failed.", m_pass, m_fail);
+  println!("radix16: {} vectors passed, {} failed.", r_pass, r_fail);
+  println!("naf: {} vectors passed, {} failed.", n_pass, n_fail);
+
+  failed = failed + c_fail + u_fail + k_fail + m_fail + r_fail + n_fail;
+
+  // Check public constants with a runtime zero so vxc cannot fold them at compile time.
+  let runtime_zero = if r.text.len() > 0 { 0 } else { 1 };
+  if SCALAR25519_BYTES + runtime_zero != 32 || SCALAR25519_UNIFORM_BYTES + runtime_zero != 64 || SCALAR25519_RADIX16_DIGITS + runtime_zero != 64 || SCALAR25519_NAF_DIGITS + runtime_zero != 256 || SCALAR25519_MIN_NAF_W + runtime_zero != 2 || SCALAR25519_MAX_NAF_W + runtime_zero != 8 {
+    println!("FAIL: wrong scalar25519 constant values");
+    failed = failed + 1;
+  }
+
+  if check_zero_one_equal() {
+    println!("PASS: scalar_zero, scalar_one and scalar_equal checks");
+  } else {
+    println!("FAIL: scalar_zero, scalar_one and scalar_equal checks");
+    failed = failed + 1;
+  }
+
+  if check_bad_lengths() {
+    println!("PASS: bad length errors");
+  } else {
+    println!("FAIL: bad length errors");
+    failed = failed + 1;
+  }
+
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}

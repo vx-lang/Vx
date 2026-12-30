@@ -1,0 +1,595 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/field25519.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// Tests `vx_crypto::field25519` against vectors computed with Python arbitrary-precision integer
+// arithmetic and fixed vectors from Go and draft-irtf-cfrg-ristretto255-decaf448-00.
+// The program reads `packages/vx_crypto/tests/vectors/field25519.txt` from standard input.
+//
+// Sources:
+// - fiat-crypto at commit 88d4884b1206 (MIT OR Apache-2.0 OR BSD-1-Clause),
+//   `fiat-c/src/curve25519_32.c`.
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   `crypto/internal/fips140/edwards25519/field/fe_test.go`.
+// - draft-irtf-cfrg-ristretto255-decaf448-00, Appendix A.4 (SqrtRatio test vectors).
+//
+// parity: go:edwards25519/field/TestMultiplyDistributesOverAdd
+// parity: go:edwards25519/field/TestSetBytesRoundTrip
+// parity: go:edwards25519/field/TestBytesBigEquivalence
+// parity: go:edwards25519/field/TestDecimalConstants
+// parity: go:edwards25519/field/TestSetBytesRoundTripEdgeCases
+// parity: go:edwards25519/field/TestConsistency
+// parity: go:edwards25519/field/TestEqual
+// parity: go:edwards25519/field/TestInvert
+// parity: go:edwards25519/field/TestSelectSwap
+// parity: go:edwards25519/field/TestSqrtRatio
+// parity: go:edwards25519/field/TestSquareN
+//
+// Go tests not in the parity list:
+// - `TestMul64to128`: tests Go's 128-bit multiplication helper.
+// - `TestMult32`: tests `Mult32`, which Ed25519 does not use and this module omits.
+// - `TestFeMul`: compares Go's assembly against Go's generic code. Vx has one implementation.
+// - `TestAliasing`: tests Go's pointer aliasing. Vx passes field elements by value.
+//
+// CHECK: constants: 1 passed, 0 failed
+// CHECK: select_swap: 1 passed, 0 failed
+// CHECK: bytes_roundtrip: 99 passed, 0 failed
+// CHECK: unary: 41 passed, 0 failed
+// CHECK: binary: 59 passed, 0 failed
+// CHECK: distributivity: 36 passed, 0 failed
+// CHECK: square_n: 112 passed, 0 failed
+// CHECK: sqrt_ratio: 61 passed, 0 failed
+// CHECK: loose_limbs: 32 passed, 0 failed
+// CHECK: limb_bounds: 1 passed, 0 failed
+// CHECK: bit_flip_equal: 256 passed, 0 failed
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::field25519;
+
+const FE25519_TEST_SPACE : u8 = 32u8;
+const FE25519_TEST_NEWLINE : u8 = 10u8;
+const FE25519_TEST_HASH : u8 = 35u8;
+
+struct Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl Records {
+  fn skip_spaces(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == FE25519_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &mut Records) -> bool {
+    let n = self.text.len();
+    while self.at < n && (self.text[self.at] == FE25519_TEST_SPACE || self.text[self.at] == FE25519_TEST_NEWLINE) {
+      self.at = self.at + 1;
+    }
+    return self.at >= n;
+  }
+
+  fn skip_line(self : &mut Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != FE25519_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn word(self : &mut Records) -> (i32, i32) {
+    self.skip_spaces();
+    let start = self.at;
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != FE25519_TEST_SPACE && self.text[self.at] != FE25519_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn letter(self : &mut Records) -> u8 {
+    let (start, _end) = self.word();
+    return self.text[start];
+  }
+
+  fn number_u64(self : &mut Records) -> u64 {
+    let (start, end) = self.word();
+    let mut value : u64 = 0u64;
+    for i in start..end {
+      value = value * 10u64 + u64::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::with_capacity((end - start) / 2);
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn limbs10(self : &mut Records) -> Vec<u64> {
+    let mut out = Vec<u64>::with_capacity(10);
+    for _i in 0..10 {
+      out.push(self.number_u64());
+    }
+    return out;
+  }
+}
+
+fn to_secret_bytes(plain : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(plain.len());
+  for i in 0..plain.len() {
+    out.push(secret(plain[i]));
+  }
+  return out;
+}
+
+fn declassify_bytes(sec : &Vec<Secret<u8>>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(sec.len());
+  for i in 0..sec.len() {
+    // Test harness compares canonical output bytes against expected hex vectors.
+    out.push(sec[i].declassify());
+  }
+  return out;
+}
+
+fn bytes_eq(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn decode_plain(plain : &Vec<u8>) -> Fe {
+  let sec = to_secret_bytes(plain);
+  let s = sec.slice(0, sec.len());
+  return fe_from_bytes(&s);
+}
+
+fn encode_plain(x : Fe) -> Vec<u8> {
+  let sec = fe_to_bytes(x);
+  return declassify_bytes(&sec);
+}
+
+fn fe_eq_bool(a : Fe, b : Fe) -> bool {
+  // Test harness checks Choice result against expected boolean.
+  return fe_equal(a, b).declassify();
+}
+
+fn fe_is_neg_bool(a : Fe) -> bool {
+  // Test harness checks Choice result against expected sign bit.
+  return fe_is_negative(a).declassify();
+}
+
+fn tight_ok(a : Fe) -> bool {
+  // Test harness checks constant-time limb bound result.
+  return fe_tight_in_bounds(a).declassify();
+}
+
+fn loose_ok(a : FeLoose) -> bool {
+  // Test harness checks constant-time limb bound result.
+  return fe_loose_in_bounds(a).declassify();
+}
+
+fn make_bytes_255_minus_1() -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(32);
+  for _i in 0..31 {
+    out.push(0xffu8);
+  }
+  out.push(0x7fu8);
+  return out;
+}
+
+fn make_bytes_p_minus_1() -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(32);
+  out.push(0xecu8);
+  for _i in 1..31 {
+    out.push(0xffu8);
+  }
+  out.push(0x7fu8);
+  return out;
+}
+
+fn make_bytes_zero() -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(32);
+  for _i in 0..32 {
+    out.push(0x00u8);
+  }
+  return out;
+}
+
+// Checks fiat-crypto tight and loose limb bounds on the outputs of every field operation
+// for the largest byte inputs (2^255 - 1, p - 1, 0).
+fn check_extreme_limb_bounds() -> bool {
+  let v_max = decode_plain(&make_bytes_255_minus_1());
+  let v_pm1 = decode_plain(&make_bytes_p_minus_1());
+  let v_zero = decode_plain(&make_bytes_zero());
+  let mut inputs = Vec<Fe>::with_capacity(3);
+  inputs.push(v_max);
+  inputs.push(v_pm1);
+  inputs.push(v_zero);
+
+  for i in 0..3 {
+    let a = inputs[i];
+    if !tight_ok(a) || !loose_ok(fe_relax(a)) {
+      return false;
+    }
+    let opp_a = fe_opp(a);
+    if !loose_ok(opp_a) || !tight_ok(fe_carry(opp_a)) {
+      return false;
+    }
+    if !tight_ok(fe_carry_square(opp_a)) || !tight_ok(fe_carry_square(fe_relax(a))) {
+      return false;
+    }
+    for j in 0..3 {
+      let b = inputs[j];
+      let sum_ab = fe_add(a, b);
+      let diff_ab = fe_sub(a, b);
+      if !loose_ok(sum_ab) || !loose_ok(diff_ab) {
+        return false;
+      }
+      if !tight_ok(fe_carry(sum_ab)) || !tight_ok(fe_carry(diff_ab)) {
+        return false;
+      }
+      if !tight_ok(fe_carry_mul(sum_ab, diff_ab)) {
+        return false;
+      }
+      if !tight_ok(fe_carry_square(sum_ab)) || !tight_ok(fe_carry_square(diff_ab)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+fn check_bit_flip_equal(base : &Vec<u8>) -> (i32, i32) {
+  let mut pass = 0;
+  let mut fail = 0;
+  let a = decode_plain(base);
+  for bit in 0..256 {
+    let mut copy = Vec<u8>::with_capacity(32);
+    for i in 0..32 {
+      copy.push(base[i]);
+    }
+    let byte_idx = bit / 8;
+    let mask = 1u8 << ((bit % 8) as u8);
+    copy[byte_idx] = copy[byte_idx] ^ mask;
+    let b = decode_plain(&copy);
+    let eq = fe_eq_bool(a, b);
+    // Bit 255 (high bit of byte 31) is ignored by fe_from_bytes, so flipping it keeps equality.
+    let want_eq = bit == 255;
+    if eq == want_eq {
+      pass = pass + 1;
+    } else {
+      println!("FAIL: bit_flip_equal at bit {}", bit);
+      fail = fail + 1;
+    }
+  }
+  return (pass, fail);
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let mut r = Records { text : text, at : 0 };
+
+  let mut c_pass = 0;
+  let mut c_fail = 0;
+  let mut s_pass = 0;
+  let mut s_fail = 0;
+  let mut b_pass = 0;
+  let mut b_fail = 0;
+  let mut u_pass = 0;
+  let mut u_fail = 0;
+  let mut a_pass = 0;
+  let mut a_fail = 0;
+  let mut d_pass = 0;
+  let mut d_fail = 0;
+  let mut n_pass = 0;
+  let mut n_fail = 0;
+  let mut q_pass = 0;
+  let mut q_fail = 0;
+  let mut l_pass = 0;
+  let mut l_fail = 0;
+  let mut bit_flip_base = Vec<u8>::new();
+
+  let zero = fe_zero();
+  let one = fe_one();
+  let neg_one = fe_neg(one);
+  let choice_true = Choice::from_bool(true);
+  let choice_false = Choice::from_bool(false);
+
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == FE25519_TEST_HASH {
+      r.skip_line();
+    } else if kind == 67u8 {
+      // 'C': TestDecimalConstants
+      let want_sqrt_m1 = r.bytes();
+      r.skip_line();
+      let sm1 = fe_sqrt_m1();
+      let got_bytes = encode_plain(sm1);
+      let sq = fe_mul(sm1, sm1);
+      if bytes_eq(&got_bytes, &want_sqrt_m1) && fe_eq_bool(sq, neg_one) {
+        c_pass = c_pass + 1;
+      } else {
+        println!("FAIL: constants sqrt_m1");
+        c_fail = c_fail + 1;
+      }
+    } else if kind == 83u8 {
+      // 'S': TestSelectSwap
+      let a_bytes = r.bytes();
+      let b_bytes = r.bytes();
+      r.skip_line();
+      let a = decode_plain(&a_bytes);
+      let b = decode_plain(&b_bytes);
+      let mut c = fe_select(choice_true, a, b);
+      let mut d = fe_select(choice_false, a, b);
+      let ok_sel = fe_eq_bool(c, a) && fe_eq_bool(d, b);
+      fe_swap(choice_false, &mut c, &mut d);
+      let ok_noswap = fe_eq_bool(c, a) && fe_eq_bool(d, b);
+      fe_swap(choice_true, &mut c, &mut d);
+      let ok_swap = fe_eq_bool(c, b) && fe_eq_bool(d, a);
+      if ok_sel && ok_noswap && ok_swap {
+        s_pass = s_pass + 1;
+      } else {
+        println!("FAIL: select_swap");
+        s_fail = s_fail + 1;
+      }
+      bit_flip_base = a_bytes;
+    } else if kind == 66u8 {
+      // 'B': TestSetBytesRoundTrip, TestBytesBigEquivalence, TestSetBytesRoundTripEdgeCases
+      let in_bytes = r.bytes();
+      let want_canon = r.bytes();
+      r.skip_line();
+      let x = decode_plain(&in_bytes);
+      let got_bytes = encode_plain(x);
+      let x2 = decode_plain(&got_bytes);
+      let got_bytes2 = encode_plain(x2);
+      let mut ok = tight_ok(x) && tight_ok(x2) && bytes_eq(&got_bytes, &want_canon) && bytes_eq(&got_bytes2, &want_canon) && fe_eq_bool(x, x2);
+      // Verify fe_zero and fe_one match the zero and one canonical vectors.
+      if b_pass + b_fail == 0 {
+        ok = ok && fe_eq_bool(x, zero) && bytes_eq(&encode_plain(zero), &want_canon);
+      } else if b_pass + b_fail == 1 {
+        ok = ok && fe_eq_bool(x, one) && bytes_eq(&encode_plain(one), &want_canon);
+      }
+      if ok {
+        b_pass = b_pass + 1;
+      } else {
+        println!("FAIL: bytes_roundtrip #{}", b_pass + b_fail);
+        b_fail = b_fail + 1;
+      }
+    } else if kind == 85u8 {
+      // 'U': unary operations, TestConsistency, TestInvert
+      let a_bytes = r.bytes();
+      let want_neg = r.bytes();
+      let want_sqr = r.bytes();
+      let want_inv = r.bytes();
+      let want_p22523 = r.bytes();
+      let want_abs = r.bytes();
+      let want_is_neg = r.number_u64() != 0u64;
+      r.skip_line();
+      let a = decode_plain(&a_bytes);
+      let canon_a = encode_plain(a);
+      let opp_loose = fe_opp(a);
+      let neg_a = fe_neg(a);
+      let opp_a = fe_carry(opp_loose);
+      let sqr_a = fe_square(a);
+      let mul_aa = fe_mul(a, a);
+      let inv_a = fe_invert(a);
+      let p22523_a = fe_pow22523(a);
+      let abs_a = fe_abs(a);
+      let is_neg_a = fe_is_neg_bool(a);
+      let cneg_t = fe_cond_negate(a, choice_true);
+      let cneg_f = fe_cond_negate(a, choice_false);
+
+      let mut ok = tight_ok(a) && loose_ok(opp_loose) && tight_ok(neg_a) && tight_ok(opp_a) && tight_ok(sqr_a) && tight_ok(mul_aa) && tight_ok(inv_a) && tight_ok(p22523_a) && tight_ok(abs_a) && tight_ok(cneg_t) && tight_ok(cneg_f);
+      ok = ok && bytes_eq(&encode_plain(neg_a), &want_neg);
+      ok = ok && bytes_eq(&encode_plain(opp_a), &want_neg);
+      ok = ok && bytes_eq(&encode_plain(sqr_a), &want_sqr);
+      ok = ok && bytes_eq(&encode_plain(mul_aa), &want_sqr);
+      ok = ok && fe_eq_bool(sqr_a, mul_aa);
+      ok = ok && bytes_eq(&encode_plain(inv_a), &want_inv);
+      if fe_eq_bool(a, zero) {
+        ok = ok && fe_eq_bool(inv_a, zero);
+      } else {
+        ok = ok && fe_eq_bool(fe_mul(a, inv_a), one);
+      }
+      ok = ok && bytes_eq(&encode_plain(p22523_a), &want_p22523);
+      ok = ok && bytes_eq(&encode_plain(abs_a), &want_abs);
+      ok = ok && !fe_is_neg_bool(abs_a);
+      ok = ok && is_neg_a == want_is_neg;
+      ok = ok && bytes_eq(&encode_plain(cneg_t), &want_neg);
+      ok = ok && bytes_eq(&encode_plain(cneg_f), &canon_a);
+      if ok {
+        u_pass = u_pass + 1;
+      } else {
+        println!("FAIL: unary #{}", u_pass + u_fail);
+        u_fail = u_fail + 1;
+      }
+    } else if kind == 65u8 {
+      // 'A': binary add, sub, mul, TestEqual
+      let a_bytes = r.bytes();
+      let b_bytes = r.bytes();
+      let want_add = r.bytes();
+      let want_sub = r.bytes();
+      let want_mul = r.bytes();
+      let want_eq = r.number_u64() != 0u64;
+      r.skip_line();
+      let a = decode_plain(&a_bytes);
+      let b = decode_plain(&b_bytes);
+      let sum_loose = fe_add(a, b);
+      let diff_loose = fe_sub(a, b);
+      let sum = fe_carry(sum_loose);
+      let diff = fe_carry(diff_loose);
+      let prod = fe_mul(a, b);
+      let prod_comm = fe_mul(b, a);
+      let mut ok = loose_ok(sum_loose) && loose_ok(diff_loose) && tight_ok(sum) && tight_ok(diff) && tight_ok(prod) && tight_ok(prod_comm);
+      ok = ok && bytes_eq(&encode_plain(sum), &want_add);
+      ok = ok && bytes_eq(&encode_plain(diff), &want_sub);
+      ok = ok && bytes_eq(&encode_plain(prod), &want_mul);
+      ok = ok && fe_eq_bool(prod, prod_comm);
+      ok = ok && fe_eq_bool(a, b) == want_eq;
+      ok = ok && fe_eq_bool(b, a) == want_eq;
+      ok = ok && fe_eq_bool(a, a) && fe_eq_bool(b, b);
+      if ok {
+        a_pass = a_pass + 1;
+      } else {
+        println!("FAIL: binary #{}", a_pass + a_fail);
+        a_fail = a_fail + 1;
+      }
+    } else if kind == 68u8 {
+      // 'D': TestMultiplyDistributesOverAdd
+      let x_bytes = r.bytes();
+      let y_bytes = r.bytes();
+      let z_bytes = r.bytes();
+      r.skip_line();
+      let x = decode_plain(&x_bytes);
+      let y = decode_plain(&y_bytes);
+      let z = decode_plain(&z_bytes);
+      let lhs_add = fe_carry_mul(fe_add(x, y), fe_relax(z));
+      let rhs_add = fe_carry(fe_add(fe_mul(x, z), fe_mul(y, z)));
+      let lhs_sub = fe_carry_mul(fe_sub(x, y), fe_relax(z));
+      let rhs_sub = fe_carry(fe_sub(fe_mul(x, z), fe_mul(y, z)));
+      if fe_eq_bool(lhs_add, rhs_add) && fe_eq_bool(lhs_sub, rhs_sub) {
+        d_pass = d_pass + 1;
+      } else {
+        println!("FAIL: distributivity #{}", d_pass + d_fail);
+        d_fail = d_fail + 1;
+      }
+    } else if kind == 78u8 {
+      // 'N': TestSquareN
+      let a_bytes = r.bytes();
+      let n = r.number_u64() as i32;
+      let want_out = r.bytes();
+      r.skip_line();
+      let a = decode_plain(&a_bytes);
+      let got = fe_square_n(a, n);
+      let mut rep = a;
+      for _i in 0..n {
+        rep = fe_square(rep);
+      }
+      if bytes_eq(&encode_plain(got), &want_out) && fe_eq_bool(got, rep) {
+        n_pass = n_pass + 1;
+      } else {
+        println!("FAIL: square_n #{} n={}", n_pass + n_fail, n);
+        n_fail = n_fail + 1;
+      }
+    } else if kind == 81u8 {
+      // 'Q': TestSqrtRatio
+      let u_bytes = r.bytes();
+      let v_bytes = r.bytes();
+      let want_sq = r.number_u64() != 0u64;
+      let want_r = r.bytes();
+      r.skip_line();
+      let u = decode_plain(&u_bytes);
+      let v = decode_plain(&v_bytes);
+      let res = fe_sqrt_ratio(u, v);
+      // Test harness checks was_square Choice against expected boolean.
+      let got_sq = res.was_square.declassify();
+      let mut prop_ok = tight_ok(res.r) && !fe_is_neg_bool(res.r);
+      if fe_eq_bool(u, zero) {
+        prop_ok = prop_ok && got_sq && fe_eq_bool(res.r, zero);
+      } else if fe_eq_bool(v, zero) {
+        prop_ok = prop_ok && !got_sq && fe_eq_bool(res.r, zero);
+      } else if got_sq {
+        prop_ok = prop_ok && fe_eq_bool(fe_mul(v, fe_square(res.r)), u);
+      } else {
+        prop_ok = prop_ok && fe_eq_bool(fe_mul(v, fe_square(res.r)), fe_mul(fe_sqrt_m1(), u));
+      }
+      if prop_ok && got_sq == want_sq && bytes_eq(&encode_plain(res.r), &want_r) {
+        q_pass = q_pass + 1;
+      } else {
+        println!("FAIL: sqrt_ratio #{}", q_pass + q_fail);
+        q_fail = q_fail + 1;
+      }
+    } else if kind == 76u8 {
+      // 'L': loose and tight bounds via fe_from_limbs
+      let a_limbs = r.limbs10();
+      let b_limbs = r.limbs10();
+      let want_carry = r.bytes();
+      let want_mul = r.bytes();
+      let want_sqr = r.bytes();
+      r.skip_line();
+      let la = fe_from_limbs(&a_limbs);
+      let lb = fe_from_limbs(&b_limbs);
+      let ca = fe_carry(la);
+      let mul_ab = fe_carry_mul(la, lb);
+      let sqr_a = fe_carry_square(la);
+      let mul_aa = fe_carry_mul(la, la);
+      let mut ok = loose_ok(la) && loose_ok(lb) && tight_ok(ca) && tight_ok(mul_ab) && tight_ok(sqr_a) && tight_ok(mul_aa);
+      ok = ok && bytes_eq(&encode_plain(ca), &want_carry);
+      ok = ok && bytes_eq(&encode_plain(mul_ab), &want_mul);
+      ok = ok && bytes_eq(&encode_plain(sqr_a), &want_sqr);
+      ok = ok && fe_eq_bool(sqr_a, mul_aa);
+      if ok {
+        l_pass = l_pass + 1;
+      } else {
+        println!("FAIL: loose_limbs #{}", l_pass + l_fail);
+        l_fail = l_fail + 1;
+      }
+    } else {
+      println!("FAIL: unknown record kind {}", kind);
+      return 1;
+    }
+  }
+
+  let mut lb_pass = 0;
+  let mut lb_fail = 0;
+  if check_extreme_limb_bounds() {
+    lb_pass = 1;
+  } else {
+    println!("FAIL: extreme limb bounds");
+    lb_fail = 1;
+  }
+
+  let (bf_pass, bf_fail) = check_bit_flip_equal(&bit_flip_base);
+
+  println!("constants: {} passed, {} failed", c_pass, c_fail);
+  println!("select_swap: {} passed, {} failed", s_pass, s_fail);
+  println!("bytes_roundtrip: {} passed, {} failed", b_pass, b_fail);
+  println!("unary: {} passed, {} failed", u_pass, u_fail);
+  println!("binary: {} passed, {} failed", a_pass, a_fail);
+  println!("distributivity: {} passed, {} failed", d_pass, d_fail);
+  println!("square_n: {} passed, {} failed", n_pass, n_fail);
+  println!("sqrt_ratio: {} passed, {} failed", q_pass, q_fail);
+  println!("loose_limbs: {} passed, {} failed", l_pass, l_fail);
+  println!("limb_bounds: {} passed, {} failed", lb_pass, lb_fail);
+  println!("bit_flip_equal: {} passed, {} failed", bf_pass, bf_fail);
+
+  let total_fail = c_fail + s_fail + b_fail + u_fail + a_fail + d_fail + n_fail + q_fail + l_fail + lb_fail + bf_fail;
+  if total_fail == 0 {
+    println!("every check passed");
+  }
+  return total_fail;
+}

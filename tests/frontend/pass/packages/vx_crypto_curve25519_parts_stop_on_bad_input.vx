@@ -1,0 +1,113 @@
+// RUN: vxc --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --action emit-exe -o %t
+// RUN: not --crash %t fe_bytes_31 2>&1 | FileCheck %s --check-prefix=FE31
+// RUN: not --crash %t fe_bytes_33 2>&1 | FileCheck %s --check-prefix=FE33
+// RUN: not --crash %t fe_square_neg 2>&1 | FileCheck %s --check-prefix=SQN
+// RUN: not --crash %t fe_limbs_len 2>&1 | FileCheck %s --check-prefix=LIMBLEN
+// RUN: not --crash %t fe_limbs_even 2>&1 | FileCheck %s --check-prefix=LIMBEVEN
+// RUN: not --crash %t fe_limbs_odd 2>&1 | FileCheck %s --check-prefix=LIMBODD
+// RUN: not --crash %t naf_31 2>&1 | FileCheck %s --check-prefix=NAF31
+// RUN: not --crash %t naf_high 2>&1 | FileCheck %s --check-prefix=NAFHIGH
+// RUN: not --crash %t naf_w1 2>&1 | FileCheck %s --check-prefix=NAFW1
+// RUN: not --crash %t naf_w9 2>&1 | FileCheck %s --check-prefix=NAFW9
+//
+// Sources: packages/vx_crypto/field25519.vx, packages/vx_crypto/scalar25519.vx.
+//
+// Checks each `panic` stop path in `vx_crypto::field25519` and `vx_crypto::scalar25519`.
+// The first RUN line builds the program once. Each later RUN line runs it with a case name as
+// argument 1, and checks that it stops with the exact panic message.
+//
+// FE31: fe_from_bytes: expected 32 bytes
+// FE31-NOT: did not stop
+// FE33: fe_from_bytes: expected 32 bytes
+// FE33-NOT: did not stop
+// SQN: fe_square_n: negative exponent
+// SQN-NOT: did not stop
+// LIMBLEN: fe_from_limbs: expected 10 limbs
+// LIMBLEN-NOT: did not stop
+// LIMBEVEN: fe_from_limbs: limb exceeds loose bound
+// LIMBEVEN-NOT: did not stop
+// LIMBODD: fe_from_limbs: limb exceeds loose bound
+// LIMBODD-NOT: did not stop
+// NAF31: scalar_non_adjacent_form: scalar must be 32 bytes
+// NAF31-NOT: did not stop
+// NAFHIGH: scalar_non_adjacent_form: scalar has high bit set
+// NAFHIGH-NOT: did not stop
+// NAFW1: scalar_non_adjacent_form: w must be between 2 and 8
+// NAFW1-NOT: did not stop
+// NAFW9: scalar_non_adjacent_form: w must be between 2 and 8
+// NAFW9-NOT: did not stop
+import core::ct;
+import core::slice;
+import std::root;
+import std::string;
+import std::vec;
+import vx_crypto::field25519;
+import vx_crypto::scalar25519;
+
+fn make_secret_zeros(n : i32) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(n);
+  for _i in 0..n {
+    out.push(secret(0u8));
+  }
+  return out;
+}
+
+fn make_public_zeros(n : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  for _i in 0..n {
+    out.push(0u8);
+  }
+  return out;
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  if args.len() < 2 {
+    println!("did not stop: missing case argument");
+    return 0;
+  }
+  let case_name = args.get_ref(1);
+  if *case_name == String::from_literal("fe_bytes_31") {
+    let b = make_secret_zeros(31);
+    let _x = fe_from_bytes(&b.slice(0, 31));
+  } else if *case_name == String::from_literal("fe_bytes_33") {
+    let b = make_secret_zeros(33);
+    let _x = fe_from_bytes(&b.slice(0, 33));
+  } else if *case_name == String::from_literal("fe_square_neg") {
+    let _x = fe_square_n(fe_one(), -1);
+  } else if *case_name == String::from_literal("fe_limbs_len") {
+    let mut limbs = Vec<u64>::with_capacity(9);
+    for _i in 0..9 {
+      limbs.push(0u64);
+    }
+    let _x = fe_from_limbs(&limbs);
+  } else if *case_name == String::from_literal("fe_limbs_even") {
+    let mut limbs = Vec<u64>::with_capacity(10);
+    for _i in 0..10 {
+      limbs.push(0u64);
+    }
+    limbs[2] = 0xc000001u64;
+    let _x = fe_from_limbs(&limbs);
+  } else if *case_name == String::from_literal("fe_limbs_odd") {
+    let mut limbs = Vec<u64>::with_capacity(10);
+    for _i in 0..10 {
+      limbs.push(0u64);
+    }
+    limbs[3] = 0x6000001u64;
+    let _x = fe_from_limbs(&limbs);
+  } else if *case_name == String::from_literal("naf_31") {
+    let a = make_public_zeros(31);
+    let _n = scalar_non_adjacent_form(&a.slice(0, 31), 5);
+  } else if *case_name == String::from_literal("naf_high") {
+    let mut a = make_public_zeros(32);
+    a[31] = 0x80u8;
+    let _n = scalar_non_adjacent_form(&a.slice(0, 32), 5);
+  } else if *case_name == String::from_literal("naf_w1") {
+    let a = make_public_zeros(32);
+    let _n = scalar_non_adjacent_form(&a.slice(0, 32), 1);
+  } else if *case_name == String::from_literal("naf_w9") {
+    let a = make_public_zeros(32);
+    let _n = scalar_non_adjacent_form(&a.slice(0, 32), 9);
+  }
+  println!("did not stop");
+  return 0;
+}
