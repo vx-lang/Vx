@@ -1712,8 +1712,8 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference = !crate::hir::places::is_whole(&record.path)
-                    && self.is_reference_variable(&base.name);
+                let through_a_reference =
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_var(base);
                 if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1784,8 +1784,8 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference = !crate::hir::places::is_whole(&record.path)
-                    && self.is_reference_variable(&base.name);
+                let through_a_reference =
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_var(base);
                 if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -2242,8 +2242,7 @@ impl<'a> TypeChecker<'a> {
                         let mut bound = Vec::new();
                         pattern_binders(&arm.pattern, &mut bound);
                         for binder in &bound {
-                            let local = self.local_of_use(binder);
-                            self.note_a_reference_from_a_raw_pointer(&binder.name, local, true);
+                            self.note_a_reference_from_a_raw_pointer(binder, true);
                         }
                     }
                     if !*binds_references {
@@ -2702,7 +2701,10 @@ impl<'a> TypeChecker<'a> {
                     name: name.clone(),
                     span: closure_span,
                 };
-                self.check_captures_not_broadcasts(&captured_vars, &capture_uses, &b, &e.span);
+                let capture_uses_at: Vec<(IdentifierExpr, Type)> = (captured_vars.iter())
+                    .map(|(name, ty)| (capture_at(name), ty.clone()))
+                    .collect();
+                self.check_captures_not_broadcasts(&capture_uses_at, &capture_uses, &b, &e.span);
                 // The captures that the body changes. A variable that the body declares is
                 // another local, also when it has the name of a capture.
                 let changed_captures: std::collections::HashSet<crate::symbol::Symbol> =

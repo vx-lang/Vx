@@ -165,7 +165,7 @@ impl CPath {
   /// A copy of `path`, or `BadPath` when `path` holds a NUL byte, because a C string ends at its
   /// first NUL.
   pub fn of(path : &String) -> Result<CPath, FileError> {
-    let ptr = unsafe { vx_string_try_as_c_str(path.ptr) };
+    let ptr = path.try_as_c_str();
     if is_null(ptr) {
       return Result<CPath, FileError>::Err(FileError::BadPath);
     }
@@ -176,7 +176,7 @@ impl CPath {
 impl Drop for CPath {
   /// Release the copy.
   fn drop(self : &mut CPath) -> void {
-    let _freed = unsafe { vx_string_free_c_str(self.ptr) };
+    unsafe { String::free_c_str(self.ptr) };
   }
 }
 

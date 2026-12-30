@@ -6,9 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file implements the FFI bindings for the String type.
-// It manages UTF-8 text allocations, providing safe interfaces for Vx programs
-// to concatenate, slice, and manipulate heap-allocated text data.
+// The helpers that `std::string` calls to check UTF-8 and to parse floats. A Vx `String` holds
+// its bytes in a Vx `Vec<u8>`, so nothing here allocates a string.
 //
 //===----------------------------------------------------------------------===//
 use crate::instantiate_string_ffi;

@@ -43,6 +43,7 @@ pub mod lanes;
 pub mod literals;
 pub mod loop_borrows;
 pub mod mlir_dialects;
+pub mod old_in_ensures;
 pub mod old_values;
 pub mod operators;
 pub mod parallel;

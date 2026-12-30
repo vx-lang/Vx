@@ -1,0 +1,94 @@
+//===- a_linked_list_stops_on_a_handle_to_a_removed_node.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each handle method of `LinkedList<T>` stops the program with its own message when given a
+// handle to a removed node, and `get` also stops on an old handle whose slot now holds a new node.
+//
+// RUN: vxc %s --action emit-exe -o %t
+// RUN: not --crash %t get 2>&1 | FileCheck %s --check-prefix=GET
+// RUN: not --crash %t get_mut 2>&1 | FileCheck %s --check-prefix=GET_MUT
+// RUN: not --crash %t remove 2>&1 | FileCheck %s --check-prefix=REMOVE
+// RUN: not --crash %t insert_before 2>&1 | FileCheck %s --check-prefix=INSERT_BEFORE
+// RUN: not --crash %t insert_after 2>&1 | FileCheck %s --check-prefix=INSERT_AFTER
+// RUN: not --crash %t move_to_front 2>&1 | FileCheck %s --check-prefix=MOVE_TO_FRONT
+// RUN: not --crash %t move_to_back 2>&1 | FileCheck %s --check-prefix=MOVE_TO_BACK
+// RUN: not --crash %t next 2>&1 | FileCheck %s --check-prefix=NEXT
+// RUN: not --crash %t prev 2>&1 | FileCheck %s --check-prefix=PREV
+// RUN: not --crash %t reused 2>&1 | FileCheck %s --check-prefix=REUSED
+//
+// GET: LinkedList::get: the handle names no node of this list
+// GET-NOT: unreachable
+// GET_MUT: LinkedList::get_mut: the handle names no node of this list
+// GET_MUT-NOT: unreachable
+// REMOVE: LinkedList::remove: the handle names no node of this list
+// REMOVE-NOT: unreachable
+// INSERT_BEFORE: LinkedList::insert_before: the handle names no node of this list
+// INSERT_BEFORE-NOT: unreachable
+// INSERT_AFTER: LinkedList::insert_after: the handle names no node of this list
+// INSERT_AFTER-NOT: unreachable
+// MOVE_TO_FRONT: LinkedList::move_to_front: the handle names no node of this list
+// MOVE_TO_FRONT-NOT: unreachable
+// MOVE_TO_BACK: LinkedList::move_to_back: the handle names no node of this list
+// MOVE_TO_BACK-NOT: unreachable
+// NEXT: LinkedList::next: the handle names no node of this list
+// NEXT-NOT: unreachable
+// PREV: LinkedList::prev: the handle names no node of this list
+// PREV-NOT: unreachable
+// REUSED: LinkedList::get: the handle names no node of this list
+// REUSED-NOT: unreachable
+
+import std::linked_list;
+import std::root;
+import std::string;
+import std::vec;
+
+fn run(case_name : &String, n : i32) -> void {
+  let zero = n - 2;
+  let mut list = LinkedList<i32>::new();
+  let _keep = list.push_back(1 + zero);
+  let dead = list.push_back(2 + zero);
+  let _removed = list.remove(dead);
+
+  if case_name.eq(&String::from_literal("get")) {
+    println!("{}", *list.get(dead));
+  } else if case_name.eq(&String::from_literal("get_mut")) {
+    let p = list.get_mut(dead);
+    *p = 9;
+  } else if case_name.eq(&String::from_literal("remove")) {
+    println!("{}", list.remove(dead));
+  } else if case_name.eq(&String::from_literal("insert_before")) {
+    let _r = list.insert_before(dead, 9);
+  } else if case_name.eq(&String::from_literal("insert_after")) {
+    let _r = list.insert_after(dead, 9);
+  } else if case_name.eq(&String::from_literal("move_to_front")) {
+    list.move_to_front(dead);
+  } else if case_name.eq(&String::from_literal("move_to_back")) {
+    list.move_to_back(dead);
+  } else if case_name.eq(&String::from_literal("next")) {
+    println!("{}", list.next(dead).is_some());
+  } else if case_name.eq(&String::from_literal("prev")) {
+    println!("{}", list.prev(dead).is_some());
+  } else if case_name.eq(&String::from_literal("reused")) {
+    // Reuse the freed slot with a new node; the old handle has a stale generation.
+    let _fresh = list.push_back(3 + zero);
+    println!("{}", *list.get(dead));
+  } else {
+    println!("unknown case");
+    return;
+  }
+  println!("unreachable");
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let _r = root;
+  if args.len() < 2 {
+    println!("missing case");
+    return 0;
+  }
+  run(args.get_ref(1), args.len());
+  return 0;
+}

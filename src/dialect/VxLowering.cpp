@@ -7,6 +7,7 @@
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Pass.h"
+#include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/Passes.h"
@@ -75,8 +76,10 @@
 #include "llvm/IR/ConstantFold.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
@@ -11030,9 +11033,11 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
     // A trip known only at run time is a launch value, `$j`. With no launch
     // value there is no `launch=`, and the kernel gets one thread.
     auto trip = op->getAttrOfType<IntegerAttr>("vx_parallel_trip");
+    bool hasLaunch = false;
     if (auto text = op->getAttrOfType<StringAttr>("vx.launch_trip")) {
       payload += "launch=" + text.getValue().str();
       payload.push_back('\0');
+      hasLaunch = true;
     } else if (trip && trip.getInt() > 0) {
       payload += "launch=";
       payload += std::to_string(trip.getInt());
@@ -11048,6 +11053,13 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
         payload += ",";
         payload += std::to_string(th);
       }
+      payload.push_back('\0');
+      hasLaunch = true;
+    }
+    // The host copy runs one worker's slice of the loop, whose trip `launch=`
+    // gives.
+    if (hasLaunch && op->hasAttr("vx.host_split")) {
+      payload += "host_split=1";
       payload.push_back('\0');
     }
 
@@ -11302,6 +11314,19 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
   }
 };
 
+/// The declaration of `name`, one of the two runtime queries of a host worker.
+/// Each module declares it once.
+static func::FuncOp declareHostWorkerQuery(ModuleOp module, StringRef name) {
+  if (auto existing = module.lookupSymbol<func::FuncOp>(name))
+    return existing;
+  OpBuilder b = OpBuilder::atBlockBegin(module.getBody());
+  auto decl =
+      func::FuncOp::create(b, UnknownLoc::get(module.getContext()), name,
+                           b.getFunctionType({}, {b.getI64Type()}));
+  decl.setPrivate();
+  return decl;
+}
+
 /// Give each host worker a contiguous slice of a proved-parallel loop.
 ///
 /// The device clone of the same loop is grid-strided: thread `t` walks
@@ -11327,65 +11352,54 @@ struct LaunchOpLowering : public OpRewritePattern<vx::LaunchOp> {
 /// A runtime that has no thread pool answers 0 and 1 and gets today's behaviour
 /// with no special case anywhere.
 ///
-/// Anything unexpected leaves the loop serial rather than half-split: a missing
-/// marker, several of either, a bound that is not an integer, or an end whose
-/// definition does not reach the start's store. Correctness does not depend on
-/// this firing.
-static void splitOuterLoopAcrossWorkers(func::FuncOp fn,
-                                        PatternRewriter &rewriter) {
+/// Returns true when it split the loop, and false when it left the kernel as it
+/// was. That happens on a missing or repeated marker, a non-integer bound, an
+/// unreachable store, or an end not known before the start. Each worker of an
+/// unsplit kernel would run the whole loop, so the runtime must give it one
+/// worker. The caller marks each launch of a split kernel, and the payload then
+/// says `host_split=1`.
+static bool splitOuterLoopAcrossWorkers(vx::KernelOp kernel) {
   SmallVector<Operation *> inits, bounds;
-  fn.walk([&](Operation *o) {
+  kernel.getBody().walk([&](Operation *o) {
     if (o->hasAttr("vx.parallel_init"))
       inits.push_back(o);
     if (o->hasAttr("vx.parallel_bound"))
       bounds.push_back(o);
   });
   if (inits.size() != 1 || bounds.size() != 1)
-    return;
+    return false;
 
   Operation *initStore = inits.front();
   Operation *boundStore = bounds.front();
+  if (initStore->getNumOperands() < 1 || boundStore->getNumOperands() < 1)
+    return false;
   Value lb = initStore->getOperand(0);
   Value ub = boundStore->getOperand(0);
   Type ivTy = lb.getType();
   if (!ivTy.isSignlessInteger() || ub.getType() != ivTy)
-    return;
+    return false;
 
-  // The arithmetic goes in front of the start's store, so both ends have to be
-  // available there. A block argument always is; a computed value has to have
-  // been computed earlier in the same block. A literal bound is a constant at
-  // the top of the entry block, and a bound known only at run time is often an
-  // argument. This is the check that says so rather than assuming it.
-  auto reaches = [&](Value v) {
-    Operation *def = v.getDefiningOp();
-    if (!def)
-      return true; // a block argument
-    return def->getBlock() == initStore->getBlock() &&
-           def->isBeforeInBlock(initStore);
-  };
-  if (!reaches(lb) || !reaches(ub))
-    return;
+  // The arithmetic goes in front of the start's store. Both stores must sit in
+  // the same reachable block, with the start first. Checking reachability
+  // avoids MLIR treating every value as dominating an unreachable block. The
+  // start is already an operand of its store, so only the end needs a
+  // dominance check.
+  DominanceInfo dominance(kernel);
+  for (Operation *cur = initStore; cur != kernel; cur = cur->getParentOp()) {
+    if (!dominance.isReachableFromEntry(cur->getBlock()))
+      return false;
+  }
+  if (initStore->getBlock() != boundStore->getBlock() ||
+      !initStore->isBeforeInBlock(boundStore) ||
+      !dominance.properlyDominates(ub, initStore))
+    return false;
 
-  ModuleOp module = fn->getParentOfType<ModuleOp>();
+  ModuleOp module = kernel->getParentOfType<ModuleOp>();
   Location loc = initStore->getLoc();
-  Type i64Ty = rewriter.getI64Type();
-
-  // Declare the two runtime queries once per module.
-  auto queryFor = [&](StringRef name) -> func::FuncOp {
-    if (auto existing = module.lookupSymbol<func::FuncOp>(name))
-      return existing;
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(module.getBody());
-    auto decl = rewriter.create<func::FuncOp>(
-        loc, name, rewriter.getFunctionType({}, {i64Ty}));
-    decl.setPrivate();
-    return decl;
-  };
-  func::FuncOp idFn = queryFor("vx_host_worker_id");
-  func::FuncOp countFn = queryFor("vx_host_worker_count");
-
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPoint(initStore);
+  func::FuncOp idFn = declareHostWorkerQuery(module, "vx_host_worker_id");
+  func::FuncOp countFn = declareHostWorkerQuery(module, "vx_host_worker_count");
+  OpBuilder builder(initStore);
+  Type i64Ty = builder.getI64Type();
 
   // The arithmetic is in i64, or in the type of the induction variable when it
   // is wider, so `trip + workers - 1` cannot overflow a narrow type. The start
@@ -11398,66 +11412,65 @@ static void splitOuterLoopAcrossWorkers(func::FuncOp fn,
     if (v.getType() == calcTy)
       return v;
     if (fromIv && isUnsigned)
-      return rewriter.create<arith::ExtUIOp>(loc, calcTy, v);
-    return rewriter.create<arith::ExtSIOp>(loc, calcTy, v);
+      return builder.create<arith::ExtUIOp>(loc, calcTy, v);
+    return builder.create<arith::ExtSIOp>(loc, calcTy, v);
   };
   auto narrow = [&](Value v) -> Value {
     if (v.getType() == ivTy)
       return v;
-    return rewriter.create<arith::TruncIOp>(loc, ivTy, v);
+    return builder.create<arith::TruncIOp>(loc, ivTy, v);
   };
   auto divide = [&](Value a, Value b) -> Value {
     if (isUnsigned)
-      return rewriter.create<arith::DivUIOp>(loc, a, b);
-    return rewriter.create<arith::DivSIOp>(loc, a, b);
+      return builder.create<arith::DivUIOp>(loc, a, b);
+    return builder.create<arith::DivSIOp>(loc, a, b);
   };
   auto least = [&](Value a, Value b) -> Value {
     if (isUnsigned)
-      return rewriter.create<arith::MinUIOp>(loc, a, b);
-    return rewriter.create<arith::MinSIOp>(loc, a, b);
+      return builder.create<arith::MinUIOp>(loc, a, b);
+    return builder.create<arith::MinSIOp>(loc, a, b);
   };
   Value wid =
-      widen(rewriter.create<func::CallOp>(loc, idFn).getResult(0), false);
+      widen(builder.create<func::CallOp>(loc, idFn).getResult(0), false);
   Value wcount =
-      widen(rewriter.create<func::CallOp>(loc, countFn).getResult(0), false);
+      widen(builder.create<func::CallOp>(loc, countFn).getResult(0), false);
   Value lbWide = widen(lb, true);
   Value ubWide = widen(ub, true);
 
-  Value zero = rewriter.create<arith::ConstantOp>(
-      loc, calcTy, rewriter.getIntegerAttr(calcTy, 0));
-  Value one = rewriter.create<arith::ConstantOp>(
-      loc, calcTy, rewriter.getIntegerAttr(calcTy, 1));
+  Value zero = builder.create<arith::ConstantOp>(
+      loc, calcTy, builder.getIntegerAttr(calcTy, 0));
+  Value one = builder.create<arith::ConstantOp>(
+      loc, calcTy, builder.getIntegerAttr(calcTy, 1));
   // A loop whose end is not after its start has no passes to share.
-  Value trip = rewriter.create<arith::SubIOp>(loc, ubWide, lbWide);
+  Value trip = builder.create<arith::SubIOp>(loc, ubWide, lbWide);
   if (isUnsigned) {
-    Value runs = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
-                                                ubWide, lbWide);
-    trip = rewriter.create<arith::SelectOp>(loc, runs, trip, zero);
+    Value runs = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                               ubWide, lbWide);
+    trip = builder.create<arith::SelectOp>(loc, runs, trip, zero);
   } else {
-    trip = rewriter.create<arith::MaxSIOp>(loc, trip, zero);
+    trip = builder.create<arith::MaxSIOp>(loc, trip, zero);
   }
   // chunk = ceil(trip / workers), so the last worker takes the short slice and
   // no iteration is left unowned. Rounding down would drop up to workers-1
   // iterations off the end, which is the kind of wrong that still looks right.
-  Value wminus1 = rewriter.create<arith::SubIOp>(loc, wcount, one);
-  Value numer = rewriter.create<arith::AddIOp>(loc, trip, wminus1);
+  Value wminus1 = builder.create<arith::SubIOp>(loc, wcount, one);
+  Value numer = builder.create<arith::AddIOp>(loc, trip, wminus1);
   Value chunk = divide(numer, wcount);
 
   // Clamping to the trip is what makes a worker past the end harmless: it gets
   // start == end and runs nothing, instead of a range beyond the data.
-  Value startOff = rewriter.create<arith::MulIOp>(loc, wid, chunk);
-  Value widPlus1 = rewriter.create<arith::AddIOp>(loc, wid, one);
-  Value endOff = rewriter.create<arith::MulIOp>(loc, widPlus1, chunk);
+  Value startOff = builder.create<arith::MulIOp>(loc, wid, chunk);
+  Value widPlus1 = builder.create<arith::AddIOp>(loc, wid, one);
+  Value endOff = builder.create<arith::MulIOp>(loc, widPlus1, chunk);
   Value startClamped = narrow(least(startOff, trip));
   Value endClamped = narrow(least(endOff, trip));
 
-  Value newLb = rewriter.create<arith::AddIOp>(loc, lb, startClamped);
-  Value newUb = rewriter.create<arith::AddIOp>(loc, lb, endClamped);
+  Value newLb = builder.create<arith::AddIOp>(loc, lb, startClamped);
+  Value newUb = builder.create<arith::AddIOp>(loc, lb, endClamped);
 
-  rewriter.modifyOpInPlace(initStore,
-                           [&]() { initStore->setOperand(0, newLb); });
-  rewriter.modifyOpInPlace(boundStore,
-                           [&]() { boundStore->setOperand(0, newUb); });
+  initStore->setOperand(0, newLb);
+  boundStore->setOperand(0, newUb);
+  return true;
 }
 
 struct KernelOpLowering : public OpRewritePattern<vx::KernelOp> {
@@ -11471,14 +11484,6 @@ struct KernelOpLowering : public OpRewritePattern<vx::KernelOp> {
 
     // Move the region over
     rewriter.inlineRegionBefore(op.getBody(), funcOp.getBody(), funcOp.end());
-
-    // A region the frontend proved has disjoint iterations can be shared out
-    // across host workers. Single-level only for now: a two-level region
-    // (Vx#379) maps blocks and threads onto a launch shape, and what a host
-    // worker should own there is a separate question from this one.
-    if (op->hasAttr("vx_parallel_trip") &&
-        !op->hasAttr("vx_parallel_two_level"))
-      splitOuterLoopAcrossWorkers(funcOp, rewriter);
 
     rewriter.eraseOp(op);
     return success();
@@ -12074,8 +12079,8 @@ static bool chipHasTensorMaps(StringRef chip) {
 /// libdevice.10.bc, if this machine has it.
 ///
 /// Every `math` op lowers to a libdevice call under the NVVM conversion --
-/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` and `__nv_fabsf` too, which have
-/// native PTX instructions. Linking the bitcode resolves and inlines them:
+/// `__nv_expf` for `.exp()`, and `__nv_sqrtf` too, which has a native PTX
+/// instruction. Linking the bitcode resolves and inlines them:
 /// `math.exp` becomes a single `ex2.approx.f32` and the module is left with no
 /// externals at all, which is what makes it loadable.
 ///
@@ -12666,6 +12671,155 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
+/// Whether `user` gives a result that does not depend on the sign or the other
+/// bits of a NaN operand. LLVM specifies no such bits for a NaN result of
+/// arithmetic. An operation that is not in this list costs one instruction, but
+/// the result is still correct.
+static bool ignoresNanBits(const llvm::Instruction *user) {
+  if (isa<llvm::FCmpInst, llvm::FPToSIInst, llvm::FPToUIInst,
+          llvm::BinaryOperator>(user))
+    return true;
+  auto *call = dyn_cast<llvm::CallInst>(user);
+  const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+  if (!callee)
+    return false;
+  // These are functions of libdevice. On a machine without libdevice, a kernel
+  // keeps its calls to them.
+  if (llvm::StringSwitch<bool>(callee->getName())
+          .Cases({"__nv_fmaf", "__nv_floorf", "__nv_ceilf", "__nv_rintf",
+                  "__nv_rint", "__nv_sqrtf"},
+                 true)
+          .Default(false))
+    return true;
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(user);
+  if (!intrinsic)
+    return false;
+  switch (intrinsic->getIntrinsicID()) {
+  case llvm::Intrinsic::fma:
+  case llvm::Intrinsic::sqrt:
+  case llvm::Intrinsic::tanh:
+  case llvm::Intrinsic::floor:
+  case llvm::Intrinsic::ceil:
+  case llvm::Intrinsic::trunc:
+  case llvm::Intrinsic::vector_reduce_fadd:
+  case llvm::Intrinsic::nvvm_round_f:
+  case llvm::Intrinsic::nvvm_round_d:
+  case llvm::Intrinsic::nvvm_sqrt_rn_f:
+  case llvm::Intrinsic::nvvm_sqrt_approx_f:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isNegOrAbs(const llvm::Instruction *i) {
+  auto *intrinsic = dyn_cast<llvm::IntrinsicInst>(i);
+  return i->getOpcode() == llvm::Instruction::FNeg ||
+         (intrinsic && intrinsic->getIntrinsicID() == llvm::Intrinsic::fabs);
+}
+
+/// Whether `changeSignBit` accepts a value of this type. It does not accept an
+/// `fp128`, because one PTX integer instruction changes at most 64 bits.
+static bool isSupportedSignBitType(llvm::Type *type) {
+  if (type->isScalableTy())
+    return false;
+  llvm::Type *scalar = type->getScalarType();
+  return scalar->isHalfTy() || scalar->isBFloatTy() || scalar->isFloatTy() ||
+         scalar->isDoubleTy();
+}
+
+/// Whether the result of `user` can hold the bits of a NaN operand.
+static bool forwardsNanBits(const llvm::Instruction *user) {
+  return isNegOrAbs(user) ||
+         isa<llvm::PHINode, llvm::SelectInst, llvm::FPExtInst,
+             llvm::FPTruncInst, llvm::InsertElementInst,
+             llvm::ExtractElementInst, llvm::ShuffleVectorInst>(user);
+}
+
+/// `-x`, or the absolute value of `x`, as one integer instruction on the bits
+/// of `x`. It is inline assembly because NVPTX turns an LLVM `xor` of the sign
+/// bit back into `neg.f32`.
+static llvm::Value *changeSignBit(llvm::IRBuilder<> &b, llvm::Value *x,
+                                  bool isAbs) {
+  llvm::Type *type = x->getType();
+  unsigned laneBits = type->getScalarSizeInBits();
+  unsigned bits = type->getPrimitiveSizeInBits();
+  // Two 16-bit lanes share one 32-bit register. Other vectors go lane by lane.
+  if (auto *vector = dyn_cast<llvm::FixedVectorType>(type);
+      vector && (laneBits != 16 || bits != 32)) {
+    llvm::Value *result = llvm::PoisonValue::get(type);
+    for (unsigned lane = 0; lane < vector->getNumElements(); ++lane)
+      result = b.CreateInsertElement(
+          result, changeSignBit(b, b.CreateExtractElement(x, lane), isAbs),
+          lane);
+    return result;
+  }
+  assert(bits == 16 || bits == 32 || bits == 64);
+  llvm::APInt mask =
+      llvm::APInt::getSplat(bits, llvm::APInt::getSignMask(laneBits));
+  if (isAbs)
+    mask.flipAllBits();
+  std::string text =
+      llvm::formatv("{0}.b{1} $0, $1, {2:x};", isAbs ? "and" : "xor", bits,
+                    mask.getZExtValue());
+  StringRef constraints = bits == 16 ? "=h,h" : bits == 32 ? "=r,r" : "=l,l";
+  llvm::Type *integer = b.getIntNTy(bits);
+  llvm::CallInst *call = b.CreateCall(
+      llvm::InlineAsm::get(llvm::FunctionType::get(integer, {integer}, false),
+                           text, constraints, /*hasSideEffects=*/false),
+      {b.CreateBitCast(x, integer)});
+  call->setDoesNotAccessMemory();
+  call->setDoesNotThrow();
+  call->addFnAttr(llvm::Attribute::WillReturn);
+  return b.CreateBitCast(call, type);
+}
+
+/// Makes `-x` and `abs(x)` of a NaN keep its bits except the sign, as on the
+/// CPU. The PTX instructions `neg.f32` and `abs.f32` can give any NaN. This
+/// changes only an operation whose NaN bits the program can read, such as one
+/// that it stores. An operation that only arithmetic uses stays, because
+/// `ptxas` folds it into that arithmetic.
+static void keepNanBitsInNegAndAbs(llvm::Module &module) {
+  for (llvm::Function &f : module) {
+    llvm::SetVector<llvm::Instruction *> reached;
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (isNegOrAbs(&i) && !i.hasNoNaNs() &&
+          isSupportedSignBitType(i.getType()))
+        reached.insert(&i);
+    llvm::SmallVector<llvm::Instruction *> candidates(reached.begin(),
+                                                      reached.end());
+    // Follow each result to its uses. `sources` is the way back.
+    llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *>>
+        sources;
+    llvm::SetVector<llvm::Instruction *> observed;
+    for (size_t n = 0; n < reached.size(); ++n) {
+      llvm::Instruction *i = reached[n];
+      for (llvm::User *u : i->users()) {
+        auto *user = cast<llvm::Instruction>(u);
+        if (ignoresNanBits(user))
+          continue;
+        if (!forwardsNanBits(user)) {
+          observed.insert(i);
+          continue;
+        }
+        sources[user].push_back(i);
+        reached.insert(user);
+      }
+    }
+    for (size_t n = 0; n < observed.size(); ++n)
+      for (llvm::Instruction *source : sources.lookup(observed[n]))
+        observed.insert(source);
+    for (llvm::Instruction *i : candidates) {
+      if (!observed.contains(i))
+        continue;
+      llvm::IRBuilder<> b(i);
+      i->replaceAllUsesWith(changeSignBit(
+          b, i->getOperand(0), i->getOpcode() != llvm::Instruction::FNeg));
+      i->eraseFromParent();
+    }
+  }
+}
+
 /// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
 /// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
 /// before them. Returns null on failure, with `error` naming the stage.
@@ -12800,6 +12954,31 @@ static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // The NVVM conversion turns `math.absf` into libdevice's `__nv_fabsf`, and
+  // converts an `f16` to `f32` and back for it. Both can change the bits of a
+  // NaN. The conversion leaves a call to `llvm.fabs` as it is.
+  {
+    SmallVector<math::AbsFOp> absolutes;
+    device->walk([&](math::AbsFOp op) {
+      Type element = getElementTypeOrSelf(op.getType());
+      if (LLVM::isCompatibleType(op.getType()) &&
+          (element.isF16() || element.isBF16() || element.isF32() ||
+           element.isF64()))
+        absolutes.push_back(op);
+    });
+    for (math::AbsFOp op : absolutes) {
+      OpBuilder b(op);
+      auto fabs = b.create<LLVM::CallIntrinsicOp>(
+          op.getLoc(), op.getType(), b.getStringAttr("llvm.fabs"),
+          ValueRange{op.getOperand()},
+          LLVM::FastmathFlagsAttr::get(
+              context,
+              arith::convertArithFastMathFlagsToLLVM(op.getFastmath())));
+      op.getResult().replaceAllUsesWith(fabs.getResult(0));
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -12863,7 +13042,11 @@ static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
           symbols.emplace(device);
         return &*symbols;
       },
-      /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
+      /*initialLlvmIRCallback=*/{}, unrollShortLoops,
+      [](llvm::Module &module) {
+        moveDisjointConstantsOut(module);
+        keepNanBitsInNegAndAbs(module);
+      });
   if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -15226,24 +15409,36 @@ struct ConvertVxToLLVMPass
         sharing.insert(kernel.getSymName());
     });
     func::FuncOp workerId, workerCount;
-    auto declareQuery = [&](StringRef name) {
-      if (auto existing = module.lookupSymbol<func::FuncOp>(name))
-        return existing;
-      OpBuilder b = OpBuilder::atBlockBegin(module.getBody());
-      auto decl =
-          func::FuncOp::create(b, UnknownLoc::get(module.getContext()), name,
-                               b.getFunctionType({}, {b.getI64Type()}));
-      decl.setPrivate();
-      return decl;
-    };
     if (!sharing.empty()) {
-      workerId = declareQuery("vx_host_worker_id");
-      workerCount = declareQuery("vx_host_worker_count");
+      workerId = declareHostWorkerQuery(module, "vx_host_worker_id");
+      workerCount = declareHostWorkerQuery(module, "vx_host_worker_count");
       module.walk([&](vx::LaunchOp launch) {
         if (sharing.contains(launch.getCalleeAttr().getValue()))
           launch->setAttr("vx.host_blocks", UnitAttr::get(module.getContext()));
       });
     }
+
+    // A region the frontend proved has disjoint iterations can be shared out
+    // across host workers. Single-level only for now: a two-level region maps
+    // blocks and threads onto a launch shape, and what a host worker should own
+    // there is a separate question from this one. Each launch of a split kernel
+    // says `host_split=1`. This runs before the conversion, which lowers a
+    // launch without a look at its kernel.
+    llvm::StringSet<> hostSplit;
+    module.walk([&](vx::KernelOp kernel) {
+      if (kernel->hasAttr("vx_parallel_trip") &&
+          !kernel->hasAttr("vx_parallel_two_level") &&
+          !sharing.contains(kernel.getSymName()) &&
+          splitOuterLoopAcrossWorkers(kernel))
+        hostSplit.insert(kernel.getSymName());
+    });
+    if (!hostSplit.empty()) {
+      module.walk([&](vx::LaunchOp launch) {
+        if (hostSplit.contains(launch.getCalleeAttr().getValue()))
+          launch->setAttr("vx.host_split", UnitAttr::get(module.getContext()));
+      });
+    }
+
     getOperation().walk([&](vx::KernelOp kernel) {
       kernel.walk([&](gpu::ThreadIdOp t) {
         OpBuilder b(t);

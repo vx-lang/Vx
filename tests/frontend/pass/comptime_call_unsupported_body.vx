@@ -21,6 +21,7 @@
 // fail/comptime_call_depth_limit.vx.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s -j 2 --action emit-mlir 2>&1 | FileCheck %s
 // CHECK-LABEL: func.func @main() -> i32
 
 fn noop() -> void {

@@ -14,21 +14,30 @@
 use std::ffi::c_void;
 use std::process::Command;
 
-/// A new command that starts the program that the Vx string `program` names. `vx_process_run`
-/// frees it.
-#[no_mangle]
-pub extern "C" fn vx_process_new(program: *const c_void) -> *mut c_void {
-    assert!(!program.is_null());
-    let program = unsafe { &*(program as *const String) };
-    Box::into_raw(Box::new(Command::new(program))) as *mut c_void
+/// The `len` bytes at `ptr`, which come from a Vx `String` and so are UTF-8.
+fn text_of<'a>(ptr: *const u8, len: i64) -> &'a str {
+    assert!(len >= 0);
+    if len == 0 {
+        return "";
+    }
+    assert!(!ptr.is_null());
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    std::str::from_utf8(bytes).expect("a Vx String holds UTF-8")
 }
 
-/// Adds the Vx string `arg` to the arguments of `command`.
+/// A new command that starts the program named by the `len` bytes at `program`.
+/// `vx_process_run` frees it.
 #[no_mangle]
-pub extern "C" fn vx_process_arg(command: *mut c_void, arg: *const c_void) {
-    assert!(!command.is_null() && !arg.is_null());
+pub extern "C" fn vx_process_new(program: *const u8, len: i64) -> *mut c_void {
+    Box::into_raw(Box::new(Command::new(text_of(program, len)))) as *mut c_void
+}
+
+/// Adds the `len` bytes at `arg` to the arguments of `command`.
+#[no_mangle]
+pub extern "C" fn vx_process_arg(command: *mut c_void, arg: *const u8, len: i64) {
+    assert!(!command.is_null());
     let command = unsafe { &mut *(command as *mut Command) };
-    command.arg(unsafe { &*(arg as *const String) });
+    command.arg(text_of(arg, len));
 }
 
 /// Starts `command`, waits until the program ends, and frees `command`. 0 and the exit code in

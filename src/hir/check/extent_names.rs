@@ -153,11 +153,12 @@ impl crate::hir::TypeChecker<'_> {
         self.extent_homes = homes;
     }
 
-    /// A read of the extent name `name` at `span`, checked as `t.extent(i)`. `None` for any other
+    /// The use `id` as a read of an extent name, checked as `t.extent(i)`. `None` for any other
     /// name.
-    pub(crate) fn check_extent_name_read(&mut self, name: &Symbol, span: Span) -> Option<Type> {
+    pub(crate) fn check_extent_name_read(&mut self, id: &IdentifierExpr) -> Option<Type> {
+        let (name, span) = (&id.name, id.span);
         let home = self.extent_homes.get(name).cloned()?;
-        if let Some(local) = self.local_of(name) {
+        if let Some(local) = self.local_of_use(id) {
             self.used_vars.insert(local);
         }
         let tensor = &home.tensor.name;
@@ -245,7 +246,7 @@ impl crate::hir::TypeChecker<'_> {
         // as the type of a slice of the tensor can.
         if let Expr::Identifier(id) = arg {
             let hidden = self.declared_vars.iter().any(|(v, ..)| *v == id.name);
-            if let Some(ty) = self.current_param(&id.name) {
+            if let Some(ty) = self.current_param_use(id) {
                 if let (Type::Tensor(_, dims, _), false) = (ty.behind_refs(), hidden) {
                     if let Some(Dim::Dyn(Some(m))) = dims.get(axis) {
                         if self.extent_homes.contains_key(m) {

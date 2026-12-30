@@ -1,0 +1,44 @@
+//===- two_topologies_pick_faster_edge_rate.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two topologies declare the same two links with different bandwidths. The cost report uses the
+// faster bandwidth of each link: 4096 bytes at 64 GB/s take 64000 ps.
+//
+// `Gpu` has the faster link to HBM, and `OtherGpu` has the faster link back. So a compiler that
+// always takes the bandwidth of one topology gets one of the two costs wrong.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "verdict": "admitted"
+// CHECK: "path": ["CPU_DRAM", "HBM"]{{.*}}"bytes": 4096, "derived_cost": 64000, "derived_unit": "ps", "cost_source": "link_rate"
+// CHECK: "path": ["HBM", "CPU_DRAM"]{{.*}}"bytes": 4096, "derived_cost": 64000, "derived_unit": "ps", "cost_source": "link_rate"
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+Memory OTHER_HBM {
+  capacity: 1 GiB, bandwidth: 120 GB/s, managed: explicit, scope: device
+}
+
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM,
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 32 GB/s
+}
+Topology OtherGpu {
+  arch: nvptx64, memory: Memory::OTHER_HBM,
+  transfer Memory::CPU_DRAM -> Memory::OTHER_HBM : 32 GB/s,
+  transfer Memory::CPU_DRAM -> Memory::HBM : 32 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 64 GB/s
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [1024]>::fill(1.0);
+  let on_gpu = transfer(t, Memory::HBM);
+  let _back = transfer(on_gpu, Memory::CPU_DRAM);
+  return 0;
+}

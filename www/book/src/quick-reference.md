@@ -121,6 +121,9 @@ fn main() -> i32 {
 - `std::hash_map` (`HashMap<K, V>`: `insert`, `get`, `get_mut`, `get_or_insert`, `remove`,
   `contains_key`, `len`, `keys`, `values`) and `std::hash_set` (`HashSet<T>`: `insert`,
   `contains`, `remove`, `len`, `iter`). A key needs `Hash` and `Eq`.
+- `std::linked_list` (`LinkedList<T>`: `push_front`, `push_back`, `pop_front`, `pop_back`,
+  `iter`). A push gives a `ListRef<T>`, and `get`, `remove`, `insert_after` and
+  `move_to_front` take it in constant time.
 
 ## Three programs
 

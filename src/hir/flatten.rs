@@ -32,8 +32,8 @@ use crate::session::LocalWorkerState;
 use crate::symbol::Symbol;
 use crate::syntax::scalar_of;
 use crate::syntax::{
-    BinaryOp, Dim, ElementType, Expr, Function, IdentifierExpr, LocalId, LocalInfo, LogicalOp,
-    NumberExpr, RelationalOp, Statement, Type, UnaryOp,
+    BinaryOp, Dim, ElementType, Expr, Function, IdentifierExpr, LocalId, LogicalOp, NumberExpr,
+    RelationalOp, Statement, Type, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -203,8 +203,8 @@ enum PrintPiece {
     /// A float with this many decimals, from a `{:.N}`.
     Fixed(Val, u8),
     Value(Val),
-    /// A NUL-terminated copy of a `String`, which the runtime made and printing frees.
-    StringCopy(Val),
+    /// The bytes of a `String`: a pointer to them and their count.
+    StringBytes(Val, Val),
 }
 
 fn extents_agree(x: &str, y: &str) -> bool {
@@ -504,8 +504,6 @@ struct RegionLaunch<'a> {
 enum Undo {
     /// A local that the block declares. Its binding and its type end with the block.
     Declared(LocalId),
-    /// The local that a name found before the block declared another local of that name.
-    Name(Symbol, Option<LocalId>),
     /// The binding of an outer local before the block replaced it.
     Binding(LocalId, Option<Binding>),
 }
@@ -630,9 +628,6 @@ struct Lowerer<'r> {
     code: Vec<HirInstruction>,
     types: Vec<TypeId>,
     scope: HashMap<LocalId, Binding>,
-    /// The local that each name finds here. It is for a use that has no ID, and for a name that
-    /// a call, a task or a type holds.
-    names: HashMap<Symbol, LocalId>,
     /// The slots whose value cannot change, with that value: the slot of a local that is not
     /// `mut`, such as a parameter whose address is taken. A device region uses the value, because
     /// it cannot read a stack slot of the host.
@@ -661,7 +656,7 @@ struct Lowerer<'r> {
     region_cancels_on_err: Option<Type>,
     /// The variables that the next task region moves or copies. The region starts with a
     /// `TaskTakes` for each one that is in a slot.
-    region_takes: Vec<Symbol>,
+    region_takes: Vec<IdentifierExpr>,
     /// Tensor-type side table `GID -> (element, shape)`, recorded as tensor-typed values are emitted.
     /// Tensor GIDs are content hashes, so codegen recovers a tensor's memref shape from here rather
     /// than by inverting the GID (which is impossible). Committed onto the worker.
@@ -824,7 +819,6 @@ impl<'r> Lowerer<'r> {
             code: Vec::new(),
             types: Vec::new(),
             scope: HashMap::new(),
-            names: HashMap::new(),
             fixed_slots: HashMap::new(),
             registry,
             memory: false,
@@ -1276,12 +1270,11 @@ impl<'r> Lowerer<'r> {
                     last.imm = u64::from(decimals) + 1;
                 }
             }
-            // A NUL-terminated copy of a `String`, freed once it is printed.
-            PrintPiece::StringCopy(c) => {
-                self.emit_print(c.clone())?;
+            // The runtime prints the bytes in place. A `String` has no NUL at the end.
+            PrintPiece::StringBytes(data, len) => {
                 self.emit_runtime_call(
-                    "vx_string_free_c_str",
-                    &[c.reg],
+                    "vx_print_bytes",
+                    &[data.reg, len.reg],
                     LoweredTy::Scalar(ElementType::I32),
                 )
                 .ok_or(Decline::TypeNotModelled {
@@ -1299,31 +1292,24 @@ impl<'r> Lowerer<'r> {
         if let Expr::StringLiteral(sl) = arg {
             return Ok(PrintPiece::Text(sl.value.to_string()));
         }
-        // A `String` value prints its bytes: the runtime hands out a C copy of the handle in
-        // the `ptr` field, `vx_print_str` prints it, and the copy is freed. The runtime's entry
-        // points are the ones `std::string` declares, so a program that has not brought them
-        // into scope declines.
+        // A `String` value prints its bytes: the `data` and `len` fields of its `bytes`, a
+        // `Vec<u8>`. `vx_print_bytes` is the entry point that `std::string` declares, so a program
+        // that has not brought it into scope declines.
         let is_string = self.infer_ast_type(arg).is_some_and(
             |t| matches!(deref_to_pointee(&t), Type::Struct(n, _) if n.as_ref() == "String"),
         );
         if is_string {
             let (base, gid) = self.lower_agg_base(arg)?;
-            let access = self
-                .layout_of(&gid)
-                .and_then(|d| d.fields.iter().position(|f| f.name.as_ref() == "ptr"))
-                .map(encode_field_index)
-                .ok_or(Decline::TypeNotModelled {
-                    what: "a String with no ptr field",
-                })?;
-            let handle =
-                self.emit_typed(Opcode::FieldLoad, base, Register(0), LoweredTy::Ptr, access);
-            let missing = Decline::TypeNotModelled {
-                what: "a String print without std::string's runtime entry points in scope",
+            let (access, fty) = self.field_of(&gid, "bytes")?;
+            let FieldTy::Nominal(vec_gid) = fty else {
+                return Err(Decline::TypeNotModelled {
+                    what: "a String whose bytes field is not a Vec",
+                });
             };
-            let c = self
-                .emit_runtime_call("vx_string_as_c_str", &[handle.reg], LoweredTy::Ptr)
-                .ok_or(missing)?;
-            return Ok(PrintPiece::StringCopy(c));
+            let vec = self.emit_field_addr(base, vec_gid, access);
+            let data = self.load_field(vec, &vec_gid, "data")?;
+            let len = self.load_field(vec, &vec_gid, "len")?;
+            return Ok(PrintPiece::StringBytes(data, len));
         }
         Ok(PrintPiece::Value(
             self.lower_expr(Self::print_operand(arg))?,
@@ -1585,12 +1571,6 @@ impl<'r> Lowerer<'r> {
                         self.scope.remove(&local);
                         self.ast_types.remove(&local);
                     }
-                    Undo::Name(name, Some(local)) => {
-                        self.names.insert(name, local);
-                    }
-                    Undo::Name(name, None) => {
-                        self.names.remove(&name);
-                    }
                     Undo::Binding(local, Some(b)) => {
                         self.scope.insert(local, b);
                     }
@@ -1603,19 +1583,12 @@ impl<'r> Lowerer<'r> {
     }
 
     /// Declares `local`, the binder of `name`, with its type. Call it after the value of a `let`
-    /// is lowered: from here on, a use of `name` with no ID finds this local.
+    /// is lowered: from here on, a use with the ID `local` finds it.
     fn declare(&mut self, name: &Symbol, local: Option<LocalId>, ty: Option<Type>) -> LocalId {
         let local = local.unwrap_or_else(|| panic!("the binder of `{name}` has no ID"));
         if let Some(frame) = self.block_frames.last_mut() {
-            if !frame
-                .iter()
-                .any(|u| matches!(u, Undo::Name(n, _) if n == name))
-            {
-                frame.push(Undo::Name(name.clone(), self.names.get(name).copied()));
-            }
             frame.push(Undo::Declared(local));
         }
-        self.names.insert(name.clone(), local);
         match ty {
             Some(t) => self.ast_types.insert(local, t),
             None => self.ast_types.remove(&local),
@@ -1631,26 +1604,21 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    /// The local that the use `id` reads: its ID, or for a use with no ID, the local that its
-    /// name finds here.
+    /// The local that the use `id` reads. A use with no ID names no local: `check_locals`
+    /// asserts that after the checker.
     fn local_of(&self, id: &IdentifierExpr) -> Option<LocalId> {
-        id.local.or_else(|| self.names.get(&id.name).copied())
+        id.local
     }
 
     fn binding_of(&self, id: &IdentifierExpr) -> Option<&Binding> {
         self.scope.get(&self.local_of(id)?)
     }
 
-    fn binding_named(&self, name: &Symbol) -> Option<&Binding> {
-        self.scope.get(self.names.get(name)?)
-    }
-
-    /// What a drop frees. A drop can name a local that a later `let` hid.
+    /// What a drop of a variable frees: the variable itself, or the one whose lifetime ends. A
+    /// later `let` can hide its name, so only its ID finds it.
     fn binding_of_drop(&self, d: &crate::syntax::DropStmt) -> Option<&Binding> {
-        match d.local {
-            Some(local) => self.scope.get(&local),
-            None => self.binding_named(&d.name),
-        }
+        let local = (d.local).unwrap_or_else(|| panic!("the drop of `{}` holds no local", d.name));
+        self.scope.get(&local)
     }
 
     fn ast_type_of(&self, id: &IdentifierExpr) -> Option<&Type> {
@@ -5366,8 +5334,8 @@ impl<'r> Lowerer<'r> {
             Register(0),
             imm,
         );
-        for name in &takes {
-            match self.binding_named(name) {
+        for taken in &takes {
+            match self.binding_of(taken) {
                 Some(Binding::Slot { reg, .. }) => {
                     let reg = *reg;
                     self.emit_effect(Opcode::TaskTakes, reg, Register(0), 0);
@@ -5380,7 +5348,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // A reference that has no address in memory: the task reads what it names.
                 Some(Binding::Place { .. }) => {}
-                None => panic!("the task takes '{name}', which has no binding"),
+                None => panic!("the task takes '{}', which has no binding", taken.name),
             }
         }
         if launch.across {
@@ -5494,6 +5462,9 @@ impl<'r> Lowerer<'r> {
             }
             return Ok(Some(ended));
         }
+        // The drops that wait for the last expression run after it, as in a plain block. A
+        // statement inside the expression, in an `if` for example, must not run them.
+        let waiting = std::mem::take(&mut self.queued_drops);
         match ret {
             // The value of a block that can fail goes to its slot, as the value of a branch does.
             Some(tail) if tail_slot.is_some() && !self.block_terminated() => {
@@ -5514,6 +5485,7 @@ impl<'r> Lowerer<'r> {
             }
             None => {}
         }
+        self.queued_drops.extend(waiting);
         self.run_queued_drops()?;
         self.close_blocks_to(depth);
         self.spawn_depth -= 1;
@@ -5966,7 +5938,6 @@ impl<'r> Lowerer<'r> {
     fn inline_transfer_body(&mut self, body: &Function, src: Val, dst: Val) -> Lowered<()> {
         let saved_scope = self.scope.clone();
         let saved_types = self.ast_types.clone();
-        let saved_names = self.names.clone();
         // The body has no reference that is a place (see `try_lower`).
         let saved_places = std::mem::take(&mut self.place_bindings);
         // The facts of the loops around the site are about locals of this function.
@@ -6000,7 +5971,6 @@ impl<'r> Lowerer<'r> {
         self.block_frames.truncate(depth);
         self.scope = saved_scope;
         self.ast_types = saved_types;
-        self.names = saved_names;
         self.place_bindings = saved_places;
         self.range_loops = saved_ranges;
         self.overlap_clauses = saved_clauses;
@@ -9253,7 +9223,7 @@ fn try_lower<'r>(
     // Local-usage pre-pass (#230): one syntactic walk collecting the locals whose address is taken
     // (`&x`) and those reassigned (`x = ..`), so `bind_local` can slot exactly the locals that need it.
     // Must run before params bind, since a param can be address-taken or reassigned too.
-    let uses = analyze_local_uses(&func.body, &func.locals, registry);
+    let uses = analyze_local_uses(&func.body, registry);
     lw.materialized = uses.materialized;
     lw.mutated = uses.mutated;
     lw.index_written = uses.index_written;
@@ -9263,7 +9233,7 @@ fn try_lower<'r>(
     // in this function, so they need the same slots they would get here.
     let bodies = lw.transfer_bodies_in(&func.body)?;
     for body in &bodies {
-        let body_uses = analyze_local_uses(&body.body, &body.locals, registry);
+        let body_uses = analyze_local_uses(&body.body, registry);
         if !body_uses.place_bindings.is_empty() {
             return Err(Decline::Unsupported {
                 what: "a reference local in a user transfer lowering",
@@ -9606,26 +9576,12 @@ struct LocalUses {
     place_bindings: HashSet<LocalId>,
 }
 
-/// The locals that a use can read: its own, or for a use with no ID, each local of its name.
-struct UseLocals {
-    by_name: HashMap<Symbol, Vec<LocalId>>,
-}
+/// The locals that a use can read: its own. A use with no ID names no local.
+struct UseLocals;
 
 impl UseLocals {
-    fn new(locals: &[LocalInfo]) -> Self {
-        let mut by_name: HashMap<Symbol, Vec<LocalId>> = HashMap::new();
-        for (i, l) in locals.iter().enumerate() {
-            let id = LocalId(u32::try_from(i).expect("fewer than 2^32 locals"));
-            by_name.entry(l.name.clone()).or_default().push(id);
-        }
-        UseLocals { by_name }
-    }
-
     fn of(&self, id: &IdentifierExpr) -> Vec<LocalId> {
-        match id.local {
-            Some(local) => vec![local],
-            None => self.by_name.get(&id.name).cloned().unwrap_or_default(),
-        }
+        id.local.into_iter().collect()
     }
 }
 
@@ -9728,13 +9684,9 @@ fn reduce_place_alias(stores: &[(usize, LocalId, Vec<Symbol>)]) -> Vec<(usize, u
         .collect()
 }
 
-/// `locals` are the locals of the function of `stmts`.
-fn analyze_local_uses(
-    stmts: &[Statement],
-    locals: &[LocalInfo],
-    registry: &ImmutableGlobalRegistry,
-) -> LocalUses {
-    let uses = UseLocals::new(locals);
+/// What `stmts` does with its locals: each use finds its local by its ID.
+fn analyze_local_uses(stmts: &[Statement], registry: &ImmutableGlobalRegistry) -> LocalUses {
+    let uses = UseLocals;
     // Pass 1: direct reassignments, `let r = &<lvalue>` place candidates, and every *other* (raw)
     // borrow base.
     let mut scan = BorrowScan {
@@ -10456,6 +10408,8 @@ pub fn verify_hir_stream(worker: &LocalWorkerState) {
                     "HIR operand not dominated at instruction {i}"
                 );
             }
+            // A `Ret` with no type is a `return;`. It reads no operand, so it can come first.
+            Opcode::Ret if ins.type_idx.0 == NO_TYPE => {}
             // Unary: operand1 read.
             Opcode::Ret
             | Opcode::Cast

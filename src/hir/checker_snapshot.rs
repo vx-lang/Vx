@@ -390,6 +390,7 @@ pub(crate) struct CheckerSnapshot {
     closure_copies: Vec<crate::hir::check::closure_copies::ClosureCopy>,
     let_closure: Option<crate::syntax::Span>,
     checking_assign_lhs: bool,
+    last_deref_is_borrow: bool,
     borrowed_name: Option<crate::syntax::Span>,
     whole_value_name: Option<crate::syntax::Span>,
     checking_field_base: bool,
@@ -472,6 +473,9 @@ impl<'a> TypeChecker<'a> {
             current_let_local: _,
             // So a copy that a probe made keeps its entry, and the entry names no other variable.
             task_copies: _,
+            // A probe gives a variable the type of its binder, by an ID that no other variable
+            // has, so an entry that a probe made is still right.
+            local_types: _,
             allow_cross_topology,
             print_borrow_clauses,
             trusted,
@@ -506,6 +510,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            last_deref_is_borrow,
             // One check sets and clears it, so a snapshot needs no copy.
             range_can_be_here: _,
             borrowed_name,
@@ -528,6 +533,9 @@ impl<'a> TypeChecker<'a> {
             references_from_raw_pointers,
             places_behind_references,
             old_values,
+            // The names of a call that a check rolled back name old values that are gone.
+            // `restore` drops them.
+            old_values_at_the_last_call: _,
             invariant_goals,
             // Whether a solver can start does not change, and the types whose invariants were not
             // proved stay for the one warning of the compile.
@@ -600,6 +608,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies: closure_copies.clone(),
             let_closure: *let_closure,
             checking_assign_lhs: *checking_assign_lhs,
+            last_deref_is_borrow: *last_deref_is_borrow,
             borrowed_name: *borrowed_name,
             whole_value_name: *whole_value_name,
             checking_field_base: *checking_field_base,
@@ -687,6 +696,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            last_deref_is_borrow,
             borrowed_name,
             whole_value_name,
             checking_field_base,
@@ -767,6 +777,7 @@ impl<'a> TypeChecker<'a> {
         self.closure_copies = closure_copies;
         self.let_closure = let_closure;
         self.checking_assign_lhs = checking_assign_lhs;
+        self.last_deref_is_borrow = last_deref_is_borrow;
         self.borrowed_name = borrowed_name;
         self.whole_value_name = whole_value_name;
         self.checking_field_base = checking_field_base;
@@ -787,6 +798,7 @@ impl<'a> TypeChecker<'a> {
         self.references_from_raw_pointers = references_from_raw_pointers;
         self.places_behind_references = places_behind_references;
         self.old_values.restore(old_values);
+        self.old_values_at_the_last_call = None;
         self.invariant_goals = invariant_goals;
         self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);
@@ -997,9 +1009,8 @@ mod tests {
         c.string_literal_lets[outer].insert(outer_s, 2);
         c.borrow.mutable_vars.insert(outer_id);
         c.borrow.bound_behind_ref.insert(outer_id);
-        let outer_local = c.local_of("outer").expect("declared above");
         c.borrow.loop_exits.push(LoopExits {
-            changed_before: HashSet::from([outer_local]).into(),
+            changed_before: HashSet::from([outer_id]).into(),
             ..Default::default()
         });
         // The scope of the loop body.

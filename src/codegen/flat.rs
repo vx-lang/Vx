@@ -3750,7 +3750,7 @@ mod tests {
             &inline_tables,
             &agg_layouts,
             &alias_tables,
-            &[],
+            &subspaces_from_env(&env),
             &[],
             &[],
             crate::config::Schedule::Parallel,
@@ -4973,6 +4973,96 @@ mod tests {
         assert!(mlir.contains("@get(%arg0: memref<4xi32>"), "{mlir}");
         assert!(mlir.contains("func.call @get("), "{mlir}");
         assert!(mlir.contains("(memref<4xi32>, i32) -> i32"), "{mlir}");
+    }
+
+    /// The line of `mlir` that calls through a function value.
+    fn indirect_call(mlir: &str) -> &str {
+        mlir.lines()
+            .find(|line| line.contains("func.call_indirect"))
+            .unwrap_or_else(|| panic!("no call through a function value:\n{mlir}"))
+    }
+
+    /// A row has an offset in its tensor, and the called function reads from offset 0. So the
+    /// call moves the data pointer to the row and gives the function a plain memref.
+    #[test]
+    fn a_row_passed_through_a_function_value_starts_at_its_first_element() {
+        let mlir = emit_module_and_verify(
+            "fn call_it(f : fn(&Tensor<f32, [2]>) -> f32, m : &Tensor<f32, [2, 2]>) -> f32 \
+             { return f(&m[1]); }",
+        );
+        assert!(mlir.contains("llvm.getelementptr"), "{mlir}");
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<2xf32>) -> f32"), "{call}");
+    }
+
+    #[test]
+    fn a_range_of_rows_passed_through_a_function_value_starts_at_its_first_row() {
+        let mlir = emit_module_and_verify(
+            "fn call_it(f : fn(&Tensor<f32, [2, 2]>) -> f32, m : &Tensor<f32, [3, 2]>) -> f32 \
+             { return f(&m[1..3]); }",
+        );
+        assert!(mlir.contains("llvm.getelementptr"), "{mlir}");
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<2x2xf32>) -> f32"), "{call}");
+    }
+
+    /// Declares `Memory::SMEM` as the memory that the threads of a GPU block share, which is
+    /// address space 3, before the functions in `src`.
+    fn with_shared_memory(src: &str) -> String {
+        format!(
+            "Memory CPU_DRAM {{}}\n\
+             Memory SMEM {{ within: Memory::CPU_DRAM, capacity: 48 KiB, scope: sm }}\n{src}"
+        )
+    }
+
+    /// A whole tensor in shared GPU memory (address space 3) stays in that memory.
+    #[test]
+    fn a_shared_tensor_passed_through_a_function_value_keeps_its_memory_space() {
+        let mlir = emit_module_and_verify(&with_shared_memory(
+            "fn call_it(f : fn(&Tensor<f32, [4], Memory::SMEM>) -> f32, \
+             t : &Tensor<f32, [4], Memory::SMEM>) on Topology::Device -> f32 { return f(t); }",
+        ));
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<4xf32, 3>) -> f32"), "{call}");
+        assert!(!mlir.contains("memref.memory_space_cast"), "{mlir}");
+    }
+
+    /// The code that moves a data pointer to a row works only for a pointer to host memory. For a
+    /// row in shared GPU memory, the flat code generator refuses the call. It must not drop the
+    /// memory space, and it must not pass a view that the function reads from row 0.
+    #[test]
+    fn a_row_in_shared_memory_passed_through_a_function_value_does_not_compile() {
+        let result = emit_module_with_layouts(
+            &with_shared_memory(
+                "fn call_it(f : fn(&Tensor<f32, [4], Memory::SMEM>) -> f32, \
+                 t : &Tensor<f32, [2, 4], Memory::SMEM>) on Topology::Device -> f32 \
+                 { return f(&t[1]); }",
+            ),
+            |_| {},
+        );
+        let message = result.expect_err("the call must not compile").to_string();
+        assert!(
+            message.contains("an emitter gap at src/codegen/flat/emit/tensor.rs:")
+                && message.ends_with("in function 'call_it'"),
+            "{message}"
+        );
+    }
+
+    /// A returned tensor reference can point to an unaligned row, so a vector load through it must
+    /// not claim 16-byte alignment.
+    #[test]
+    fn a_returned_tensor_reference_from_a_function_value_is_not_aligned() {
+        let mlir = emit_module_and_verify(
+            "fn same(t : &Tensor<f32, [5]>) -> &Tensor<f32, [5]> { return t; }\n\
+             fn main() -> i32 { let f : fn(&Tensor<f32, [5]>) -> &Tensor<f32, [5]> = same; \
+             let m = Tensor<f32, [2, 5]>::fill(1.0); let mut out = Tensor<f32, [1, 4]>::new(); \
+             let r = f(&m[1]); out[0] = r[0..4] + 2.0; return 0; }",
+        );
+        let load = mlir
+            .lines()
+            .find(|line| line.contains("vector.load"))
+            .unwrap_or_else(|| panic!("no vector.load:\n{mlir}"));
+        assert!(!load.contains("alignment = 16"), "{load}");
     }
 
     #[test]

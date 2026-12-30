@@ -1,0 +1,775 @@
+//===- field25519.vx - Vx Crypto -----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Arithmetic in GF(2^255 - 19) with 10 secret limbs of 26 and 25 bits.
+// Applications use `ed25519.vx`. This module is one of the parts it is made of.
+// Sources:
+// - fiat-crypto at commit 88d4884b1206 (MIT OR Apache-2.0 OR BSD-1-Clause, Copyright
+//   the Fiat Cryptography authors), `fiat-c/src/curve25519_32.c`.
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   `crypto/internal/fips140/edwards25519/field/fe.go` and `fe_generic.go`.
+// - draft-irtf-cfrg-ristretto255-decaf448-00, section 4.3 (SqrtRatio).
+//
+// An element represents:
+//   l0 + (l1 << 26) + (l2 << 51) + (l3 << 77) + (l4 << 102)
+//      + (l5 << 128) + (l6 << 153) + (l7 << 179) + (l8 << 204) + (l9 << 230)
+//
+// Two types carry fiat-crypto's limb bounds so the compiler checks what fiat's proof assumes:
+// - `Fe` (tight): even limbs in [0x0 ~> 0x4000000], odd limbs in [0x0 ~> 0x2000000].
+// - `FeLoose` (loose): even limbs in [0x0 ~> 0xc000000], odd limbs in [0x0 ~> 0x6000000].
+//
+// Every limb is a `Secret<u64>`. This file has no `declassify`, no secret branch and no
+// secret index.
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::slice;
+import std::vec;
+
+const FE25519_MASK26 : u64 = 0x3ffffffu64;
+const FE25519_MASK25 : u64 = 0x1ffffffu64;
+const FE25519_P0 : u64 = 0x3ffffedu64;
+const FE25519_BAL0 : u64 = 0x7ffffdau64;
+const FE25519_BAL_EVEN : u64 = 0x7fffffeu64;
+const FE25519_BAL_ODD : u64 = 0x3fffffeu64;
+const FE25519_TIGHT_EVEN : u64 = 0x4000000u64;
+const FE25519_TIGHT_ODD : u64 = 0x2000000u64;
+const FE25519_LOOSE_EVEN : u64 = 0xc000000u64;
+const FE25519_LOOSE_ODD : u64 = 0x6000000u64;
+
+/// A field element in GF(2^255 - 19) with fiat-crypto tight bounds.
+/// Bounds:
+///   [[0x0 ~> 0x4000000], [0x0 ~> 0x2000000], [0x0 ~> 0x4000000], [0x0 ~> 0x2000000],
+///    [0x0 ~> 0x4000000], [0x0 ~> 0x2000000], [0x0 ~> 0x4000000], [0x0 ~> 0x2000000],
+///    [0x0 ~> 0x4000000], [0x0 ~> 0x2000000]]
+pub struct Fe {
+  l0 : Secret<u64>,
+  l1 : Secret<u64>,
+  l2 : Secret<u64>,
+  l3 : Secret<u64>,
+  l4 : Secret<u64>,
+  l5 : Secret<u64>,
+  l6 : Secret<u64>,
+  l7 : Secret<u64>,
+  l8 : Secret<u64>,
+  l9 : Secret<u64>,
+}
+
+impl Copy for Fe {}
+
+/// A field element in GF(2^255 - 19) with fiat-crypto loose bounds (3 times tight).
+/// Bounds:
+///   [[0x0 ~> 0xc000000], [0x0 ~> 0x6000000], [0x0 ~> 0xc000000], [0x0 ~> 0x6000000],
+///    [0x0 ~> 0xc000000], [0x0 ~> 0x6000000], [0x0 ~> 0xc000000], [0x0 ~> 0x6000000],
+///    [0x0 ~> 0xc000000], [0x0 ~> 0x6000000]]
+pub struct FeLoose {
+  l0 : Secret<u64>,
+  l1 : Secret<u64>,
+  l2 : Secret<u64>,
+  l3 : Secret<u64>,
+  l4 : Secret<u64>,
+  l5 : Secret<u64>,
+  l6 : Secret<u64>,
+  l7 : Secret<u64>,
+  l8 : Secret<u64>,
+  l9 : Secret<u64>,
+}
+
+impl Copy for FeLoose {}
+
+/// Result of `fe_sqrt_ratio`: the square root `r` and whether `u / v` was a square.
+pub struct FeSqrt {
+  pub r : Fe,
+  pub was_square : Choice,
+}
+
+impl Copy for FeSqrt {}
+
+// fiat_25519_carry_mul and fiat_25519_carry_square share this exact carry chain:
+// [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1].
+fn carry_wide(
+  c0 : Secret<u64>, c1 : Secret<u64>, c2 : Secret<u64>, c3 : Secret<u64>, c4 : Secret<u64>,
+  c5 : Secret<u64>, c6 : Secret<u64>, c7 : Secret<u64>, c8 : Secret<u64>, c9 : Secret<u64>
+) -> Fe {
+  let m26 = secret(FE25519_MASK26);
+  let m25 = secret(FE25519_MASK25);
+  let r0 = c0 & m26;
+  let s1 = c0.shift_right(26u32) + c1;
+  let r1 = s1 & m25;
+  let s2 = s1.shift_right(25u32) + c2;
+  let r2 = s2 & m26;
+  let s3 = s2.shift_right(26u32) + c3;
+  let r3 = s3 & m25;
+  let s4 = s3.shift_right(25u32) + c4;
+  let r4 = s4 & m26;
+  let s5 = s4.shift_right(26u32) + c5;
+  let r5 = s5 & m25;
+  let s6 = s5.shift_right(25u32) + c6;
+  let r6 = s6 & m26;
+  let s7 = s6.shift_right(26u32) + c7;
+  let r7 = s7 & m25;
+  let s8 = s7.shift_right(25u32) + c8;
+  let r8 = s8 & m26;
+  let s9 = s8.shift_right(26u32) + c9;
+  let r9 = s9 & m25;
+  let s0_2 = r0 + s9.shift_right(25u32) * secret(19u64);
+  let o0 = s0_2 & m26;
+  let s1_2 = s0_2.shift_right(26u32) + r1;
+  let o1 = s1_2 & m25;
+  let o2 = s1_2.shift_right(25u32) + r2;
+  return Fe {
+    l0 : o0,
+    l1 : o1,
+    l2 : o2,
+    l3 : r3,
+    l4 : r4,
+    l5 : r5,
+    l6 : r6,
+    l7 : r7,
+    l8 : r8,
+    l9 : r9
+  };
+}
+
+// fiat_25519_carry_mul
+/// Multiplies two loose field elements and carries into tight bounds.
+pub fn fe_carry_mul(a : FeLoose, b : FeLoose) -> Fe {
+  let s2 = secret(2u64);
+  let s19 = secret(19u64);
+  let s38 = secret(38u64);
+  let b1_2 = b.l1 * s2;
+  let b3_2 = b.l3 * s2;
+  let b5_2 = b.l5 * s2;
+  let b7_2 = b.l7 * s2;
+  let b2_19 = b.l2 * s19;
+  let b3_19 = b.l3 * s19;
+  let b4_19 = b.l4 * s19;
+  let b5_19 = b.l5 * s19;
+  let b6_19 = b.l6 * s19;
+  let b7_19 = b.l7 * s19;
+  let b8_19 = b.l8 * s19;
+  let b9_19 = b.l9 * s19;
+  let b1_38 = b.l1 * s38;
+  let b3_38 = b.l3 * s38;
+  let b5_38 = b.l5 * s38;
+  let b7_38 = b.l7 * s38;
+  let b9_38 = b.l9 * s38;
+  let c0 = a.l0 * b.l0 + a.l1 * b9_38 + a.l2 * b8_19 + a.l3 * b7_38 + a.l4 * b6_19 + a.l5 * b5_38 + a.l6 * b4_19 + a.l7 * b3_38 + a.l8 * b2_19 + a.l9 * b1_38;
+  let c1 = a.l0 * b.l1 + a.l1 * b.l0 + a.l2 * b9_19 + a.l3 * b8_19 + a.l4 * b7_19 + a.l5 * b6_19 + a.l6 * b5_19 + a.l7 * b4_19 + a.l8 * b3_19 + a.l9 * b2_19;
+  let c2 = a.l0 * b.l2 + a.l1 * b1_2 + a.l2 * b.l0 + a.l3 * b9_38 + a.l4 * b8_19 + a.l5 * b7_38 + a.l6 * b6_19 + a.l7 * b5_38 + a.l8 * b4_19 + a.l9 * b3_38;
+  let c3 = a.l0 * b.l3 + a.l1 * b.l2 + a.l2 * b.l1 + a.l3 * b.l0 + a.l4 * b9_19 + a.l5 * b8_19 + a.l6 * b7_19 + a.l7 * b6_19 + a.l8 * b5_19 + a.l9 * b4_19;
+  let c4 = a.l0 * b.l4 + a.l1 * b3_2 + a.l2 * b.l2 + a.l3 * b1_2 + a.l4 * b.l0 + a.l5 * b9_38 + a.l6 * b8_19 + a.l7 * b7_38 + a.l8 * b6_19 + a.l9 * b5_38;
+  let c5 = a.l0 * b.l5 + a.l1 * b.l4 + a.l2 * b.l3 + a.l3 * b.l2 + a.l4 * b.l1 + a.l5 * b.l0 + a.l6 * b9_19 + a.l7 * b8_19 + a.l8 * b7_19 + a.l9 * b6_19;
+  let c6 = a.l0 * b.l6 + a.l1 * b5_2 + a.l2 * b.l4 + a.l3 * b3_2 + a.l4 * b.l2 + a.l5 * b1_2 + a.l6 * b.l0 + a.l7 * b9_38 + a.l8 * b8_19 + a.l9 * b7_38;
+  let c7 = a.l0 * b.l7 + a.l1 * b.l6 + a.l2 * b.l5 + a.l3 * b.l4 + a.l4 * b.l3 + a.l5 * b.l2 + a.l6 * b.l1 + a.l7 * b.l0 + a.l8 * b9_19 + a.l9 * b8_19;
+  let c8 = a.l0 * b.l8 + a.l1 * b7_2 + a.l2 * b.l6 + a.l3 * b5_2 + a.l4 * b.l4 + a.l5 * b3_2 + a.l6 * b.l2 + a.l7 * b1_2 + a.l8 * b.l0 + a.l9 * b9_38;
+  let c9 = a.l0 * b.l9 + a.l1 * b.l8 + a.l2 * b.l7 + a.l3 * b.l6 + a.l4 * b.l5 + a.l5 * b.l4 + a.l6 * b.l3 + a.l7 * b.l2 + a.l8 * b.l1 + a.l9 * b.l0;
+  return carry_wide(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9);
+}
+
+// fiat_25519_carry_square
+/// Squares a loose field element and carries into tight bounds.
+pub fn fe_carry_square(a : FeLoose) -> Fe {
+  let s2 = secret(2u64);
+  let s19 = secret(19u64);
+  let a1_2 = a.l1 * s2;
+  let a2_2 = a.l2 * s2;
+  let a3_2 = a.l3 * s2;
+  let a4_2 = a.l4 * s2;
+  let a5_2 = a.l5 * s2;
+  let a6_2 = a.l6 * s2;
+  let a7_2 = a.l7 * s2;
+  let a8_2 = a.l8 * s2;
+  let a9_2 = a.l9 * s2;
+  let a5_19 = a.l5 * s19;
+  let a6_19 = a.l6 * s19;
+  let a7_19 = a.l7 * s19;
+  let a8_19 = a.l8 * s19;
+  let a9_19 = a.l9 * s19;
+  let a6_38 = a6_19 * s2;
+  let a7_38 = a7_19 * s2;
+  let a8_38 = a8_19 * s2;
+  let a9_38 = a9_19 * s2;
+  let c0 = a.l0 * a.l0 + a.l1 * (a9_38 * s2) + a.l2 * a8_38 + a.l3 * (a7_38 * s2) + a.l4 * a6_38 + a.l5 * (a5_19 * s2);
+  let c1 = a.l0 * a1_2 + a.l2 * a9_38 + a.l3 * a8_38 + a.l4 * a7_38 + a.l5 * a6_38;
+  let c2 = a.l0 * a2_2 + a.l1 * a1_2 + a.l3 * (a9_38 * s2) + a.l4 * a8_38 + a.l5 * (a7_38 * s2) + a.l6 * a6_19;
+  let c3 = a.l0 * a3_2 + a.l1 * a2_2 + a.l4 * a9_38 + a.l5 * a8_38 + a.l6 * a7_38;
+  let c4 = a.l0 * a4_2 + a.l1 * (a3_2 * s2) + a.l2 * a.l2 + a.l5 * (a9_38 * s2) + a.l6 * a8_38 + a.l7 * (a7_19 * s2);
+  let c5 = a.l0 * a5_2 + a.l1 * a4_2 + a.l2 * a3_2 + a.l6 * a9_38 + a.l7 * a8_38;
+  let c6 = a.l0 * a6_2 + a.l1 * (a5_2 * s2) + a.l2 * a4_2 + a.l3 * a3_2 + a.l7 * (a9_38 * s2) + a.l8 * a8_19;
+  let c7 = a.l0 * a7_2 + a.l1 * a6_2 + a.l2 * a5_2 + a.l3 * a4_2 + a.l8 * a9_38;
+  let c8 = a.l0 * a8_2 + a.l1 * (a7_2 * s2) + a.l2 * a6_2 + a.l3 * (a5_2 * s2) + a.l4 * a.l4 + a.l9 * (a9_19 * s2);
+  let c9 = a.l0 * a9_2 + a.l1 * a8_2 + a.l2 * a7_2 + a.l3 * a6_2 + a.l4 * a5_2;
+  return carry_wide(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9);
+}
+
+// fiat_25519_carry
+/// Carries a loose field element into tight bounds.
+pub fn fe_carry(a : FeLoose) -> Fe {
+  let m26 = secret(FE25519_MASK26);
+  let m25 = secret(FE25519_MASK25);
+  let x1 = a.l0;
+  let x2 = x1.shift_right(26u32) + a.l1;
+  let x3 = x2.shift_right(25u32) + a.l2;
+  let x4 = x3.shift_right(26u32) + a.l3;
+  let x5 = x4.shift_right(25u32) + a.l4;
+  let x6 = x5.shift_right(26u32) + a.l5;
+  let x7 = x6.shift_right(25u32) + a.l6;
+  let x8 = x7.shift_right(26u32) + a.l7;
+  let x9 = x8.shift_right(25u32) + a.l8;
+  let x10 = x9.shift_right(26u32) + a.l9;
+  let x11 = (x1 & m26) + x10.shift_right(25u32) * secret(19u64);
+  let x12 = x11.shift_right(26u32) + (x2 & m25);
+  return Fe {
+    l0 : x11 & m26,
+    l1 : x12 & m25,
+    l2 : x12.shift_right(25u32) + (x3 & m26),
+    l3 : x4 & m25,
+    l4 : x5 & m26,
+    l5 : x6 & m25,
+    l6 : x7 & m26,
+    l7 : x8 & m25,
+    l8 : x9 & m26,
+    l9 : x10 & m25,
+  };
+}
+
+// fiat_25519_add
+/// Adds two tight field elements and returns a loose field element.
+pub fn fe_add(a : Fe, b : Fe) -> FeLoose {
+  return FeLoose {
+    l0 : a.l0 + b.l0,
+    l1 : a.l1 + b.l1,
+    l2 : a.l2 + b.l2,
+    l3 : a.l3 + b.l3,
+    l4 : a.l4 + b.l4,
+    l5 : a.l5 + b.l5,
+    l6 : a.l6 + b.l6,
+    l7 : a.l7 + b.l7,
+    l8 : a.l8 + b.l8,
+    l9 : a.l9 + b.l9,
+  };
+}
+
+// fiat_25519_sub
+/// Subtracts two tight field elements (adding 2p balance) and returns a loose field element.
+pub fn fe_sub(a : Fe, b : Fe) -> FeLoose {
+  let b0 = secret(FE25519_BAL0);
+  let be = secret(FE25519_BAL_EVEN);
+  let bo = secret(FE25519_BAL_ODD);
+  return FeLoose {
+    l0 : (b0 + a.l0) - b.l0,
+    l1 : (bo + a.l1) - b.l1,
+    l2 : (be + a.l2) - b.l2,
+    l3 : (bo + a.l3) - b.l3,
+    l4 : (be + a.l4) - b.l4,
+    l5 : (bo + a.l5) - b.l5,
+    l6 : (be + a.l6) - b.l6,
+    l7 : (bo + a.l7) - b.l7,
+    l8 : (be + a.l8) - b.l8,
+    l9 : (bo + a.l9) - b.l9,
+  };
+}
+
+// fiat_25519_opp
+/// Negates a tight field element (from 2p balance) and returns a loose field element.
+pub fn fe_opp(a : Fe) -> FeLoose {
+  let b0 = secret(FE25519_BAL0);
+  let be = secret(FE25519_BAL_EVEN);
+  let bo = secret(FE25519_BAL_ODD);
+  return FeLoose {
+    l0 : b0 - a.l0,
+    l1 : bo - a.l1,
+    l2 : be - a.l2,
+    l3 : bo - a.l3,
+    l4 : be - a.l4,
+    l5 : bo - a.l5,
+    l6 : be - a.l6,
+    l7 : bo - a.l7,
+    l8 : be - a.l8,
+    l9 : bo - a.l9,
+  };
+}
+
+// fiat_25519_relax
+/// Widens a tight field element to a loose field element without changing its limbs.
+pub fn fe_relax(a : Fe) -> FeLoose {
+  return FeLoose {
+    l0 : a.l0,
+    l1 : a.l1,
+    l2 : a.l2,
+    l3 : a.l3,
+    l4 : a.l4,
+    l5 : a.l5,
+    l6 : a.l6,
+    l7 : a.l7,
+    l8 : a.l8,
+    l9 : a.l9,
+  };
+}
+
+// fiat_25519_selectznz (with Vx `Choice::select` argument order: `a` when `c` is true)
+/// Returns `a` when `c` is true, else `b`, in constant time.
+pub fn fe_select(c : Choice, a : Fe, b : Fe) -> Fe {
+  return Fe {
+    l0 : c.select(a.l0, b.l0),
+    l1 : c.select(a.l1, b.l1),
+    l2 : c.select(a.l2, b.l2),
+    l3 : c.select(a.l3, b.l3),
+    l4 : c.select(a.l4, b.l4),
+    l5 : c.select(a.l5, b.l5),
+    l6 : c.select(a.l6, b.l6),
+    l7 : c.select(a.l7, b.l7),
+    l8 : c.select(a.l8, b.l8),
+    l9 : c.select(a.l9, b.l9),
+  };
+}
+
+// fiat_25519_subborrowx_u26
+fn subborrowx_u26(borrow_in : Secret<u64>, a : Secret<u64>, b : Secret<u64>) -> (Secret<u64>, Secret<u64>) {
+  let x1 = (a - borrow_in).to_i64() - b.to_i64();
+  let x2 = x1.shift_right(26u32);
+  let x3 = x1.to_u64() & secret(FE25519_MASK26);
+  let borrow_out = (secret(0i64) - x2).to_u64();
+  return (x3, borrow_out);
+}
+
+// fiat_25519_subborrowx_u25
+fn subborrowx_u25(borrow_in : Secret<u64>, a : Secret<u64>, b : Secret<u64>) -> (Secret<u64>, Secret<u64>) {
+  let x1 = (a - borrow_in).to_i64() - b.to_i64();
+  let x2 = x1.shift_right(25u32);
+  let x3 = x1.to_u64() & secret(FE25519_MASK25);
+  let borrow_out = (secret(0i64) - x2).to_u64();
+  return (x3, borrow_out);
+}
+
+// fiat_25519_addcarryx_u26
+fn addcarryx_u26(carry_in : Secret<u64>, a : Secret<u64>, b : Secret<u64>) -> (Secret<u64>, Secret<u64>) {
+  let x1 = (carry_in + a) + b;
+  return (x1 & secret(FE25519_MASK26), x1.shift_right(26u32));
+}
+
+// fiat_25519_addcarryx_u25
+fn addcarryx_u25(carry_in : Secret<u64>, a : Secret<u64>, b : Secret<u64>) -> (Secret<u64>, Secret<u64>) {
+  let x1 = (carry_in + a) + b;
+  return (x1 & secret(FE25519_MASK25), x1.shift_right(25u32));
+}
+
+// First half of fiat_25519_to_bytes: reduces a tight field element to canonical limbs in [0, p - 1].
+fn fe_reduce_canonical(a : Fe) -> Fe {
+  let z = secret(0u64);
+  let p0 = secret(FE25519_P0);
+  let m26 = secret(FE25519_MASK26);
+  let m25 = secret(FE25519_MASK25);
+  let (x1, x2) = subborrowx_u26(z, a.l0, p0);
+  let (x3, x4) = subborrowx_u25(x2, a.l1, m25);
+  let (x5, x6) = subborrowx_u26(x4, a.l2, m26);
+  let (x7, x8) = subborrowx_u25(x6, a.l3, m25);
+  let (x9, x10) = subborrowx_u26(x8, a.l4, m26);
+  let (x11, x12) = subborrowx_u25(x10, a.l5, m25);
+  let (x13, x14) = subborrowx_u26(x12, a.l6, m26);
+  let (x15, x16) = subborrowx_u25(x14, a.l7, m25);
+  let (x17, x18) = subborrowx_u26(x16, a.l8, m26);
+  let (x19, x20) = subborrowx_u25(x18, a.l9, m25);
+  // fiat_25519_cmovznz_u32(&x21, x20, 0, 0xffffffff)
+  let x21 = x20.ct_eq(z).select(z, secret(0xffffffffu64));
+  let (x22, x23) = addcarryx_u26(z, x1, x21 & p0);
+  let (x24, x25) = addcarryx_u25(x23, x3, x21 & m25);
+  let (x26, x27) = addcarryx_u26(x25, x5, x21 & m26);
+  let (x28, x29) = addcarryx_u25(x27, x7, x21 & m25);
+  let (x30, x31) = addcarryx_u26(x29, x9, x21 & m26);
+  let (x32, x33) = addcarryx_u25(x31, x11, x21 & m25);
+  let (x34, x35) = addcarryx_u26(x33, x13, x21 & m26);
+  let (x36, x37) = addcarryx_u25(x35, x15, x21 & m25);
+  let (x38, x39) = addcarryx_u26(x37, x17, x21 & m26);
+  let (x40, _x41) = addcarryx_u25(x39, x19, x21 & m25);
+  return Fe {
+    l0 : x22,
+    l1 : x24,
+    l2 : x26,
+    l3 : x28,
+    l4 : x30,
+    l5 : x32,
+    l6 : x34,
+    l7 : x36,
+    l8 : x38,
+    l9 : x40
+  };
+}
+
+fn push_3_le(out : &mut Vec<Secret<u8>>, w : Secret<u64>) -> Secret<u64> {
+  out.push(w.to_u8());
+  out.push(w.shift_right(8u32).to_u8());
+  out.push(w.shift_right(16u32).to_u8());
+  return w.shift_right(24u32);
+}
+
+// fiat_25519_to_bytes
+/// Encodes a tight field element as its canonical 32-byte little-endian representation.
+/// Output bytes 0..30 are in [0x0 ~> 0xff], and byte 31 is in [0x0 ~> 0x7f].
+pub fn fe_to_bytes(a : Fe) -> Vec<Secret<u8>> {
+  let c = fe_reduce_canonical(a);
+  let mut out = Vec<Secret<u8>>::with_capacity(32);
+  let k0 = push_3_le(&mut out, c.l0);
+  let k1 = push_3_le(&mut out, c.l1.shift_left(2u32) + k0);
+  let k2 = push_3_le(&mut out, c.l2.shift_left(3u32) + k1);
+  let k3 = push_3_le(&mut out, c.l3.shift_left(5u32) + k2);
+  let k4 = push_3_le(&mut out, c.l4.shift_left(6u32) + k3);
+  out.push(k4.to_u8());
+  let k5 = push_3_le(&mut out, c.l5);
+  let k6 = push_3_le(&mut out, c.l6.shift_left(1u32) + k5);
+  let k7 = push_3_le(&mut out, c.l7.shift_left(3u32) + k6);
+  let k8 = push_3_le(&mut out, c.l8.shift_left(4u32) + k7);
+  let k9 = push_3_le(&mut out, c.l9.shift_left(6u32) + k8);
+  out.push(k9.to_u8());
+  return out;
+}
+
+// fiat_25519_from_bytes (with Go SetBytes masking of the top bit)
+/// Decodes 32 little-endian secret bytes into a tight field element.
+/// Ignores bit 255 and accepts non-canonical values in [p, 2^255 - 1].
+/// Panics when `b.len() != 32`.
+pub fn fe_from_bytes(b : &Slice<Secret<u8>>) -> Fe {
+  if b.len() != 32 {
+    panic("fe_from_bytes: expected 32 bytes");
+  }
+  let m26 = secret(FE25519_MASK26);
+  let m25 = secret(FE25519_MASK25);
+  let t0 = b[0].to_u64() + b[1].to_u64().shift_left(8u32) + b[2].to_u64().shift_left(16u32) + b[3].to_u64().shift_left(24u32);
+  let l0 = t0 & m26;
+  let t1 = t0.shift_right(26u32) + b[4].to_u64().shift_left(6u32) + b[5].to_u64().shift_left(14u32) + b[6].to_u64().shift_left(22u32);
+  let l1 = t1 & m25;
+  let t2 = t1.shift_right(25u32) + b[7].to_u64().shift_left(5u32) + b[8].to_u64().shift_left(13u32) + b[9].to_u64().shift_left(21u32);
+  let l2 = t2 & m26;
+  let t3 = t2.shift_right(26u32) + b[10].to_u64().shift_left(3u32) + b[11].to_u64().shift_left(11u32) + b[12].to_u64().shift_left(19u32);
+  let l3 = t3 & m25;
+  let l4 = t3.shift_right(25u32) + b[13].to_u64().shift_left(2u32) + b[14].to_u64().shift_left(10u32) + b[15].to_u64().shift_left(18u32);
+  let t5 = b[16].to_u64() + b[17].to_u64().shift_left(8u32) + b[18].to_u64().shift_left(16u32) + b[19].to_u64().shift_left(24u32);
+  let l5 = t5 & m25;
+  let t6 = t5.shift_right(25u32) + b[20].to_u64().shift_left(7u32) + b[21].to_u64().shift_left(15u32) + b[22].to_u64().shift_left(23u32);
+  let l6 = t6 & m26;
+  let t7 = t6.shift_right(26u32) + b[23].to_u64().shift_left(5u32) + b[24].to_u64().shift_left(13u32) + b[25].to_u64().shift_left(21u32);
+  let l7 = t7 & m25;
+  let t8 = t7.shift_right(25u32) + b[26].to_u64().shift_left(4u32) + b[27].to_u64().shift_left(12u32) + b[28].to_u64().shift_left(20u32);
+  let l8 = t8 & m26;
+  let b31 = b[31].to_u64() & secret(0x7fu64);
+  let l9 = t8.shift_right(26u32) + b[29].to_u64().shift_left(2u32) + b[30].to_u64().shift_left(10u32) + b31.shift_left(18u32);
+  return Fe {
+    l0 : l0,
+    l1 : l1,
+    l2 : l2,
+    l3 : l3,
+    l4 : l4,
+    l5 : l5,
+    l6 : l6,
+    l7 : l7,
+    l8 : l8,
+    l9 : l9
+  };
+}
+
+/// Multiplies two tight field elements.
+pub fn fe_mul(a : Fe, b : Fe) -> Fe {
+  return fe_carry_mul(fe_relax(a), fe_relax(b));
+}
+
+/// Squares a tight field element.
+pub fn fe_square(a : Fe) -> Fe {
+  return fe_carry_square(fe_relax(a));
+}
+
+/// Negates a tight field element and carries into tight bounds.
+pub fn fe_neg(a : Fe) -> Fe {
+  return fe_carry(fe_opp(a));
+}
+
+// Go field/fe.go: Swap
+/// Swaps `a` and `b` when `c` is true, else leaves them unchanged, in constant time.
+pub fn fe_swap(c : Choice, a : &mut Fe, b : &mut Fe) -> void {
+  let old_a = *a;
+  let old_b = *b;
+  *a = fe_select(c, old_b, old_a);
+  *b = fe_select(c, old_a, old_b);
+}
+
+// Go field/fe.go: Zero
+/// Returns the field element 0.
+pub fn fe_zero() -> Fe {
+  let z = secret(0u64);
+  return Fe {
+    l0 : z,
+    l1 : z,
+    l2 : z,
+    l3 : z,
+    l4 : z,
+    l5 : z,
+    l6 : z,
+    l7 : z,
+    l8 : z,
+    l9 : z
+  };
+}
+
+// Go field/fe.go: One
+/// Returns the field element 1.
+pub fn fe_one() -> Fe {
+  let z = secret(0u64);
+  return Fe {
+    l0 : secret(1u64),
+    l1 : z,
+    l2 : z,
+    l3 : z,
+    l4 : z,
+    l5 : z,
+    l6 : z,
+    l7 : z,
+    l8 : z,
+    l9 : z
+  };
+}
+
+// Go field/fe.go: SquareN
+/// Computes `a^(2^n)` in GF(2^255 - 19). Panics when `n < 0`.
+pub fn fe_square_n(a : Fe, n : i32) -> Fe {
+  if n < 0 {
+    panic("fe_square_n: negative exponent");
+  }
+  let mut r = a;
+  for _i in 0..n {
+    r = fe_square(r);
+  }
+  return r;
+}
+
+// Go field/fe.go: Invert
+/// Computes `z^(p - 2)` in GF(2^255 - 19), which is `1 / z` for `z != 0` and `0` for `z == 0`.
+pub fn fe_invert(z : Fe) -> Fe {
+  let mut t1 = fe_square(z);        // 2
+  let mut t = fe_square(t1);        // 4
+  t = fe_square(t);                 // 8
+  let mut t2 = fe_mul(t, z);        // 9
+  let z11 = fe_mul(t2, t1);         // 11
+  t = fe_square(z11);               // 22
+  let mut t0 = fe_mul(t, t2);       // 31 = 2^5 - 2^0
+
+  t = fe_square_n(t0, 5);           // 2^10 - 2^5
+  t2 = fe_mul(t, t0);               // 2^10 - 1
+
+  t = fe_square_n(t2, 5);           // 2^15 - 2^5
+  t0 = fe_mul(t, t0);               // 2^15 - 1
+
+  t = fe_square_n(t0, 15);          // 2^30 - 2^15
+  t1 = fe_mul(t, t0);               // 2^30 - 1
+
+  t = fe_square_n(t1, 30);          // 2^60 - 2^30
+  t0 = fe_mul(t, t1);               // 2^60 - 1
+
+  t = fe_square_n(t0, 60);          // 2^120 - 2^60
+  t1 = fe_mul(t, t0);               // 2^120 - 1
+
+  t = fe_square_n(t1, 120);         // 2^240 - 2^120
+  t = fe_mul(t, t1);                // 2^240 - 1
+
+  t = fe_square_n(t, 10);           // 2^250 - 2^10
+  t = fe_mul(t, t2);                // 2^250 - 1
+
+  t = fe_square_n(t, 5);            // 2^255 - 2^5
+
+  return fe_mul(t, z11);            // 2^255 - 21
+}
+
+// Go field/fe.go: Pow22523
+/// Computes `z^((p - 5) / 8) = z^(2^252 - 3)` in GF(2^255 - 19).
+pub fn fe_pow22523(z : Fe) -> Fe {
+  let mut t0 = fe_square(z);        // z^2
+  let mut t1 = fe_mul(z, t0);       // z^3
+  t0 = fe_square(t1);               // z^6
+  t0 = fe_square(t0);               // z^12
+  t0 = fe_mul(t1, t0);              // z^15
+  t0 = fe_square(t0);               // z^30
+  t0 = fe_mul(z, t0);               // z^31 = 2^5 - 1
+
+  t1 = fe_square_n(t0, 5);          // 2^10 - 2^5
+  t1 = fe_mul(t1, t0);              // 2^10 - 1
+
+  let mut t2 = fe_square_n(t1, 5);  // 2^15 - 2^5
+  t0 = fe_mul(t2, t0);              // 2^15 - 1
+
+  t2 = fe_square_n(t0, 15);         // 2^30 - 2^15
+  t2 = fe_mul(t2, t0);              // 2^30 - 1
+
+  t0 = fe_square_n(t2, 30);         // 2^60 - 2^30
+  t0 = fe_mul(t0, t2);              // 2^60 - 1
+
+  t2 = fe_square_n(t0, 60);         // 2^120 - 2^60
+  t2 = fe_mul(t2, t0);              // 2^120 - 1
+
+  t0 = fe_square_n(t2, 120);        // 2^240 - 2^120
+  t0 = fe_mul(t0, t2);              // 2^240 - 1
+
+  t0 = fe_square_n(t0, 10);         // 2^250 - 2^10
+  t0 = fe_mul(t0, t1);              // 2^250 - 1
+
+  t0 = fe_square_n(t0, 2);          // 2^252 - 4
+  return fe_mul(t0, z);             // 2^252 - 3
+}
+
+// Go field/fe.go: sqrtM1 = 2^((p - 1) / 4) mod p
+/// Returns sqrt(-1) in GF(2^255 - 19):
+/// 19681161376707505956807079304988542015446066515923890162744021073123829784752.
+pub fn fe_sqrt_m1() -> Fe {
+  return Fe {
+    l0 : secret(0x20ea0b0u64),
+    l1 : secret(0x186c9d2u64),
+    l2 : secret(0x08f189du64),
+    l3 : secret(0x035697fu64),
+    l4 : secret(0x0bd0c60u64),
+    l5 : secret(0x1fbd7a7u64),
+    l6 : secret(0x2804c9eu64),
+    l7 : secret(0x1e16569u64),
+    l8 : secret(0x004fc1du64),
+    l9 : secret(0x0ae0c92u64),
+  };
+}
+
+// Go field/fe.go: Equal
+/// Compares two field elements in constant time via their canonical representation.
+pub fn fe_equal(a : Fe, b : Fe) -> Choice {
+  // Canonical 26/25-bit limbs in [0, p - 1] are a bijection with canonical 32-byte encodings.
+  let ca = fe_reduce_canonical(a);
+  let cb = fe_reduce_canonical(b);
+  let diff = (ca.l0 ^ cb.l0) | (ca.l1 ^ cb.l1) | (ca.l2 ^ cb.l2) | (ca.l3 ^ cb.l3) | (ca.l4 ^ cb.l4) | (ca.l5 ^ cb.l5) | (ca.l6 ^ cb.l6) | (ca.l7 ^ cb.l7) | (ca.l8 ^ cb.l8) | (ca.l9 ^ cb.l9);
+  return diff.ct_eq(secret(0u64));
+}
+
+// Go field/fe.go: IsNegative
+/// Returns true when the canonical representation of `a` is odd (bit 0 is 1).
+pub fn fe_is_negative(a : Fe) -> Choice {
+  let c = fe_reduce_canonical(a);
+  return (c.l0 & secret(1u64)).ct_eq(secret(1u64));
+}
+
+// Go field/fe.go: Absolute
+/// Returns the non-negative representative `|a|` in constant time.
+pub fn fe_abs(a : Fe) -> Fe {
+  return fe_select(fe_is_negative(a), fe_neg(a), a);
+}
+
+// Go field/fe.go: CondNeg
+/// Negates `a` when `c` is true, else returns `a`, in constant time.
+pub fn fe_cond_negate(a : Fe, c : Choice) -> Fe {
+  return fe_select(c, fe_neg(a), a);
+}
+
+// Go field/fe.go: SqrtRatio (draft-irtf-cfrg-ristretto255-decaf448-00, section 4.3)
+/// Computes the non-negative square root of `u / v` when it exists.
+/// When `u / v` is not square, returns `r` per section 4.3 of the Ristretto draft and false.
+pub fn fe_sqrt_ratio(u : Fe, v : Fe) -> FeSqrt {
+  let v2 = fe_square(v);
+  let uv3 = fe_mul(u, fe_mul(v2, v));
+  let uv7 = fe_mul(uv3, fe_square(v2));
+  let rr = fe_mul(uv3, fe_pow22523(uv7));
+
+  let check = fe_mul(v, fe_square(rr));
+
+  let u_neg = fe_neg(u);
+  let sqrt_m1 = fe_sqrt_m1();
+  let correct_sign_sqrt = fe_equal(check, u);
+  let flipped_sign_sqrt = fe_equal(check, u_neg);
+  let flipped_sign_sqrt_i = fe_equal(check, fe_mul(u_neg, sqrt_m1));
+
+  let r_prime = fe_mul(rr, sqrt_m1);
+  let chosen = fe_select(flipped_sign_sqrt | flipped_sign_sqrt_i, r_prime, rr);
+
+  return FeSqrt {
+    r : fe_abs(chosen),
+    was_square : correct_sign_sqrt | flipped_sign_sqrt,
+  };
+}
+
+/// Builds a loose field element directly from 10 limbs. For tests only.
+/// Panics when `limbs.len() != 10` or any limb exceeds fiat-crypto's loose bounds.
+pub fn fe_from_limbs(limbs : &Vec<u64>) -> FeLoose {
+  if limbs.len() != 10 {
+    panic("fe_from_limbs: expected 10 limbs");
+  }
+  for i in 0..10 {
+    let limit = if i % 2 == 0 { FE25519_LOOSE_EVEN } else { FE25519_LOOSE_ODD };
+    if limbs[i] > limit {
+      panic("fe_from_limbs: limb exceeds loose bound");
+    }
+  }
+  return FeLoose {
+    l0 : secret(limbs[0]),
+    l1 : secret(limbs[1]),
+    l2 : secret(limbs[2]),
+    l3 : secret(limbs[3]),
+    l4 : secret(limbs[4]),
+    l5 : secret(limbs[5]),
+    l6 : secret(limbs[6]),
+    l7 : secret(limbs[7]),
+    l8 : secret(limbs[8]),
+    l9 : secret(limbs[9]),
+  };
+}
+
+// Constant-time borrow bit of `bound - x` for unsigned 64-bit limbs: 0 when `x <= bound`,
+// 1 when `x > bound`.
+fn limb_exceeds_bound(x : Secret<u64>, bound : u64) -> Secret<u64> {
+  let b = secret(bound);
+  let diff = b - x;
+  return ((!b & x) | (!(b ^ x) & diff)).shift_right(63u32);
+}
+
+fn limbs_in_bounds(
+  l0 : Secret<u64>, l1 : Secret<u64>, l2 : Secret<u64>, l3 : Secret<u64>, l4 : Secret<u64>,
+  l5 : Secret<u64>, l6 : Secret<u64>, l7 : Secret<u64>, l8 : Secret<u64>, l9 : Secret<u64>,
+  even_bound : u64, odd_bound : u64
+) -> Choice {
+  let bad = limb_exceeds_bound(l0, even_bound) | limb_exceeds_bound(l1, odd_bound) | limb_exceeds_bound(l2, even_bound) | limb_exceeds_bound(l3, odd_bound) | limb_exceeds_bound(l4, even_bound) | limb_exceeds_bound(l5, odd_bound) | limb_exceeds_bound(l6, even_bound) | limb_exceeds_bound(l7, odd_bound) | limb_exceeds_bound(l8, even_bound) | limb_exceeds_bound(l9, odd_bound);
+  return bad.ct_eq(secret(0u64));
+}
+
+/// Returns true when every limb of `a` is within fiat-crypto's tight bounds, in constant time.
+/// For tests.
+pub fn fe_tight_in_bounds(a : Fe) -> Choice {
+  return limbs_in_bounds(
+    a.l0, a.l1, a.l2, a.l3, a.l4, a.l5, a.l6, a.l7, a.l8, a.l9,
+    FE25519_TIGHT_EVEN, FE25519_TIGHT_ODD
+  );
+}
+
+/// Returns true when every limb of `a` is within fiat-crypto's loose bounds, in constant time.
+/// For tests.
+pub fn fe_loose_in_bounds(a : FeLoose) -> Choice {
+  return limbs_in_bounds(
+    a.l0, a.l1, a.l2, a.l3, a.l4, a.l5, a.l6, a.l7, a.l8, a.l9,
+    FE25519_LOOSE_EVEN, FE25519_LOOSE_ODD
+  );
+}
+
+// Package-private constructor for tight constant field elements in `edwards25519.vx`. The limbs
+// are public constants, so the bounds are asserted.
+pkg fn fe_from_tight_limbs(
+  l0 : u64, l1 : u64, l2 : u64, l3 : u64, l4 : u64,
+  l5 : u64, l6 : u64, l7 : u64, l8 : u64, l9 : u64
+) -> Fe {
+  assert(l0 <= FE25519_TIGHT_EVEN && l2 <= FE25519_TIGHT_EVEN && l4 <= FE25519_TIGHT_EVEN && l6 <= FE25519_TIGHT_EVEN && l8 <= FE25519_TIGHT_EVEN, "fe_from_tight_limbs: an even limb exceeds the tight bound");
+  assert(l1 <= FE25519_TIGHT_ODD && l3 <= FE25519_TIGHT_ODD && l5 <= FE25519_TIGHT_ODD && l7 <= FE25519_TIGHT_ODD && l9 <= FE25519_TIGHT_ODD, "fe_from_tight_limbs: an odd limb exceeds the tight bound");
+  return Fe {
+    l0 : secret(l0),
+    l1 : secret(l1),
+    l2 : secret(l2),
+    l3 : secret(l3),
+    l4 : secret(l4),
+    l5 : secret(l5),
+    l6 : secret(l6),
+    l7 : secret(l7),
+    l8 : secret(l8),
+    l9 : secret(l9),
+  };
+}

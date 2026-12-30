@@ -1,0 +1,9 @@
+# Memory-limit test vectors for scrypt (1 GiB block B and 1 GiB ROMix table).
+# packages/vx_crypto/tests/vectors/scrypt.py --limits made this file.
+# Oracle: OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026) (`openssl kdf ... SCRYPT`).
+# Record 1 is also verified with Python 3.14.4 `hashlib.scrypt`.
+# Format: K <source> <n> <password> <salt> <log_n> <r> <p> <key>. Bytes are hex, "-" is no bytes.
+# log_n 1, r 1, p 2^23: block B is 1 GiB, and PBKDF2 block numbers go past 2^24.
+K X 1 6c696d69742d62 73616c74 1 1 8388608 fc4dde3e981a49796b3c5dd0ddf57c0390488717849daf2aab4883123ad250f9
+# log_n 1, r 2^22, p 1: the ROMix table is 1 GiB.
+K X 2 6c696d69742d72 73616c74 1 4194304 1 257da441c523b260e345f5ee7721bc8ca33ff0b0cb09feb9e54a20ecec41dbe5

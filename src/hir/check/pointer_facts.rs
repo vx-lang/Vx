@@ -33,11 +33,21 @@ use std::rc::Rc;
 enum Memory {
     /// The storage of the local variable `var`. `drops` is true when its type has a drop.
     Local { var: Var, drops: bool },
+    /// The elements of the tensor or the `Vec` in the local variable `var`, which the variable
+    /// does not hold in its own storage. An event that can free memory can free them.
+    Elements { var: Var },
     /// Memory that the body does not name.
     Other,
     /// Memory that lives as long as the program, as the bytes of a string literal. No event
     /// ends a fact about it.
     Static,
+}
+
+impl Memory {
+    /// Whether this is memory of the local variable `var`: its storage or its elements.
+    fn is_of(&self, var: &Var) -> bool {
+        matches!(self, Memory::Local { var: v, .. } | Memory::Elements { var: v } if v == var)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,6 +168,9 @@ pub(crate) struct PointerFacts {
     /// The owners: local variables that own only memory that the body made, and that no pointer
     /// can point into. A call that can free memory only through owners ends no fact.
     owners: std::collections::HashSet<String>,
+    /// The variables whose elements can be in another variable now, after a move or a change of
+    /// the variable. A closure body or a task body gives them to the code around it.
+    moved_elements: Vec<Var>,
 }
 
 impl PointerFacts {
@@ -229,34 +242,42 @@ impl PointerFacts {
     fn end_other_memory(&mut self, at: Span, why: &str) {
         self.end_ranges(at, why, |r, memory| match memory {
             Memory::Local { drops, .. } => *drops && r.kind == Kind::Init,
-            Memory::Other => true,
+            Memory::Elements { .. } | Memory::Other => true,
             Memory::Static => false,
         });
     }
 
     /// The storage of the local variable `var` ends.
     fn end_local(&mut self, var: &Var, at: Span, why: &str) {
-        self.end_ranges(
-            at,
-            why,
-            |_, memory| matches!(memory, Memory::Local { var: v, .. } if v == var),
-        );
+        self.end_ranges(at, why, |_, memory| memory.is_of(var));
     }
 
     /// A move takes the value out of the local variable `var`.
     fn end_init_of_local(&mut self, var: &Var, at: Span, why: &str) {
         self.end_ranges(at, why, |r, memory| {
-            r.kind == Kind::Init && matches!(memory, Memory::Local { var: v, .. } if v == var)
+            r.kind == Kind::Init && memory.is_of(var)
         });
     }
 
     fn has_local(&self, var: &Var) -> bool {
-        self.ranges.iter().any(|r| {
-            self.memory.get(&r.base).is_some_and(|ms| {
-                ms.iter()
-                    .any(|m| matches!(m, Memory::Local { var: v, .. } if v == var))
-            })
-        })
+        self.ranges
+            .iter()
+            .any(|r| (self.memory.get(&r.base)).is_some_and(|ms| ms.iter().any(|m| m.is_of(var))))
+    }
+
+    /// The value of `var` can now be in another variable, or `var` can hold another value, as
+    /// after a move or a call with `&mut var`. So a pointer into its elements can point into the
+    /// elements of another variable.
+    fn elements_of_can_move(&mut self, var: &Var) {
+        if !self.moved_elements.contains(var) {
+            self.moved_elements.push(var.clone());
+        }
+        for ms in self.memory.values_mut() {
+            let elements = |m: &Memory| matches!(m, Memory::Elements { var: v } if v == var);
+            if ms.iter().any(elements) && !ms.contains(&Memory::Other) {
+                ms.push(Memory::Other);
+            }
+        }
     }
 
     /// The facts that hold at the end of both `self` and `other`, each of which started from
@@ -274,8 +295,14 @@ impl PointerFacts {
                 self.ended.push(e.clone());
             }
         }
+        // A base can point into each memory that it can point into in either branch.
         for (base, memory) in &other.memory {
-            self.memory.entry(*base).or_insert_with(|| memory.clone());
+            let mine = self.memory.entry(*base).or_default();
+            for m in memory {
+                if !mine.contains(m) {
+                    mine.push(m.clone());
+                }
+            }
         }
         for t in &other.tasks {
             if !self.tasks.contains(t) {
@@ -283,6 +310,11 @@ impl PointerFacts {
             }
         }
         self.owners.retain(|o| other.owners.contains(o));
+        for var in &other.moved_elements {
+            if !self.moved_elements.contains(var) {
+                self.moved_elements.push(var.clone());
+            }
+        }
         self
     }
 }
@@ -826,6 +858,24 @@ impl<'a> TypeChecker<'a> {
             base: c.new_base(Memory::Other),
             offset: Vec::new(),
         };
+        // `u.as_ptr()` and `u.as_mut_ptr()` of a tensor or a `Vec` that the body owns point only
+        // into the elements of `u`. The `Vec` methods have pointer `ensures`, so their value has a
+        // base already, with other memory.
+        if let Some(var) = self.owned_elements_of(e) {
+            let v = match e {
+                Expr::FunctionCall(fc) => (self.pointer_facts.results)
+                    .get(&(fc.span.line, fc.span.column))
+                    .map(|(v, _)| v.clone()),
+                _ => None,
+            };
+            let v = v.unwrap_or_else(|| fresh(self));
+            // A second read of the same call keeps what an event added to the memory since.
+            let memory = self.pointer_facts.memory.entry(v.base).or_default();
+            if !memory.iter().any(|m| matches!(m, Memory::Elements { .. })) {
+                *memory = vec![Memory::Elements { var }];
+            }
+            return v;
+        }
         match e {
             Expr::FunctionCall(fc)
                 if self
@@ -907,6 +957,64 @@ impl<'a> TypeChecker<'a> {
             }) if stmts.is_empty() => self.pointer_value(r, pointee),
             _ => fresh(self),
         }
+    }
+
+    /// The variable `u` of `u.as_ptr()` or `u.as_mut_ptr()`, when `u` is a local variable or a
+    /// parameter that holds a tensor or a `Vec`, not a reference to one.
+    fn owned_elements_of(&self, e: &Expr) -> Option<Var> {
+        const METHODS: [&str; 2] = ["as_ptr", "as_mut_ptr"];
+        let receiver = match e {
+            Expr::MethodCall(m) if METHODS.contains(&m.method_name.as_ref()) => &*m.base,
+            // The check turns a method call of a `Vec` into a call of its function.
+            _ => match METHODS
+                .iter()
+                .find_map(|m| self.vec_method_receiver(e, m))?
+                .0
+            {
+                Expr::Borrow(b) => &*b.expr,
+                r => r,
+            },
+        };
+        let Expr::Identifier(id) = receiver else {
+            return None;
+        };
+        let (ty, _) = self.lookup_local(id)?;
+        (matches!(ty, Type::Tensor(..)) || self.is_the_vec_type_of_std(ty))
+            .then(|| self.pointer_var_of(id))
+    }
+
+    /// The variables whose memory the write to `place` through the raw pointer variable `p` can
+    /// change, when `p` can point only into the memory of local variables, as `*p` and `p[i]`
+    /// after `let p = u.as_mut_ptr();` can. `None` when it can point into other memory.
+    pub(crate) fn variables_a_raw_pointer_write_can_reach(&self, place: &Expr) -> Option<Vec<Var>> {
+        let pointer = match place {
+            Expr::Dereference(d) => &*d.expr,
+            Expr::IndexAccess(i) => &*i.base,
+            _ => return None,
+        };
+        let Expr::Identifier(id) = pointer else {
+            return None;
+        };
+        if !matches!(self.lookup_local(id), Some((Type::Pointer(..), _))) {
+            return None;
+        }
+        let base = self
+            .pointer_facts
+            .entries
+            .get(&self.pointer_var_of(id))?
+            .base;
+        let memory = (self.pointer_facts.memory.get(&base)).filter(|ms| !ms.is_empty())?;
+        let var = |m: &Memory| match m {
+            Memory::Local { var, .. } | Memory::Elements { var } => Some(var.clone()),
+            Memory::Other | Memory::Static => None,
+        };
+        memory.iter().map(var).collect()
+    }
+
+    /// A move or a change of the variable `var`, as a call with `&mut var`, can put its elements
+    /// in another variable.
+    pub(crate) fn pointer_facts_elements_can_move(&mut self, var: &Var) {
+        self.pointer_facts.elements_of_can_move(var);
     }
 
     /// Whether a pointer to `from` and a pointer to `to` count the same elements: the two types
@@ -1451,6 +1559,7 @@ impl<'a> TypeChecker<'a> {
 
     /// A move took the value out of the local variable `var`, or out of a field of it.
     pub(crate) fn pointer_facts_move_out(&mut self, var: Var) {
+        self.pointer_facts.elements_of_can_move(&var);
         if self.pointer_facts.has_local(&var) {
             let why = self.in_branch(format!("the move out of `{}`", var.name));
             let at = self.errors.at;
@@ -1532,7 +1641,11 @@ impl<'a> TypeChecker<'a> {
     /// The end of a body that `pointer_facts_enter_body` started.
     pub(crate) fn pointer_facts_leave_body(&mut self, outer: OuterPointerState) {
         let OuterPointerState(facts, loops, branches, function, invariant_loops) = outer;
-        self.pointer_facts = facts;
+        // The body can move a variable from outside it, or swap it with another one.
+        let inner = std::mem::replace(&mut self.pointer_facts, facts);
+        for var in &inner.moved_elements {
+            self.pointer_facts.elements_of_can_move(var);
+        }
         self.pointer_loops = loops;
         self.pointer_branches = branches;
         self.pointer_function = function;

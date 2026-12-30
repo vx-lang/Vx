@@ -1,0 +1,788 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/blake2.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Tests `vx_crypto::blake2b` and `vx_crypto::blake2s` (BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs)
+// against outside test vectors and error checks.
+//
+// Sources:
+// - RFC 7693 Appendices A, B, and E (test vectors and self-tests).
+// - BLAKE2/BLAKE2 at commit ed1974ea83433eba7b2d95c5dcd9ac33cb847913 (CC0-1.0 / OpenSSL /
+//   Apache-2.0): blake2b-kat.txt, blake2s-kat.txt, and blake2-kat.json.
+// - golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go Authors):
+//   blake2b/blake2b_test.go and blake2s/blake2s_test.go.
+// - Python standard library `hashlib.blake2b` and `hashlib.blake2s` (reference C code) for
+//   seeded random cases covering every digest size, key lengths 0, 1 and max, and block
+//   boundaries.
+//
+// `packages/vx_crypto/tests/vectors/blake2.py` built `blake2.txt` from those sources and
+// cross-checked the BLAKE2b and BLAKE2s vectors against Python `hashlib`.
+//
+// Go's `TestMarshal` in both `blake2b_test.go` and `blake2s_test.go` tests Go's
+// `encoding.BinaryMarshaler`, which Vx does not have, so it is not in the parity list.
+//
+// parity: rfc7693:appendix-a
+// Source R vector 1: BLAKE2b-512("abc").
+// parity: rfc7693:appendix-b
+// Source R vector 2: BLAKE2s-256("abc").
+// parity: rfc7693:appendix-e
+// Both the BLAKE2b and BLAKE2s self-tests of RFC 7693 Appendix E run in `check_self_tests`.
+// parity: go:blake2b/TestSelfTest
+// The BLAKE2b self-test in `check_self_tests` runs the exact sequence of Go's `TestSelfTest`.
+// parity: blake2-kat:blake2b
+// parity: go:blake2b/TestHashes
+// Source B has all 256 unkeyed vectors of `blake2-kat.json` and all 256 keyed vectors of
+// `blake2b-kat.txt` (equal to Go's `blake2b/hashes`), tested in one call, in pieces of 1, 7,
+// and 64 bytes, in 7 bytes followed by the rest, and through `update_secret`.
+// parity: blake2-kat:blake2s
+// parity: go:blake2s/TestHashes
+// Source S has all 256 unkeyed vectors of `blake2-kat.json` and all 256 keyed vectors of
+// `blake2s-kat.txt` (equal to Go's `blake2s/hashes`). Source M has all 256 keyed BLAKE2s-128
+// vectors of Go's `testHashes128`.
+// parity: blake2-kat:blake2xb
+// parity: go:blake2b/TestHashes2X
+// Source X has all 256 unkeyed and 256 keyed `blake2xb` vectors of `blake2-kat.json` (keyed
+// entries equal Go's `blake2b/hashes2X`), and Source U vector 1 has Go's unknown-length vector.
+// parity: blake2-kat:blake2xs
+// parity: go:blake2s/TestHashes2X
+// Source Y has all 256 unkeyed and 256 keyed `blake2xs` vectors of `blake2-kat.json` (keyed
+// entries equal Go's `blake2s/hashes2X`), and Source U vector 2 has Go's unknown-length vector.
+//
+// CHECK: RFC 7693 A/B: 2 vectors, 2 right and 0 wrong.
+// CHECK: BLAKE2b KAT + Go: 512 vectors, 512 right and 0 wrong.
+// CHECK: BLAKE2s KAT + Go: 512 vectors, 512 right and 0 wrong.
+// CHECK: Go BLAKE2s-128: 256 vectors, 256 right and 0 wrong.
+// CHECK: BLAKE2Xb KAT + Go: 512 vectors, 512 right and 0 wrong.
+// CHECK: BLAKE2Xs KAT + Go: 512 vectors, 512 right and 0 wrong.
+// CHECK: Go unknown-length XOF: 2 vectors, 2 right and 0 wrong.
+// CHECK: Python hashlib extra: 132 vectors, 132 right and 0 wrong.
+// CHECK: Long BLAKE2X (>256 pieces): 4 vectors, 4 right and 0 wrong.
+// CHECK: PASS: RFC 7693 Appendix E self-tests (BLAKE2b and BLAKE2s)
+// CHECK: PASS: BLAKE2b and BLAKE2s constants and error checks
+// CHECK: PASS: BLAKE2Xb and BLAKE2Xs error checks and unknown-length streaming
+// CHECK: PASS: empty updates and multi-block streaming consistency
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::blake2b;
+import vx_crypto::blake2s;
+
+const BLAKE2_TEST_SPACE : u8 = 32u8;
+const BLAKE2_TEST_NEWLINE : u8 = 10u8;
+const BLAKE2_TEST_HASH : u8 = 35u8;
+const BLAKE2_TEST_DASH : u8 = 45u8;
+const BLAKE2_TEST_FEED_WHOLE : i32 = 0;
+const BLAKE2_TEST_FEED_SPLIT_7 : i32 = -7;
+
+struct Blake2Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn b2_hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+impl Blake2Records {
+  fn word(self : &mut Blake2Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == BLAKE2_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != BLAKE2_TEST_SPACE && self.text[self.at] != BLAKE2_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn letter(self : &mut Blake2Records) -> u8 {
+    let (start, end) = self.word();
+    if start == end {
+      return BLAKE2_TEST_NEWLINE;
+    }
+    return self.text[start];
+  }
+
+  // Returns an algorithm code: 1=b, 2=s, 3=m, 4=xb, 5=xs.
+  fn algo(self : &mut Blake2Records) -> i32 {
+    let (start, end) = self.word();
+    let len = end - start;
+    if len == 0 {
+      return 0;
+    }
+    let c = self.text[start];
+    if len == 1 && c == 98u8 {
+      return 1;
+    }
+    if len == 1 && c == 115u8 {
+      return 2;
+    }
+    if len == 1 && c == 109u8 {
+      return 3;
+    }
+    if len == 2 && c == 120u8 && self.text[start + 1] == 98u8 {
+      return 4;
+    }
+    if len == 2 && c == 120u8 && self.text[start + 1] == 115u8 {
+      return 5;
+    }
+    return 0;
+  }
+
+  fn number(self : &mut Blake2Records) -> i32 {
+    let (start, end) = self.word();
+    let mut value = 0;
+    for i in start..end {
+      value = value * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return value;
+  }
+
+  fn bytes(self : &mut Blake2Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    if end - start == 1 && self.text[start] == BLAKE2_TEST_DASH {
+      return out;
+    }
+    let mut i = start;
+    while i + 1 < end {
+      out.push(b2_hex_digit(self.text[i]) * 16u8 + b2_hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Blake2Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != BLAKE2_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &Blake2Records) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+fn to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn append_public(dst : &mut Vec<u8>, s : &SecretBytes) -> void {
+  for i in 0..s.len() {
+    dst.push(s[i].declassify());
+  }
+}
+
+fn to_public(s : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(s.len());
+  append_public(&mut out, s);
+  return out;
+}
+
+fn make_secret_seq(n : i32) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(n);
+  for i in 0..n {
+    out.push(secret((i + 1) as u8));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn bytes_eq_32(a : &Vec<u8>, b : &Tensor<u8, [32]>) -> bool {
+  if a.len() != 32 {
+    return false;
+  }
+  for i in 0..32 {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn take_prefix(src : &Vec<u8>, len : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    out.push(src[i]);
+  }
+  return out;
+}
+
+fn chunk_end(at : i32, step : i32, len : i32) -> i32 {
+  if at + step > len {
+    return len;
+  }
+  return at + step;
+}
+
+fn bytes_equal(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_ok_true(r : Result<bool, Blake2Error>) -> bool {
+  match r {
+    Result<bool, Blake2Error>::Ok(v) => {
+      return v;
+    },
+    Result<bool, Blake2Error>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
+fn is_ok_len(r : Result<SecretBytes, Blake2Error>, expected : i32) -> bool {
+  match r {
+    Result<SecretBytes, Blake2Error>::Ok(v) => {
+      return v.len() == expected;
+    },
+    Result<SecretBytes, Blake2Error>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
+fn is_err_kind<T>(r : Result<T, Blake2Error>, expected : Blake2Error) -> bool {
+  match r {
+    Result<T, Blake2Error>::Ok(_v) => {
+      return false;
+    },
+    Result<T, Blake2Error>::Err(e) => {
+      return e == expected;
+    }
+  }
+}
+
+macro_rules feed_with {
+  ($h : ident , $method : ident , $src : expr , $step : ident) => {
+    if $step == BLAKE2_TEST_FEED_WHOLE {
+      $h.$method(&$src.slice(0, $src.len()))?;
+    } else if $step < 0 {
+      let split = -$step;
+      if $src.len() > split {
+        $h.$method(&$src.slice(0, split))?;
+        $h.$method(&$src.slice(split, $src.len()))?;
+      } else {
+        $h.$method(&$src.slice(0, $src.len()))?;
+      }
+    } else {
+      let mut at = 0;
+      while at < $src.len() {
+        let end = chunk_end(at, $step, $src.len());
+        $h.$method(&$src.slice(at, end))?;
+        at = end;
+      }
+    }
+  };
+}
+
+macro_rules feed_chunks {
+  ($h : ident , $msg : ident , $step : ident , $use_secret : ident) => {
+    if $use_secret {
+      let sm = to_secret($msg);
+      feed_with!($h, update_secret, sm, $step);
+    } else {
+      feed_with!($h, update, $msg, $step);
+    }
+  };
+}
+
+fn blake2b_in_steps(size : i32, key : &Vec<u8>, msg : &Vec<u8>, step : i32, use_secret : bool) -> Result<Vec<u8>, Blake2Error> {
+  let k = to_secret(key);
+  let mut st = Blake2b::new(size, &k.slice(0, k.len()))?;
+  feed_chunks!(st, msg, step, use_secret);
+  let out = st.finish()?;
+  return Result<Vec<u8>, Blake2Error>::Ok(to_public(&out));
+}
+
+fn blake2s_in_steps(size : i32, key : &Vec<u8>, msg : &Vec<u8>, step : i32, use_secret : bool) -> Result<Vec<u8>, Blake2Error> {
+  let k = to_secret(key);
+  let mut st = Blake2s::new(size, &k.slice(0, k.len()))?;
+  feed_chunks!(st, msg, step, use_secret);
+  let out = st.finish()?;
+  return Result<Vec<u8>, Blake2Error>::Ok(to_public(&out));
+}
+
+macro_rules xof_stream_body {
+  ($ty : ident , $xof_len : ident , $total : ident , $key : ident , $msg : ident , $in_step : ident , $out_step : ident , $use_secret : ident) => {
+    let k = to_secret($key);
+    let mut xof = $ty::new($xof_len, &k.slice(0, k.len()))?;
+    feed_chunks!(xof, $msg, $in_step, $use_secret);
+    let mut out = Vec<u8>::with_capacity($total);
+    while out.len() < $total {
+      let chunk = chunk_end(out.len(), $out_step, $total) - out.len();
+      let piece = xof.read(chunk)?;
+      append_public(&mut out, &piece);
+    }
+    return Result<Vec<u8>, Blake2Error>::Ok(out);
+  };
+}
+
+fn blake2xb_stream(xof_len : u32, total : i32, key : &Vec<u8>, msg : &Vec<u8>, in_step : i32, out_step : i32, use_secret : bool) -> Result<Vec<u8>, Blake2Error> {
+  xof_stream_body!(Blake2Xb, xof_len, total, key, msg, in_step, out_step, use_secret);
+}
+
+fn blake2xs_stream(xof_len : u16, total : i32, key : &Vec<u8>, msg : &Vec<u8>, in_step : i32, out_step : i32, use_secret : bool) -> Result<Vec<u8>, Blake2Error> {
+  xof_stream_body!(Blake2Xs, xof_len, total, key, msg, in_step, out_step, use_secret);
+}
+
+fn check_blake2b_vector(size : i32, key : &Vec<u8>, msg : &Vec<u8>, expected : &Vec<u8>) -> Result<bool, Blake2Error> {
+  let msg_s = msg.slice(0, msg.len());
+  let k = to_secret(key);
+  let k_s = k.slice(0, k.len());
+  let mut ok = true;
+  if key.len() == 0 {
+    ok = ok && bytes_equal(&blake2b_hash(size, &msg_s)?, expected);
+    if size == 64 {
+      ok = ok && bytes_equal(&blake2b_512(&msg_s), expected);
+    }
+    if size == 48 {
+      ok = ok && bytes_equal(&blake2b_384(&msg_s), expected);
+    }
+    if size == 32 {
+      ok = ok && bytes_equal(&blake2b_256(&msg_s), expected);
+    }
+  }
+  ok = ok && bytes_equal(&to_public(&blake2b_mac(size, &k_s, &msg_s)?), expected);
+  let pub_steps : Tensor<i32, [4]> = [BLAKE2_TEST_FEED_SPLIT_7, 1, 7, 64];
+  let sec_steps : Tensor<i32, [4]> = [BLAKE2_TEST_FEED_WHOLE, BLAKE2_TEST_FEED_SPLIT_7, 7, 64];
+  for i in 0..4 {
+    ok = ok && bytes_equal(&blake2b_in_steps(size, key, msg, pub_steps[i], false)?, expected);
+    ok = ok && bytes_equal(&blake2b_in_steps(size, key, msg, sec_steps[i], true)?, expected);
+  }
+  return Result<bool, Blake2Error>::Ok(ok);
+}
+
+fn check_blake2s_vector(size : i32, is_128_mac : bool, key : &Vec<u8>, msg : &Vec<u8>, expected : &Vec<u8>) -> Result<bool, Blake2Error> {
+  let msg_s = msg.slice(0, msg.len());
+  let k = to_secret(key);
+  let k_s = k.slice(0, k.len());
+  let mut ok = true;
+  if key.len() == 0 {
+    ok = ok && bytes_equal(&blake2s_hash(size, &msg_s)?, expected);
+    if size == 32 {
+      ok = ok && bytes_equal(&blake2s_256(&msg_s), expected);
+    }
+  }
+  if is_128_mac {
+    ok = ok && bytes_equal(&to_public(&blake2s_128_mac(&k_s, &msg_s)?), expected);
+  }
+  ok = ok && bytes_equal(&to_public(&blake2s_mac(size, &k_s, &msg_s)?), expected);
+  let pub_steps : Tensor<i32, [4]> = [BLAKE2_TEST_FEED_SPLIT_7, 1, 7, 64];
+  let sec_steps : Tensor<i32, [4]> = [BLAKE2_TEST_FEED_WHOLE, BLAKE2_TEST_FEED_SPLIT_7, 7, 64];
+  for i in 0..4 {
+    ok = ok && bytes_equal(&blake2s_in_steps(size, key, msg, pub_steps[i], false)?, expected);
+    ok = ok && bytes_equal(&blake2s_in_steps(size, key, msg, sec_steps[i], true)?, expected);
+  }
+  return Result<bool, Blake2Error>::Ok(ok);
+}
+
+macro_rules check_xof_vector_body {
+  ($ty : ident , $stream : ident , $xof_len : expr , $size : ident , $key : ident , $msg : ident , $expected : ident , $is_long : expr) => {
+    let xof_len = $xof_len;
+    let total = $expected.len();
+    let k = to_secret($key);
+    let mut xof = $ty::new(xof_len, &k.slice(0, k.len()))?;
+    xof.update(&$msg.slice(0, $msg.len()))?;
+    let mut ok = bytes_equal(&to_public(&xof.read(total)?), $expected);
+    if $size > 0 {
+      ok = ok && is_err_kind(xof.read(1), Blake2Error::TooLong);
+    }
+    ok = ok && is_err_kind(xof.update(&$msg.slice(0, 0)), Blake2Error::Finished);
+    if $is_long {
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, BLAKE2_TEST_FEED_WHOLE, 1000, false)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, BLAKE2_TEST_FEED_WHOLE, 1000, true)?, $expected);
+    } else {
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, BLAKE2_TEST_FEED_WHOLE, total, true)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, BLAKE2_TEST_FEED_SPLIT_7, total, false)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, BLAKE2_TEST_FEED_SPLIT_7, total, true)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, 1, 1, false)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, 7, 7, false)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, 64, 64, false)?, $expected);
+      ok = ok && bytes_equal(&$stream(xof_len, total, $key, $msg, 7, 13, true)?, $expected);
+    }
+    return Result<bool, Blake2Error>::Ok(ok);
+  };
+}
+
+fn check_blake2xb_vector(size : i32, key : &Vec<u8>, msg : &Vec<u8>, expected : &Vec<u8>, is_long : bool) -> Result<bool, Blake2Error> {
+  check_xof_vector_body!(Blake2Xb, blake2xb_stream, size as u32, size, key, msg, expected, is_long);
+}
+
+fn check_blake2xs_vector(size : i32, key : &Vec<u8>, msg : &Vec<u8>, expected : &Vec<u8>, is_long : bool) -> Result<bool, Blake2Error> {
+  check_xof_vector_body!(Blake2Xs, blake2xs_stream, size as u16, size, key, msg, expected, is_long);
+}
+
+// RFC 7693 Appendix E deterministic byte generator (`selftest_seq`).
+fn selftest_seq(n : i32, seed : u32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  let mut a = 0xDEAD4BADu32 * seed;
+  let mut b = 1u32;
+  for _i in 0..n {
+    let t = a + b;
+    a = b;
+    b = t;
+    out.push((t >> 24u32) as u8);
+  }
+  return out;
+}
+
+// RFC 7693 Appendix E self-tests for BLAKE2b (Go's TestSelfTest) and BLAKE2s.
+fn check_self_tests() -> Result<bool, Blake2Error> {
+  let empty = Vec<Secret<u8>>::new();
+  let mut acc_b = Blake2b::new(32, &empty.slice(0, 0))?;
+  let b_lens : Tensor<i32, [4]> = [20, 32, 48, 64];
+  let b_in : Tensor<i32, [6]> = [0, 3, 128, 129, 255, 1024];
+  for oi in 0..4 {
+    let outlen = b_lens[oi];
+    for ii in 0..6 {
+      let inlen = b_in[ii];
+      let msg = selftest_seq(inlen, inlen as u32);
+      let ms = msg.slice(0, msg.len());
+      let md = if outlen == 64 {
+        blake2b_512(&ms)
+      } else if outlen == 48 {
+        blake2b_384(&ms)
+      } else if outlen == 32 {
+        blake2b_256(&ms)
+      } else {
+        blake2b_hash(outlen, &ms)?
+      };
+      acc_b.update(&md.slice(0, md.len()))?;
+      let key_sec = to_secret(&selftest_seq(outlen, outlen as u32));
+      let mac = blake2b_mac(outlen, &key_sec.slice(0, key_sec.len()), &ms)?;
+      acc_b.update_secret(&mac.slice(0, mac.len()))?;
+    }
+  }
+  let got_b = to_public(&acc_b.finish()?);
+  // RFC 7693 Appendix E expected BLAKE2b self-test digest:
+  // c23a7800d98123bd10f506c61e29da5603d763b8bbad2e737f5e765a7bccd475
+  let exp_b : Tensor<u8, [32]> = [
+    0xC2u8, 0x3Au8, 0x78u8, 0x00u8, 0xD9u8, 0x81u8, 0x23u8, 0xBDu8,
+    0x10u8, 0xF5u8, 0x06u8, 0xC6u8, 0x1Eu8, 0x29u8, 0xDAu8, 0x56u8,
+    0x03u8, 0xD7u8, 0x63u8, 0xB8u8, 0xBBu8, 0xADu8, 0x2Eu8, 0x73u8,
+    0x7Fu8, 0x5Eu8, 0x76u8, 0x5Au8, 0x7Bu8, 0xCCu8, 0xD4u8, 0x75u8
+  ];
+
+  let mut acc_s = Blake2s::new(32, &empty.slice(0, 0))?;
+  let s_lens : Tensor<i32, [4]> = [16, 20, 28, 32];
+  let s_in : Tensor<i32, [6]> = [0, 3, 64, 65, 255, 1024];
+  for oi in 0..4 {
+    let outlen = s_lens[oi];
+    for ii in 0..6 {
+      let inlen = s_in[ii];
+      let msg = selftest_seq(inlen, inlen as u32);
+      let ms = msg.slice(0, msg.len());
+      let md = if outlen == 32 { blake2s_256(&ms) } else { blake2s_hash(outlen, &ms)? };
+      acc_s.update(&md.slice(0, md.len()))?;
+      let key_sec = to_secret(&selftest_seq(outlen, outlen as u32));
+      let mac = if outlen == 16 {
+        blake2s_128_mac(&key_sec.slice(0, key_sec.len()), &ms)?
+      } else {
+        blake2s_mac(outlen, &key_sec.slice(0, key_sec.len()), &ms)?
+      };
+      acc_s.update_secret(&mac.slice(0, mac.len()))?;
+    }
+  }
+  let got_s = to_public(&acc_s.finish()?);
+  // RFC 7693 Appendix E expected BLAKE2s self-test digest:
+  // 6a411f08ce25adcdfb02aba641451cec53c598b24f4fc787fbdc88797f4c1dfe
+  let exp_s : Tensor<u8, [32]> = [
+    0x6Au8, 0x41u8, 0x1Fu8, 0x08u8, 0xCEu8, 0x25u8, 0xADu8, 0xCDu8,
+    0xFBu8, 0x02u8, 0xABu8, 0xA6u8, 0x41u8, 0x45u8, 0x1Cu8, 0xECu8,
+    0x53u8, 0xC5u8, 0x98u8, 0xB2u8, 0x4Fu8, 0x4Fu8, 0xC7u8, 0x87u8,
+    0xFBu8, 0xDCu8, 0x88u8, 0x79u8, 0x7Fu8, 0x4Cu8, 0x1Du8, 0xFEu8
+  ];
+  return Result<bool, Blake2Error>::Ok(bytes_eq_32(&got_b, &exp_b) && bytes_eq_32(&got_s, &exp_s));
+}
+
+macro_rules check_hash_errors {
+  ($ok : ident , $ty : ident , $hash_fn : ident , $mac_fn : ident , $max_s : expr , $bad_k : expr , $empty_s : ident , $msg_s : ident , $k1 : ident , $z : ident) => {
+    if $ok {
+      $ok = $ok && is_err_kind($ty::new(-1 + $z, &$empty_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($ty::new($z, &$empty_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($ty::new($max_s + 1 + $z, &$empty_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($hash_fn($z, &$msg_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($hash_fn($max_s + 1 + $z, &$msg_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($mac_fn($z, &$bad_k, &$msg_s), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind($ty::new($max_s / 2, &$bad_k), Blake2Error::BadKeyLength);
+      $ok = $ok && is_err_kind($mac_fn($max_s, &$bad_k, &$msg_s), Blake2Error::BadKeyLength);
+      let mut st = $ty::new(32, &$empty_s)?;
+      st.update(&$msg_s)?;
+      let _out = st.finish()?;
+      $ok = $ok && is_err_kind(st.finish(), Blake2Error::Finished);
+      $ok = $ok && is_err_kind(st.update(&$msg_s), Blake2Error::Finished);
+      $ok = $ok && is_err_kind(st.update_secret(&$k1.slice(0, 1)), Blake2Error::Finished);
+    }
+  };
+}
+
+fn check_constants_and_hash_errors(z : i32) -> Result<bool, Blake2Error> {
+  let zu64 = z as u64;
+  let mut ok = BLAKE2B_BLOCK_BYTES == 128 + z && BLAKE2B_MAX_BYTES == 64 && BLAKE2B_MAX_KEY_BYTES == 64;
+  ok = ok && BLAKE2S_BLOCK_BYTES == 64 && BLAKE2S_MAX_BYTES == 32 && BLAKE2S_MAX_KEY_BYTES == 32 && BLAKE2X_UNKNOWN_LENGTH == z;
+  ok = ok && BLAKE2B_XOF_MAX_UNKNOWN_BYTES == 274877906944u64 + zu64;
+  ok = ok && BLAKE2S_XOF_MAX_UNKNOWN_BYTES == 137438953472u64 + zu64;
+
+  let empty = make_secret_seq(0);
+  let k1 = make_secret_seq(1);
+  let k32 = make_secret_seq(32);
+  let k33 = make_secret_seq(33);
+  let k64 = make_secret_seq(64);
+  let k65 = make_secret_seq(65);
+  let empty_s = empty.slice(0, 0);
+  let mut msg = Vec<u8>::new();
+  msg.push(1u8);
+  let msg_s = msg.slice(0, 1);
+
+  check_hash_errors!(ok, Blake2b, blake2b_hash, blake2b_mac, 64, k65.slice(0, 65), empty_s, msg_s, k1, z);
+  ok = ok && is_ok_len(blake2b_mac(1, &k64.slice(0, 64), &msg_s), 1);
+  check_hash_errors!(ok, Blake2s, blake2s_hash, blake2s_mac, 32, k33.slice(0, 33), empty_s, msg_s, k1, z);
+  ok = ok && is_err_kind(blake2s_128_mac(&empty_s, &msg_s), Blake2Error::KeyRequired);
+  ok = ok && is_err_kind(blake2s_128_mac(&k33.slice(0, 33), &msg_s), Blake2Error::BadKeyLength);
+  ok = ok && is_ok_len(blake2s_128_mac(&k1.slice(0, 1), &msg_s), 16);
+  ok = ok && is_ok_len(blake2s_128_mac(&k32.slice(0, 32), &msg_s), 16);
+
+  // 128-bit (BLAKE2b) and 64-bit (BLAKE2s) counter carry boundaries.
+  let (bl0, bh0) = blake2b_add_counter(0xFFFFFFFFFFFFFFFFu64 - zu64, 0u64, zu64);
+  let (bl1, bh1) = blake2b_add_counter(0xFFFFFFFFFFFFFF7Fu64, 0u64, 128u64);
+  let (bl2, bh2) = blake2b_add_counter(0xFFFFFFFFFFFFFF80u64, 0u64, 128u64);
+  let (bl3, bh3) = blake2b_add_counter(0xFFFFFFFFFFFFFFFFu64, 5u64, 128u64);
+  ok = ok && bl0 == 0xFFFFFFFFFFFFFFFFu64 && bh0 == 0u64 && bl1 == 0xFFFFFFFFFFFFFFFFu64 && bh1 == 0u64;
+  ok = ok && bl2 == 0u64 && bh2 == 1u64 && bl3 == 127u64 && bh3 == 6u64;
+  let zu32 = z as u32;
+  let (sl0, sh0) = blake2s_add_counter(0xFFFFFFFFu32 - zu32, 0u32, zu32);
+  let (sl1, sh1) = blake2s_add_counter(0xFFFFFFBFu32, 0u32, 64u32);
+  let (sl2, sh2) = blake2s_add_counter(0xFFFFFFC0u32, 0u32, 64u32);
+  let (sl3, sh3) = blake2s_add_counter(0xFFFFFFFFu32, 5u32, 64u32);
+  ok = ok && sl0 == 0xFFFFFFFFu32 && sh0 == 0u32 && sl1 == 0xFFFFFFFFu32 && sh1 == 0u32;
+  ok = ok && sl2 == 0u32 && sh2 == 1u32 && sl3 == 63u32 && sh3 == 6u32;
+  return Result<bool, Blake2Error>::Ok(ok);
+}
+
+macro_rules check_xof_kind {
+  ($ok : ident , $ty : ident , $magic : expr , $max_ok : expr , $ten : expr , $unk : expr , $bad_k : expr , $empty_s : ident , $msg_s : ident , $msg_sec : ident , $z : ident , $tot : expr , $p1 : expr , $p2 : expr , $p3 : expr , $p4 : expr) => {
+    if $ok {
+      $ok = $ok && is_err_kind($ty::new($magic, &$empty_s), Blake2Error::TooLong);
+      $ok = $ok && is_err_kind($ty::new($ten, &$bad_k), Blake2Error::BadKeyLength);
+      $ok = $ok && is_err_kind($ty::new($magic, &$bad_k), Blake2Error::BadKeyLength);
+      $ok = $ok && $ty::new($max_ok, &$empty_s).is_ok();
+
+      let mut x = $ty::new($ten, &$empty_s)?;
+      x.update(&$msg_s)?;
+      $ok = $ok && is_err_kind(x.read(-1 + $z), Blake2Error::BadSize);
+      $ok = $ok && is_err_kind(x.read(11 + $z), Blake2Error::TooLong);
+      $ok = $ok && is_ok_len(x.read(0), 0);
+      $ok = $ok && is_err_kind(x.update(&$msg_s), Blake2Error::Finished);
+      $ok = $ok && is_err_kind(x.update_secret(&$msg_sec.slice(0, 1)), Blake2Error::Finished);
+      $ok = $ok && is_ok_len(x.read(10), 10);
+      $ok = $ok && is_err_kind(x.read(1), Blake2Error::TooLong);
+
+      let mut xa = $ty::new($unk, &$empty_s)?;
+      xa.update(&$msg_s)?;
+      let all_out = to_public(&xa.read($tot)?);
+      let mut xb = $ty::new($unk, &$empty_s)?;
+      xb.update_secret(&$msg_sec.slice(0, $msg_sec.len()))?;
+      let mut part_out = Vec<u8>::new();
+      append_public(&mut part_out, &xb.read($p1)?);
+      append_public(&mut part_out, &xb.read($p2)?);
+      append_public(&mut part_out, &xb.read($p3)?);
+      append_public(&mut part_out, &xb.read($p4)?);
+      $ok = $ok && bytes_equal(&all_out, &part_out);
+    }
+  };
+}
+
+fn check_xof_errors_and_streaming(z : i32) -> Result<bool, Blake2Error> {
+  let empty = make_secret_seq(0);
+  let k33 = make_secret_seq(33);
+  let k65 = make_secret_seq(65);
+  let empty_s = empty.slice(0, 0);
+  let mut msg = Vec<u8>::new();
+  for i in 0..70 {
+    msg.push(i as u8);
+  }
+  let msg_s = msg.slice(0, msg.len());
+  let msg_sec = to_secret(&msg);
+  let mut ok = true;
+  check_xof_kind!(ok, Blake2Xb, 0xFFFFFFFFu32, 0xFFFFFFFEu32, 10u32, BLAKE2X_UNKNOWN_LENGTH as u32, k65.slice(0, 65), empty_s, msg_s, msg_sec, z, 130, 1, 63, 64, 2);
+  check_xof_kind!(ok, Blake2Xs, 65535u16, 65534u16, 10u16, BLAKE2X_UNKNOWN_LENGTH as u16, k33.slice(0, 33), empty_s, msg_s, msg_sec, z, 70, 1, 31, 32, 6);
+  return Result<bool, Blake2Error>::Ok(ok);
+}
+
+macro_rules check_stream_len_body {
+  ($mac : ident , $steps : ident , $size : expr , $key : ident , $msg_all : ident , $len : ident) => {
+    let sub = take_prefix($msg_all, $len);
+    let k = to_secret($key);
+    let ref_d = $steps($size, $key, &sub, 7, false)?;
+    let mut ok = bytes_equal(&ref_d, &to_public(&$mac($size, &k.slice(0, k.len()), &sub.slice(0, sub.len()))?));
+    ok = ok && bytes_equal(&ref_d, &$steps($size, $key, &sub, BLAKE2_TEST_FEED_WHOLE, true)?);
+    ok = ok && bytes_equal(&ref_d, &$steps($size, $key, &sub, BLAKE2_TEST_FEED_SPLIT_7, false)?);
+    ok = ok && bytes_equal(&ref_d, &$steps($size, $key, &sub, BLAKE2_TEST_FEED_SPLIT_7, true)?);
+    return Result<bool, Blake2Error>::Ok(ok);
+  };
+}
+
+fn check_b_stream_len(key : &Vec<u8>, msg_all : &Vec<u8>, len : i32) -> Result<bool, Blake2Error> {
+  check_stream_len_body!(blake2b_mac, blake2b_in_steps, 64, key, msg_all, len);
+}
+
+fn check_s_stream_len(key : &Vec<u8>, msg_all : &Vec<u8>, len : i32) -> Result<bool, Blake2Error> {
+  check_stream_len_body!(blake2s_mac, blake2s_in_steps, 32, key, msg_all, len);
+}
+
+macro_rules check_mixed_stream {
+  ($ok : ident , $ty : ident , $mac : ident , $steps : ident , $check_len : ident , $size : expr , $kb : ident , $key_b : ident , $msg : ident , $msg_sec : ident , $empty_pub : ident , $empty_sec : ident , $s1 : expr , $s2 : expr , $s3 : expr , $st1 : expr , $st2 : expr , $lens : expr) => {
+    if $ok {
+      let ref_d = to_public(&$mac($size, &$kb.slice(0, $kb.len()), &$msg.slice(0, $msg.len()))?);
+      let mut h = $ty::new($size, &$kb.slice(0, $kb.len()))?;
+      h.update(&$empty_pub.slice(0, 0))?;
+      h.update(&$msg.slice(0, $s1))?;
+      h.update(&$empty_pub.slice(0, 0))?;
+      h.update_secret(&$empty_sec.slice(0, 0))?;
+      h.update_secret(&$msg_sec.slice($s1, $s2))?;
+      h.update(&$msg.slice($s2, $s3))?;
+      h.update_secret(&$empty_sec.slice(0, 0))?;
+      h.update_secret(&$msg_sec.slice($s3, 513))?;
+      h.update(&$empty_pub.slice(0, 0))?;
+      $ok = $ok && bytes_equal(&ref_d, &to_public(&h.finish()?));
+      $ok = $ok && bytes_equal(&ref_d, &$steps($size, &$key_b, &$msg, $st1, true)?);
+      $ok = $ok && bytes_equal(&ref_d, &$steps($size, &$key_b, &$msg, $st2, true)?);
+      let lens : Tensor<i32, [3]> = $lens;
+      for i in 0..3 {
+        $ok = $ok && $check_len(&$empty_pub, &$msg, lens[i])?;
+        $ok = $ok && $check_len(&$key_b, &$msg, lens[i])?;
+      }
+    }
+  };
+}
+
+fn check_streaming_edge_cases() -> Result<bool, Blake2Error> {
+  let mut key_b = Vec<u8>::new();
+  for i in 0..17 {
+    key_b.push((i * 11 + 3) as u8);
+  }
+  let kb = to_secret(&key_b);
+  let mut msg = Vec<u8>::new();
+  for i in 0..513 {
+    msg.push(((i * 37 + 9) % 256) as u8);
+  }
+  let msg_sec = to_secret(&msg);
+  let empty_pub = Vec<u8>::new();
+  let empty_sec = Vec<Secret<u8>>::new();
+  let mut ok = true;
+  check_mixed_stream!(ok, Blake2b, blake2b_mac, blake2b_in_steps, check_b_stream_len, 64, kb, key_b, msg, msg_sec, empty_pub, empty_sec, 128, 384, 512, 128, 257, [256, 384, 513]);
+  check_mixed_stream!(ok, Blake2s, blake2s_mac, blake2s_in_steps, check_s_stream_len, 32, kb, key_b, msg, msg_sec, empty_pub, empty_sec, 64, 256, 512, 64, 193, [128, 192, 513]);
+  return Result<bool, Blake2Error>::Ok(ok);
+}
+
+fn source_bucket(source : u8) -> i32 {
+  let codes : Tensor<u8, [8]> = [82u8, 66u8, 83u8, 77u8, 88u8, 89u8, 85u8, 80u8];
+  for i in 0..8 {
+    if source == codes[i] {
+      return i;
+    }
+  }
+  return 8;
+}
+
+macro_rules report_check {
+  ($res : expr , $label : expr , $failed : ident) => {
+    if is_ok_true($res) {
+      println!("PASS: {}", $label);
+    } else {
+      println!("FAIL: {}", $label);
+      $failed = $failed + 1;
+    }
+  };
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let z = if text.len() > 0 { 0 } else { 1 };
+  let mut r = Blake2Records { text : text, at : 0 };
+  let mut failed = 0;
+
+  let mut total : Tensor<i32, [9]> = Tensor<i32, [9]>::new();
+  let mut right : Tensor<i32, [9]> = Tensor<i32, [9]>::new();
+
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == BLAKE2_TEST_HASH || kind == BLAKE2_TEST_NEWLINE {
+      r.next_line();
+    } else {
+      let source = r.letter();
+      let number = r.number();
+      let algo = r.algo();
+      let size = r.number();
+      let key = r.bytes();
+      let msg = r.bytes();
+      let expected = r.bytes();
+      r.next_line();
+      let bucket = source_bucket(source);
+      total[bucket] = total[bucket] + 1;
+      let ok = is_ok_true(if algo == 1 {
+        check_blake2b_vector(size, &key, &msg, &expected)
+      } else if algo == 2 {
+        check_blake2s_vector(size, false, &key, &msg, &expected)
+      } else if algo == 3 {
+        check_blake2s_vector(size, true, &key, &msg, &expected)
+      } else if algo == 4 {
+        check_blake2xb_vector(size, &key, &msg, &expected, source == 76u8)
+      } else if algo == 5 {
+        check_blake2xs_vector(size, &key, &msg, &expected, source == 76u8)
+      } else {
+        Result<bool, Blake2Error>::Ok(false)
+      });
+      if ok {
+        right[bucket] = right[bucket] + 1;
+      } else {
+        println!("FAIL: source {} vector {} algo {}", source, number, algo);
+        failed = failed + 1;
+      }
+    }
+  }
+
+  println!("RFC 7693 A/B: {} vectors, {} right and {} wrong.", total[0], right[0], total[0] - right[0]);
+  println!("BLAKE2b KAT + Go: {} vectors, {} right and {} wrong.", total[1], right[1], total[1] - right[1]);
+  println!("BLAKE2s KAT + Go: {} vectors, {} right and {} wrong.", total[2], right[2], total[2] - right[2]);
+  println!("Go BLAKE2s-128: {} vectors, {} right and {} wrong.", total[3], right[3], total[3] - right[3]);
+  println!("BLAKE2Xb KAT + Go: {} vectors, {} right and {} wrong.", total[4], right[4], total[4] - right[4]);
+  println!("BLAKE2Xs KAT + Go: {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
+  println!("Go unknown-length XOF: {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
+  println!("Python hashlib extra: {} vectors, {} right and {} wrong.", total[7], right[7], total[7] - right[7]);
+  println!("Long BLAKE2X (>256 pieces): {} vectors, {} right and {} wrong.", total[8], right[8], total[8] - right[8]);
+
+  report_check!(check_self_tests(), "RFC 7693 Appendix E self-tests (BLAKE2b and BLAKE2s)", failed);
+  report_check!(check_constants_and_hash_errors(z), "BLAKE2b and BLAKE2s constants and error checks", failed);
+  report_check!(check_xof_errors_and_streaming(z), "BLAKE2Xb and BLAKE2Xs error checks and unknown-length streaming", failed);
+  report_check!(check_streaming_edge_cases(), "empty updates and multi-block streaming consistency", failed);
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}

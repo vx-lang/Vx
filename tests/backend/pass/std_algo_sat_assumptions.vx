@@ -16,9 +16,9 @@
 // - one_solver: for 20 random formulas, one solver answers for 30 lists of assumptions in a row.
 //   The clauses that it learns for one list must hold for the next ones.
 // - proofs: for 100 random formulas, one solver with `enable_proof` answers for 10 lists of
-//   assumptions in a row. After each `Unsat`, the proof passes the checker of this file, and its
-//   last step is the clause of the negations of the failed assumptions. The checker shares no code
-//   with the solver.
+//   assumptions in a row. After each `Unsat`, the proof passes the checker of
+//   `tests::modules::sat_formulas_and_proof_checker`, and its last step is the clause of the
+//   negations of the failed assumptions. The checker shares no code with the solver.
 // - level_0: the clauses make x1 false before any decision. The assumption x1 fails alone, and
 //   the proof gives the clause not x1. The assumption x2 has a solution.
 // - contradiction: (x1 or x2) has no solution with the assumptions not x1 and not x2, and both
@@ -38,38 +38,9 @@
 // EXPECT: none: with=unsat without=sat model=true;
 import std::algo::sat;
 import std::vec;
+import tests::modules::sat_formulas_and_proof_checker;
 
-fn clause1(a : i32) -> Vec<i32> {
-  let mut c = Vec<i32>::new();
-  c.push(a);
-  return c;
-}
-
-fn clause2(a : i32, b : i32) -> Vec<i32> {
-  let mut c = clause1(a);
-  c.push(b);
-  return c;
-}
-
-fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
-  let mut d = clause2(a, b);
-  d.push(c);
-  return d;
-}
-
-struct Formula {
-  clauses : Vec<Vec<i32>>,
-}
-
-impl Formula {
-  fn new() -> Formula {
-    return Formula { clauses : Vec<Vec<i32>>::new() };
-  }
-
-  fn add(self : &mut Formula, c : Vec<i32>) -> void {
-    self.clauses.push(c);
-  }
-
+extern impl Formula {
   // A solver of the clauses, with a proof when `proof` is true.
   fn solver(self : &Formula, proof : bool) -> Solver {
     let mut s = Solver::new();
@@ -82,16 +53,6 @@ impl Formula {
     return s;
   }
 
-  // Whether the assignment `mask` makes each clause true. Bit `v - 1` is the value of variable `v`.
-  fn holds_for(self : &Formula, mask : i32) -> bool {
-    for i in 0..self.clauses.len() {
-      if !literals_hold(&self.clauses[i], mask, false) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   // Whether an assignment that makes each literal of `lits` true makes each clause true.
   fn has_solution_with(self : &Formula, lits : &Vec<i32>) -> bool {
     for mask in 0..1024 {
@@ -101,24 +62,6 @@ impl Formula {
     }
     return false;
   }
-}
-
-// With `all` false: whether one literal of `lits` holds for the assignment `mask`. With `all`
-// true: whether each literal holds.
-fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
-  for k in 0..lits.len() {
-    let x = lits.get(k);
-    let v = if x > 0 { x } else { -x };
-    let value = ((mask >> (v - 1)) & 1) == 1;
-    let holds = value == (x > 0);
-    if holds && !all {
-      return true;
-    }
-    if !holds && all {
-      return false;
-    }
-  }
-  return all;
 }
 
 // The assignment of the values of `s` after `Sat`, as a mask.
@@ -146,22 +89,6 @@ fn is_part_of(part : &Vec<i32>, whole : &Vec<i32>) -> bool {
     }
   }
   return true;
-}
-
-// The next number of a linear congruential generator.
-fn next_random(state : &mut u64) -> u64 {
-  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
-  return *state;
-}
-
-// A random literal of variables 1 to `n`.
-fn random_literal(state : &mut u64, n : i32) -> i32 {
-  let r = next_random(state);
-  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
-  if ((r >> 32u64) & 1u64) == 1u64 {
-    return -v;
-  }
-  return v;
 }
 
 // `m` random clauses of three literals, of variables 1 to 10.
@@ -195,83 +122,11 @@ fn random_assumptions(state : &mut u64) -> Vec<i32> {
   return lits;
 }
 
-// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
-// for each variable, from 1.
-fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
-  if x > 0 {
-    return value.get(x);
-  }
-  return -value.get(-x);
-}
-
-// Makes literal `x` true, and remembers its variable in `touched`.
-fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
-  if x > 0 {
-    value.set(x, 1i8);
-    touched.push(x);
-  } else {
-    value.set(-x, -1i8);
-    touched.push(-x);
-  }
-}
-
-// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
-// by unit propagation. The check makes each literal of the step false. Then each hint must force
-// one literal, until a hint has only false literals. Each hint must be older than the step.
-fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
-  let mut touched = Vec<i32>::new();
-  let mut holds = false;
-  for i in 0..lits.len() {
-    let x = lits.get(i);
-    if literal_value(value, x) == 1i8 {
-      // The step has a literal and its negation, so it always holds.
-      holds = true;
-    } else {
-      assign(value, -x, &mut touched);
-    }
-  }
-  let mut i = 0;
-  while !holds && i < hints.len() {
-    let h = hints.get(i);
-    i += 1;
-    if h < 1 || h >= id {
-      break;
-    }
-    let mut open = 0;
-    let mut unit = 0;
-    let mut satisfied = false;
-    for k in 0..known[h - 1].len() {
-      let x = known[h - 1].get(k);
-      let v = literal_value(value, x);
-      if v == 1i8 {
-        satisfied = true;
-      }
-      if v == 0i8 && x != unit {
-        open += 1;
-        unit = x;
-      }
-    }
-    if satisfied || open > 1 {
-      break;
-    }
-    if open == 0 {
-      holds = true;
-    } else {
-      assign(value, unit, &mut touched);
-    }
-  }
-  for k in 0..touched.len() {
-    value.set(touched.get(k), 0i8);
-  }
-  return holds;
-}
-
 // Whether each step of the proof of `s` follows from the clauses of `f` and the older steps, and
 // the last step is the clause of the negations of `failed`.
 fn proof_is_valid(f : &Formula, s : &Solver, failed : &Vec<i32>) -> bool {
-  let m = s.num_input_clauses();
   let steps = s.proof_len();
-  if m != f.clauses.len() || steps == 0 {
+  if steps == 0 {
     return false;
   }
   let last = s.proof_clause(steps - 1);
@@ -282,27 +137,7 @@ fn proof_is_valid(f : &Formula, s : &Solver, failed : &Vec<i32>) -> bool {
   if last.len() != negations.len() || !is_part_of(&last, &negations) || !is_part_of(&negations, &last) {
     return false;
   }
-  let mut known = Vec<Vec<i32>>::new();
-  for i in 0..m {
-    let mut c = Vec<i32>::new();
-    for k in 0..f.clauses[i].len() {
-      c.push(f.clauses[i].get(k));
-    }
-    known.push(c);
-  }
-  let mut value = Vec<i8>::new();
-  for _v in 0..11 {
-    value.push(0i8);
-  }
-  for k in 0..steps {
-    let lits = s.proof_clause(k);
-    let hints = s.proof_hints(k);
-    if !step_holds(&known, &lits, &hints, &mut value, m + k + 1) {
-      return false;
-    }
-    known.push(lits);
-  }
-  return true;
+  return proof_holds(f, s, false);
 }
 
 // The counts of the searches of `check`.

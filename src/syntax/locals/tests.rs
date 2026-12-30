@@ -394,6 +394,67 @@ fn a_drop_flag_with_no_local_stops_the_compiler() {
     check_locals(&mut f);
 }
 
+/// A drop of `x` with the given parts, and no local.
+fn drop_of_x_with_no_local(expr: Option<Expr>, ends_lifetime: bool) -> DropStmt {
+    DropStmt {
+        name: "x".into(),
+        local: None,
+        path: Vec::new(),
+        call: None,
+        expr: expr.map(Box::new),
+        flag: None,
+        flag_local: None,
+        after_value: false,
+        ends_lifetime,
+        span: Span::default(),
+        limit: None,
+        placement: None,
+    }
+}
+
+/// The use of `x`, local 0 in these tests.
+fn x_use() -> Expr {
+    Expr::Identifier(IdentifierExpr {
+        name: "x".into(),
+        local: Some(LocalId(0)),
+        span: Span::default(),
+    })
+}
+
+/// A drop that frees the variable itself (no `expr`) must hold its local.
+#[test]
+#[should_panic(expected = "the drop of `x` in `f` frees a variable, but holds no local")]
+fn a_drop_of_a_variable_with_no_local_stops_the_compiler() {
+    let mut f = numbered("fn f(x : i64) -> i64 { return x; }");
+    f.body
+        .insert(0, Statement::Drop(drop_of_x_with_no_local(None, false)));
+    check_locals(&mut f);
+}
+
+/// A drop that ends the lifetime of a variable must hold its local, even with an `expr`.
+#[test]
+#[should_panic(expected = "the drop of `x` in `f` frees a variable, but holds no local")]
+fn a_lifetime_end_with_no_local_stops_the_compiler() {
+    let mut f = numbered("fn f(x : i64) -> i64 { return x; }");
+    f.body.insert(
+        0,
+        Statement::Drop(drop_of_x_with_no_local(Some(x_use()), true)),
+    );
+    check_locals(&mut f);
+}
+
+/// The drop of an old value behind a reference, as for `*r.index_mut(i) = v`, has its place in
+/// `expr`. Its name is a label, so it needs no local.
+#[test]
+fn the_drop_of_an_old_value_through_a_reference_needs_no_local() {
+    let mut f = numbered("fn f(x : i64) -> i64 { return x; }");
+    f.body.insert(
+        0,
+        Statement::Drop(drop_of_x_with_no_local(Some(x_use()), false)),
+    );
+    check_locals(&mut f);
+}
+
 #[test]
 fn a_use_of_a_variable_that_the_checker_numbered_gets_its_id() {
     let mut f = with_a_new_let(

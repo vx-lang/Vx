@@ -1,0 +1,42 @@
+// RUN: vxc -O2 --package vx_pqc=packages/vx_pqc %s --action emit-exe -o %t
+// RUN: not --crash %t sha256 2>&1 | FileCheck %s --check-prefix=SHA256
+// RUN: not --crash %t sha512 2>&1 | FileCheck %s --check-prefix=SHA512
+//
+// A clone of a `Sha256` or a `Sha512` after `finish` keeps the mark that the message ended. So
+// `absorb` on the clone stops the program, as it does on the original.
+//
+// SHA256: Sha256: absorb after finish
+// SHA256-NOT: unreachable
+// SHA512: Sha512: absorb after finish
+// SHA512-NOT: unreachable
+import core::clone;
+import core::slice;
+import std::root;
+import std::string;
+import std::vec;
+import vx_pqc::sha2;
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let _r = root;
+  if args.len() < 2 {
+    println!("missing case");
+    return 0;
+  }
+  let mut data = Vec<u8>::new();
+  data.push(97u8);
+  if args.get_ref(1).eq(&String::from_literal("sha256")) {
+    let mut original = Sha256::sha256();
+    let digest = original.finish();
+    println!("{} bytes", digest.len());
+    let mut copy = original.clone();
+    copy.absorb(&data.slice(0, 1));
+  } else {
+    let mut original = Sha512::sha512();
+    let digest = original.finish();
+    println!("{} bytes", digest.len());
+    let mut copy = original.clone();
+    copy.absorb(&data.slice(0, 1));
+  }
+  println!("unreachable");
+  return 0;
+}

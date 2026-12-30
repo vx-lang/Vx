@@ -2263,7 +2263,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.view_for(root.as_str()) {
+        if let Some(view) = self.view_for_use(root_use) {
             names.extend(
                 view.owners
                     .iter()
@@ -2798,8 +2798,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `owner` and everything that borrows it, or borrows something that does. A task holds
-    /// its borrows until its join, so the handle of a task counts as well. A handle has no ID,
-    /// so what borrows any variable of its name counts.
+    /// its borrows until its join, so the handle of a task counts as well, by its ID.
     fn drops_users(&self, owner: &Owner) -> Vec<Holder> {
         let mut seen = vec![Holder {
             name: owner.name.clone(),
@@ -2814,7 +2813,8 @@ impl<'a> TypeChecker<'a> {
                         name: seen[i].name.as_str().into(),
                         local: Some(local),
                     }),
-                None => self.borrow.borrowers_of_any_named(&seen[i].name),
+                // A task (`task#N`) is no variable, so nothing borrows it.
+                None => Vec::new(),
             };
             next.extend(self.tasks.handles_of(&seen[i].name));
             for b in next {
