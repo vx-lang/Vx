@@ -848,7 +848,7 @@ impl<'a> TypeChecker<'a> {
         let Some((root, root_path)) = self.arg_reborrow_var(receiver) else {
             return;
         };
-        if self.is_reference_variable(&root.name) {
+        if self.is_reference_var(&root) {
             return;
         }
         for (arg, ty) in args.iter().zip(checked_arg_types) {
@@ -1041,7 +1041,7 @@ impl<'a> TypeChecker<'a> {
             if summary.includes(slot) {
                 deriving.insert(base.clone());
                 if let Some(pty @ Type::Borrow { .. }) = param {
-                    if !matches!(arg, Expr::Borrow(_)) && self.is_reference_variable(&base.name) {
+                    if !matches!(arg, Expr::Borrow(_)) && self.is_reference_var(&base) {
                         let is_mut = Self::is_mut_ref(pty);
                         self.track_reference_arg_borrow(
                             &base,

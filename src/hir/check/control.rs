@@ -1715,8 +1715,8 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference = !crate::hir::places::is_whole(&record.path)
-                    && self.is_reference_variable(&base.name);
+                let through_a_reference =
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_var(base);
                 if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
@@ -1787,8 +1787,8 @@ impl<'a> TypeChecker<'a> {
             }
             for (base, record) in scrutinee_borrows {
                 // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
-                let through_a_reference = !crate::hir::places::is_whole(&record.path)
-                    && self.is_reference_variable(&base.name);
+                let through_a_reference =
+                    !crate::hir::places::is_whole(&record.path) && self.is_reference_var(base);
                 if base.name != name && !through_a_reference {
                     self.borrow.record(
                         base,
