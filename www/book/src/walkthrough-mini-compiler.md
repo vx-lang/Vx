@@ -16,6 +16,10 @@ NOTICE files. A program that `vxc` compiles does not have to include them. If yo
 compiler uses ideas from Vx, the authors ask you to credit the Vx Project, as
 [Using ideas from Vx](https://github.com/vx-lang/Vx#using-ideas-from-vx) describes.
 
+To write a generated program to a folder, run `emit --out-dir DIR --author NAME --license NAME`.
+The script writes `DIR/main.vx`, and `DIR/LICENCE` from `LICENCE.template`. That file names the
+author and the license of the generated code, and it credits the Vx Project.
+
 ## Step 1: Checked values and reserved words
 
 Start with four small checked classes: `Ident`, `IntLit`, `FloatLit`, and `Text`. They catch
@@ -160,6 +164,7 @@ It prints:
 ```text
 PASS syntax sample parses and RESERVED_WORDS covers all Vx keywords
 PASS differential tests, GPU kernel check, and audit succeeded
+PASS emit --out-dir writes main.vx and a filled-in LICENCE
 ```
 
 ## Where to go next

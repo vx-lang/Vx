@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import datetime
 import os
 from pathlib import Path
 import re
 import shutil
+from string import Template
 import struct
 import subprocess
 import sys
@@ -624,6 +626,35 @@ def compile_module(
 # ANCHOR_END: driver
 
 
+LICENCE_TEMPLATE = Path(__file__).with_name("LICENCE.template")
+
+
+def write_project(mod: Module, out_dir: Path, project: str, author: str, licence: str) -> None:
+    """Write the generated Vx to out_dir/main.vx, and out_dir/LICENCE from LICENCE.template."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "main.vx").write_text(print_module(mod))
+    text = Template(LICENCE_TEMPLATE.read_text()).substitute(
+        project=project, year=datetime.date.today().year, author=author, license=licence
+    )
+    (out_dir / "LICENCE").write_text(text)
+
+
+def check_project_output() -> None:
+    """emit --out-dir writes the program and a LICENCE with every placeholder filled in."""
+    mod = lower_tail_sum(10)
+    with tempfile.TemporaryDirectory(prefix="mini_vx_project_") as tmp:
+        out = Path(tmp) / "out"
+        write_project(mod, out, "demo", "A. Author", "MIT")
+        licence = (out / "LICENCE").read_text()
+        if "$" in licence or not licence.startswith("demo -- generated Vx source\n"):
+            sys.exit(f"LICENCE has a placeholder left, or no project name:\n{licence}")
+        if "Copyright" not in licence or "A. Author" not in licence or "License: MIT" not in licence:
+            sys.exit(f"LICENCE has no author or license:\n{licence}")
+        if (out / "main.vx").read_text() != print_module(mod):
+            sys.exit("main.vx is not the generated module")
+    print("PASS emit --out-dir writes main.vx and a filled-in LICENCE")
+
+
 # ANCHOR: tests
 def cmd_check_syntax(vxc: Path) -> None:
     # 1. Every AST constructor parses under vxc --action parse-only.
@@ -701,6 +732,10 @@ def main() -> None:
     p_emit = sub.add_parser("emit", help="print generated Vx to stdout")
     p_emit.add_argument("--gpu", action="store_true", help="emit the 2D GPU kernel example")
     p_emit.add_argument("--n", type=int, default=100, help="input for the scalar sum example")
+    p_emit.add_argument("--out-dir", type=Path, help="write main.vx and LICENCE to this folder")
+    p_emit.add_argument("--project", default="mini_vx program", help="project name in LICENCE")
+    p_emit.add_argument("--author", help="copyright holder in LICENCE (needs --out-dir)")
+    p_emit.add_argument("--license", help="license of the generated code (needs --out-dir)")
 
     p_build = sub.add_parser("build", help="compile generated Vx to an executable")
     p_build.add_argument("-o", "--output", type=Path, required=True, help="output executable")
@@ -714,7 +749,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.cmd == "emit":
         mod = lower_scale_kernel(64, 300, 2.0, 1.0) if args.gpu else lower_tail_sum(args.n)
-        print(print_module(mod), end="")
+        if args.out_dir is None:
+            print(print_module(mod), end="")
+            return
+        if not args.author or not args.license:
+            parser.error("emit --out-dir needs --author and --license for the LICENCE file")
+        write_project(mod, args.out_dir, args.project, args.author, args.license)
         return
 
     vxc = find_tool("vxc", args.vxc)
@@ -725,6 +765,7 @@ def main() -> None:
     vx_format = find_tool("vx-format", args.vx_format)
     if args.cmd == "test":
         cmd_test(vxc, vx_format)
+        check_project_output()
         return
 
     mod = lower_scale_kernel(64, 300, 2.0, 1.0) if args.gpu else lower_tail_sum(args.n)
