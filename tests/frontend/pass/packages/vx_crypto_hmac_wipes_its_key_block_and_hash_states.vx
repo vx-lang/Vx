@@ -1,0 +1,85 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir > %t.ll
+// RUN: awk '/^define .*@"Hmac::new"\(/,/^}/' %t.ll | FileCheck %s --check-prefix=NEW
+// RUN: awk '/^define .*@"Hmac\$reset"\(/,/^}/' %t.ll | FileCheck %s --check-prefix=RESET
+// RUN: awk '/^define .*@"Hmac\$finish"\(/,/^}/' %t.ll | FileCheck %s --check-prefix=FINISH
+// RUN: awk '/^define .*@main\(/,/^}/' %t.ll | FileCheck %s --check-prefix=DROP
+// RUN: vxc --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// `Hmac::new` hashes the key block K0 xor ipad (54) and K0 xor opad (92) once, and keeps the two
+// SHA-2 states. These states and the state of the message hold bytes that come from the key. The
+// `drop` of `Sha256` and of `Sha512` wipes a state. The checks read the LLVM IR with no `-O`
+// option, where each function stays whole. Each check reads one function, which `awk` cuts out.
+// - `new` wipes the key block after the two hashes.
+// - `reset` drops the old state of the message, and `finish` drops its clone of the opad state.
+// - The drop of an `Hmac` drops all three states.
+// The last RUN line gives RFC 4231 test case 1 twice, with `reset` between.
+//
+// NEW-LABEL: define {{.*}}@"Hmac::new"(
+// NEW: call {{.*}}@start_with_pad(i32 %0, ptr [[BLOCK:%[0-9]+]], i8 54)
+// NEW: call {{.*}}@start_with_pad(i32 %0, ptr [[BLOCK]], i8 92)
+// NEW: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[BLOCK]])
+//
+// RESET-LABEL: define {{.*}}@"Hmac$reset"(
+// RESET: [[CLONE:%[0-9]+]] = call {{.*}}@"Digest$clone"(
+// RESET: call void @"Sha256$drop"(
+// RESET: call void @"Sha512$drop"(
+// RESET: store {{.*}} [[CLONE]], ptr
+// RESET: ret void
+//
+// FINISH-LABEL: define {{.*}}@"Hmac$finish"(
+// FINISH: call {{.*}}@"Digest$clone"(
+// FINISH: call void @"Sha256$drop"(
+// FINISH: call void @"Sha512$drop"(
+// FINISH: ret
+//
+// DROP-LABEL: define {{.*}}@main(
+// DROP: call void @"Hmac$reset"(ptr [[MAC:%[0-9]+]])
+// DROP: getelementptr {{.*}}, ptr [[MAC]], i32 0, i32 0{{$}}
+// DROP: call void @"Sha256$drop"(
+// DROP: call void @"Sha512$drop"(
+// DROP: getelementptr {{.*}}, ptr [[MAC]], i32 0, i32 1{{$}}
+// DROP: call void @"Sha256$drop"(
+// DROP: call void @"Sha512$drop"(
+// DROP: getelementptr {{.*}}, ptr [[MAC]], i32 0, i32 2{{$}}
+// DROP: call void @"Sha256$drop"(
+// DROP: call void @"Sha512$drop"(
+//
+// OUT: 176 52 76, again 176 52 76
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::hmac;
+
+fn main() -> i32 {
+  let mut key = Vec<Secret<u8>>::new();
+  for _i in 0..20 {
+    key.push(secret(11u8));
+  }
+  // "Hi There"
+  let mut msg = Vec<u8>::new();
+  msg.push(72u8);
+  msg.push(105u8);
+  msg.push(32u8);
+  msg.push(84u8);
+  msg.push(104u8);
+  msg.push(101u8);
+  msg.push(114u8);
+  msg.push(101u8);
+  let mut mac = Hmac::new(HashKind::Sha256, &key.slice(0, key.len()));
+  mac.update(&msg.slice(0, msg.len())).unwrap();
+  let first = mac.finish().unwrap();
+  mac.reset();
+  mac.update(&msg.slice(0, msg.len())).unwrap();
+  let second = mac.finish().unwrap();
+  println!(
+    "{} {} {}, again {} {} {}",
+    first[0].declassify(),
+    first[1].declassify(),
+    first[2].declassify(),
+    second[0].declassify(),
+    second[1].declassify(),
+    second[2].declassify()
+  );
+  return 0;
+}

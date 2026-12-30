@@ -20,9 +20,12 @@
 // `declassify`. SHA-2 has no branch and no index that depends on its input, so the hash takes the
 // same time for each key. Each function that calls `declassify` says so in a comment.
 //
-// The sha2 states in this file hold bytes that come from the key, and `vx_pqc::sha2` has no way
-// to wipe them. The plain buffers that this file makes, and the key block, are wiped.
+// `Hmac::new` hashes K0 xor ipad and K0 xor opad once and keeps the two states, as RFC 2104
+// section 4 suggests. Each message starts from clones of them, so it hashes no key block again.
+// The states hold bytes that come from the key, and the `Drop` of a `vx_pqc::sha2` state wipes
+// them. The plain buffers that this file makes, and the key block, are wiped too.
 //===----------------------------------------------------------------------===//
+import core::clone;
 import core::ct;
 import core::marker;
 import core::slice;
@@ -122,6 +125,20 @@ impl Digest {
   }
 }
 
+// A clone has its own copy of the state, so the next message starts from the hashed key block.
+impl Clone for Digest {
+  fn clone(self : &Digest) -> Digest {
+    match self {
+      Digest::Small(h) => {
+        return Digest::Small(h.clone());
+      }
+      Digest::Big(h) => {
+        return Digest::Big(h.clone());
+      }
+    }
+  }
+}
+
 // The key block K0: the key, then zero bytes up to the block size. A key that is longer than the
 // block gives its hash instead, as RFC 2104 section 2 says.
 // This function declassifies the key for the hash. SHA-2 has no branch and no index on its input,
@@ -164,40 +181,37 @@ fn padded_key(block : &Vec<Secret<u8>>, pad : u8) -> Vec<u8> {
   return out;
 }
 
-// A hash that has taken the first part of the inner message: K0 xor ipad.
-fn start_inner(kind : HashKind, block : &Vec<Secret<u8>>) -> Digest {
+// A hash that has taken K0 xor `pad_byte`: the first block of the inner or of the outer message.
+fn start_with_pad(kind : HashKind, block : &Vec<Secret<u8>>, pad_byte : u8) -> Digest {
   let mut digest = Digest::new(kind);
-  let mut pad = padded_key(block, HMAC_IPAD_BYTE);
+  let mut pad = padded_key(block, pad_byte);
   digest.absorb(&pad.slice(0, pad.len()));
   pad.wipe();
   return digest;
 }
 
-/// An HMAC computation that takes the message in parts. The state holds the key, and the `Drop`
-/// of a state sets the key block to 0.
+/// An HMAC computation that takes the message in parts. The state holds the hashes of the two
+/// padded keys. The `Drop` of each hash wipes it.
 pub struct Hmac {
-  kind : HashKind,
-  // K0, the key padded to the block size.
-  key_block : Vec<Secret<u8>>,
-  // The hash of K0 xor ipad, then the message so far.
+  // The hash after K0 xor ipad, and the hash after K0 xor opad. Each message starts from clones.
+  inner_start : Digest,
+  outer_start : Digest,
+  // A clone of `inner_start` that has taken the message so far.
   inner : Digest,
   finished : bool,
-}
-
-impl Drop for Hmac {
-  fn drop(self : &mut Hmac) -> void {
-    self.key_block.wipe();
-  }
 }
 
 impl Hmac {
   /// A new state for `kind` and `key`. A key can have any length, also 0.
   pub fn new(kind : HashKind, key : &Slice<Secret<u8>>) -> Hmac {
-    let block = make_key_block(kind, key);
-    let inner = start_inner(kind, &block);
+    let mut block = make_key_block(kind, key);
+    let inner_start = start_with_pad(kind, &block, HMAC_IPAD_BYTE);
+    let outer_start = start_with_pad(kind, &block, HMAC_OPAD_BYTE);
+    block.wipe();
+    let inner = inner_start.clone();
     return Hmac {
-      kind : kind,
-      key_block : block,
+      inner_start : inner_start,
+      outer_start : outer_start,
       inner : inner,
       finished : false
     };
@@ -213,19 +227,14 @@ impl Hmac {
   }
 
   /// The tag of the message so far. A second `finish` or an `update` after it gives `Finished`.
-  /// This function has no `declassify` of its own. It calls `padded_key`, which declassifies the
-  /// key block for the outer hash.
   pub fn finish(self : &mut Hmac) -> Result<SecretBytes, HmacError> {
     if self.finished {
       return Result<SecretBytes, HmacError>::Err(HmacError::Finished);
     }
     self.finished = true;
     let mut inner_hash = self.inner.finish();
-    let mut outer = Digest::new(self.kind);
-    let mut pad = padded_key(&self.key_block, HMAC_OPAD_BYTE);
-    outer.absorb(&pad.slice(0, pad.len()));
+    let mut outer = self.outer_start.clone();
     outer.absorb(&inner_hash.slice(0, inner_hash.len()));
-    pad.wipe();
     inner_hash.wipe();
     let mut plain_tag = outer.finish();
     let mut tag : Vec<Secret<u8>> = Vec::with_capacity(plain_tag.len());
@@ -239,7 +248,7 @@ impl Hmac {
   /// Goes back to the state after `new`: the same key and no message. This works also after
   /// `finish`.
   pub fn reset(self : &mut Hmac) -> void {
-    self.inner = start_inner(self.kind, &self.key_block);
+    self.inner = self.inner_start.clone();
     self.finished = false;
   }
 }

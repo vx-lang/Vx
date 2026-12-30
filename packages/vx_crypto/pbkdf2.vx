@@ -21,7 +21,8 @@
 // `copy_plain_bytes`. Only a SHA-2 hash reads those bytes. SHA-2 has no branch and no index on its
 // input, so the hash takes the same time for each value. Nothing else reads them.
 //
-// Each PBKDF2 round hashes the key block again. HMAC does not keep a clone of the hashed key yet.
+// Each round of PBKDF2 starts from clones of the two hashed key blocks that `Hmac` keeps, so a
+// round hashes no key block again.
 //===----------------------------------------------------------------------===//
 import core::ct;
 import core::result;
