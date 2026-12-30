@@ -1048,6 +1048,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "$body_",
     "$call_",
     "$old_",
+    "$entry_",
     "$witness_",
     "$gone_",
     "discarded.",
