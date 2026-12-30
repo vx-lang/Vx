@@ -1,0 +1,124 @@
+// Times the users of `vx_crypto::hmac`: PBKDF2, a streaming `Hmac` with `reset`, and the one-call
+// `hmac`. Each case makes 200,000 HMAC tags in one timed pass over a few small buffers, so it needs
+// no warm-up pass. It prints a CSV line: the case, the number of tags, the time in ns, and a sum of
+// the output bytes. Two builds that compute the same thing print the same sums.
+//
+// results/2026-12-30-xeon/build.sh builds it twice, with two copies of the packages.
+// vx-bench flags: --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc
+import core::ct;
+import core::slice;
+import core::time;
+import std::ct_bytes;
+import std::time;
+import std::vec;
+import vx_crypto::hmac;
+import vx_crypto::pbkdf2;
+
+fn sum_of(v : &SecretBytes) -> u64 {
+  let mut s = 0u64;
+  for i in 0..v.len() {
+    s = s * 131u64 + u64::from(v[i].declassify());
+  }
+  return s;
+}
+
+fn key_of(n : i32) -> Vec<Secret<u8>> {
+  let mut k = Vec<Secret<u8>>::with_capacity(n);
+  for i in 0..n {
+    k.push(secret(((i * 37 + 11) & 255) as u8));
+  }
+  return k;
+}
+
+fn bytes_of(n : i32) -> Vec<u8> {
+  let mut m = Vec<u8>::with_capacity(n);
+  for i in 0..n {
+    m.push(((i * 53 + 3) & 255) as u8);
+  }
+  return m;
+}
+
+// One PBKDF2 key of one block: `rounds` HMAC tags.
+fn run_pbkdf2(kind : HashKind, rounds : i32) -> u64 {
+  let password = key_of(20);
+  let salt = bytes_of(16);
+  let key = pbkdf2(kind, &password.slice(0, password.len()), &salt.slice(0, salt.len()), rounds, output_bytes(kind)).unwrap();
+  return sum_of(&key);
+}
+
+// `tags` tags of a 64-byte message from one `Hmac`, with `reset` before each.
+fn run_reset(kind : HashKind, tags : i32) -> u64 {
+  let key = key_of(32);
+  let msg = bytes_of(64);
+  let mut mac = Hmac::new(kind, &key.slice(0, key.len()));
+  let mut s = 0u64;
+  for _t in 0..tags {
+    mac.reset();
+    mac.update(&msg.slice(0, msg.len())).unwrap();
+    s = s * 7u64 + sum_of(&mac.finish().unwrap());
+  }
+  return s;
+}
+
+// `tags` calls of `hmac` with a 32-byte key and a 64-byte message.
+fn run_one_call(kind : HashKind, tags : i32) -> u64 {
+  let key = key_of(32);
+  let msg = bytes_of(64);
+  let mut s = 0u64;
+  for _t in 0..tags {
+    s = s * 7u64 + sum_of(&hmac(kind, &key.slice(0, key.len()), &msg.slice(0, msg.len())));
+  }
+  return s;
+}
+
+// Case 0 to 5: PBKDF2-SHA-256, PBKDF2-SHA-512, reset SHA-256, reset SHA-512, hmac SHA-256 and
+// hmac SHA-512.
+fn run(case : i32, tags : i32) -> u64 {
+  if case == 0 {
+    return run_pbkdf2(HashKind::Sha256, tags);
+  }
+  if case == 1 {
+    return run_pbkdf2(HashKind::Sha512, tags);
+  }
+  if case == 2 {
+    return run_reset(HashKind::Sha256, tags);
+  }
+  if case == 3 {
+    return run_reset(HashKind::Sha512, tags);
+  }
+  if case == 4 {
+    return run_one_call(HashKind::Sha256, tags);
+  }
+  return run_one_call(HashKind::Sha512, tags);
+}
+
+fn name(case : i32) -> *const i8 {
+  if case == 0 {
+    return "pbkdf2-sha256";
+  }
+  if case == 1 {
+    return "pbkdf2-sha512";
+  }
+  if case == 2 {
+    return "reset-sha256";
+  }
+  if case == 3 {
+    return "reset-sha512";
+  }
+  if case == 4 {
+    return "hmac-sha256";
+  }
+  return "hmac-sha512";
+}
+
+fn main() -> i32 {
+  let tags = 200000;
+  println!("case,tags,total_ns,sum");
+  for case in 0..6 {
+    let start = Instant::now();
+    let s = run(case, tags);
+    let ns = start.elapsed().as_nanos();
+    println!("{},{},{},{}", name(case), tags, ns, s);
+  }
+  return 0;
+}
