@@ -61,16 +61,27 @@ fn bump(c : &mut Counter) -> void
     c.n = c.n + 1;
 }
 
+fn bump_twice(c : &mut Counter) -> void
+    requires c.n < 50
+    ensures c.n == old(c).n + 2
+{
+    bump(c);
+    bump(c);
+}
+
 fn main() -> i32 {
     let mut c = Counter { n : 1 };
-    bump(&mut c);
-    return c.n - 2;
+    bump_twice(&mut c);
+    return c.n - 3;
 }
 ```
 
+At a call, the value of the argument before the call takes the place of `old(..)`. So after each
+call of `bump`, the prover knows the new `c.n`, and it proves the `ensures` of `bump_twice`.
+
 `old(..)` takes the name of one parameter, and the prover reads it only as an integer, such as
 `old(c).n` or `old(k)` for a `mut k : i64`. Anything else, or an `old` in a `requires`, is error
-E8022. A caller gets no fact from an `ensures` with `old(..)` yet.
+E8022.
 
 Verus writes `old(..)` in the same way. Eiffel, Ada (`X'Old`), JML, Dafny, Prusti and Kani also
 use the word `old`.

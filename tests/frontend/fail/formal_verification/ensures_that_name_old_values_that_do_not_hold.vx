@@ -5,8 +5,8 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_caller_of_bump' cannot prove postcondition
 //
 // `old(c).n` is the value of `c.n` where the function starts, not where the prover checks the
-// `ensures`. A call that changes `c` changes `c.n`, but not `old(c).n`. A caller gets no fact
-// from an `ensures` with `old(..)` yet. So the prover refuses each `ensures` below.
+// `ensures`. A call that changes `c` changes `c.n`, but not `old(c).n`. So the prover refuses each
+// `ensures` below.
 
 struct Counter {
   n : i32,

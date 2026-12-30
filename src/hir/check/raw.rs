@@ -2278,6 +2278,7 @@ impl<'a> TypeChecker<'a> {
                 .extend(changed);
             return ty;
         }
+        self.name_the_old_values_at_a_call(expr);
         let args: &[Expr] = match &*expr {
             Expr::FunctionCall(fc) => &fc.args,
             Expr::MethodCall(m) => &m.args,

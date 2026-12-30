@@ -1701,6 +1701,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|e| !expr_mentions(e, "return"))
             .filter(names_a_changed_parameter)
             .filter(|e| !unusable.iter().any(|p| expr_mentions(e, p)))
+            .filter_map(|e| self.with_the_old_values_of_the_call(&e, call, params))
             .map(|e| hir::prover::substitute_names(&e, &names))
             .filter(hir::prover::is_modelled)
             .collect();
@@ -1756,13 +1757,14 @@ impl<'a> TypeChecker<'a> {
         let facts: Vec<_> = ensures
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            .map(|e| {
+            .filter_map(|e| {
                 let typed = self.typed_callee_contract(
                     e,
                     params,
                     return_type,
                     crate::hir::check::range_quantifiers::ClauseUse::Fact,
                 );
+                let typed = self.with_the_old_values_of_the_call(&typed, call, params)?;
                 let typed = crate::hir::check::reference_places::read_through_borrowed_arguments(
                     &typed,
                     &param_names,
@@ -1770,7 +1772,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 let at_call = hir::prover::substitute_names(&typed, &names);
                 // An argument `r` after `let r = &x;` gives `*r`, which is `x`.
-                self.read_through_references_in(&at_call).unwrap_or(at_call)
+                Some(self.read_through_references_in(&at_call).unwrap_or(at_call))
             })
             .filter(hir::prover::is_modelled)
             .filter(|e| {
@@ -4858,7 +4860,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The parameters, return type and `ensures` that the declaration of `name` states.
     #[allow(clippy::type_complexity)]
-    fn declared_callee(
+    pub(crate) fn declared_callee(
         &self,
         call: &FunctionCallExpr,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
