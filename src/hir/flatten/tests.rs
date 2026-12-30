@@ -2083,7 +2083,7 @@ fn indirect_call_borrow_materializes_its_argument() {
     );
 
     let registry = registry_of("");
-    let uses = analyze_local_uses(&function.body, &function.locals, &registry);
+    let uses = analyze_local_uses(&function.body, &registry);
 
     assert!(
         uses.materialized.contains(&local_named(&function, "x")),
@@ -2098,7 +2098,7 @@ fn indirect_call_reference_argument_escapes_its_place_binding() {
     );
 
     let registry = registry_of("");
-    let uses = analyze_local_uses(&function.body, &function.locals, &registry);
+    let uses = analyze_local_uses(&function.body, &registry);
 
     assert!(
         !uses.place_bindings.contains(&local_named(&function, "r")),
@@ -3076,11 +3076,11 @@ fn borrow_memref_slot(name: &str, ty: LoweredTy) {
     lowerer
         .scope
         .insert(local, Binding::Slot { reg: slot.reg, ty });
+    let mut use_of =
+        crate::syntax::IdentifierExpr::new(name.into(), crate::syntax::Span::default());
+    use_of.local = Some(local);
     let borrow = Expr::Borrow(crate::syntax::BorrowExpr::new(
-        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
-            name.into(),
-            crate::syntax::Span::default(),
-        ))),
+        Box::new(Expr::Identifier(use_of)),
         false,
         crate::syntax::Span::default(),
     ));
@@ -4868,7 +4868,7 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
         elem: ElementType::U32,
         lanes: 4,
     };
-    // The uses below have no IDs, so they find these locals by their names.
+    // The uses below hold the IDs of these locals.
     let vector_local = lowerer.declare(&"vector".into(), Some(crate::syntax::LocalId(0)), None);
     let scalar_local = lowerer.declare(&"scalar".into(), Some(crate::syntax::LocalId(1)), None);
     lowerer.scope.insert(
@@ -4886,10 +4886,15 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
         }),
     );
     let id = |name: &str| {
-        Box::new(Expr::Identifier(crate::syntax::IdentifierExpr::new(
-            name.into(),
-            crate::syntax::Span::default(),
-        )))
+        let mut use_of =
+            crate::syntax::IdentifierExpr::new(name.into(), crate::syntax::Span::default());
+        // `unknown` names no local, so its use holds no ID.
+        use_of.local = match name {
+            "vector" => Some(vector_local),
+            "scalar" => Some(scalar_local),
+            _ => None,
+        };
+        Box::new(Expr::Identifier(use_of))
     };
     let mut product = crate::syntax::BinaryOpExpr::new(
         id(lhs),
@@ -4909,7 +4914,7 @@ fn a_vector_on_either_side_of_a_product_gives_its_type(#[case] lhs: &str, #[case
 
 fn local_uses(func: &Function) -> LocalUses {
     let registry = registry_of("enum Option<T> { Some(T), None } enum Color { Red, Blue }");
-    analyze_local_uses(&func.body, &func.locals, &registry)
+    analyze_local_uses(&func.body, &registry)
 }
 
 #[test]
@@ -5155,4 +5160,47 @@ fn the_escape_walk_visits_range_transfer_autodiff_and_inline_mlir() {
             "`x` in {what} gets an address"
         );
     }
+}
+
+/// A drop of a variable reaches the flattener with the variable's ID. A drop with no ID stops
+/// it, rather than freeing whichever variable its name finds.
+#[test]
+#[should_panic(expected = "the drop of `t` holds no local")]
+fn a_drop_with_no_local_stops_the_flattener() {
+    lower_with_registry_after(
+        "fn f() -> i64 { let t = Tensor<f32, [4]>::fill(1.0); return 1; }",
+        "f",
+        |f| {
+            let mut found = false;
+            for s in &mut f.body {
+                if let Statement::Drop(d) = s {
+                    if d.name.as_ref() == "t" && d.expr.is_none() {
+                        d.local = None;
+                        found = true;
+                    }
+                }
+            }
+            assert!(found, "the checker drops `t`");
+        },
+    );
+}
+
+/// A use reaches the flattener with the ID of its variable. A use with no ID finds no variable,
+/// so the flattener declines the function, rather than finding a variable by the use's name.
+#[test]
+fn a_use_with_no_local_finds_no_variable() {
+    let src = "fn f(x : i64) -> i64 { return x; }";
+    let (lowered, _) = lower_with_registry(src, "f");
+    assert!(lowered, "the function lowers when its use holds the ID");
+    let (lowered, _) = lower_with_registry_after(src, "f", |f| {
+        let Some(Statement::Return(crate::syntax::ReturnStmt {
+            expr: Some(Expr::Identifier(x)),
+            ..
+        })) = f.body.last_mut()
+        else {
+            panic!("the body ends with `return x`");
+        };
+        x.local = None;
+    });
+    assert!(!lowered, "a use with no ID found a variable");
 }
