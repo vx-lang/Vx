@@ -220,22 +220,6 @@ pub(crate) fn stamp_dim_literals(expr: &mut Expr) {
 /// is written as two.
 const SHIFT_PRECEDENCE: u8 = 65;
 
-/// Find a repeated binding before tuple matching rewrites one arm into several scopes.
-fn duplicate_binding<'p>(
-    pattern: &'p Pattern,
-    seen: &mut HashSet<&'p crate::symbol::Symbol>,
-) -> Option<&'p crate::symbol::Symbol> {
-    match pattern {
-        Pattern::Identifier(name, _) if !seen.insert(name) => Some(name),
-        Pattern::EnumVariant {
-            payload: Some(parts),
-            ..
-        }
-        | Pattern::Tuple(parts) => parts.iter().find_map(|part| duplicate_binding(part, seen)),
-        _ => None,
-    }
-}
-
 impl<'a> Parser<'a> {
     pub(crate) fn parse_expr(&mut self) -> ParseResult<'a, Expr> {
         self.parse_binary_expr(0)
@@ -579,6 +563,14 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_pattern(&mut self) -> ParseResult<'a, Pattern> {
+        self.parse_pattern_with_bindings(&mut HashSet::new())
+    }
+
+    /// Check repeated names before tuple matching splits an arm into several scopes.
+    fn parse_pattern_with_bindings(
+        &mut self,
+        bindings: &mut HashSet<crate::symbol::Symbol>,
+    ) -> ParseResult<'a, Pattern> {
         if self.match_token(&TokenType::Identifier("_")) {
             return Ok(Pattern::Wildcard);
         }
@@ -588,7 +580,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut elements = Vec::new();
                 while !self.check(&TokenType::RightParen) {
-                    elements.push(self.parse_pattern()?);
+                    elements.push(self.parse_pattern_with_bindings(bindings)?);
                     if !self.match_token(&TokenType::Comma) {
                         break;
                     }
@@ -664,7 +656,7 @@ impl<'a> Parser<'a> {
                         let mut p = Vec::new();
                         if !self.check(&TokenType::RightParen) {
                             loop {
-                                p.push(self.parse_pattern()?);
+                                p.push(self.parse_pattern_with_bindings(bindings)?);
                                 if !self.match_token(&TokenType::Comma) {
                                     break;
                                 }
@@ -681,15 +673,23 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     // A name with no `::Variant`, printed the way a type prints.
-                    let name = match type_args {
+                    let name: crate::symbol::Symbol = match type_args {
                         Some(args) => Type::GenericInstance(
                             Box::new(Type::Struct(enum_name.into(), None)),
                             args,
                         )
                         .to_string(),
                         None => enum_name,
-                    };
-                    Ok(Pattern::Identifier(name.into(), None))
+                    }
+                    .into();
+                    // The formatter records syntax even when a name is repeated.
+                    if self.recorder.is_none() && !bindings.insert(name.clone()) {
+                        return Err(self.error_at(
+                            &token,
+                            &format!("this match pattern binds `{name}` more than once"),
+                        ));
+                    }
+                    Ok(Pattern::Identifier(name, None))
                 }
             }
             _ => Err(self.error(&format!("Unexpected token in pattern: {:?}", token.kind))),
@@ -1212,15 +1212,6 @@ impl<'a> Parser<'a> {
                 let arm_token = self.peek().clone();
                 let arm_start = self.pos;
                 let pattern = self.parse_pattern()?;
-                // The formatter records syntax even for a program with duplicate bindings.
-                if self.recorder.is_none() {
-                    if let Some(name) = duplicate_binding(&pattern, &mut HashSet::new()) {
-                        return Err(self.error_at(
-                            &arm_token,
-                            &format!("this match pattern binds `{name}` more than once"),
-                        ));
-                    }
-                }
                 self.consume(&TokenType::FatArrow, "Expected '=>' after pattern")?;
                 let mut body = Vec::new();
                 if self.match_token(&TokenType::LeftBrace) {

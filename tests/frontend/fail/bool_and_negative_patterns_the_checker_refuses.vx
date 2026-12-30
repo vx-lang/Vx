@@ -72,7 +72,7 @@ fn minus_one_on_a_u8(n : u8) -> i32 {
 
 fn true_in_a_payload(o : Option<bool>) -> i32 {
   match o {
-    // CHECK: Error[E3050] at {{.*}}bool_and_negative_patterns_the_checker_refuses.vx:[[@LINE+1]]:5: a payload of `Some` can be matched only by a name or `_`
+    // CHECK: Error[E3050] at {{.*}}bool_and_negative_patterns_the_checker_refuses.vx:[[@LINE+1]]:5: a payload pattern of `Some` can hold only names
     Option::Some(true) => {
       return 1;
     }

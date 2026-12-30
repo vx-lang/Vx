@@ -1061,6 +1061,16 @@ pub fn mangle_method(
     )
 }
 
+/// The largest tuple defined by `core::tuple`.
+pub(crate) const MAX_TUPLE: usize = 6;
+
+/// The number of elements in a tuple type named `Tuple2` through `Tuple6`.
+pub(crate) fn tuple_arity(name: &str) -> Option<usize> {
+    let suffix = name.strip_prefix("Tuple")?;
+    let arity = suffix.parse().ok()?;
+    (!suffix.starts_with(['0', '+']) && (2..=MAX_TUPLE).contains(&arity)).then_some(arity)
+}
+
 impl Type {
     /// The element types of a tuple, also when matched through a reference.
     pub fn tuple_elements(&self) -> Option<&[Type]> {
@@ -1074,14 +1084,7 @@ impl Type {
         let Type::Struct(name, _) = base.as_ref() else {
             return None;
         };
-        match name.as_ref() {
-            "Tuple2" if args.len() == 2 => Some(args),
-            "Tuple3" if args.len() == 3 => Some(args),
-            "Tuple4" if args.len() == 4 => Some(args),
-            "Tuple5" if args.len() == 5 => Some(args),
-            "Tuple6" if args.len() == 6 => Some(args),
-            _ => None,
-        }
+        (tuple_arity(name)? == args.len()).then_some(args)
     }
 
     /// A tuple pattern projects through every borrow of the tuple. An element is mutable

@@ -246,7 +246,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The largest tuple, as the number of `core::tuple`'s last struct, `Tuple6`.
-    pub(crate) const MAX_TUPLE: usize = 6;
+    pub(crate) const MAX_TUPLE: usize = crate::syntax::types::MAX_TUPLE;
 
     /// The struct `(a, b, ..)` stands for: `Tuple2` for a pair, and so on.
     pub(crate) fn tuple_struct(&mut self, arity: usize) -> ParseResult<'a, String> {

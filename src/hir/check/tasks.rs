@@ -2094,7 +2094,9 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
             payload: Some(ps), ..
         }
         | Pattern::Tuple(ps) => ps.iter().any(|p| pattern_binds(p, name)),
-        _ => false,
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::EnumVariant { payload: None, .. } => {
+            false
+        }
     }
 }
 

@@ -5454,8 +5454,8 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
 }
 
 /// The type of the payload at `position` of the variant `vn` of the enum `en`.
-/// Prefer the matched value's type arguments. The pattern can still name generic parameters
-/// after the scrutinee type has been monomorphized.
+/// The matched value's type arguments come first. A copy of a generic function for a specific
+/// type can still write `T` in its pattern, while the matched value has the actual type.
 pub(crate) fn variant_payload_type(
     gen: &MeliorGenerator<'_>,
     en: &str,

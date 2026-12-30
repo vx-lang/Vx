@@ -1430,7 +1430,9 @@ impl<'a> TypeChecker<'a> {
                         .zip(&types)
                         .any(|(p, t)| self.pattern_moves(p, t))
                 }),
-            _ => false,
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => false,
         }
     }
 
@@ -1513,8 +1515,8 @@ impl<'a> TypeChecker<'a> {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3050,
                 format!(
-                    "a payload of `{variant}` can be matched only by a name or `_`, or a tuple of these; a value or \
-                     variant inside it is not tested, so the arm would be taken for any payload. \
+                    "a payload pattern of `{variant}` can hold only names, `_` and tuples of these. \
+                     The compiler does not test a value or a variant inside a payload. \
                      Bind the payload to a name and test it in the arm"
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
@@ -1625,7 +1627,7 @@ impl<'a> TypeChecker<'a> {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E3009,
                     format!(
-                        "wrong number of payload patterns for `{pattern_enum}::{variant}` (expected {expected}, got {given})"
+                        "this pattern has {given} payload patterns, but `{pattern_enum}::{variant}` has {expected}"
                     ),
                     at,
                 );
@@ -1869,7 +1871,9 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            _ => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 
@@ -1941,7 +1945,10 @@ impl<'a> TypeChecker<'a> {
                     self.check_tuple_patterns(part, &part_ty, span);
                 }
             }
-            _ => {}
+            Pattern::Wildcard
+            | Pattern::Identifier(..)
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 
@@ -2010,7 +2017,10 @@ impl<'a> TypeChecker<'a> {
                     *payloads = None;
                 }
             }
-            _ => {}
+            Pattern::Wildcard
+            | Pattern::Tuple(_)
+            | Pattern::Identifier(..)
+            | Pattern::Literal(_) => {}
         }
     }
 

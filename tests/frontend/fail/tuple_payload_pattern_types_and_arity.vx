@@ -69,7 +69,7 @@ fn reference_element_type(value : &Value) -> i32 {
 
 fn still_refuses_inner_tests(value : Value) -> void {
   match value {
-    // CHECK-DAG: Error[E3050]{{.*}}a payload of `Pair` can be matched only by a name or `_`
+    // CHECK-DAG: Error[E3050]{{.*}}a payload pattern of `Pair` can hold only names
     Value::Pair((3, _)) => {},
     _ => {}
   }
