@@ -4309,8 +4309,11 @@ impl<'a> TypeChecker<'a> {
                 Expr::Borrow(b) => {
                     if part == ValuePart::Into {
                         if let Some((root, path)) = Self::extract_base_and_path(&b.expr) {
-                            if path.is_empty() || !self.is_reference_variable(&root.as_str().into())
-                            {
+                            let through_a_reference = crate::hir::places::root_use(&b.expr)
+                                .is_some_and(|r| {
+                                    self.is_reference_var(&self.borrowed_var_of_use(r))
+                                });
+                            if path.is_empty() || !through_a_reference {
                                 places.push((root, path));
                             }
                         }

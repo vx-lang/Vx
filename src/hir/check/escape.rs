@@ -1709,16 +1709,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Is `name` a reference or pointer, so that storing through it reaches memory this
-    /// function does not own?
-    pub(crate) fn is_reference_variable(&self, name: &crate::symbol::Symbol) -> bool {
-        matches!(
-            self.lookup(name.as_ref()).map(|(t, _)| t),
-            Some(Type::Ref(..)) | Some(Type::Borrow { .. }) | Some(Type::Pointer(..))
-        )
+    /// Is the variable `var` a reference or pointer, so that storing through it reaches memory
+    /// this function does not own? This finds the variable by its ID. A name with no ID names no
+    /// variable, so the answer is no.
+    pub(crate) fn is_reference_var(&self, var: &crate::hir::borrow_cx::BorrowedVar) -> bool {
+        var.local.is_some() && self.is_reference_use(&var.as_use())
     }
 
-    /// [`Self::is_reference_variable`] for the variable of the use `id`.
+    /// [`Self::is_reference_var`] for the variable of the use `id`.
     pub(crate) fn is_reference_use(&self, id: &IdentifierExpr) -> bool {
         matches!(
             self.type_of_local(id),
