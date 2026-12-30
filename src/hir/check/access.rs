@@ -1696,40 +1696,38 @@ impl<'a> TypeChecker<'a> {
             return false;
         };
 
-        if let Some((lower, upper)) = self.index_bounds(idx, &env) {
-            if let Some(largest) = upper {
-                if largest >= extent || largest < 0 {
-                    let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
-                    let message = match idx {
-                        Expr::Identifier(id) if !constant => format!(
-                            "index `{}` can be {largest}, which is out of range: this dimension has \
-                             {extent} elements",
-                            id.name
-                        ),
-                        _ => {
-                            format!(
-                                "index {largest} is out of range: this dimension has {extent} elements"
-                            )
-                        }
-                    };
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E8003,
-                        message,
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
-                    );
-                    return true;
-                }
-
-                let unsigned = matches!(
-                    self.operand_type_without_diagnostics(idx),
-                    Type::Scalar(elem) if elem.is_unsigned_int()
+        if let Some((lower, Some(largest))) = self.index_bounds(idx, &env) {
+            if largest >= extent || largest < 0 {
+                let constant = matches!(self.eval_expr(idx, &env), Some(Value::Int(_)));
+                let message = match idx {
+                    Expr::Identifier(id) if !constant => format!(
+                        "index `{}` can be {largest}, which is out of range: this dimension has \
+                         {extent} elements",
+                        id.name
+                    ),
+                    _ => {
+                        format!(
+                            "index {largest} is out of range: this dimension has {extent} elements"
+                        )
+                    }
+                };
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E8003,
+                    message,
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(ix_span)),
                 );
-                if (lower.is_some_and(|smallest| smallest >= 0) || unsigned)
-                    && self.active_topology == Topology::CPU
-                {
-                    *proved_in_range = true;
-                    return false;
-                }
+                return true;
+            }
+
+            let unsigned = matches!(
+                self.operand_type_without_diagnostics(idx),
+                Type::Scalar(elem) if elem.is_unsigned_int()
+            );
+            if (lower.is_some_and(|smallest| smallest >= 0) || unsigned)
+                && self.active_topology == Topology::CPU
+            {
+                *proved_in_range = true;
+                return false;
             }
         }
 
