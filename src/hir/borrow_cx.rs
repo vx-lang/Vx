@@ -130,7 +130,7 @@ pub(crate) struct BorrowCx {
     /// The reference parameters through which a call stored a borrow. The caller can read the
     /// stored reference after the function returns, so their borrows never end. Reset per
     /// function.
-    pub(crate) held_until_return: HashSet<String>,
+    pub(crate) held_until_return: HashSet<Holder>,
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(BorrowedVar, BorrowRecord)>,
     /// The variable of `r = if .. { .. } else { .. }` whose old borrows end in each branch
@@ -559,7 +559,7 @@ impl BorrowCx {
     fn variable_used_after_in(&self, holder: &Holder, blocks: usize) -> bool {
         let name = holder.name.as_str();
         self.is_running_task(name)
-            || self.held_until_return.contains(name)
+            || self.held_until_return.contains(holder)
             || self.is_field_value(holder)
             || self.drops.drop_reads_borrows(holder)
             || self.used_after_in(holder, blocks)
@@ -635,7 +635,7 @@ impl BorrowCx {
     fn carried_borrow_live(&self, holder: &Holder, root: usize) -> bool {
         let name = holder.name.as_str();
         if self.is_running_task(name)
-            || self.held_until_return.contains(name)
+            || self.held_until_return.contains(holder)
             || self.drops.drop_reads_borrows(holder)
         {
             return true;
@@ -1121,15 +1121,6 @@ impl BorrowCx {
             .get(base)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// Every holder that has borrowed a variable named `name`, for a holder with no ID: the
-    /// handle of a task.
-    pub(crate) fn borrowers_of_any_named(&self, name: &str) -> Vec<Holder> {
-        (self.borrowers_ever.iter())
-            .filter(|(base, _)| base.name.as_ref() == name)
-            .flat_map(|(_, s)| s.iter().cloned())
-            .collect()
     }
 
     pub(crate) fn has_borrowed(&self, base: &BorrowedVar, holder: &Holder) -> bool {

@@ -970,9 +970,7 @@ impl<'a> TypeChecker<'a> {
         let never_read = !self.traffic.consumed_by_transfer
             && match self.current_assignment_target.name() {
                 Some(name) => {
-                    let local = (self.current_let_local.as_ref())
-                        .filter(|(n, _)| n.as_ref() == name)
-                        .map(|(_, l)| *l);
+                    let local = self.current_assignment_target.local();
                     !self.borrow.is_variable_ever_read(name, local)
                 }
                 None => false,
@@ -1824,8 +1822,11 @@ impl<'a> TypeChecker<'a> {
         let copies_a_borrow = !t.is_async && matches!(&*t.expr, Expr::Borrow(_));
         let before = copies_a_borrow.then(|| {
             let target = self.current_assignment_target.clone();
-            if let AssignmentTarget::BorrowHolder { name, .. } = &target {
-                self.current_assignment_target = AssignmentTarget::ValueOnly(name.clone());
+            if let AssignmentTarget::BorrowHolder { name, local, .. } = &target {
+                self.current_assignment_target = AssignmentTarget::ValueOnly {
+                    name: name.clone(),
+                    local: *local,
+                };
             }
             (target, self.borrow.snapshot())
         });
