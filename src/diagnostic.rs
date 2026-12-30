@@ -244,7 +244,7 @@ pub enum DiagnosticCode {
     E3007,
     /// Enum payload type mismatch
     E3008,
-    /// Enum payload arity mismatch
+    /// An enum constructor or pattern has the wrong number of payload parts.
     E3009,
     /// Function argument count mismatch
     E3010,

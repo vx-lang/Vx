@@ -114,7 +114,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3006`](/errors/E3006/) | Type mismatch in logical operation |
 | [`E3007`](/errors/E3007/) | If branch type mismatch |
 | [`E3008`](/errors/E3008/) | Enum payload type mismatch |
-| [`E3009`](/errors/E3009/) | Enum payload arity mismatch |
+| [`E3009`](/errors/E3009/) | An enum constructor or pattern has the wrong number of payload parts. |
 | [`E3010`](/errors/E3010/) | Function argument count mismatch |
 | [`E3011`](/errors/E3011/) | An `as` cast between two types that it does not convert, such as from an integer or a float to `bool`. Rust refuses the same casts. A comparison such as `x != 0` says which values count as true. |
 | [`E3012`](/errors/E3012/) | Type mismatch in struct field initialization |

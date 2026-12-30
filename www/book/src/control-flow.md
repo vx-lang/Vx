@@ -208,6 +208,7 @@ fn main() -> i32 {
 ```
 
 A `match` on a reference gives each name in a pattern a reference to its part of the value.
+This includes names inside a tuple in an enum payload.
 Through a `&mut`, an arm can change that part in place. To get a copy of each part instead,
 match on `*o`.
 
