@@ -364,9 +364,8 @@ uses SHA-512 from `vx_pqc`.
   buffers before return. `Blake2b`, `Blake2s`, `Blake2Xb`, and `Blake2Xs` wipe their state words
   and buffers in `finish` and in `Drop`. `Ed25519PrivateKey` wipes its seed and prefix and `Scalar`
   wipes its bytes in `Drop`, and IR tests check these wipes and the temporary buffers of signing.
-  The `Sha512` states of `vx_pqc` keep the seed, the prefix, and the nonce digest after signing,
-  because `vx_pqc::sha2` cannot wipe them yet (#6087). With the public signature, the nonce digest
-  gives the secret scalar. The `Point` and `Fe` copies on the stack are not wiped.
+  The `Drop` of a `Sha512` state of `vx_pqc` wipes the seed, the prefix and the nonce digest, and
+  its `compress` wipes its schedule. The `Point` and `Fe` copies on the stack are not wiped.
 - **Ed25519 constant time.** Signing multiplies the base point with signed 4-bit digits and picks
   each table entry with a `Choice` over all 8 entries. An IR test checks that this path calls no
   `declassify`. Another test counts the `declassify` calls in each Ed25519 module, so a new

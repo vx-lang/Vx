@@ -12,9 +12,14 @@
 //
 // FIPS 180-4 reads the bits of a byte from the highest bit. A message whose length is not a whole
 // number of bytes ends with `finish_bits`.
+//
+// The block, the state and the schedule `w` of `compress` can hold bytes of a key, as in HMAC and
+// Ed25519. So `compress` wipes `w` before it returns, and the `Drop` of `Sha256` and `Sha512` wipes
+// the state and the block. `wipe` of `core::reset` writes zeros that the optimizer keeps.
 //===----------------------------------------------------------------------===//
 import core::convert;
 import core::num;
+import core::reset;
 import core::slice;
 import std::vec;
 
@@ -99,6 +104,13 @@ pub struct Sha256 {
   finished : bool,
 }
 
+impl Drop for Sha256 {
+  fn drop(self : &mut Sha256) -> void {
+    self.h.wipe();
+    self.block.wipe();
+  }
+}
+
 impl Sha256 {
   // A hash whose first hash value is at `first` in SHA256_STARTS.
   fn start(first : i32, out : i32) -> Sha256 {
@@ -107,7 +119,12 @@ impl Sha256 {
       h[i] = SHA256_STARTS[first + i];
     }
     return Sha256 {
-      h : h, block : Tensor<u8, [64]>::new(), pos : 0, bytes : 0u64, out : out, finished : false
+      h : h,
+      block : Tensor<u8, [64]>::new(),
+      pos : 0,
+      bytes : 0u64,
+      out : out,
+      finished : false
     };
   }
 
@@ -166,6 +183,7 @@ impl Sha256 {
     self.h[7] = self.h[7].wrapping_add(h);
     self.bytes = self.bytes + 64u64;
     self.pos = 0;
+    w.wipe();
   }
 
   /// Adds the bytes of `data` to the message. A message can come in several parts.
@@ -241,6 +259,13 @@ pub struct Sha512 {
   finished : bool,
 }
 
+impl Drop for Sha512 {
+  fn drop(self : &mut Sha512) -> void {
+    self.h.wipe();
+    self.block.wipe();
+  }
+}
+
 impl Sha512 {
   // A hash whose first hash value is at `first` in SHA512_STARTS.
   fn start(first : i32, out : i32) -> Sha512 {
@@ -249,7 +274,12 @@ impl Sha512 {
       h[i] = SHA512_STARTS[first + i];
     }
     return Sha512 {
-      h : h, block : Tensor<u8, [128]>::new(), pos : 0, bytes : 0u64, out : out, finished : false
+      h : h,
+      block : Tensor<u8, [128]>::new(),
+      pos : 0,
+      bytes : 0u64,
+      out : out,
+      finished : false
     };
   }
 
@@ -321,6 +351,7 @@ impl Sha512 {
     self.h[7] = self.h[7].wrapping_add(h);
     self.bytes = self.bytes + 128u64;
     self.pos = 0;
+    w.wipe();
   }
 
   /// Adds the bytes of `data` to the message. A message can come in several parts.

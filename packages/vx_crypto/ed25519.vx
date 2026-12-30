@@ -22,11 +22,10 @@
 // - On the signing path, the seed, the secret scalar, the nonce prefix, the nonce scalar `r`,
 //   and the temporary vectors `encoded_r_sec`, `encoded_s_sec` and `sig_sec` stay `Secret` or
 //   `SecretBytes`. `Drop` or an explicit `wipe` clears them before return.
-// - Two kinds of secret state are not wiped yet:
-//   - The `Sha512` hashers `hs` and `mh` keep the seed, the nonce prefix and the nonce digest
-//     in their internal state, because `vx_pqc::sha2` cannot wipe a `Sha512` state yet
-//     (vx-lang/Vx#6087). With the public signature, the nonce digest gives the secret scalar.
-//   - The `Point` and `Fe` values on the stack inside `point_scalar_base_mult` are not wiped.
+// - The `Sha512` hashers `hs` and `mh` hold the seed, the nonce prefix and the nonce digest. With
+//   the public signature, the nonce digest gives the secret scalar. So the `Drop` of `Sha512`
+//   wipes its state and its block, and its `compress` wipes its schedule.
+// - Not wiped yet: the `Point` and `Fe` values on the stack inside `point_scalar_base_mult`.
 // - `vx_pqc::sha2::Sha512` takes plain bytes, so `sha512_absorb_secret` declassifies secret
 //   inputs only at `absorb` and wipes its plain buffer immediately. SHA-512 has no branch and
 //   no index that depends on its input. `sha512_finish_secret` wraps the digest in `SecretBytes`
