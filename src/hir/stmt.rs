@@ -4019,7 +4019,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         if self.writes_through_a_raw_pointer(lhs) {
-            self.end_the_facts_that_a_raw_pointer_can_change();
+            self.end_the_facts_that_a_raw_pointer_write_can_change(lhs);
         }
         self.add_facts(new_fact);
         self.add_facts(field_fact.flatten());

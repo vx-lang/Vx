@@ -161,7 +161,7 @@ impl TypeChecker<'_> {
 
     /// The receiver and the other arguments of `call`, when it calls the method `method` of the
     /// `Vec` of the standard library.
-    fn vec_method_receiver<'e>(
+    pub(crate) fn vec_method_receiver<'e>(
         &self,
         call: &'e Expr,
         method: &str,

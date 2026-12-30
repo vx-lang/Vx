@@ -1348,6 +1348,7 @@ impl<'a> TypeChecker<'a> {
     /// Ends each prover fact and each pointer fact about `var`. A prover fact becomes `0 == 0` in
     /// its place, so the truncation of the facts at the end of a scope keeps its meaning.
     pub(crate) fn neutralize_facts_of(&mut self, var: &crate::hir::prover::Var) {
+        self.pointer_facts_elements_can_move(var);
         self.pointer_facts.forget_var(var);
         self.forget_value_facts_about(var);
     }
@@ -1768,19 +1769,68 @@ impl<'a> TypeChecker<'a> {
     /// with a call that gets more than numbers ends too, because the next proof reads the
     /// elements again through the call. `v.len` stays.
     pub(crate) fn end_the_facts_that_a_raw_pointer_can_change(&mut self) {
+        self.end_the_parts_of_facts_that(&|_, _| true);
+    }
+
+    /// The write to `place` through a raw pointer ends the facts that it can change. When the
+    /// pointer can point only into the memory of some local variables, as `p` after
+    /// `let p = u.as_mut_ptr();` can, the facts about other tensors and `Vec`s stay.
+    pub(crate) fn end_the_facts_that_a_raw_pointer_write_can_change(&mut self, place: &Expr) {
+        match self.variables_a_raw_pointer_write_can_reach(place) {
+            Some(vars) => {
+                self.end_the_parts_of_facts_that(&|c, part| c.can_read_the_memory_of(part, &vars))
+            }
+            None => self.end_the_facts_that_a_raw_pointer_can_change(),
+        }
+    }
+
+    /// Ends each part of a fact that reads what a raw pointer can change, and for which `also`
+    /// is true.
+    fn end_the_parts_of_facts_that(&mut self, also: &dyn Fn(&Self, &Expr) -> bool) {
         let ended = Fact::new(no_fact());
         for at in 0..self.consteval.constraints.len() {
             let Some(fact) = self.consteval.constraints.get(at) else {
                 continue;
             };
             let elements = self.vec_reads_as_elements(fact);
-            let stays = |part: &Expr| !self.reads_what_a_raw_pointer_can_change(part);
+            let stays =
+                |part: &Expr| !self.reads_what_a_raw_pointer_can_change(part) || !also(self, part);
             if stays(&elements) {
                 continue;
             }
             let kept = parts_that_stay(&elements, &stays).map_or_else(|| ended.clone(), Fact::new);
             self.consteval.constraints.set(at, kept);
         }
+    }
+
+    /// Whether the part `part` of a fact can read the memory of one of `vars`. It can when it
+    /// names one of them, or a name that is no local variable, such as `*r` of a parameter. It
+    /// can also when it names a variable that can hold an address, such as a reference or a
+    /// struct: only a number, a tensor and a `Vec` of numbers cannot. A call in a fact reads only
+    /// what its arguments name.
+    fn can_read_the_memory_of(&self, part: &Expr, vars: &[crate::hir::prover::Var]) -> bool {
+        // A generic `T` can be a reference.
+        let number =
+            |ty: &Type| matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_)));
+        let holds_no_address = |ty: &Type| match ty {
+            Type::Tensor(..) => true,
+            _ if number(ty) => true,
+            _ => {
+                self.is_the_vec_type_of_std(ty)
+                    && matches!(ty.nominal_with_args(), Some((_, [t])) if number(t))
+            }
+        };
+        let mut reads = false;
+        crate::syntax::visit_expr(part, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                reads |= !id.name.starts_with('$')
+                    && (vars.iter().any(|v| expr_can_name(e, v))
+                        || self
+                            .lookup_local(id)
+                            .is_none_or(|(ty, _)| !holds_no_address(ty)));
+            }
+        });
+        reads
     }
 
     /// Whether `e` reads an element, reads through a pointer, names a whole tensor or `Vec`, as
