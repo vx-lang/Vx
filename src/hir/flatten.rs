@@ -7425,6 +7425,35 @@ impl<'r> Lowerer<'r> {
         self.lower_expr(arg).map(|value| (value, false))
     }
 
+    /// Lower `arg` to the value that a function with the parameter type `param` takes. A direct
+    /// call and a call through a function value or a closure both use it.
+    fn prepare_call_arg(&mut self, arg: &Expr, param: Option<&Type>) -> Lowered<Val> {
+        // A closure literal passed where a nominal `ClosureK` is expected (`.map(adder)`) is
+        // adapted to the `{ env, func }` fat struct; any other argument lowers normally.
+        // The adapted value is already loaded, although the checker wrote the closure as a
+        // struct literal (`Closure_1 { k }`).
+        let (v, adapted) = self.lower_call_arg(arg, param)?;
+        // A construction (`Option<i32>::Some(7)`, `Pair { .. }`) lowers to its slot, and the
+        // callee takes the aggregate by value: load it off the slot here, the load a nested
+        // construction gets in `lower_struct_init`.
+        let v = if !adapted && construction_tail(arg) && matches!(v.ty, LoweredTy::Aggregate(_)) {
+            let ty = v.ty.clone();
+            self.emit_typed(Opcode::SlotLoad, v.reg, Register(0), ty, 0)
+        } else {
+            v
+        };
+        // A tensor taken by value belongs to the function it is given to, so a number for one
+        // goes into a new buffer, which that function frees.
+        let v = match param {
+            Some(param @ Type::Tensor(..)) => {
+                let want = lowered_ty(param, self.registry);
+                self.wrap_scalar_in_rank0(v, want.as_ref())?
+            }
+            _ => v,
+        };
+        self.forget_extents_for_param(v, param)
+    }
+
     /// Whether `lower_expr_for(e, target)` turns a closure literal into a `ClosureK` value.
     fn converts_closure(&mut self, e: &Expr, target: &Type) -> bool {
         is_nominal_closure(target)
@@ -7677,8 +7706,8 @@ impl<'r> Lowerer<'r> {
                 .push((ty.gid(), elem.clone(), shape.clone()));
         }
         let mut arg_regs: Vec<Register> = env.into_iter().collect();
-        for arg in args {
-            let reg = self.lower_expr(arg)?.reg;
+        for (n, arg) in args.iter().enumerate() {
+            let reg = self.prepare_call_arg(arg, params.get(n))?.reg;
             // The callee frees it, so the end of the statement must not.
             if owned >> (CALL_INDIRECT_OWNED as usize + arg_regs.len()) & 1 == 1 {
                 self.moved_args.insert(reg.0);
@@ -7892,31 +7921,7 @@ impl<'r> Lowerer<'r> {
         };
         let mut arg_regs = Vec::with_capacity(fc.args.len());
         for (n, arg) in fc.args.iter().enumerate() {
-            // A closure literal passed where a nominal `ClosureK` is expected (`.map(adder)`) is
-            // adapted to the `{ env, func }` fat struct; any other argument lowers normally. (#242)
-            // The adapted value is already loaded, although the checker wrote the closure as a
-            // struct literal (`Closure_1 { k }`).
-            let (v, adapted) = self.lower_call_arg(arg, sig.params.get(n))?;
-            // A construction (`Option<i32>::Some(7)`, `Pair { .. }`) lowers to its slot, and the
-            // callee takes the aggregate by value: load it off the slot here, the load a nested
-            // construction gets in `lower_struct_init`.
-            let v = if !adapted && construction_tail(arg) && matches!(v.ty, LoweredTy::Aggregate(_))
-            {
-                let ty = v.ty.clone();
-                self.emit_typed(Opcode::SlotLoad, v.reg, Register(0), ty, 0)
-            } else {
-                v
-            };
-            // A tensor taken by value belongs to the function it is given to, so a number for one
-            // goes into a new buffer, which that function frees.
-            let v = match sig.params.get(n) {
-                Some(param @ Type::Tensor(..)) => {
-                    let want = lowered_ty(param, self.registry);
-                    self.wrap_scalar_in_rank0(v, want.as_ref())?
-                }
-                _ => v,
-            };
-            let v = self.forget_extents_for_param(v, sig.params.get(n))?;
+            let v = self.prepare_call_arg(arg, sig.params.get(n))?;
             if matches!(sig.params.get(n), Some(Type::Tensor(..))) {
                 self.moved_args.insert(v.reg.0);
             }
