@@ -891,7 +891,10 @@ fn replace_fields(clause: &Expr, fields: &[(crate::symbol::Symbol, Expr)]) -> Ex
         name: "self".into(),
         local: None,
     };
-    fields.iter().fold(clause.clone(), |clause, (f, e)| {
-        crate::hir::check::raw::substitute_field(&clause, &this, std::slice::from_ref(f), e)
-    })
+    let paths: Vec<_> = (fields.iter())
+        .map(|(f, value)| (std::slice::from_ref(f), value))
+        .collect();
+    // One pass, because the value of a field can read `self` of the function around the literal.
+    // That `self` is not the new value.
+    crate::hir::check::raw::substitute_fields(clause, &this, &paths)
 }

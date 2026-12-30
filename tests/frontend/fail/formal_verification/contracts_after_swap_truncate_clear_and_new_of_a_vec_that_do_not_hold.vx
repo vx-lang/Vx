@@ -4,6 +4,8 @@
 // CHECK: Error[E8001] {{.*}} Function '_the_old_element_at_i_after_a_swap' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_the_old_length_after_truncate' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_truncate_to_more_than_the_length' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_truncate_to_an_element_at_the_old_length' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_pop_ends_a_fact_about_the_last_element' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_an_element_that_a_push_writes_again' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_length_after_clear' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_the_old_element_after_clear_and_push' cannot prove postcondition
@@ -45,6 +47,22 @@ requires v.len() == 2i32
 ensures return == 5i32 {
   v.truncate(5i32);
   return v.len();
+}
+
+// `a[v.len()]` is `a[1]`, which is 0, so the new length is 0.
+fn _truncate_to_an_element_at_the_old_length(v : &mut Vec<i64>, a : &Tensor<i32, [2]>) -> i32
+requires v.len() == 1i32 && a[0] == 1i32 && a[1] == 0i32
+ensures return == 100i32 {
+  v.truncate(a[v.len()]);
+  return v.len();
+}
+
+// The `requires` is about `v[1]`. After `v.pop()`, `v[v.len() - 1]` is `v[0]`.
+fn _pop_ends_a_fact_about_the_last_element(v : &mut Vec<i64>) -> i64
+requires v.len() == 2i32 && v[v.len() - 1i32] == 3i64
+ensures return == 3i64 {
+  v.pop();
+  return v[v.len() - 1i32];
 }
 
 // The two pushes write `v[2]` and `v[3]` again.

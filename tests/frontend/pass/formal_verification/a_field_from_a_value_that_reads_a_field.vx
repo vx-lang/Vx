@@ -1,0 +1,217 @@
+//===- a_field_from_a_value_that_reads_a_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning' --implicit-check-not='Error'
+// CHECK: 1 1 1 1
+// CHECK-NEXT: 1 1 1 1 1
+//
+// After `c.n = a[c.n]`, the prover knows the new value of `c.n`. The index is the old value of the
+// field. An older fact about `a[c.n]` stays true for the old value, also after a call that changes
+// `c.n`. The value can also read another field, as `a[c.m]` does. The last part checks struct
+// literals that take a field of an invariant from another struct.
+// `a_field_from_a_value_that_reads_its_old_value.vx` has the contracts that it must refuse.
+
+struct Cursor {
+  n : i64,
+  m : i64,
+}
+
+struct Outer {
+  inner : Cursor,
+}
+
+struct Helper {
+  k : i64,
+}
+
+struct Shelf {
+  n : i64,
+  a : Tensor<i64, [4]>,
+}
+
+fn inc(x : i64) -> i64
+ensures return == x + 1 {
+  return x + 1;
+}
+
+fn read_plus_one(x : &i64) -> i64
+ensures return == *x + 1 {
+  return *x + 1;
+}
+
+impl Helper {
+  fn plus_one(self : &Helper, x : &i64) -> i64
+  ensures return == *x + 1 {
+    return *x + 1;
+  }
+}
+
+fn _bump(c : &mut Cursor) -> void
+requires c.n < 100
+ensures c.n == old(c).n + 1 {
+  c.n = c.n + 1;
+}
+
+// The value reads the field that the assignment writes.
+
+fn index() -> i64
+ensures return == 1 {
+  let mut a : Tensor<i64, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  a[1] = 5;
+  let mut c = Cursor { n : 0, m : 0 };
+  c.n = a[c.n];
+  return c.n;
+}
+
+fn index_with_a_field_of_a_field() -> i64
+ensures return == 1 {
+  let mut a : Tensor<i64, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  a[1] = 5;
+  let mut o = Outer { inner : Cursor { n : 0, m : 0 } };
+  o.inner.n = a[o.inner.n];
+  return o.inner.n;
+}
+
+fn borrow() -> i64
+ensures return == 1 {
+  let mut c = Cursor { n : 0, m : 0 };
+  c.n = read_plus_one(&c.n);
+  return c.n;
+}
+
+fn method_call_with_a_borrow_of_the_field() -> i64
+ensures return == 1 {
+  let h = Helper { k : 0 };
+  let mut c = Cursor { n : 0, m : 0 };
+  c.n = h.plus_one(&c.n);
+  return c.n;
+}
+
+// The value reads another field.
+
+fn index_with_another_field() -> i64
+ensures return == 1 {
+  let mut a : Tensor<i64, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  let mut c = Cursor { n : 3, m : 0 };
+  c.n = a[c.m];
+  return c.n;
+}
+
+fn first_index_with_another_field() -> i64 {
+  let a : Tensor<i64, [2, 2]> = [[1, 2], [3, 4]];
+  let mut c = Cursor { n : 3, m : 0 };
+  return _first_of_row_m(&mut c, &a);
+}
+
+fn _first_of_row_m(c : &mut Cursor, a : &Tensor<i64, [2, 2]>) -> i64
+requires 0 <= c.m && c.m < 2
+ensures return == a[c.m][0] {
+  c.n = a[c.m][0];
+  return c.n;
+}
+
+fn element_of_another_field() -> i64 {
+  let mut s = Shelf { n : 0, a : [1, 2, 3, 4] };
+  return _first_of_the_shelf(&mut s);
+}
+
+fn _first_of_the_shelf(s : &mut Shelf) -> i64
+ensures return == s.a[0] {
+  s.n = s.a[0];
+  return s.n;
+}
+
+fn call_with_another_field() -> i64
+ensures return == 1 {
+  let mut c = Cursor { n : 3, m : 0 };
+  c.n = inc(c.m);
+  return c.n;
+}
+
+fn borrow_of_another_field() -> i64
+ensures return == 1 {
+  let mut c = Cursor { n : 3, m : 0 };
+  c.n = read_plus_one(&c.m);
+  return c.n;
+}
+
+// The `requires` about `a[c.n]` stays true for the old value of `c.n`.
+
+fn _fact_before_an_assignment(c : &mut Cursor, a : &Tensor<i64, [4]>) -> i64
+requires 0 <= c.n && c.n < 4 && a[c.n] == 5
+ensures return == 5 {
+  c.n = a[c.n];
+  return c.n;
+}
+
+fn _fact_before_a_call(c : &mut Cursor, a : &Tensor<i64, [4]>) -> i64
+requires 0 <= c.n && c.n < 4 && a[c.n] == 5
+ensures return == 5 {
+  let y = a[c.n];
+  _bump(c);
+  return y;
+}
+
+fn _fact_about_the_index_before_a_call(c : &mut Cursor, a : &Tensor<i64, [4]>) -> i64
+requires 0 <= c.n && c.n < 3 && a[c.n] == 5
+ensures return == 5 {
+  _bump(c);
+  return a[c.n - 1];
+}
+
+fn _fact_before_branches(c : &mut Cursor, a : &Tensor<i64, [4]>, flag : bool) -> i64
+requires 0 <= c.n && c.n < 4 && a[c.n] == 5
+ensures return == 5 {
+  let y = a[c.n];
+  if flag {
+    c.n = 1;
+  } else {
+    c.n = 2;
+  }
+  return y;
+}
+
+// A struct literal must meet the invariant of its type.
+
+struct AtLeast {
+  n : i64,
+  k : i64,
+
+  invariant n >= k,
+}
+
+impl AtLeast {
+  // `self.k` in the value of `n` is the field of the old struct, not the new `k`, which is 0.
+  fn _from_an_element(self : &AtLeast, a : Tensor<i64, [4]>) -> AtLeast
+  requires 0 <= self.k && self.k < 4 && a[self.k] == 5 {
+    return AtLeast { n : a[self.k], k : 0 };
+  }
+}
+
+struct CursorAtLeast {
+  inner : Cursor,
+  k : i64,
+
+  invariant inner.n >= k,
+}
+
+// `inner.n` in the invariant is `c.n`.
+fn _from_a_cursor(c : Cursor) -> CursorAtLeast
+requires c.n >= 3 {
+  return CursorAtLeast { inner : c, k : 3 };
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {}", index(), index_with_a_field_of_a_field(), borrow(),
+           method_call_with_a_borrow_of_the_field());
+  println!("{} {} {} {} {}", index_with_another_field(), first_index_with_another_field(),
+           element_of_another_field(), call_with_another_field(), borrow_of_another_field());
+  return 0;
+}

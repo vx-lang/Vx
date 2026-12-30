@@ -74,6 +74,30 @@ ensures return == 2i32 {
   return v.len();
 }
 
+// The index is the length before the call.
+fn _truncate_to_an_element_at_the_old_length(v : &mut Vec<i64>, a : &Tensor<i32, [4]>) -> i32
+requires v.len() == 2i32 && a[2] == 1i32
+ensures return == 1i32 {
+  v.truncate(a[v.len()]);
+  return v.len();
+}
+
+// The `requires` about `a[v.len()]` stays true for the length before the call.
+fn _pop_keeps_a_fact_about_the_old_length(v : &mut Vec<i64>, a : &Tensor<i32, [4]>) -> i32
+requires v.len() == 2i32 && a[v.len()] == 1i32
+ensures return == 1i32 {
+  v.pop();
+  return a[2];
+}
+
+// The pushed value reads `a` at the length before the call.
+fn _push_an_element_at_the_old_length(v : &mut Vec<i64>, a : &Tensor<i64, [4]>) -> i64
+requires v.len() == 1i32 && a[1] == 7i64
+ensures return == 7i64 {
+  v.push(a[v.len()]);
+  return v[1i32];
+}
+
 fn _truncate_keeps_the_first_elements(v : &mut Vec<i64>) -> i64
 requires 4i32 <= v.len() && v[0i32] == 3i64
 ensures return == 3i64 {

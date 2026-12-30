@@ -110,6 +110,27 @@ fn n_of(c : &mut Counter) -> &mut i32 {
   return &mut c.n;
 }
 
+impl Counter {
+  // `self.cap` and `self.n` are fields of the old struct, so the new `n` can be larger than the
+  // new `cap`.
+  fn swapped(self : &Counter) -> Counter {
+    return Counter { n : self.cap, cap : self.n };
+  }
+}
+
+struct CounterAtLeast {
+  counter : Counter,
+  k : i32,
+
+  invariant counter.n >= k,
+}
+
+// `c.n` can be 3, which is less than `k`.
+fn from_a_counter(c : Counter) -> CounterAtLeast
+requires c.n >= 3i32 {
+  return CounterAtLeast { counter : c, k : 4i32 };
+}
+
 fn main() -> i32 {
   return 0;
 }
@@ -126,3 +147,5 @@ fn main() -> i32 {
 // CHECK: Error[E8001] at {{.*}}.vx:97:3: Function 'a_call_behind_a_field' cannot prove postcondition
 // CHECK: Error[E8001] at {{.*}}.vx:106:3: Function 'a_borrow_behind_a_field' cannot prove postcondition
 // CHECK: Error[E8019] at {{.*}}.vx:110:3: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:131:10: {{.*}} of `CounterAtLeast` for this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:117:12: {{.*}} of `Counter` for this struct literal
