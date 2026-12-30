@@ -188,9 +188,10 @@ Vx drops values at the end of their enclosing block, not right after their last 
 - **Acyclic values.** Emit plain structs and enums. They live on the stack with zero allocation.
 - **Shared values.** Use `std::sync::Arc<T>` when atomic reference counting is enough. If your
   language optimizes unique buffers in place (like Lean's copy-on-write and `reset`/`reuse`), put
-  a small `Shared<T>` and `Token<T>` cell in `<lang>_trusted`.
+  a small reference-counted `Shared<T>` cell in `<lang>_trusted`, as `vxlc` does. Do not name a
+  generated type `Token`, which is the name of a built-in type.
 - **Early release.** If your code checks whether a reference count is 1 before mutating in place,
-  insert explicit `core::mem::drop(x);` calls right after the last use of `x`. Waiting until the
+  insert explicit `drop(x);` calls right after the last use of `x`. Waiting until the
   end of the block keeps the reference count above 1 too long.
 
 ## Module globals, constants, and I/O rights

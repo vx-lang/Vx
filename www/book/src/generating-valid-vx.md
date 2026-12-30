@@ -17,9 +17,8 @@ Follow five strict type rules in every generated file:
   `Vec::<i64>::new()`. Always write the full enum type on each variant, including `Option<i64>::None()`.
 - **Emit every import that your tree needs.** Track features as you print:
   - `import core::num;` for `f32::from_bits`, `f64::from_bits`, and numeric methods.
-  - `import core::marker;` for `impl Copy for MyType {}`.
   - `import core::option;` for `Option`.
-  - `import core::mem;` for `core::mem::drop`.
+  - `import std::vec;` for `Vec`.
 
 ## Lexer and syntax pitfalls
 
@@ -35,18 +34,11 @@ check.
 
 ### Minimum signed integers (`i64::MIN` and `i32::MIN`)
 
-In an expression, `-9223372036854775808i64` does not parse as a single literal. The parser reads
-`9223372036854775808i64` first, which overflows `i64`. Print the smallest signed value as the
-negated maximum minus one:
+Print the smallest signed value as one negative literal, such as `-9223372036854775808i64` or
+`-2147483648i32`. That form works in an expression and in a `match` pattern.
 
-```text
-(-9223372036854775807i64 - 1i64)
-(-2147483647i32 - 1i32)
-```
-
-In a `match` pattern, the rule flips. A pattern cannot hold parentheses or arithmetic, and the
-pattern parser reads `-` and the digits together. So `-9223372036854775808i64` is valid in a
-pattern, while `(-9223372036854775807i64 - 1i64)` is not.
+Do not print it as arithmetic, such as `(-9223372036854775807i64 - 1i64)`. A pattern cannot hold
+arithmetic, so that form does not parse in a `match` arm.
 
 ### Bit-exact floats
 
@@ -59,7 +51,7 @@ Do not print float constants in decimal. Decimal formatting can round values, dr
 import core::num;
 
 fn main() -> i32 {
-    let min_i64 : i64 = (-9223372036854775807i64 - 1i64);
+    let min_i64 : i64 = -9223372036854775808i64;
     let pi : f64 = f64::from_bits(4614256656552045848u64);
     let neg_zero : f32 = f32::from_bits(2147483648u32);
     println!("min_i64 = {}", min_i64);
@@ -81,9 +73,9 @@ neg_zero bits = 2147483648
 
 Two grammar traps catch generated expressions:
 
-1. **Chained tuple fields.** The lexer reads `0.1` as a float literal, so `t.0.1` and `t.0.x` do
-   not parse. Wrap any tuple projection in parentheses before another projection or method call:
-   `(t.0).1` and `(t.0).x`.
+1. **A field of a tuple field.** `t.0.x` does not parse. Wrap the tuple field in parentheses
+   before a field name: `(t.0).x`. Parentheses also work before another tuple index, `(t.0).1`,
+   so the printer can use one rule.
 1. **Struct literals before blocks.** A struct literal directly inside `if` or `while` can look
    like a name followed by a block. Always wrap struct literals in parentheses:
    `(Point { x : 1i64, y : 2i64 })`.
@@ -92,8 +84,8 @@ Two grammar traps catch generated expressions:
 
 - **Tuple size.** Vx tuples hold 2 to 6 elements. Emit a struct for 0, 1, or 7 or more fields.
 - **`match` arms.** Every arm body must be a `{ ... }` block: `0i32 => { return 1i32; },`.
-- **Patterns.** Patterns have no `mut` binding and no float literals. Bind an immutable name and
-  copy it into `let mut x = b;` inside the arm. Compare floats with `if x == ...`.
+- **Patterns.** Patterns have no `mut` binding. Bind an immutable name and copy it into
+  `let mut x = b;` inside the arm.
 - **String literals and `print!`.** Vx string literals allow `\n`, `\t`, `\r`, `\"`, and `\\`.
   Reject any other control character in your `Text` constructor. Inside `print!`, `println!`,
   `eprint!`, and `eprintln!`, escape literal braces as `{{` and `}}`.
@@ -107,14 +99,14 @@ Put safe helper functions in your `<lang>_core` package so generated code stays 
 | --- | --- | --- |
 | `a / 0` or `a % 0` | Stops the program | Check `b == 0` first and return your language's answer or `Result::Err` |
 | `MIN / -1` or `MIN % -1` (signed) | Stops the program | Check `a == MIN && b == -1` before dividing |
-| `x << k` or `x >> k` with `k >= width` | LLVM poison (undefined value) | Mask or check `k` before shifting (for example `k & 63u64`) |
-| Float-to-integer `as` out of range or `NaN` | LLVM poison | Check `x != x` (`NaN`) and clamp to `[lo, hi]` before `as` |
+| `x << k` or `x >> k` with `k >= width` | Shifts by `k` modulo the bit width, so `1u64 << 65u64` is 2 | Check `k` first if your language gives 0 or stops |
+| Float-to-integer `as` out of range or `NaN` | Saturates: `NaN` gives 0, and a value out of range gives the nearest bound | Check `x != x` (`NaN`) and the range first if your language stops or wraps |
 | `usize` overflow | Stops the program | Use `u64` for wrapping word-size math. Range-check when indexing |
 | `Vec`, `String`, or slice index | Index and length are `i32` | Convert `u64` indices to `i32` with a range check |
 | `panic(...)` | Aborts the process without unwinding | Lower exceptions or recoverable panics to `Result` or explicit values |
 
-Here is a small `prim`-style helper pair for total unsigned division, total remainder, and
-masked shift:
+Here are small `prim`-style helpers for a language where division by zero gives 0, the remainder
+by zero gives the dividend, and a shift by the bit width or more gives 0:
 
 <!-- vx-doctest: run -->
 
@@ -134,7 +126,10 @@ fn safe_u64_rem(a : u64, b : u64) -> u64 {
 }
 
 fn safe_u64_shl(a : u64, shift : u64) -> u64 {
-    return a << (shift & 63u64);
+    if shift >= 64u64 {
+        return 0u64;
+    }
+    return a << shift;
 }
 
 fn main() -> i32 {
@@ -149,13 +144,13 @@ fn main() -> i32 {
 It prints:
 
 ```text
-div0 = 0, rem0 = 7, shl65 = 2
+div0 = 0, rem0 = 7, shl65 = 0
 ```
 
 ## Copy, cloning, and traits on library types
 
 - **Structs and enums move by default.** If a generated struct or enum holds only `Copy` fields,
-  emit `impl Copy for MyType {}` (with `import core::marker;`).
+  emit `impl Copy for MyType {}`.
 - **No `#[derive(Clone)]`.** `Vec`, `String`, and `Box` do not implement `Clone`. Generate an
   explicit `clone_MyType(v : &MyType) -> MyType` function for each type that your language copies.
 - **Avoid `extern impl` on `core` or `std` types.** Implementing a trait on a type from `core` or

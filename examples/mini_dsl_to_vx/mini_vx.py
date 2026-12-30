@@ -268,12 +268,8 @@ class Module:
 
 # ANCHOR: printer
 def print_int_lit(lit: IntLit) -> str:
-    lo, _ = INT_RANGES[lit.ty]
     if lit.value >= 0:
         return f"{lit.value}{lit.ty}"
-    if lit.value == lo:
-        # The positive magnitude overflows the signed type, so write (-MAX - 1).
-        return f"(-{-(lo + 1)}{lit.ty} - 1{lit.ty})"
     return f"(-{-lit.value}{lit.ty})"
 
 
