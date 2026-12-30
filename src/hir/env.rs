@@ -721,6 +721,12 @@ impl<'a> GlobalAstEnv<'a> {
                 for stmt in &func.body {
                     collect_comptime_seeds(stmt, &mut pending);
                 }
+                // The checker runs `"a" == "b"` while compiling, as a call of the text compare.
+                crate::syntax::visit_exprs(&func.body, &mut |e| {
+                    if crate::hir::check::operators::compares_two_literals(e) {
+                        pending.push(crate::hir::check::operators::TEXT_EQUALS.to_string());
+                    }
+                });
                 // A comptime function runs only while compiling, wherever it is called from.
                 if TypeChecker::is_comptime_fn(func) {
                     pending.push(func.name.to_string());
