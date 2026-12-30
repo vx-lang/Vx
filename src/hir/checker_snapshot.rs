@@ -389,6 +389,7 @@ pub(crate) struct CheckerSnapshot {
     closure_copies: Vec<crate::hir::check::closure_copies::ClosureCopy>,
     let_closure: Option<crate::syntax::Span>,
     checking_assign_lhs: bool,
+    last_deref_is_borrow: bool,
     borrowed_name: Option<crate::syntax::Span>,
     whole_value_name: Option<crate::syntax::Span>,
     checking_field_base: bool,
@@ -508,6 +509,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            last_deref_is_borrow,
             // One check sets and clears it, so a snapshot needs no copy.
             range_can_be_here: _,
             borrowed_name,
@@ -605,6 +607,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies: closure_copies.clone(),
             let_closure: *let_closure,
             checking_assign_lhs: *checking_assign_lhs,
+            last_deref_is_borrow: *last_deref_is_borrow,
             borrowed_name: *borrowed_name,
             whole_value_name: *whole_value_name,
             checking_field_base: *checking_field_base,
@@ -692,6 +695,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies,
             let_closure,
             checking_assign_lhs,
+            last_deref_is_borrow,
             borrowed_name,
             whole_value_name,
             checking_field_base,
@@ -772,6 +776,7 @@ impl<'a> TypeChecker<'a> {
         self.closure_copies = closure_copies;
         self.let_closure = let_closure;
         self.checking_assign_lhs = checking_assign_lhs;
+        self.last_deref_is_borrow = last_deref_is_borrow;
         self.borrowed_name = borrowed_name;
         self.whole_value_name = whole_value_name;
         self.checking_field_base = checking_field_base;
