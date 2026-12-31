@@ -33,9 +33,9 @@ extern {
 
 /// A growable, owned string of UTF-8 text.
 ///
-/// It holds its bytes in a `Vec<u8>`, so making a string costs one heap allocation. The code
-/// generators print a `String` by reading the `data` and `len` fields of `bytes`. Released when
-/// it is dropped.
+/// It holds its bytes in a `Vec<u8>`. An empty string has no buffer, and a non-empty string keeps
+/// its bytes in a heap buffer. The code generators print a `String` by reading the `data` and
+/// `len` fields of `bytes`. Released when it is dropped.
 pub struct String {
   bytes : Vec<u8>,
 }
