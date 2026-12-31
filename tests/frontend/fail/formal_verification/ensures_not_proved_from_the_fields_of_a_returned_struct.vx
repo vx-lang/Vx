@@ -1,0 +1,127 @@
+//===- ensures_not_proved_from_the_fields_of_a_returned_struct.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Equal structs have equal fields, and only the same field:
+// - `wrong_variable`, `wrong_call`: `return.a` is 1, not 2, which is the value of `b`.
+// - `wrong_nested_field`: `return.inner.n` is 3, not 4.
+// - `hidden_by_the_same_type`, `hidden_by_a_number`: `q` is a copy of the first `p`. The later
+//   `p` must not give `q` its fields.
+// - `own_eq_in_requires`, `own_eq_in_a_field`: the `eq` of `Cell` compares only `row`, so
+//   `a == b` says nothing about `col`.
+
+struct Inner {
+  n : i32,
+}
+
+struct Pair {
+  a : i32,
+  b : i32,
+  inner : Inner,
+}
+
+fn make() -> Pair
+ensures return.a == 1i32 && return.b == 2i32 && return.inner.n == 3i32 {
+  return Pair {
+    a : 1i32, b : 2i32, inner : Inner {
+      n : 3i32
+    }
+  };
+}
+
+fn wrong_variable() -> Pair
+ensures return.a == 2i32 {
+  let p = make();
+  return p;
+}
+
+fn wrong_call() -> Pair
+ensures return.a == 2i32 {
+  return make();
+}
+
+fn wrong_nested_field() -> Pair
+ensures return.inner.n == 4i32 {
+  return make();
+}
+
+fn same(x : Pair) -> Pair
+ensures return == x {
+  return x;
+}
+
+fn hidden_by_the_same_type() -> Pair
+ensures return.a == 9i32 {
+  let p = make();
+  let q = same(p);
+  let p = Pair {
+    a : 9i32, b : 9i32, inner : Inner {
+      n : 9i32
+    }
+  };
+  return q;
+}
+
+fn hidden_by_a_number() -> Pair
+ensures return.a == 9i32 {
+  let p = make();
+  let q = same(p);
+  let p = 9i32;
+  return q;
+}
+
+struct Cell {
+  row : i32,
+  col : i32,
+}
+
+impl Copy for Cell {}
+
+impl PartialEq for Cell {
+  fn eq(self : &Cell, other : &Cell) -> bool {
+    return self.row == other.row;
+  }
+}
+
+struct Board {
+  cell : Cell,
+}
+
+impl Copy for Board {}
+
+fn own_eq_in_requires(a : Cell, b : Cell) -> i32
+requires a == b
+ensures return == 1i32 {
+  if a.col == b.col {
+    return 1i32;
+  }
+  return 0i32;
+}
+
+fn own_eq_in_a_field(a : Board, b : Board) -> i32
+requires a == b
+ensures return == 1i32 {
+  if a.cell.col == b.cell.col {
+    return 1i32;
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  let total = wrong_variable().a + wrong_call().a + wrong_nested_field().a
+  + hidden_by_the_same_type().a + hidden_by_a_number().a;
+  return total;
+}
+
+// CHECK: Error[E8001] at {{.*}}.vx:40:3: Function 'wrong_variable' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:45:3: Function 'wrong_call' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:50:3: Function 'wrong_nested_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:67:3: Function 'hidden_by_the_same_type' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:75:3: Function 'hidden_by_a_number' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:103:3: Function 'own_eq_in_requires' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:112:3: Function 'own_eq_in_a_field' cannot prove postcondition

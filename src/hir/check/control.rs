@@ -3465,7 +3465,7 @@ fn unsuffixed_number_tail(body: &mut [Statement]) -> Option<&mut NumberExpr> {
 }
 
 /// A struct, or an instance of a generic struct such as `Receiver<i64>`.
-fn is_struct_like(ty: &Type) -> bool {
+pub(crate) fn is_struct_like(ty: &Type) -> bool {
     match ty {
         Type::Struct(..) => true,
         Type::GenericInstance(base, _) => matches!(**base, Type::Struct(..)),
