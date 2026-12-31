@@ -4,8 +4,8 @@ Many ideas in Vx were in other languages, libraries and papers first. This page 
 work, so that its authors get credit and so that you can read it. An entry does not say that Vx took
 the idea from that work. It says that the work had the idea before Vx did.
 
-Rust is different. Vx follows Rust on purpose, and
-[Vx for Rust programmers](for-rust-programmers.md) lists where the two differ.
+Rust, C and C++ are different. Vx follows them on purpose.
+[Vx for Rust programmers](for-rust-programmers.md) lists where Vx and Rust differ.
 
 ## Rust
 
@@ -23,6 +23,26 @@ These parts of Vx follow [Rust](https://www.rust-lang.org):
 - Error codes, each with an entry in an index, as `rustc --explain` gives them.
 - A cast from a float to an integer that saturates.
 - `Caller`, which gives the place of a call, as `#[track_caller]` does.
+
+## C and C++
+
+These parts of Vx follow [C](https://www.open-std.org/jtc1/sc22/wg14/) and
+[C++](https://isocpp.org). Rust took many of them from C and C++ too.
+
+- The syntax of statements and expressions: braces and semicolons, `if`, `else`, `while`, `for`,
+  `break`, `continue` and `return`, most operators, `//` comments, `&x`, `*p` and `a[i]`.
+- `struct`, `enum` and `const`, and `void` as the return type of a function that gives no value.
+- `main` returns the exit status of the program.
+- `sizeof<T>()`, the size of a type in bytes.
+- From C++: `::` in a path, `<T>` for type parameters, and code generated for each type of a
+  generic function, as for a template.
+- `extern "C"`, the linkage specification of C++.
+- The C ABI. An `extern` function uses the C calling convention of the target, so Vx and C call
+  each other with no marshalling layer. A struct goes to and from C as the C ABI of x86-64 and
+  AArch64 says.
+- Object files that a C linker links (`vxc -c`), and internal linkage for a private function, as
+  for a `static` function in C.
+- Volatile loads and stores in `core::ptr`, as `volatile` gives them in C.
 
 ## Tasks and concurrency
 
