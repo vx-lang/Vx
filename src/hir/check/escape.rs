@@ -1484,6 +1484,44 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, t)| t.substitute(&mapping))
     }
 
+    /// The fields of struct type `ty`, with its type arguments put in. `None` when `ty` is not
+    /// a struct.
+    pub(crate) fn fields_of_struct_type(
+        &self,
+        ty: &Type,
+    ) -> Option<Vec<(crate::symbol::Symbol, Type)>> {
+        let (name, args): (&crate::symbol::Symbol, &[Type]) = match ty {
+            Type::Struct(name, _) => (name, &[]),
+            Type::GenericInstance(base, args) => match base.as_ref() {
+                Type::Struct(name, _) => (name, args.as_slice()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let base = name.split('<').next().unwrap_or(name);
+        let decl = match self.env.structs.get(base) {
+            Some(s) => (*s).clone(),
+            None => self
+                .mono
+                .generated_structs
+                .iter()
+                .find(|s| s.name.as_ref() == base)?
+                .clone(),
+        };
+        let mapping: std::collections::HashMap<crate::symbol::Symbol, Type> = decl
+            .generics
+            .iter()
+            .map(|g| crate::symbol::Symbol::from(g.name()))
+            .zip(args.iter().cloned())
+            .collect();
+        Some(
+            decl.fields
+                .iter()
+                .map(|(n, t)| (n.clone(), t.substitute(&mapping)))
+                .collect(),
+        )
+    }
+
     /// The sub-expressions that `expr` evaluates as parts of itself: the parts of a value, and
     /// the operands of an operator. Blocks are not entered.
     fn value_parts(expr: &Expr) -> Vec<&Expr> {
