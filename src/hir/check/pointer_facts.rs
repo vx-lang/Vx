@@ -1011,6 +1011,19 @@ impl<'a> TypeChecker<'a> {
         memory.iter().map(var).collect()
     }
 
+    /// The variable `u` and the offset of the raw pointer variable `p`, when `p` can point only
+    /// into the elements of `u`, as after `let p = u.as_mut_ptr();`.
+    pub(crate) fn elements_a_pointer_points_into(
+        &self,
+        p: &IdentifierExpr,
+    ) -> Option<(Var, &[Expr])> {
+        let value = self.pointer_facts.entries.get(&self.pointer_var_of(p))?;
+        match self.pointer_facts.memory.get(&value.base)?.as_slice() {
+            [Memory::Elements { var }] => Some((var.clone(), &value.offset)),
+            _ => None,
+        }
+    }
+
     /// A move or a change of the variable `var`, as a call with `&mut var`, can put its elements
     /// in another variable.
     pub(crate) fn pointer_facts_elements_can_move(&mut self, var: &Var) {
