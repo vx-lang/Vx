@@ -1,0 +1,40 @@
+//===- transfer_over_a_peer_link_from_an_unnamed_device.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two topologies hold HBM, so `Memory::HBM` names no device. A `peer` link needs a named device
+// at each end, and here no other route goes from HBM back to HBM.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM],
+  transfer Memory::HBM -> Memory::HBM : 450 GB/s peer
+}
+Topology Other {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM]
+}
+
+fn from_unnamed(t : Tensor<f32, [4], Memory::HBM>) -> void {
+  // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from HBM to HBM of Gpu[1]: no hardware path exists
+  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices; write the source as `Topology::Gpu[i]`, where `i` is the number of its device
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn to_unnamed(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
+  // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from HBM of Gpu[0] to HBM: no hardware path exists
+  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices; write the target as `Topology::Gpu[i]`, where `i` is the number of its device
+  let _copy = transfer(t, Memory::HBM);
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

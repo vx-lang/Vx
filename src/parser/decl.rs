@@ -726,6 +726,9 @@ impl<'a> Parser<'a> {
         let mut count: Option<u64> = None;
         let mut isa: Option<crate::symbol::Symbol> = None;
         let mut features: Option<Vec<crate::symbol::Symbol>> = None;
+        // The `peer` marker and the memory of each `peer` edge. `memory:` and `count:` can come
+        // later, so the end of the declaration checks them.
+        let mut peers = Vec::new();
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -750,8 +753,10 @@ impl<'a> Parser<'a> {
                 // grade (default synchronizing), and `copy_engine` -- the declaration that a
                 // hardware engine (a DMA, Ampere's cp.async) can drive this hop. `copy_engine`
                 // is what makes `raw::async_copy` legal in a lowering for this edge (Vx#353).
+                // `peer` declares a link between two devices of this topology.
                 let mut sync = true;
                 let mut copy_engine = false;
+                let mut peer = None;
                 while let TokenType::Identifier(s) = &self.peek().kind {
                     match *s {
                         "relaxed" => {
@@ -766,8 +771,43 @@ impl<'a> Parser<'a> {
                             self.advance();
                             copy_engine = true;
                         }
+                        "peer" => {
+                            peer.get_or_insert(self.peek().clone());
+                            self.advance();
+                        }
                         _ => break,
                     }
+                }
+                let is_peer = peer.is_some();
+                if let Some(marker) = peer {
+                    use crate::arch::EdgeCost;
+                    let refusal = match cost {
+                        _ if from != to => Some(
+                            "a `peer` transfer goes from a memory to the same memory on another \
+                             device, so both sides must name the same memory",
+                        ),
+                        EdgeCost::Shared => Some(
+                            "a `peer` transfer cannot be `shared`: each device has its own copy \
+                             of the memory",
+                        ),
+                        EdgeCost::Derived => Some(
+                            "a `peer` transfer needs a cost, such as `: 450 GB/s`: the \
+                             `bandwidth:` of the memory does not give the speed of the link",
+                        ),
+                        EdgeCost::Rate(bw) if bw.per == crate::syntax::RatePer::Cycle => Some(
+                            "a `peer` transfer needs a rate in time, such as `450 GB/s`: two \
+                             devices share no clock, so `B/cyc` gives no speed",
+                        ),
+                        _ if copy_engine => Some(
+                            "a `peer` transfer cannot be `copy_engine`: that marker is for a \
+                             custom `impl Transfer`, which a `peer` transfer cannot have",
+                        ),
+                        _ => None,
+                    };
+                    if let Some(message) = refusal {
+                        return Err(self.error_at(&marker, message));
+                    }
+                    peers.push((marker, from.clone()));
                 }
                 transfers.push(crate::arch::TransferEdge {
                     from,
@@ -775,6 +815,7 @@ impl<'a> Parser<'a> {
                     cost,
                     sync,
                     copy_engine,
+                    peer: is_peer,
                 });
                 self.match_token(&TokenType::Comma);
                 continue;
@@ -962,6 +1003,24 @@ impl<'a> Parser<'a> {
             Some(s) => s,
             None => return Err(self.error("topology declaration needs a `memory:` field")),
         };
+        for (marker, space) in &peers {
+            if count.unwrap_or(1) < 2 {
+                return Err(self.error_at(
+                    marker,
+                    "a `peer` transfer connects two devices, so the topology needs `count: 2` or \
+                     more",
+                ));
+            }
+            if *space != default_space {
+                let message = format!(
+                    "a `peer` transfer connects the `memory:` of the devices, which is \
+                     `Memory::{}`, not `Memory::{}`",
+                    default_space.name(),
+                    space.name()
+                );
+                return Err(self.error_at(marker, &message));
+            }
+        }
         if chip.is_some() && arch.as_ref().map(|a| a.as_ref()) != Some("nvptx64") {
             return Err(self.error("`chip:` names an NVIDIA GPU, so it needs `arch: nvptx64`"));
         }

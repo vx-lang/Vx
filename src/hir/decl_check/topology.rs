@@ -398,7 +398,7 @@ impl TypeChecker<'_> {
                             d.descriptor
                                 .transfers
                                 .iter()
-                                .any(|e| e.from == t.from && e.to == t.to),
+                                .any(|e| !e.peer && e.from == t.from && e.to == t.to),
                         )
                     }
                     _ if self
@@ -438,6 +438,21 @@ impl TypeChecker<'_> {
                     t.from.name(),
                     t.to.name()
                 )),
+                TopologyStanding::Declared
+                    if !edge_declared
+                        && t.from == t.to
+                        && (self.transfer_cost_graph)
+                            .has_peer_edge(&t.topology.kind(), &t.from) =>
+                {
+                    Some(format!(
+                        "{header}: the edge {} -> {} of topology '{}' is a `peer` link between \
+                         two devices. A lowering runs on one device, so a `peer` link cannot have \
+                         one -- remove this `impl`",
+                        t.from.name(),
+                        t.to.name(),
+                        t.topology.display_name()
+                    ))
+                }
                 TopologyStanding::Declared if !edge_declared => Some(format!(
                     "{header}: topology '{}' does not declare the edge {} -> {}, so there is no \
                      movement for this lowering to implement -- declare the edge in the \

@@ -1,0 +1,37 @@
+//===- transfer_impl_on_a_peer_link.vx ---------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A custom `impl Transfer` runs on one device, so a `peer` link between two devices cannot have
+// one. The transfer itself is not reported again.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="is not emitted here"
+
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM],
+  transfer Memory::HBM -> Memory::HBM : 450 GB/s peer
+}
+
+// CHECK: E6015
+// CHECK: the edge HBM -> HBM of topology 'Gpu' is a `peer` link between two devices
+impl Transfer<Memory::HBM, Memory::HBM> for Topology::Gpu {
+  fn copy(src : &Tensor<f32, [4]>, dst : &mut Tensor<f32, [4]>) -> void {
+    dst[0] = src[0];
+    return;
+  }
+}
+
+fn between_two_devices(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

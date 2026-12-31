@@ -501,7 +501,7 @@ impl<'a> TypeChecker<'a> {
                 t.descriptor
                     .transfers
                     .iter()
-                    .any(|e| &e.from == from && &e.to == to && e.copy_engine)
+                    .any(|e| !e.peer && &e.from == from && &e.to == to && e.copy_engine)
             })
     }
 
@@ -543,7 +543,7 @@ impl<'a> TypeChecker<'a> {
                     topo.descriptor
                         .transfers
                         .iter()
-                        .filter(|e| e.from == t.from && e.to == t.to)
+                        .filter(|e| !e.peer && e.from == t.from && e.to == t.to)
                         .map(move |e| (&topo.name, &topo.descriptor.visibility, e))
                 })
                 .collect();

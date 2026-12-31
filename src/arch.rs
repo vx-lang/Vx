@@ -104,6 +104,9 @@ pub enum Reachability {
 /// makes `raw::async_copy` legal in an `impl transfer` lowering for this edge (Vx#353),
 /// and nothing more. Distinct from `crossing:` on the memory space, which answers how legs
 /// *compose in cost*, not whether an engine exists.
+///
+/// `peer` declares a link between two devices of a topology with `count:`, such as NVLink. Both
+/// ends are the memory of the topology. A copy inside one device never uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferEdge {
     pub from: MemorySpace,
@@ -111,6 +114,17 @@ pub struct TransferEdge {
     pub cost: EdgeCost,
     pub sync: bool,
     pub copy_engine: bool,
+    pub peer: bool,
+}
+
+/// The route of a transfer from one device to another, where both devices hold the same space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossDeviceRoute {
+    /// The sum of the declared weights along the route.
+    pub weight: u32,
+    pub path: Vec<MemorySpace>,
+    /// The `peer` edge that the route takes. `None` when it stages through another space.
+    pub peer: Option<TransferEdge>,
 }
 
 /// Where a declared edge's cost comes from. **Exactly one source per edge** — an edge that both
@@ -1411,8 +1425,11 @@ impl TransferCostGraph {
 
     /// Add a descriptor's declared transfer edges to the graph (does not recompute costs —
     /// call `precompute_costs` after, or use `seed_from_topology_registry`).
+    ///
+    /// A `peer` edge stays out: the graph has one node for each space, not for each device, and
+    /// other topologies can share the space. `cross_device_transfer_path` reads those edges.
     pub fn apply_descriptor_edges(&mut self, desc: &TopologyDescriptor) {
-        for e in &desc.transfers {
+        for e in desc.transfers.iter().filter(|e| !e.peer) {
             self.add_transfer_edge(e.from.clone(), e.to.clone(), e.cost.routing_weight());
             // Two topologies can declare the same edge. The reported figure is then the cheapest
             // one, which is also the one that the router uses.
@@ -1854,7 +1871,7 @@ impl TransferCostGraph {
         self.descriptors.values().any(|d| {
             d.transfers
                 .iter()
-                .any(|e| &e.from == from && &e.to == to && !e.sync)
+                .any(|e| !e.peer && &e.from == from && &e.to == to && !e.sync)
         })
     }
 
@@ -1863,7 +1880,7 @@ impl TransferCostGraph {
         self.descriptors.values().any(|d| {
             d.transfers
                 .iter()
-                .any(|e| &e.from == from && &e.to == to && e.cost == EdgeCost::Shared)
+                .any(|e| !e.peer && &e.from == from && &e.to == to && e.cost == EdgeCost::Shared)
         })
     }
 
@@ -1912,7 +1929,8 @@ impl TransferCostGraph {
             .map(|(key, path)| (key.weight, path))
     }
 
-    /// Whether the graph declares a direct edge from `space` to itself.
+    /// Whether the graph declares a direct edge from `space` to itself. A `peer` edge does not
+    /// count.
     pub fn has_self_edge(&self, space: &MemorySpace) -> bool {
         self.transfer_edges
             .get(space)
@@ -1921,15 +1939,73 @@ impl TransferCostGraph {
 
     /// The cheapest route from `space` back to `space` through at least one other memory space.
     ///
-    /// A transfer between two devices of a topology with `count:` leaves one copy of `space` and
-    /// enters another. Until peer links have their own declaration, it stages through another
-    /// space such as host memory, and skips any `space -> space` self-edge.
+    /// A transfer between two devices that no `peer` edge connects leaves one copy of `space` and
+    /// enters another. It stages through another space such as host memory, and skips any
+    /// `space -> space` self-edge.
     pub fn transfer_path_via_other_space(
         &self,
         space: &MemorySpace,
     ) -> Option<(u32, Vec<MemorySpace>)> {
         self.search_via_other_space(space, true)
             .or_else(|| self.search_via_other_space(space, false))
+            .map(|(key, path)| (key.weight, path))
+    }
+
+    /// The `peer` edges that `topology` declares for its own `space`.
+    fn peer_edges<'g>(
+        &'g self,
+        topology: &syntax::TopologyKind,
+        space: &'g MemorySpace,
+    ) -> impl Iterator<Item = &'g TransferEdge> {
+        self.descriptor(topology)
+            .into_iter()
+            .flat_map(|d| &d.transfers)
+            .filter(move |e| e.peer && &e.from == space && &e.to == space)
+    }
+
+    pub fn has_peer_edge(&self, topology: &syntax::TopologyKind, space: &MemorySpace) -> bool {
+        self.peer_edges(topology, space).next().is_some()
+    }
+
+    /// The cheapest route between two devices of `topology`, which both hold `space`: a `peer` edge
+    /// of `topology`, or a route through another space. It uses the two passes of `transfer_path`.
+    /// The `peer` edge wins a tie, and the first declared one wins among `peer` edges.
+    pub fn cross_device_transfer_path(
+        &self,
+        topology: &syntax::TopologyKind,
+        space: &MemorySpace,
+    ) -> Option<CrossDeviceRoute> {
+        [true, false].into_iter().find_map(|priced_only| {
+            let peer = self
+                .peer_edges(topology, space)
+                .filter_map(|e| {
+                    let cost = if priced_only {
+                        e.cost.per_byte_attos()?
+                    } else {
+                        0
+                    };
+                    let weight = e.cost.routing_weight();
+                    Some((RouteKey { cost, weight }, e))
+                })
+                .min_by_key(|(key, _)| *key);
+            let staged = self.search_via_other_space(space, priced_only);
+            match (peer, staged) {
+                (Some((key, edge)), staged)
+                    if staged.as_ref().is_none_or(|(other, _)| key <= *other) =>
+                {
+                    Some(CrossDeviceRoute {
+                        weight: key.weight,
+                        path: vec![space.clone(), space.clone()],
+                        peer: Some(edge.clone()),
+                    })
+                }
+                (_, staged) => staged.map(|(key, path)| CrossDeviceRoute {
+                    weight: key.weight,
+                    path,
+                    peer: None,
+                }),
+            }
+        })
     }
 
     /// The cheapest edge from `space` to another space, plus the cheapest route back from there.
@@ -1939,7 +2015,7 @@ impl TransferCostGraph {
         &self,
         space: &MemorySpace,
         priced_only: bool,
-    ) -> Option<(u32, Vec<MemorySpace>)> {
+    ) -> Option<(RouteKey, Vec<MemorySpace>)> {
         let mut best: Option<(RouteKey, Vec<MemorySpace>)> = None;
         for (next, edge_weight) in self.transfer_edges.get(space)? {
             if next == space {
@@ -1963,7 +2039,7 @@ impl TransferCostGraph {
                 best = Some((total_key, path));
             }
         }
-        best.map(|(key, path)| (key.weight, path))
+        best
     }
 
     /// One Dijkstra pass. `priced_only` restricts the search to edges that declare a per-byte cost
@@ -2915,6 +2991,7 @@ mod tests {
             }),
             sync: true,
             copy_engine: false,
+            peer: false,
         }
     }
 
@@ -2966,6 +3043,7 @@ mod tests {
                     cost: EdgeCost::Fixed(1),
                     sync: true,
                     copy_engine: false,
+                    peer: false,
                 },
                 rate_edge(cs("A"), cs("B"), 1),
                 rate_edge(cs("B"), cs("C"), 1),
@@ -3213,6 +3291,7 @@ mod tests {
                 cost: EdgeCost::Fixed(1),
                 sync: true,
                 copy_engine: false,
+                peer: false,
             },
             rate_edge(cs("NO_RATE"), cs("GPU"), 1000),
             rate_edge(cs("GPU"), cs("A"), 10),
@@ -3225,6 +3304,120 @@ mod tests {
         );
     }
 
+    /// A `peer` edge between the devices that hold the space GPU.
+    fn peer_edge(cost: EdgeCost) -> TransferEdge {
+        TransferEdge {
+            cost,
+            peer: true,
+            ..rate_edge(cs("GPU"), cs("GPU"), 1)
+        }
+    }
+
+    fn gb_per_s(n: u64) -> EdgeCost {
+        rate_edge(cs("GPU"), cs("GPU"), n).cost
+    }
+
+    /// The route between two devices of `Card`, which holds the space GPU and declares
+    /// `transfers`. A second topology, `Other`, holds the same space and declares no edge.
+    fn card_route(topology: &str, transfers: Vec<TransferEdge>) -> Option<CrossDeviceRoute> {
+        let mut card = topo_decl("Card", cs("GPU"));
+        card.descriptor.transfers = transfers;
+        let mut g = TransferCostGraph::default();
+        g.seed_from_topologies(&[card, topo_decl("Other", cs("GPU"))]);
+        g.cross_device_transfer_path(&syntax::TopologyKind::from_name(topology), &cs("GPU"))
+    }
+
+    fn with_host_edges(peer: Vec<TransferEdge>, host: EdgeCost) -> Vec<TransferEdge> {
+        let mut out = rate_edge(cs("GPU"), cs("HOST"), 1);
+        let mut back = rate_edge(cs("HOST"), cs("GPU"), 1);
+        (out.cost, back.cost) = (host, host);
+        [peer, vec![out, back]].concat()
+    }
+
+    #[test]
+    fn a_peer_link_is_used_when_it_is_the_cheapest_route() {
+        use EdgeCost::Fixed;
+        for (peer, host, takes_peer) in [
+            (gb_per_s(100), gb_per_s(64), true),
+            // Two hops at 200 GB/s take the same time as one at 100 GB/s.
+            (gb_per_s(100), gb_per_s(200), true),
+            (gb_per_s(100), gb_per_s(300), false),
+            // A route whose time is known wins over a cost with no unit.
+            (Fixed(1), gb_per_s(1), false),
+            (gb_per_s(1), Fixed(0), true),
+            (Fixed(20), Fixed(10), true),
+            (Fixed(21), Fixed(10), false),
+        ] {
+            let edge = peer_edge(peer);
+            let route = card_route("Card", with_host_edges(vec![edge.clone()], host)).unwrap();
+            let case = format!("{peer:?} against {host:?}");
+            if takes_peer {
+                assert_eq!(route.path, vec![cs("GPU"), cs("GPU")], "{case}");
+                assert_eq!(route.weight, peer.routing_weight(), "{case}");
+                assert_eq!(route.peer, Some(edge), "{case}");
+            } else {
+                assert_eq!(route.path, vec![cs("GPU"), cs("HOST"), cs("GPU")], "{case}");
+                assert_eq!(route.peer, None, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_link_needs_no_other_edge() {
+        for cost in [gb_per_s(450), EdgeCost::Fixed(40)] {
+            let route = card_route("Card", vec![peer_edge(cost)]).unwrap();
+            assert_eq!(route.path, vec![cs("GPU"), cs("GPU")]);
+        }
+    }
+
+    /// The route reports the edge that it takes, so its rate and `relaxed` belong together.
+    #[test]
+    fn the_best_of_two_peer_links_is_used() {
+        let fast = peer_edge(gb_per_s(450));
+        let slow = TransferEdge {
+            sync: false,
+            ..peer_edge(gb_per_s(50))
+        };
+        for links in [[&fast, &slow], [&slow, &fast]] {
+            let route = card_route("Card", links.map(Clone::clone).to_vec()).unwrap();
+            assert_eq!(route.peer.as_ref(), Some(&fast));
+        }
+    }
+
+    #[test]
+    fn only_the_topology_that_declares_a_peer_link_uses_it() {
+        let edges = with_host_edges(vec![peer_edge(gb_per_s(450))], gb_per_s(64));
+        assert!(card_route("Card", edges.clone()).unwrap().peer.is_some());
+        let other = card_route("Other", edges).unwrap();
+        assert_eq!(other.path, vec![cs("GPU"), cs("HOST"), cs("GPU")]);
+        assert_eq!(other.peer, None);
+    }
+
+    #[test]
+    fn a_self_edge_without_peer_connects_no_devices() {
+        let edge = rate_edge(cs("GPU"), cs("GPU"), 450);
+        assert_eq!(card_route("Card", vec![edge]), None);
+    }
+
+    /// A copy inside one device must not get the rate, cost or grade of a peer link.
+    #[test]
+    fn a_peer_link_stays_out_of_the_graph_of_spaces() {
+        let gpu = cs("GPU");
+        for cost in [gb_per_s(450), EdgeCost::Fixed(40)] {
+            let mut card = topo_decl("Card", gpu.clone());
+            card.descriptor.transfers = vec![TransferEdge {
+                sync: false,
+                ..peer_edge(cost)
+            }];
+            let mut g = TransferCostGraph::default();
+            g.seed_from_topologies(&[card]);
+            assert!(!g.has_self_edge(&gpu));
+            assert!(!g.is_relaxed_edge(&gpu, &gpu));
+            assert_eq!(g.link_rate(&gpu, &gpu), None);
+            assert_eq!(g.declared_edge_cost(&gpu, &gpu), None);
+        }
+    }
+
     /// A graph from two topologies that each declare the edge A -> B, in the given order.
     fn graph_with_edge_twice(first: EdgeCost, second: EdgeCost) -> TransferCostGraph {
         let edge = |cost| TransferEdge {
@@ -3233,6 +3426,7 @@ mod tests {
             cost,
             sync: true,
             copy_engine: false,
+            peer: false,
         };
         let mut g = graph_with(vec![edge(first)]);
         let mut other = g.descriptor(&syntax::TopologyKind::CPU).unwrap().clone();
@@ -3561,6 +3755,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(7),
                 sync: true,
                 copy_engine: false,
+                peer: false,
             }],
             dtypes: None,
             chip: None,
@@ -3598,6 +3793,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(25),
                 sync: true,
                 copy_engine: false,
+                peer: false,
             }],
             dtypes: None,
             chip: None,

@@ -1,0 +1,42 @@
+//===- a_peer_link_needs_no_host.vx ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A transfer over a `peer` link is one call to the runtime. It does not go through host memory,
+// so the program needs no `--host`. The call gets the ID of HBM for both ends, because the
+// generated code does not name the device yet.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not="llvm.call @vx_plugin_alloc" --implicit-check-not="llvm.call @vx_plugin_transfer"
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>/dev/null | FileCheck %s --implicit-check-not="llvm.call @vx_plugin_alloc" --implicit-check-not="llvm.call @vx_plugin_transfer"
+//
+// CHECK-COUNT-3: llvm.call @vx_plugin_transfer_peer(
+
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM],
+  transfer Memory::HBM -> Memory::HBM : 450 GB/s peer
+}
+
+fn between_two_devices(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn to_any_device(t : Tensor<f32, [4], Topology::Gpu[0]>, i : i32) -> void {
+  let _copy = transfer(t, Topology::Gpu[i]);
+  return;
+}
+
+fn in_the_background(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
+  let _copy = transfer_async(t, Topology::Gpu[1]).wait();
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

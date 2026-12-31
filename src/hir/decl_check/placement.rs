@@ -30,6 +30,15 @@ impl DeviceEnd {
             DeviceEnd::None | DeviceEnd::Runtime(_) => None,
         }
     }
+
+    /// The topology of the device: `Gpu` for both `Gpu[0]` and `Gpu[i]`.
+    pub(crate) fn topology(&self) -> Option<&str> {
+        match self {
+            DeviceEnd::Fixed(name) => name.split('[').next(),
+            DeviceEnd::Runtime(name) => Some(name.as_str()),
+            DeviceEnd::None => None,
+        }
+    }
 }
 
 impl TypeChecker<'_> {

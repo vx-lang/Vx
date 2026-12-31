@@ -1,0 +1,132 @@
+//===- transfer_over_a_peer_link.vx ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `peer` link connects the devices of one topology. A transfer between two of those devices
+// takes the link when it is the fastest route. Every other transfer ignores it.
+//
+// VERIFY-SEAMS
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s --check-prefix=JSON
+// RUN: vxc %s --verify-seams --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not=W1022 --implicit-check-not=Error
+//
+// JSON: "routes": [
+// A link of 100 GB/s moves 1024 bytes in 10240 ps.
+// JSON-NEXT: {"path": ["HBM", "HBM"], "source_device": "Gpu[0]", "target_device": "Gpu[1]", "edges": [{"from": "HBM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 10240, "derived_unit": "ps", "cost_source": "link_rate",
+// A copy inside one device has no link.
+// JSON-NEXT: {"path": ["HBM"], "source_device": "Gpu[0]", "target_device": "Gpu[0]", "edges": [], "total_cost": 0, "bytes": 1024, "derived_cost": null,
+// Any device of the topology, and a copy in the background.
+// JSON-NEXT: {"path": ["HBM", "HBM"], "source_device": "Gpu[0]", "edges": [{"from": "HBM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 10240, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["HBM", "HBM"], "source_device": "Gpu[0]", "target_device": "Gpu[1]", "edges": [{"from": "HBM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 10240, "derived_unit": "ps", "cost_source": "link_rate",
+// No link: `Other` declares none, and a memory alone names no device.
+// JSON-NEXT: {"path": ["HBM", "CPU_DRAM"], "source_device": "Gpu[0]", "edges": [{"from": "HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["CPU_DRAM", "HBM"], "target_device": "Other[1]", "edges": [{"from": "CPU_DRAM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["HBM", "CPU_DRAM"], "source_device": "Other[0]", "edges": [{"from": "HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["CPU_DRAM", "HBM"], "target_device": "Other[1]", "edges": [{"from": "CPU_DRAM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["HBM", "CPU_DRAM"], "edges": [{"from": "HBM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["CPU_DRAM", "HBM"], "target_device": "Gpu[1]", "edges": [{"from": "CPU_DRAM", "to": "HBM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// Two copies at 10 GB/s are faster than one at 4 GB/s.
+// JSON-NEXT: {"path": ["SLOW_RAM", "CPU_DRAM"], "source_device": "Slow[0]", "edges": [{"from": "SLOW_RAM", "to": "CPU_DRAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// JSON-NEXT: {"path": ["CPU_DRAM", "SLOW_RAM"], "target_device": "Slow[1]", "edges": [{"from": "CPU_DRAM", "to": "SLOW_RAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 102400, "derived_unit": "ps", "cost_source": "link_rate",
+// The faster of two links, 400 GB/s.
+// JSON-NEXT: {"path": ["FAST_RAM", "FAST_RAM"], "source_device": "Fast[0]", "target_device": "Fast[1]", "edges": [{"from": "FAST_RAM", "to": "FAST_RAM", "cost": null}], "total_cost": 1, "bytes": 1024, "derived_cost": 2560, "derived_unit": "ps", "cost_source": "link_rate",
+// A link with a cost that has no unit, and no other way.
+// JSON-NEXT: {"path": ["RING_RAM", "RING_RAM"], "source_device": "Ring[0]", "target_device": "Ring[1]", "edges": [{"from": "RING_RAM", "to": "RING_RAM", "cost": 40}], "total_cost": 40, "bytes": 1024, "derived_cost": null,
+// JSON-NEXT: {{^ *\],$}}
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory SLOW_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory FAST_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory RING_RAM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+
+Topology Gpu {
+  transfer Memory::HBM -> Memory::HBM : 100 GB/s peer,
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s,
+  memory: Memory::HBM, visible: [Memory::HBM], count: 2
+}
+Topology Other {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM]
+}
+Topology Slow {
+  count: 2, memory: Memory::SLOW_RAM, visible: [Memory::SLOW_RAM],
+  transfer Memory::CPU_DRAM -> Memory::SLOW_RAM : 10 GB/s,
+  transfer Memory::SLOW_RAM -> Memory::CPU_DRAM : 10 GB/s,
+  transfer Memory::SLOW_RAM -> Memory::SLOW_RAM : 4 GB/s peer
+}
+// Only the slower link is `relaxed`, so a transfer over the faster one is safe.
+Topology Fast {
+  count: 2, memory: Memory::FAST_RAM, visible: [Memory::FAST_RAM],
+  transfer Memory::FAST_RAM -> Memory::FAST_RAM : 50 GB/s peer relaxed,
+  transfer Memory::FAST_RAM -> Memory::FAST_RAM : 400 GB/s peer
+}
+Topology Ring {
+  count: 2, memory: Memory::RING_RAM, visible: [Memory::RING_RAM],
+  transfer Memory::RING_RAM -> Memory::RING_RAM : 40 peer
+}
+
+fn between_two_devices(t : Tensor<f32, [256], Topology::Gpu[0]>) -> void {
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn inside_one_device(t : Tensor<f32, [256], Topology::Gpu[0]>) -> void {
+  // WARN: Warning[W1022] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: the value is already in HBM of Gpu[0]; this transfer only makes a copy
+  let _copy = transfer(t, Topology::Gpu[0]);
+  return;
+}
+
+fn to_any_device(t : Tensor<f32, [256], Topology::Gpu[0]>, i : i32) -> void {
+  let _copy = transfer(t, Topology::Gpu[i]);
+  return;
+}
+
+fn in_the_background(t : Tensor<f32, [256], Topology::Gpu[0]>) -> void {
+  let _copy = transfer_async(t, Topology::Gpu[1]).wait();
+  return;
+}
+
+fn to_another_topology(t : Tensor<f32, [256], Topology::Gpu[0]>) -> void {
+  let _copy = transfer(t, Topology::Other[1]);
+  return;
+}
+
+fn in_a_topology_with_no_link(t : Tensor<f32, [256], Topology::Other[0]>) -> void {
+  let _copy = transfer(t, Topology::Other[1]);
+  return;
+}
+
+fn from_an_unnamed_device(t : Tensor<f32, [256], Memory::HBM>) -> void {
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn over_a_slow_link(t : Tensor<f32, [256], Topology::Slow[0]>) -> void {
+  let _copy = transfer(t, Topology::Slow[1]);
+  return;
+}
+
+fn over_the_faster_link(t : Tensor<f32, [256], Topology::Fast[0]>) -> void {
+  let _copy = transfer(t, Topology::Fast[1]);
+  return;
+}
+
+fn over_the_only_route(t : Tensor<f32, [256], Topology::Ring[0]>) -> void {
+  let _copy = transfer(t, Topology::Ring[1]);
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

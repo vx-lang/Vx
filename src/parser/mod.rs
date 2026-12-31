@@ -689,6 +689,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(7),
                 sync: true,
                 copy_engine: false,
+                peer: false,
             }]
         );
     }
@@ -713,8 +714,97 @@ mod tests {
                 cost: crate::arch::EdgeCost::Derived,
                 sync: false,
                 copy_engine: true,
+                peer: false,
             }]
         );
+    }
+
+    /// Parses `Topology T { <fields> }`. An error gives its message and the text that it points at.
+    fn parse_topology_fields(
+        fields: &str,
+    ) -> Result<Vec<crate::arch::TransferEdge>, (String, String)> {
+        let src = format!("Topology T {{ {fields} }}");
+        let mut lexer = Lexer::new(&src);
+        let tokens = lexer.tokenize();
+        let result = Parser::new(&tokens, &src).parse_topology_decl();
+        result.map(|d| d.descriptor.transfers).map_err(|e| {
+            let ParserError::Custom { message, token } = e else {
+                panic!("the parser gave another kind of error");
+            };
+            (message, src[token.column - 1..].to_string())
+        })
+    }
+
+    #[test]
+    fn a_peer_transfer_takes_markers_and_fields_in_any_order() {
+        const LINK: &str = "transfer Memory::GPU_HBM -> Memory::GPU_HBM : 450 GB/s";
+        for (markers, sync) in [
+            ("peer", true),
+            ("peer peer", true),
+            ("sync peer", true),
+            ("peer relaxed", false),
+            ("relaxed peer", false),
+        ] {
+            for fields in [
+                format!("count: 2, memory: Memory::GPU_HBM, {LINK} {markers}"),
+                format!("{LINK} {markers}, memory: Memory::GPU_HBM, count: 2"),
+            ] {
+                let edges = parse_topology_fields(&fields).unwrap();
+                assert_eq!(edges.len(), 1, "{fields}");
+                assert!(edges[0].peer, "{fields}");
+                assert_eq!(edges[0].sync, sync, "{fields}");
+            }
+        }
+        let edges = parse_topology_fields(&format!("count: 2, memory: Memory::GPU_HBM, {LINK}"));
+        assert!(!edges.unwrap()[0].peer);
+    }
+
+    #[test]
+    fn a_wrong_peer_transfer_is_an_error_at_the_marker() {
+        for (count, link, expected) in [
+            (
+                2,
+                "GPU_HBM -> Memory::CPU_DRAM : 64 GB/s",
+                "must name the same memory",
+            ),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : shared",
+                "cannot be `shared`",
+            ),
+            (2, "GPU_HBM -> Memory::GPU_HBM", "needs a cost"),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : 64 B/cyc",
+                "needs a rate in time",
+            ),
+            (
+                2,
+                "GPU_HBM -> Memory::GPU_HBM : 9 copy_engine",
+                "cannot be `copy_engine`",
+            ),
+            (
+                1,
+                "GPU_HBM -> Memory::GPU_HBM : 450 GB/s",
+                "needs `count: 2` or more",
+            ),
+            (
+                2,
+                "Local_SRAM -> Memory::Local_SRAM : 450 GB/s",
+                "which is `Memory::GPU_HBM`, not `Memory::Local_SRAM`",
+            ),
+        ] {
+            let fields = format!(
+                "transfer Memory::{link} peer relaxed peer, memory: Memory::GPU_HBM, count: {count}"
+            );
+            let (message, at) = parse_topology_fields(&fields).unwrap_err();
+            assert!(message.contains(expected), "{link}: {message}");
+            assert!(at.starts_with("peer relaxed peer"), "{link}: {at}");
+        }
+        let no_count = "memory: Memory::GPU_HBM, \
+                        transfer Memory::GPU_HBM -> Memory::GPU_HBM : 450 GB/s peer";
+        let (message, _) = parse_topology_fields(no_count).unwrap_err();
+        assert!(message.contains("needs `count: 2` or more"), "{message}");
     }
 
     /// The four edge-cost forms. An edge carries exactly one cost source, so the
