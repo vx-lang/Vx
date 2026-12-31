@@ -22,11 +22,7 @@ pub enum Offset {
 pub fn write_from_enum(out : &mut Tensor<i32, [128], Memory::HBM>, start : i32) -> void {
   spawn on(Topology::Device) {
     for blk in 0..1 across blocks {
-      let offset = if start == 0 {
-        Offset::Zero
-      } else {
-        Offset::At(start)
-      };
+      let offset = if start == 0 { Offset::Zero } else { Offset::At(start) };
       for l in 0..32 across lanes {
         match offset {
           Offset::At(k) => {
