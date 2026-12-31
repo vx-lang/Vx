@@ -25,9 +25,7 @@ fn main() -> i32 {
   let z = 1i64;
   let mut y = 2i64;
   let m = &y;
-  let n = outer(keep2(&mut W {
-    p : &z
-  }, m), bumpret(&mut y));
+  let n = outer(keep2(&mut W { p : &z }, m), bumpret(&mut y));
   println!("{}", n);
   return 0;
 }

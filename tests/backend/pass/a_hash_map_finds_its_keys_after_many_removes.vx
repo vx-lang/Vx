@@ -100,9 +100,7 @@ fn churn() -> void {
 fn drops() -> void {
   let mut m = HashMap<i32, Noisy>::new();
   for id in 0..20 {
-    let _none = m.insert(id, Noisy {
-      id : id
-    });
+    let _none = m.insert(id, Noisy { id : id });
   }
   print!("drops grown ");
   for i in 0..20 {

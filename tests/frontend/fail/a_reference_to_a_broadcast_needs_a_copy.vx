@@ -73,11 +73,7 @@ fn one_branch_of_an_if(c: bool) -> f32 {
   let col = column();
   let wide = col.broadcast([3, 4]);
   let t = plain();
-  let r = if c {
-    &wide
-  } else {
-    &t
-  };
+  let r = if c { &wide } else { &t };
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:15: this is a broadcast, or a view made from one, and `last` needs
   return last(r);
 }
@@ -208,10 +204,8 @@ fn a_struct_literal() -> f32 {
   let col = column();
   let wide = col.broadcast([3, 4]);
   let r = &wide;
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+2]]:8: this is a broadcast, or a view made from one, and the field `t` needs
-  let h = Holder {
-    t: r
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:23: this is a broadcast, or a view made from one, and the field `t` needs
+  let h = Holder { t: r };
   return h.t[2][3];
 }
 

@@ -16,9 +16,7 @@ impl M {
 
 fn main() -> i32 {
   let mut x1 = 8i64;
-  let mut q4 = M {
-    p : &mut x1, n : 0i64
-  };
+  let mut q4 = M { p : &mut x1, n : 0i64 };
   q4.set(q4.p);
   return 0;
 }

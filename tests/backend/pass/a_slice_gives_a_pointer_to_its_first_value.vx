@@ -1,0 +1,28 @@
+//===- a_slice_gives_a_pointer_to_its_first_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `s.as_ptr()` points at the first value of the slice `s`. `v` holds 10, 11, 12, 13 and 14. Its
+// slice from 2 to 5 gives a pointer to 12, and the value after it is 13.
+//
+// EXPECT: 12 13 true
+
+import core::ptr;
+import core::slice;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  for i in 0..5 {
+    v.push(10 + i);
+  }
+  let s = v.slice(2, 5);
+  let p = s.as_ptr();
+  let first = unsafe { *p };
+  let second = unsafe { *add(p, 1usize) };
+  println!("{} {} {}", first, second, eq(p, add(v.as_ptr(), 2usize)));
+  return 0;
+}

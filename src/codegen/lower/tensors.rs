@@ -447,9 +447,9 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         // at the first variable the value was bound to -- every `let` is an `alloca` and a store,
         // and the read is a load whose operand is the slot. The way home was compiled into a
         // `memcpy` from device memory for exactly that reason (#321, #348).
-        let source_topology_id = gen
-            .infer_ast_type(&self.expr)
-            .map_or(0, |ty| crate::arch::source_topology_id(&ty));
+        let source_topology_id = gen.infer_ast_type(&self.expr).map_or(0, |ty| {
+            crate::arch::source_topology_id(&ty, |p| gen.placement_space(p))
+        });
 
         use melior::ir::operation::OperationLike;
         // The source's type in the default memory space.
@@ -674,6 +674,14 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             let saved_returned = gen.has_returned;
             // An `assert` in the body is a fact about the body, not about the rest of the caller.
             let saved_facts = gen.assert_facts.len();
+            // The lane element and the row of the subgroup name loop indices of this function.
+            let saved_lane = gen.across_map.as_mut().and_then(|m| m.lane_element.take());
+            let saved_row = gen.across_map.as_mut().and_then(|m| {
+                let row = m.subgroup_row;
+                m.subgroup_row =
+                    row.and_then(crate::hir::check::across_lanes::SubgroupRow::without_local);
+                row
+            });
             let body_locals = u32::try_from(body_fn.locals.len()).expect("fewer than 2^32 locals");
             gen.next_local = gen.next_local.max(body_locals);
             let depth = gen.open_block();
@@ -713,6 +721,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             gen.payload_tensors = saved_payloads;
             gen.has_returned = saved_returned;
             gen.assert_facts.truncate(saved_facts);
+            if let Some(map) = gen.across_map.as_mut() {
+                map.lane_element = saved_lane;
+                map.subgroup_row = saved_row;
+            }
         }
 
         Ok((result_val, target_ty, block))

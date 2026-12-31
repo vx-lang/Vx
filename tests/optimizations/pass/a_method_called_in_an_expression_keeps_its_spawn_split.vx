@@ -51,9 +51,7 @@ fn fill_plain() -> f32 {
 }
 
 fn main() -> i32 {
-  let f = Filler {
-    k : 1.0
-  };
+  let f = Filler { k : 1.0 };
   print(f.fill() + fill_plain());
   return 0;
 }

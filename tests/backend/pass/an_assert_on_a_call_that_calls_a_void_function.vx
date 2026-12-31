@@ -1,0 +1,29 @@
+//===- an_assert_on_a_call_that_calls_a_void_function.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `noop` has only a `return;`. A normal compile and a parallel compile (`-j`) both run a program
+// whose `assert` calls a function that calls it.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 1 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}pick gives 5{{$}}
+
+fn noop() -> void {
+  return;
+}
+
+fn pick() -> i64 {
+  noop();
+  return 5;
+}
+
+fn main() -> i32 {
+  assert(pick() == 5, "pick gives 5");
+  println!("pick gives {}", pick());
+  return 0;
+}

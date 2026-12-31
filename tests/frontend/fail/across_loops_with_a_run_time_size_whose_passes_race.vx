@@ -37,6 +37,46 @@ pub fn every_block_writes_one_row(o : &mut Tensor<f32, [?], Memory::HBM>, n : i3
   return;
 }
 
+// The writes to `out_a` are correct: each block writes its own 8 elements. Every block writes the
+// same 4 elements of `out_b`, so the error must name `out_b`.
+pub fn only_the_second_tensor_races(out_a : &mut Tensor<f32, [?], Memory::HBM>, out_b : &mut Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      for l in 0..4 across lanes {
+        out_a[b * 8 + l * 2] = 1.0;
+        out_a[b * 8 + l * 2 + 1] = 2.0;
+        // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:{{[0-9]+}}: two passes of this block loop may write the same element of `out_b`: an index of the write must fix `b`
+        out_b[l] = 1.0;
+      }
+    }
+  }
+  return;
+}
+
+// Blocks 0 to 31 all write `o[0]`.
+pub fn groups_of_32_blocks_write_one_element(o : &mut Tensor<f32, [?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:{{[0-9]+}}: two passes of this block loop may write the same element of `o`: an index of the write must fix `b`
+      o[b / 32] = 1.0;
+    }
+  }
+  return;
+}
+
+// When `m` is above 1, block `(b, c)` writes the element that block `(b + 1, c - 1)` also writes.
+pub fn two_block_loops_that_overlap(o : &mut Tensor<f32, [?], Memory::HBM>, n : i32, m : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..n across blocks {
+      for c in 0..m across blocks {
+        // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:{{[0-9]+}}: two passes of this block loop may write the same element of `o`: an index of the write must fix `b`
+        o[b + c] = 1.0;
+      }
+    }
+  }
+  return;
+}
+
 fn main() -> i32 {
   return 0;
 }

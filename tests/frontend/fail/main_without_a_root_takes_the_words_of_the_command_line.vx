@@ -1,0 +1,19 @@
+//===- main_without_a_root_takes_the_words_of_the_command_line.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `main` without a `Root` takes no parameters. C calls `main` with `argc` and `argv`, so this
+// `main` read them as a `Vec<String>`. It compiled, printed a wrong length and crashed. A
+// program gets the words of its command line only in a parameter after a `Root`.
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::string;
+import std::vec;
+
+// CHECK: Error at {{.*}}main_without_a_root_takes_the_words_of_the_command_line.vx:[[@LINE+1]]:1: A `main` without a `Root` cannot take parameters. To read the command line, write `fn main(root : Root, args : Vec<String>) -> i32`
+fn main(args : Vec<String>) -> i32 {
+  println!("{}", args.len());
+  return 0;
+}

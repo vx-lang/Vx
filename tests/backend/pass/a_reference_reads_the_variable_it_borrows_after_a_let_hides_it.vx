@@ -27,18 +27,14 @@ fn a_read() -> i64 {
 
 fn a_write(p : &mut P) -> i64 {
   let r = &mut p.f;
-  let p = P {
-    f: 7
-  };
+  let p = P { f: 7 };
   *r = *r + 4;
   return *r + p.f * 10;
 }
 
 fn main() -> i32 {
   println!("a read: {}", a_read());
-  let mut p = P {
-    f: 1
-  };
+  let mut p = P { f: 1 };
   println!("a write: {}", a_write(&mut p));
   return 0;
 }

@@ -10,7 +10,7 @@
 // time. `argc / 2` cannot divide by zero, and an unsigned value divided by 7 cannot overflow.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK-LABEL: func.func @main
+// CHECK-LABEL: func.func @run
 // CHECK: arith.constant 3 : i32
 // CHECK-LABEL: func.func @ratio
 // CHECK: arith.constant 3 : i32
@@ -23,7 +23,7 @@ fn ratio(x : f64) -> i32 {
   return v;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let x = comptime {
     let _inf : f64 = 1.0f64 / 0.0f64;
     let _half : i32 = argc / 2i32;
@@ -31,4 +31,9 @@ fn main(argc : i32) -> i32 {
     3i32
   };
   return x + ratio(2.0f64);
+}
+
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
 }

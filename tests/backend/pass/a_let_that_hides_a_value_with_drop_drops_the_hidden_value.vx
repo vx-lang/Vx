@@ -40,26 +40,20 @@ impl Drop for Peek {
 }
 
 fn hidden_by_an_i64() -> void {
-  let p = Loud {
-    n : 7i64
-  };
+  let p = Loud { n : 7i64 };
   let p = 5i64;
   println!("p {}", p);
 }
 
 fn hidden_by_an_i32() -> void {
-  let p = Loud {
-    n : 8i64
-  };
+  let p = Loud { n : 8i64 };
   let p = 6;
   println!("p {}", p);
 }
 
 fn a_drop_that_reads_a_reference() -> void {
   let t : i64 = 10i64;
-  let p = Peek {
-    r : &t
-  };
+  let p = Peek { r : &t };
   let p = 9;
   println!("p {}", p);
 }

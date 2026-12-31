@@ -1,0 +1,172 @@
+//===- hkdf.vx - Vx Compiler -----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// HKDF (HMAC-based Extract-and-Expand Key Derivation Function) with SHA-224, SHA-256, SHA-384 and
+// SHA-512, in one call or as a reader in parts.
+// Sources: RFC 5869 sections 2.2 and 2.3 (Extract and Expand), Appendix A.1 to A.3 (the test
+// vectors, used by the test program).
+// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
+// Authors), hkdf/hkdf.go, for the reader state (`HkdfReader`) and its limit check.
+//
+// `vx_crypto::hmac` takes the message as plain bytes (`&Slice<u8>`), because `vx_pqc::sha2` hashes
+// plain bytes. In HKDF, the input keying material (IKM) and each previous output block `T(i - 1)`
+// are HMAC messages. So `declassify_for_hmac` declassifies them into a temporary buffer, and the
+// caller wipes that buffer right after `Hmac` absorbs it. SHA-2 has no branch and no index on its
+// input, so the hash takes the same time for each secret input.
+//===----------------------------------------------------------------------===//
+import core::ct;
+import core::marker;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::hmac;
+
+/// Maximum number of HMAC output blocks that HKDF-Expand can produce (RFC 5869 section 2.3).
+/// The block counter is one byte from 1 to 255.
+pub const HKDF_MAX_BLOCKS : i32 = 255;
+
+/// Errors returned by `hkdf_expand`, `hkdf` and `HkdfReader::read`.
+pub enum HkdfError {
+  // The requested length is negative, or it exceeds the remaining limit of 255 hash outputs.
+  TooLong,
+}
+
+impl Copy for HkdfError {}
+
+/// Maximum output length in bytes for `kind`: `255 * output_bytes(kind)` (RFC 5869 section 2.3).
+pub fn max_output_bytes(kind : HashKind) -> i32 {
+  return HKDF_MAX_BLOCKS * output_bytes(kind);
+}
+
+// Copies secret bytes into a plain buffer so `vx_crypto::hmac` can absorb them as a message.
+// SHA-2 (`vx_pqc::sha2`) has no branch and no index on its input, so HMAC takes the same time for
+// each secret message of the same length. The caller must wipe the returned buffer after use.
+fn declassify_for_hmac(bytes : &Slice<Secret<u8>>) -> Vec<u8> {
+  let mut plain = Vec<u8>::with_capacity(bytes.len());
+  for i in 0..bytes.len() {
+    plain.push(bytes[i].declassify());
+  }
+  return plain;
+}
+
+/// RFC 5869 section 2.2: `HKDF-Extract(salt, ikm) -> PRK`.
+/// Computes `HMAC-Hash(salt, ikm)`. An empty `salt` gives the same result as a salt of
+/// `output_bytes(kind)` zero bytes, because every SHA-2 hash in `HashKind` has an output size that
+/// does not exceed its block size, and HMAC pads both to the same all-zero key block.
+/// This function has no `declassify` of its own. It calls `declassify_for_hmac` to pass `ikm` to
+/// `hmac`, and wipes the plain copy right after.
+pub fn hkdf_extract(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>) -> SecretBytes {
+  let mut salt_key = Vec<Secret<u8>>::with_capacity(salt.len());
+  for i in 0..salt.len() {
+    salt_key.push(secret(salt[i]));
+  }
+  let mut plain_ikm = declassify_for_hmac(ikm);
+  let prk = hmac(kind, &salt_key.slice(0, salt_key.len()), &plain_ikm.slice(0, plain_ikm.len()));
+  plain_ikm.wipe();
+  salt_key.wipe();
+  return prk;
+}
+
+/// Streaming HKDF-Expand state (RFC 5869 section 2.3), as Go's `hkdf.New` and `hkdf.Expand`
+/// `io.Reader`. Calling `read(n)` in pieces gives the same bytes as one `hkdf_expand` call of the
+/// total length, up to `255 * output_bytes(kind)` bytes.
+///
+/// Its `expander` (`Hmac`) and `prev` (`SecretBytes`) wipe their secret buffers on `Drop`.
+pub struct HkdfReader {
+  expander : Hmac,
+  out_len : i32,
+  info : Vec<u8>,
+  // Next block counter to compute, from 1 to HKDF_MAX_BLOCKS. Equals HKDF_MAX_BLOCKS + 1 after
+  // block 255.
+  counter : i32,
+  // Last computed block T(counter - 1), or empty before block 1.
+  prev : SecretBytes,
+  // Next unread byte offset inside `prev`.
+  buf_pos : i32,
+}
+
+impl HkdfReader {
+  /// A reader from a pseudorandom key `prk` and context `info` (RFC 5869 section 2.3).
+  pub fn from_prk(kind : HashKind, prk : &Slice<Secret<u8>>, info : &Slice<u8>) -> HkdfReader {
+    let mut info_copy = Vec<u8>::with_capacity(info.len());
+    for i in 0..info.len() {
+      info_copy.push(info[i]);
+    }
+    return HkdfReader {
+      expander : Hmac::new(kind, prk),
+      out_len : output_bytes(kind),
+      info : info_copy,
+      counter : 1,
+      prev : SecretBytes::from_vec(Vec<Secret<u8>>::new()),
+      buf_pos : 0,
+    };
+  }
+
+  /// A reader from `salt`, `ikm` and `info`: runs `hkdf_extract`, then `from_prk`.
+  pub fn new(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>, info : &Slice<u8>) -> HkdfReader {
+    let prk = hkdf_extract(kind, salt, ikm);
+    let prk_slice = prk.slice(0, prk.len());
+    return HkdfReader::from_prk(kind, &prk_slice, info);
+  }
+
+  /// Number of bytes that can still be read before the 255-block limit.
+  pub fn remaining(self : &HkdfReader) -> i32 {
+    let buffered = self.prev.len() - self.buf_pos;
+    let blocks_left = (HKDF_MAX_BLOCKS + 1) - self.counter;
+    return buffered + blocks_left * self.out_len;
+  }
+
+  // Computes the next block T(self.counter) and replaces `self.prev`.
+  // This function has no `declassify` of its own. It calls `declassify_for_hmac` on `self.prev`
+  // so `Hmac` can absorb it, and wipes the plain copy right after.
+  fn next_block(self : &mut HkdfReader) -> void {
+    let mut prev_plain = declassify_for_hmac(&self.prev.slice(0, self.prev.len()));
+    self.expander.update(&prev_plain.slice(0, prev_plain.len())).unwrap();
+    prev_plain.wipe();
+    self.expander.update(&self.info.slice(0, self.info.len())).unwrap();
+    let mut ctr = Vec<u8>::new();
+    ctr.push(self.counter as u8);
+    self.expander.update(&ctr.slice(0, 1)).unwrap();
+    self.prev = self.expander.finish().unwrap();
+    self.expander.reset();
+    self.buf_pos = 0;
+    self.counter = self.counter + 1;
+  }
+
+  /// Reads `n` bytes of derived keying material.
+  /// Returns `HkdfError::TooLong` without changing the state when `n < 0` or `n > self.remaining()`.
+  pub fn read(self : &mut HkdfReader, n : i32) -> Result<SecretBytes, HkdfError> {
+    if n < 0 || n > self.remaining() {
+      return Result<SecretBytes, HkdfError>::Err(HkdfError::TooLong);
+    }
+    let mut out = Vec<Secret<u8>>::with_capacity(n);
+    while out.len() < n {
+      if self.buf_pos == self.prev.len() {
+        self.next_block();
+      }
+      out.push(self.prev[self.buf_pos]);
+      self.buf_pos = self.buf_pos + 1;
+    }
+    return Result<SecretBytes, HkdfError>::Ok(SecretBytes::from_vec(out));
+  }
+}
+
+/// RFC 5869 section 2.3: `HKDF-Expand(prk, info, length) -> OKM`.
+/// Returns `HkdfError::TooLong` when `length < 0` or `length > 255 * output_bytes(kind)`.
+pub fn hkdf_expand(kind : HashKind, prk : &Slice<Secret<u8>>, info : &Slice<u8>, length : i32) -> Result<SecretBytes, HkdfError> {
+  let mut reader = HkdfReader::from_prk(kind, prk, info);
+  return reader.read(length);
+}
+
+/// RFC 5869 sections 2.2 and 2.3: `HKDF-Extract` followed by `HKDF-Expand`.
+/// Returns `HkdfError::TooLong` when `length < 0` or `length > 255 * output_bytes(kind)`.
+pub fn hkdf(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>, info : &Slice<u8>, length : i32) -> Result<SecretBytes, HkdfError> {
+  let prk = hkdf_extract(kind, salt, ikm);
+  let prk_slice = prk.slice(0, prk.len());
+  return hkdf_expand(kind, &prk_slice, info, length);
+}

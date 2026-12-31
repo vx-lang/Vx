@@ -52,9 +52,7 @@ fn count(v : &Vec<S>) -> i64 {
 }
 
 fn grow(v : &mut Vec<S>) -> i64 {
-  v.push(S {
-    n : 5
-  });
+  v.push(S { n : 5 });
   return 1;
 }
 
@@ -65,13 +63,9 @@ fn add_to_first(v : &mut Vec<S>, k : i64) -> i64 {
 // CHECK: {{^}}a read of the vector: 2 1{{$}}
 fn a_read_of_the_vector() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let a = v[0].add(count(&v));
-  v.push(S {
-    n : v.len() as i64
-  });
+  v.push(S { n : v.len() as i64 });
   let b = v.get_ref(1).n;
   println!("a read of the vector: {} {}", a, b);
 }
@@ -80,9 +74,7 @@ fn a_read_of_the_vector() -> void {
 // CHECK: {{^}}a push after the call: 2 2{{$}}
 fn a_push_after_the_call() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let k = v[0].add(1);
   let r = add_to_first(&mut v, count(&v));
   grow(&mut v);

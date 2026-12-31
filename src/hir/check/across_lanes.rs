@@ -18,39 +18,51 @@ use crate::syntax::{Expr, Span};
 use std::collections::HashSet;
 
 /// The index and active subgroup trip count of a `for w in 0..N across subgroups` loop that gives
-/// each subgroup one pass at most and does not rebind its index.
+/// each subgroup one pass at most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SubgroupOwner<'a> {
-    pub iter: &'a str,
+pub(crate) struct SubgroupOwner {
+    pub iter: crate::syntax::LocalId,
     pub trips: u64,
 }
 
 /// The row of a tile that the code of a subgroup alone writes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubgroupRow {
-    /// `tile[w]`, where `w` is the index of the subgroup loop and is not rebound in its body.
-    Index(String),
-    /// The whole tile in a single-subgroup loop (`width == 1`), plus its non-rebound one-pass
-    /// loop index when `tile[w]` also names the subgroup's own row.
-    Whole { one_pass_index: Option<String> },
+    /// `tile[w]`, where `w` is the index of the subgroup loop.
+    Index(crate::syntax::LocalId),
+    /// The whole tile in a single-subgroup loop (`width == 1`), plus its one-pass loop index when
+    /// `tile[w]` also names the subgroup's own row.
+    Whole {
+        one_pass_index: Option<crate::syntax::LocalId>,
+    },
 }
 
 impl SubgroupRow {
     /// The subgroup row for a `LevelKind::Subgroups` loop of `width` subgroups, given whether
-    /// each subgroup runs at most one pass (`once`) and whether the loop index `iter` is rebound
-    /// in its body (`rebound`).
-    pub(crate) fn for_loop(width: u64, iter: &str, once: bool, rebound: bool) -> Option<Self> {
+    /// each subgroup runs at most one pass (`once`).
+    pub(crate) fn for_loop(width: u64, iter: crate::syntax::LocalId, once: bool) -> Self {
         if width == 1 {
-            Some(Self::Whole {
-                one_pass_index: (once && !rebound).then(|| iter.to_string()),
-            })
+            Self::Whole {
+                one_pass_index: once.then_some(iter),
+            }
         } else {
-            (!rebound).then(|| Self::Index(iter.to_string()))
+            Self::Index(iter)
         }
     }
 
     pub(crate) fn is_whole(&self) -> bool {
         matches!(self, Self::Whole { .. })
+    }
+
+    /// The same row with any caller `LocalId` removed, for an inlined body whose local IDs belong
+    /// to another function.
+    pub(crate) fn without_local(self) -> Option<Self> {
+        match self {
+            Self::Index(_) => None,
+            Self::Whole { .. } => Some(Self::Whole {
+                one_pass_index: None,
+            }),
+        }
     }
 
     /// Whether `e` is the row of the subgroup, `t` or `t[w]`, in a subgroup loop whose index `w`
@@ -70,7 +82,7 @@ impl SubgroupRow {
                 Expr::IndexAccess(r),
             ) => {
                 matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w))
             }
             _ => false,
         }
@@ -84,7 +96,7 @@ impl SubgroupRow {
             (Some(Self::Whole { .. }), Expr::Identifier(_)) => true,
             (Some(Self::Index(w)), Expr::IndexAccess(r)) => {
                 matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w))
             }
             _ => false,
         };
@@ -110,8 +122,8 @@ pub(crate) fn range_starts_at_zero(f: &ForLoopStmt) -> bool {
 }
 
 /// The subgroup owner of `f` in a block of `block_lanes` lanes, when `f` iterates over `0..N`
-/// with `N >= 1`, gives each subgroup one pass at most and does not rebind its index.
-pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<SubgroupOwner<'_>> {
+/// with `N >= 1` and gives each subgroup one pass at most.
+pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<SubgroupOwner> {
     let a = f.across.as_ref()?;
     if a.kind != Some(LevelKind::Subgroups) {
         return None;
@@ -122,11 +134,8 @@ pub(crate) fn subgroup_owner(f: &ForLoopStmt, block_lanes: u64) -> Option<Subgro
     let once = trips >= 1
         && width >= 1
         && crate::hir::flatten::across::one_pass_each(f, width, lanes, block_lanes);
-    let rebound = crate::hir::flatten::binds_name(&f.body, &f.iter.as_str().into());
-    (once && !rebound).then_some(SubgroupOwner {
-        iter: f.iter.as_str(),
-        trips,
-    })
+    once.then(|| f.local.map(|iter| SubgroupOwner { iter, trips }))
+        .flatten()
 }
 
 /// Whether the condition or value that chooses among `blocks` must be uniform across the lanes
@@ -326,10 +335,10 @@ impl LaneOwn {
 /// the block has it. The indices between them may be anything.
 pub(crate) fn lane_own_access(
     ix: &crate::syntax::expr::IndexAccessExpr,
-    lane: &str,
+    lane: crate::syntax::LocalId,
     own: impl Fn(&Expr) -> Option<LaneOwn>,
 ) -> Option<LaneOwn> {
-    if !matches!(&*ix.index, Expr::Identifier(id) if id.name.as_ref() == lane) {
+    if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(lane)) {
         return None;
     }
     let mut e = &*ix.base;
@@ -527,7 +536,7 @@ fn note_target(lhs: &Expr, writes: &mut bool, assigned: &mut HashSet<String>) {
 pub(crate) fn not_uniform(
     e: &Expr,
     uniform: &dyn Fn(&str) -> bool,
-    fixed: &dyn Fn(&str) -> bool,
+    fixed: &dyn Fn(&crate::syntax::expr::IdentifierExpr) -> bool,
 ) -> Option<(String, Span)> {
     // Every lane gets the same result from a lane reduction.
     if crate::hir::check::lanes::bare_lanes_call(e).is_some() {
@@ -563,9 +572,9 @@ pub(crate) fn not_uniform(
 }
 
 /// The tensor that `ix` reads an element of, when its base is a name or an element of one.
-fn element_of(ix: &crate::syntax::IndexAccessExpr) -> Option<&str> {
+fn element_of(ix: &crate::syntax::IndexAccessExpr) -> Option<&crate::syntax::expr::IdentifierExpr> {
     match &*ix.base {
-        Expr::Identifier(id) => Some(id.name.as_ref()),
+        Expr::Identifier(id) => Some(id),
         Expr::IndexAccess(inner) => element_of(inner),
         _ => None,
     }

@@ -46,9 +46,7 @@ ensures return.a < return.b {
   // CHECK: Error[E8001]
   // CHECK-SAME: Function 'pair_of' cannot prove postcondition
   // CHECK-NEXT: note: the facts that the prover has allow these values, and the postcondition is false for them: x = 2, return.a = 2, return.b = 2{{$}}
-  return Pair {
-    a: x, b: x
-  };
+  return Pair { a: x, b: x };
 }
 
 // The prover leaves out the condition `x > 0.0`. Values that make it false do not show what the

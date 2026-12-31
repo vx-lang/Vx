@@ -22,9 +22,7 @@ impl Count for Counter {
 
 /// 8, as the default `add_eight` adds it.
 pub fn counted() -> i64 {
-  let mut c = Counter {
-    total : 0
-  };
+  let mut c = Counter { total : 0 };
   c.add_eight();
   return c.total;
 }

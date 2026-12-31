@@ -38,7 +38,11 @@ impl Cursor {
   fn read(self : &mut Cursor, depth : u32) -> Result<u64, BigError> {
     if self.pos >= self.len {
       return Result<u64, BigError>::Err(BigError {
-        kind: 2, offset: self.pos, column: Option<i32>::None(), page: Option<i32>::None(), reason: "end"
+        kind: 2,
+        offset: self.pos,
+        column: Option<i32>::None(),
+        page: Option<i32>::None(),
+        reason: "end"
       });
     }
     let b = unsafe { *add(self.data, self.pos as usize) };
@@ -60,9 +64,7 @@ fn sum(c : &mut Cursor) -> Result<u64, BigError> {
 
 fn main() -> i32 {
   let data : *const u8 = "abc" as *const u8;
-  let mut c = Cursor {
-    data: data, len: 3u64, pos: 0u64
-  };
+  let mut c = Cursor { data: data, len: 3u64, pos: 0u64 };
   match sum(&mut c) {
     Result<u64, BigError>::Ok(s) => {
       print(s);

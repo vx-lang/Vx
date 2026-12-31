@@ -9,7 +9,8 @@
 //
 // The library types that own memory or an operating system resource implement `Drop`, so
 // each of these is released when its function returns, without being freed by hand. They
-// are dropped in reverse order of declaration.
+// are dropped in reverse order of declaration. A `String` has no `drop` of its own: it drops the
+// `Vec<u8>` that holds its bytes.
 
 // CHECK-LABEL: Function: resources
 // CHECK: Drop listener by calling TcpListener$drop
@@ -17,7 +18,7 @@
 // CHECK: Drop stream by calling TcpStream$drop
 // CHECK: Drop file by calling File$drop
 // CHECK-LABEL: Function: main
-// CHECK: Drop s by calling String$drop
+// CHECK: Drop s.bytes by calling Vec$u8$drop$u8
 // CHECK: Drop b by calling Box$i32$drop$i32
 // CHECK: Drop v by calling Vec$i32$drop$i32
 

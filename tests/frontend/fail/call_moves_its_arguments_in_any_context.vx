@@ -48,9 +48,7 @@ fn through_an_expression() -> f32 {
 }
 
 fn method_inside_println() -> f32 {
-  let h = Holder {
-    t: Tensor<f32, [4]>::new()
-  };
+  let h = Holder { t: Tensor<f32, [4]>::new() };
   println!("{}", h.give());
   return h.give();
 }
@@ -62,4 +60,4 @@ fn main() -> i32 {
 // CHECK-DAG: Error[E4001] at {{.*}}call_moves_its_arguments_in_any_context.vx:32:10: Use of moved or consumed linear variable: t
 // CHECK-DAG: Error[E4001] at {{.*}}call_moves_its_arguments_in_any_context.vx:40:10: Use of moved or consumed linear variable: t
 // CHECK-DAG: Error[E4001] at {{.*}}call_moves_its_arguments_in_any_context.vx:47:10: Use of moved or consumed linear variable: t
-// CHECK-DAG: Error[E4001] at {{.*}}call_moves_its_arguments_in_any_context.vx:55:10: Use of moved or consumed linear variable: h
+// CHECK-DAG: Error[E4001] at {{.*}}call_moves_its_arguments_in_any_context.vx:53:10: Use of moved or consumed linear variable: h

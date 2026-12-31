@@ -64,11 +64,7 @@ fn set_by_a_match() -> i32 {
 }
 
 fn set_by_an_if(c : bool) -> i32 {
-  let v = if c {
-    make(3)
-  } else {
-    nothing()
-  };
+  let v = if c { make(3) } else { nothing() };
   let n = match &v {
     Value::List(items) => {
       items.len()

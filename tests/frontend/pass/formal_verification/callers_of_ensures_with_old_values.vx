@@ -1,0 +1,120 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// After a call of `_bump`, whose `ensures` is `c.n == old(c).n + 1`, the caller knows the new
+// `c.n` from the value of its argument before the call. The prover proves each `ensures` below.
+// `callers_of_ensures_with_old_values_that_do_not_hold.vx` has the proofs that it must refuse.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+struct Holder {
+  counter : Counter,
+}
+
+impl Counter {
+  fn add(self : &mut Counter, k : i32) -> void
+  requires 0i32 <= k && k < 10i32 && self.n < 100i32
+  ensures self.n == old(self).n + k {
+    self.n = self.n + k;
+  }
+}
+
+fn _bump(c : &mut Counter) -> void
+requires c.n < 100i32
+ensures c.n == old(c).n + 1i32 {
+  c.n = c.n + 1i32;
+}
+
+fn _take(c : &mut Counter) -> i32
+ensures return == old(c).n
+ensures c.n == 0i32 {
+  let n = c.n;
+  c.n = 0i32;
+  return n;
+}
+
+fn _plus_one(mut k : i64) -> i64
+requires k < 100i64
+ensures return == old(k) + 1i64 {
+  k = k + 1i64;
+  return k;
+}
+
+fn _a_caller_of_bump(c : &mut Counter) -> void
+requires c.n == 5i32
+ensures c.n == 6i32 {
+  _bump(c);
+}
+
+fn _two_calls(c : &mut Counter) -> void
+requires c.n == 5i32
+ensures c.n == 7i32 {
+  _bump(c);
+  _bump(c);
+}
+
+fn _bump_twice(c : &mut Counter) -> void
+requires c.n < 50i32
+ensures c.n == old(c).n + 2i32 {
+  _bump(c);
+  _bump(c);
+}
+
+fn _a_field_of_a_parameter(h : &mut Holder) -> void
+requires h.counter.n == 1i32
+ensures h.counter.n == 2i32 {
+  _bump(&mut h.counter);
+}
+
+fn _a_local() -> i32
+ensures return == 2i32 {
+  let mut c = Counter { n : 1i32, cap : 9i32 };
+  _bump(&mut c);
+  return c.n;
+}
+
+fn _a_method_call(c : &mut Counter) -> void
+requires c.n == 1i32
+ensures c.n == 4i32 {
+  c.add(3i32);
+}
+
+fn _the_result_of_take(c : &mut Counter) -> i32
+requires c.n == 9i32
+ensures return == 9i32 && c.n == 0i32 {
+  let n = _take(c);
+  return n;
+}
+
+fn _a_by_value_argument() -> i64
+ensures return == 6i64 {
+  let r = _plus_one(5i64);
+  return r;
+}
+
+fn _a_call_in_a_branch(c : &mut Counter, b : bool) -> void
+requires c.n == 1i32
+ensures c.n == 1i32 || c.n == 2i32 {
+  if b {
+    _bump(c);
+  }
+}
+
+fn _calls_in_a_loop(c : &mut Counter) -> void
+requires c.n == 0i32
+ensures c.n == 3i32 {
+  let mut i : i32 = 0i32;
+  while i < 3i32
+  invariant c.n == i && i <= 3i32 {
+    _bump(c);
+    i = i + 1i32;
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

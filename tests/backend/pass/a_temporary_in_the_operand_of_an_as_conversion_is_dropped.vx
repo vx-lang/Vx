@@ -25,9 +25,7 @@ impl Drop for Noisy {
 }
 
 fn make(x : i32) -> Noisy {
-  return Noisy {
-    n : x
-  };
+  return Noisy { n : x };
 }
 
 fn as_f32(x : i32) -> f32 {

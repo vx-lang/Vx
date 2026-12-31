@@ -7,6 +7,22 @@ ______________________________________________________________________
 A reader of `git log` must understand a change in less than a minute. Most readers see only the
 title. Some read the body. Almost no reader reads more than one screen.
 
+## Keep a PR small
+
+A reviewer reads a small PR with care, and only skims a large one. A bug in a large PR is also
+harder to find and to revert. So:
+
+- Make each PR one change: one bug fix, one rule or one feature. A PR that makes the checker
+  accept eight kinds of programs is eight PRs.
+- Keep a PR to about 400 changed lines, with its tests. When a change cannot be smaller, say why
+  in the description.
+- Put a refactor that changes no behavior in its own PR, before the change that needs it. Then the
+  reviewer checks only that nothing changed.
+- Tests that record the current behavior can come first, in their own PR. Then each fix changes
+  the expected results of its own tests only, and its diff shows what it changes.
+- When a PR needs another one that is not merged yet, make a GitHub stack, as `agents/AGENTS.md`
+  says.
+
 ## How a PR becomes a commit on `main`
 
 The repository merges each PR as one squashed commit:
@@ -31,6 +47,10 @@ Write `area: what changed`, for example `check: a number with a suffix keeps its
 - **One change:** if the title needs "and" to join two changes, make two PRs.
 - **Plain words:** a CS undergrad must understand the title without the code. Do not use a name
   that only the change defines.
+- **Not the compiler's own words:** do not use a word for the compiler's data, such as `local`,
+  `binder`, `slot`, `holder`, `flag` or the name of a field. Say "variable", "the ID of a
+  variable" or "the `let` that declares it". A refactor says what the code finds, and how.
+- **A bug fix names what the user saw:** the wrong error, the crash or the wrong output.
 - Do not put an issue number, a file name or a period in the title.
 
 | Do not write | Write |
@@ -39,6 +59,23 @@ Write `area: what changed`, for example `check: a number with a suffix keeps its
 | `build: optimize the runtime in debug builds, so the tests of ifs in a row use the solver written in Vx` | `build: optimize the runtime in debug builds`. The reason goes in the description. |
 | `tasks: test the looks of the deadlock watcher` | `tasks: test when the deadlock watcher reports` |
 | `Fix #4645` | `check: a number with a suffix keeps its type as an argument` |
+| `syntax: a call of a local holds the local` | `syntax: record which variable a closure call calls` |
+| `check: a drop owner takes the local of its binder` | `check: drop checking takes a variable's ID from its let` |
+| `check: the working set reads a tile's use by its local` | `check: no false E6010 for an unused tile that a later let hides` |
+
+## Show the change with a snippet
+
+A few lines of code are easier to read than a paragraph about them. In a PR description and in a
+commit body, show the problem or the change with a short snippet:
+
+- the lines of Vx that a user writes, and what they do before and after the change
+- the error message or the output that changed
+- the line of the compiler or of the library that changed, when that line is the whole idea
+
+The snippet does not have to compile alone. Keep only the lines that matter, and write `...` for
+the rest. Put the result in a comment on its line, as in `// now an error`. Keep a snippet to
+about ten lines, and give its code block a language, as in ```` ```vx ````. Use a snippet in place
+of a paragraph, not in addition to it.
 
 ## The PR description
 
@@ -47,6 +84,8 @@ see the issue or the review. Use these parts, in this order:
 
 ```markdown
 <The problem: what was wrong or missing, in one to three sentences.>
+
+<A snippet that shows the problem or the change.>
 
 <The change: what the code does now, in one to three sentences. If necessary, add what a reader
 must know, such as a program that no longer compiles.>
@@ -84,12 +123,17 @@ Do not put these in the description:
 
 An example:
 
-```markdown
+````markdown
 A number literal that was an argument took the type of the parameter, also when it had a
-suffix. So `show(5u64)` compiled for an `i8` parameter.
+suffix:
+
+```vx
+fn show(x : i8) -> void { ... }
+show(5u64);    // compiled, and gave show an i8
+```
 
 The parser now records the suffix, and only a literal with no suffix takes the type of the
-parameter. A program that gives `5u64` to an `i8` parameter no longer compiles.
+parameter. The call above is now an error.
 
 ## Testing
 
@@ -103,7 +147,7 @@ parameter. A program that gives `5u64` to an `i8` parameter no longer compiles.
 - **Revert:** a revert undoes all of it.
 
 Fixes: #4645
-```
+````
 
 ### Trailers
 
@@ -123,8 +167,8 @@ Put the trailers at the end of the description, after an empty line:
 The reviewer reads the commits of a PR one by one, so keep their messages short:
 
 - The first commit has a title, a body of 5 to 10 lines about the problem and the change, and the
-  trailers. Wrap the body at 72 columns. When a PR has one commit, `gh pr create --fill` uses its
-  message as the description.
+  trailers. A snippet can be most of the body. Wrap the body at 72 columns. When a PR has one
+  commit, `gh pr create --fill` uses its message as the description.
 - A review fix, a merge of `main` and a CI fix are new commits. Give each one a title and at most
   three lines, and do not repeat the `Fixes:` line.
 - Do not amend a pushed commit, and do not force-push.
@@ -133,8 +177,9 @@ The reviewer reads the commits of a PR one by one, so keep their messages short:
 
 1. Write the description last, from the final diff. Do not write it from the history of your
    session.
-1. Read the title alone. Does it say what changed, in 64 characters or less?
+1. Read the title alone. Does it say what changed, in 64 characters or less, and in plain words?
 1. Read the description as a person who did not see your work. Does it have 30 lines or less?
+1. Find each paragraph that describes code. Can a snippet of a few lines replace it?
 1. Move each log, table and step of your work to a PR comment.
 1. Check the wording with
    `python3 .claude/skills/asd-ste100/scripts/ste-lint.py <file with the text>`.

@@ -8,8 +8,8 @@
 // `SliceBuf<T>` from lean_core/slice_buf.vx. A `Tracked` value prints a line when it is
 // cloned, so the output shows when `into_mut` copies the buffer:
 // - with one owner, it copies nothing, and the buffer and its elements stay at the same
-//   addresses. This check cannot see a block that is freed and then allocated again at the same
-//   address. An allocation counter can.
+//   addresses, and it allocates no new block. The count of blocks catches a buffer that is freed
+//   and allocated again at the same address, which the addresses alone cannot show.
 // - with two owners, it copies each element, and the other owner keeps the old values.
 // - with two owners and `Shared` elements, as in a Lean `Array String`, the copy shares each
 //   element. Nothing prints `clone`, and the count of each element goes to 2.
@@ -72,22 +72,27 @@ fn set_first_shared(u : &mut Unique<Vec<Shared<Tracked>>>, v : i64) -> void {
 }
 
 fn main() -> i32 {
+  start_counting_cells();
   let a = three();
   println!("len {} last {}", a.len(), a.get(2u64).v);
 
   let first = a.get(0u64) as *const Tracked;
   let buffer = a.buf.get() as *const Vec<Tracked>;
+  let blocks_before = allocation_count();
   let mut only = a.into_mut();
   set_first(&mut only, 11);
   let changed = SliceBuf<Tracked>::from_unique(only);
+  println!("one owner: new blocks {}", allocation_count() - blocks_before);
   let same_elements = eq(first, changed.get(0u64) as *const Tracked);
   let same_buffer = eq(buffer, changed.buf.get() as *const Vec<Tracked>);
   println!("one owner: {} {}, same elements: {}, same buffer: {}", changed.get(0u64).v, changed.count(), same_elements, same_buffer);
 
   let other = changed.clone_ref();
+  let copy_before = allocation_count();
   let mut copy = other.into_mut();
   set_first(&mut copy, 12);
   let copied = SliceBuf<Tracked>::from_unique(copy);
+  println!("two owners: new blocks {}", allocation_count() - copy_before);
   let copied_elements = eq(changed.get(0u64) as *const Tracked, copied.get(0u64) as *const Tracked);
   println!("two owners: {} {} {} {}, same elements: {}", changed.get(0u64).v, copied.get(0u64).v, changed.count(), copied.count(), copied_elements);
 
@@ -102,10 +107,12 @@ fn main() -> i32 {
 }
 
 // EXPECT: len 3 last 30
+// EXPECT: one owner: new blocks 0
 // EXPECT: one owner: 11 1, same elements: true, same buffer: true
 // EXPECT: clone 11
 // EXPECT: clone 20
 // EXPECT: clone 30
+// EXPECT: two owners: new blocks 1
 // EXPECT: two owners: 11 12 1 1, same elements: false
 // EXPECT: shared elements after the copy: counts 2 2
 // EXPECT: shared elements: 40 41, counts 1 2, same second value: true

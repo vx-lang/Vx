@@ -25,9 +25,7 @@ fn end_body(sinks : &mut Sinks) -> Result<i32, i32> {
 }
 
 fn main() -> i32 {
-  let mut sinks = Sinks {
-    body : new_output()
-  };
+  let mut sinks = Sinks { body : new_output() };
   let _r = end_body(&mut sinks);
   return 0;
 }

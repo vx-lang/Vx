@@ -11,9 +11,7 @@ import tests::modules::a_module_with_a_pub_point;
 import tests::modules::a_module_with_a_private_point;
 
 fn main() -> i32 {
-  let p = Point {
-    x : 3
-  };
+  let p = Point { x : 3 };
   println!("public {}, hidden {}", p.x, hidden_sum());
   return 0;
 }

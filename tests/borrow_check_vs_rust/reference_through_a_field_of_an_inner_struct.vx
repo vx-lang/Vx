@@ -21,14 +21,10 @@ fn get_p(q : &R) -> &i64 {
 fn main() -> i32 {
   let mut x2 = 1i64;
   let mut r4 = &x2;
-  let mut s8 = S {
-    a : 2i64, b : x2
-  };
+  let mut s8 = S { a : 2i64, b : x2 };
   let mut i9 = 0i64;
   while i9 < 2i64 {
-    let mut q10 = R {
-      p : &s8.a, n : s8.b
-    };
+    let mut q10 = R { p : &s8.a, n : s8.b };
     r4 = get_p(&q10);
     i9 = i9 + 1i64;
   }

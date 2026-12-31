@@ -1,0 +1,36 @@
+//===- marks_for_valgrind_change_no_byte.vx - Vx Compiler ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `mark_secret_for_valgrind` and `mark_public_for_valgrind` only tell Valgrind which bytes are
+// secret. Without Valgrind they do nothing. The program marks the secret bytes 2, 3 and 4, and the
+// public bytes 20, 30 and 40. Each byte keeps its value.
+// packages/vx_pqc/tests/valgrind/run.sh checks what Valgrind does with the marks.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: secret 2 3 4
+// CHECK-NEXT: public 20 30 40
+
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+fn main() -> i32 {
+  let mut secrets = Vec<Secret<u8>>::new();
+  let mut plain = Vec<u8>::new();
+  for i in 0..5 {
+    secrets.push(secret(i as u8 + 1u8));
+    plain.push((i * 10) as u8);
+  }
+  mark_secret_for_valgrind(&secrets.slice(1, 4));
+  mark_public_for_valgrind(&plain.slice(2, 5));
+  println!("secret {} {} {}", secrets[1].declassify(), secrets[2].declassify(),
+    secrets[3].declassify());
+  println!("public {} {} {}", plain[2], plain[3], plain[4]);
+  return 0;
+}

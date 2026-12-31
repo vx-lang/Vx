@@ -1,0 +1,32 @@
+// W1001: a variable that a tensor type names as a dimension, as `n` in `Tensor<f32, [n, n]>`,
+// counts as used. When a block hides the name, the type uses only the variable of that block.
+// WARN: Unused variable 'unused'
+// NO-WARN: Unused variable 'n'
+// WARN: .vx:20:3: Unused variable 'size'
+// NO-WARN: .vx:22:5: Unused variable 'size'
+
+fn square() -> f32 {
+  let n = 3;
+  let mut a = unsafe { Tensor<f32, [n, n]>::uninit() };
+  let unused = 1;
+  a[0][0] = 1.0;
+  return a[0][0];
+}
+
+// The `size` of the function is unused. The type in the `if` block uses the `size` of that
+// block.
+fn hidden(c : bool) -> i32 {
+  // The line and column of this `size` are in the WARN line above.
+  let size = 3;
+  if c {
+    let size = 4;
+    let t = Tensor<i32, [size]>::new();
+    return t[0];
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  println!("{} {}", square(), hidden(true));
+  return 0;
+}

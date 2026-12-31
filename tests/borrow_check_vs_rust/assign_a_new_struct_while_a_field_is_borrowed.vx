@@ -10,13 +10,9 @@ struct Point {
 }
 
 fn main() -> i32 {
-  let mut p = Point {
-    x : 3i64, y : 4i64
-  };
+  let mut p = Point { x : 3i64, y : 4i64 };
   let q = &p.y;
-  p = Point {
-    x : 5i64, y : 7i64
-  };
+  p = Point { x : 5i64, y : 7i64 };
   println!("{} {}", p.x, *q);
   return 0;
 }

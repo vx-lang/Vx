@@ -18,14 +18,10 @@ impl S {
 
 fn main() -> i32 {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1i64
-  });
+  v.push(S { n : 1i64 });
   let r = v[0].add(if true {
     for i in 0..1000 {
-      v.push(S {
-        n : 2i64
-      });
+      v.push(S { n : 2i64 });
     }
     1i64
   } else {

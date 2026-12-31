@@ -36,10 +36,7 @@ fn pair<B, A>(b : B, _a : A) -> B {
 
 fn main() -> i32 {
   let x = pair(1.5f32, 2i32);
-  let two = Two {
-    t : 3i64,
-    e : true
-  };
+  let two = Two { t : 3i64, e : true };
   println!("{} {}", x, two.first());
   return 0;
 }

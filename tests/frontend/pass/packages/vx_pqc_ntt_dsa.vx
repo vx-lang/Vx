@@ -1,9 +1,11 @@
-// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // RUN: bash scripts/tools/solver_steps_at_most.sh %t 525000
 // RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 //
 // The second RUN line gives these proofs a budget of 525,000 solver steps. They took 417,660 steps
 // on 2026-12-21. The steps are the same on each machine.
+// `--no-trusted-code vx_pqc` stops the compile if the package has trusted code, such as an
+// `unsafe` block, an `mlir!` block or a C function.
 //
 // vxc proves the contracts of `vx_pqc::ntt_dsa`, so no addition in a layer of the NTT overflows an
 // i32. Then the program checks the results on four pairs of random polynomials:

@@ -1,0 +1,1291 @@
+round,program,build,quantity,seconds,result,load_before,load_after
+1,ml_kem,old,ML-KEM-512/keygen,2.7307373e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,1.05
+1,ml_kem,old,ML-KEM-512/encaps,2.93912547e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,1.05
+1,ml_kem,old,ML-KEM-512/decaps,3.53322537e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,1.05
+1,ml_kem,old,ML-KEM-768/keygen,4.47011961e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,1.05
+1,ml_kem,old,ML-KEM-768/encaps,4.7018928e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,1.05
+1,ml_kem,old,ML-KEM-768/decaps,5.7619004e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,1.05
+1,ml_kem,old,ML-KEM-1024/keygen,7.32452712e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,1.05
+1,ml_kem,old,ML-KEM-1024/encaps,7.47146097e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,1.05
+1,ml_kem,old,ML-KEM-1024/decaps,8.89835074e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,1.05
+1,ml_kem,new,ML-KEM-512/keygen,1.50451625e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.89,0.89
+1,ml_kem,new,ML-KEM-512/encaps,1.60975012e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.89,0.89
+1,ml_kem,new,ML-KEM-512/decaps,2.11545844e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.89,0.89
+1,ml_kem,new,ML-KEM-768/keygen,2.52131009e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.89,0.89
+1,ml_kem,new,ML-KEM-768/encaps,2.70980944e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.89,0.89
+1,ml_kem,new,ML-KEM-768/decaps,3.40795737e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.89,0.89
+1,ml_kem,new,ML-KEM-1024/keygen,4.04447998e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.89,0.89
+1,ml_kem,new,ML-KEM-1024/encaps,4.24023607e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.89,0.89
+1,ml_kem,new,ML-KEM-1024/decaps,5.15903981e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.89,0.89
+1,math,old,sqrt_f32/core_num,0.000785756,105364240,0.89,0.90
+1,math,old,abs_f32/core_num,0.000555165,249985330,0.89,0.90
+1,math,old,exp_f32/core_num,0.003598448,5446723600,0.89,0.90
+1,math,old,exp2_f32/core_num,0.004182655,366275330,0.89,0.90
+1,math,old,exp_m1_f32/core_num,0.003892213,869088.44,0.89,0.90
+1,math,old,ln_f32/core_num,0.00306339,29546102,0.89,0.90
+1,math,old,log2_f32/core_num,0.002940611,42633892,0.89,0.90
+1,math,old,log10_f32/core_num,0.003378307,12836363,0.89,0.90
+1,math,old,ln_1p_f32/core_num,0.003999735,7716269.5,0.89,0.90
+1,math,old,sin_f32/core_num,0.004494946,-2323.5735,0.89,0.90
+1,math,old,cos_f32/core_num,0.004465688,235506.53,0.89,0.90
+1,math,old,tan_f32/core_num,0.004935707,-73204.125,0.89,0.90
+1,math,old,asin_f32/core_num,0.00367177,-8381.266,0.89,0.90
+1,math,old,acos_f32/core_num,0.003624648,7862102.5,0.89,0.90
+1,math,old,atan_f32/core_num,0.003349864,-11059.149,0.89,0.90
+1,math,old,sinh_f32/core_num,0.005323053,-398936.7,0.89,0.90
+1,math,old,cosh_f32/core_num,0.005217876,74146430,0.89,0.90
+1,math,old,tanh_f32/core_num,0.004722312,-6978.7256,0.89,0.90
+1,math,old,floor_f32/core_num,0.000623696,-3093629,0.89,0.90
+1,math,old,ceil_f32/core_num,0.000623684,1867310,0.89,0.90
+1,math,old,round_f32/core_num,0.000865334,-613161,0.89,0.90
+1,math,old,trunc_f32/core_num,0.000626387,-612055,0.89,0.90
+1,math,old,fract_f32/core_num,0.000716411,-1101.25,0.89,0.90
+1,math,old,recip_f32/core_num,0.000768963,271516.3,0.89,0.90
+1,math,old,signum_f32/core_num,0.00055417,-2220,0.89,0.90
+1,math,old,to_degrees_f32/core_num,0.000547371,-1053858.9,0.89,0.90
+1,math,old,to_radians_f32/core_num,0.000543874,-19262.924,0.89,0.90
+1,math,old,powf_f32/core_num,0.012986607,9144602,0.89,0.90
+1,math,old,atan2_f32/core_num,0.009366027,-714499.4,0.89,0.90
+1,math,old,copysign_f32/core_num,0.000961706,157732.81,0.89,0.90
+1,math,old,hypot_f32/core_num,0.002808092,382189380,0.89,0.90
+1,math,old,rem_euclid_f32/core_num,0.00418551,12894963,0.89,0.90
+1,math,old,div_euclid_f32/core_num,0.004485278,-12347292,0.89,0.90
+1,math,old,max_f32/core_num,0.001021773,15512819,0.89,0.90
+1,math,old,min_f32/core_num,0.00102198,-15623648,0.89,0.90
+1,math,old,mul_add_f32/core_num,0.000946145,21921650,0.89,0.90
+1,math,old,clamp_f32/core_num,0.000610232,-7105,0.89,0.90
+1,math,old,asinh_f32/core_num,0.005645574,-19778.273,0.89,0.90
+1,math,old,acosh_f32/core_num,0.005156366,21694628,0.89,0.90
+1,math,old,atanh_f32/core_num,0.004616166,-14586.878,0.89,0.90
+1,math,old,round_ties_even_f32/core_num,0.000627941,-613155,0.89,0.90
+1,math,old,next_up_f32/core_num,0.001000822,-613156.2,0.89,0.90
+1,math,old,next_down_f32/core_num,0.000996638,-613156.3,0.89,0.90
+1,math,old,log_f32/core_num,0.006088416,18717350,0.89,0.90
+1,math,old,midpoint_f32/core_num,0.001557851,-552900,0.89,0.90
+1,math,old,sqrt_f64/core_num,0.001547541,105370110,0.89,0.90
+1,math,old,abs_f64/core_num,0.00055884,249985340,0.89,0.90
+1,math,old,exp_f64/core_num,0.005274657,5449876000,0.89,0.90
+1,math,old,exp2_f64/core_num,0.004913312,366624830,0.89,0.90
+1,math,old,exp_m1_f64/core_num,0.007088356,868853.1,0.89,0.90
+1,math,old,ln_f64/core_num,0.004491662,29536904,0.89,0.90
+1,math,old,log2_f64/core_num,0.005133457,42612744,0.89,0.90
+1,math,old,log10_f64/core_num,0.005056902,12827715,0.89,0.90
+1,math,old,ln_1p_f64/core_num,0.006770508,7716548.5,0.89,0.90
+1,math,old,sin_f64/core_num,0.009095034,-2323.5698,0.89,0.90
+1,math,old,cos_f64/core_num,0.009033943,235511.22,0.89,0.90
+1,math,old,tan_f64/core_num,0.018338684,-73203.78,0.89,0.90
+1,math,old,asin_f64/core_num,0.008947144,-8381.229,0.89,0.90
+1,math,old,acos_f64/core_num,0.009011196,7862363,0.89,0.90
+1,math,old,atan_f64/core_num,0.009355733,-11059.164,0.89,0.90
+1,math,old,sinh_f64/core_num,0.027917612,-398937.7,0.89,0.90
+1,math,old,cosh_f64/core_num,0.027539264,74198856,0.89,0.90
+1,math,old,tanh_f64/core_num,0.028547045,-6978.864,0.89,0.90
+1,math,old,floor_f64/core_num,0.000630824,-3093629,0.89,0.90
+1,math,old,ceil_f64/core_num,0.000628024,1867310,0.89,0.90
+1,math,old,round_f64/core_num,0.000877976,-613161,0.89,0.90
+1,math,old,trunc_f64/core_num,0.000631573,-612055,0.89,0.90
+1,math,old,fract_f64/core_num,0.000725174,-1101.25,0.89,0.90
+1,math,old,recip_f64/core_num,0.001032143,271338.16,0.89,0.90
+1,math,old,signum_f64/core_num,0.000562285,-2220,0.89,0.90
+1,math,old,to_degrees_f64/core_num,0.000546644,-1053938,0.89,0.90
+1,math,old,to_radians_f64/core_num,0.000546659,-19262.871,0.89,0.90
+1,math,old,powf_f64/core_num,0.014909433,9144735,0.89,0.90
+1,math,old,atan2_f64/core_num,0.013637236,-714410.3,0.89,0.90
+1,math,old,copysign_f64/core_num,0.000954331,157732.81,0.89,0.90
+1,math,old,hypot_f64/core_num,0.00531314,382278620,0.89,0.90
+1,math,old,rem_euclid_f64/core_num,0.004357037,12897119,0.89,0.90
+1,math,old,div_euclid_f64/core_num,0.00473034,-12347292,0.89,0.90
+1,math,old,max_f64/core_num,0.001170985,15511862,0.89,0.90
+1,math,old,min_f64/core_num,0.001170679,-15622442,0.89,0.90
+1,math,old,mul_add_f64/core_num,0.00093389,21920012,0.89,0.90
+1,math,old,clamp_f64/core_num,0.000607887,-7105,0.89,0.90
+1,math,old,asinh_f64/core_num,0.02662966,-19778.13,0.89,0.90
+1,math,old,acosh_f64/core_num,0.026314799,21693892,0.89,0.90
+1,math,old,atanh_f64/core_num,0.015919162,-14586.856,0.89,0.90
+1,math,old,round_ties_even_f64/core_num,0.000627712,-613155,0.89,0.90
+1,math,old,next_up_f64/core_num,0.000967464,-613156.25,0.89,0.90
+1,math,old,next_down_f64/core_num,0.00096733,-613156.25,0.89,0.90
+1,math,old,log_f64/core_num,0.008771677,18715476,0.89,0.90
+1,math,old,midpoint_f64/core_num,0.00160461,-552900,0.89,0.90
+1,math,new,sqrt_f32/core_num,0.000785752,105364240,0.90,0.90
+1,math,new,abs_f32/core_num,0.000555216,249985330,0.90,0.90
+1,math,new,exp_f32/core_num,0.003598738,5446723600,0.90,0.90
+1,math,new,exp2_f32/core_num,0.004178114,366275330,0.90,0.90
+1,math,new,exp_m1_f32/core_num,0.003897212,869088.44,0.90,0.90
+1,math,new,ln_f32/core_num,0.003055519,29546102,0.90,0.90
+1,math,new,log2_f32/core_num,0.002945973,42633892,0.90,0.90
+1,math,new,log10_f32/core_num,0.003374879,12836363,0.90,0.90
+1,math,new,ln_1p_f32/core_num,0.004001357,7716269.5,0.90,0.90
+1,math,new,sin_f32/core_num,0.004503793,-2323.5735,0.90,0.90
+1,math,new,cos_f32/core_num,0.004493177,235506.53,0.90,0.90
+1,math,new,tan_f32/core_num,0.004950709,-73204.125,0.90,0.90
+1,math,new,asin_f32/core_num,0.003670283,-8381.266,0.90,0.90
+1,math,new,acos_f32/core_num,0.003623679,7862102.5,0.90,0.90
+1,math,new,atan_f32/core_num,0.003354851,-11059.149,0.90,0.90
+1,math,new,sinh_f32/core_num,0.005325296,-398936.7,0.90,0.90
+1,math,new,cosh_f32/core_num,0.005220089,74146430,0.90,0.90
+1,math,new,tanh_f32/core_num,0.004729884,-6978.7256,0.90,0.90
+1,math,new,floor_f32/core_num,0.000623721,-3093629,0.90,0.90
+1,math,new,ceil_f32/core_num,0.000623647,1867310,0.90,0.90
+1,math,new,round_f32/core_num,0.0008652,-613161,0.90,0.90
+1,math,new,trunc_f32/core_num,0.000623697,-612055,0.90,0.90
+1,math,new,fract_f32/core_num,0.000720421,-1101.25,0.90,0.90
+1,math,new,recip_f32/core_num,0.000773704,271516.3,0.90,0.90
+1,math,new,signum_f32/core_num,0.000554268,-2220,0.90,0.90
+1,math,new,to_degrees_f32/core_num,0.000543662,-1053858.9,0.90,0.90
+1,math,new,to_radians_f32/core_num,0.000543706,-19262.924,0.90,0.90
+1,math,new,powf_f32/core_num,0.012986968,9144602,0.90,0.90
+1,math,new,atan2_f32/core_num,0.009355332,-714499.4,0.90,0.90
+1,math,new,copysign_f32/core_num,0.00096168,157732.81,0.90,0.90
+1,math,new,hypot_f32/core_num,0.002808763,382189380,0.90,0.90
+1,math,new,rem_euclid_f32/core_num,0.004180706,12894963,0.90,0.90
+1,math,new,div_euclid_f32/core_num,0.004475445,-12347292,0.90,0.90
+1,math,new,max_f32/core_num,0.001021577,15512819,0.90,0.90
+1,math,new,min_f32/core_num,0.001021564,-15623648,0.90,0.90
+1,math,new,mul_add_f32/core_num,0.000946186,21921650,0.90,0.90
+1,math,new,clamp_f32/core_num,0.00061022,-7105,0.90,0.90
+1,math,new,asinh_f32/core_num,0.005641863,-19778.273,0.90,0.90
+1,math,new,acosh_f32/core_num,0.005154592,21694628,0.90,0.90
+1,math,new,atanh_f32/core_num,0.004618921,-14586.878,0.90,0.90
+1,math,new,round_ties_even_f32/core_num,0.00063064,-613155,0.90,0.90
+1,math,new,next_up_f32/core_num,0.000996958,-613156.2,0.90,0.90
+1,math,new,next_down_f32/core_num,0.000997873,-613156.3,0.90,0.90
+1,math,new,log_f32/core_num,0.006090805,18717350,0.90,0.90
+1,math,new,midpoint_f32/core_num,0.001558367,-552900,0.90,0.90
+1,math,new,sqrt_f64/core_num,0.001545185,105370110,0.90,0.90
+1,math,new,abs_f64/core_num,0.000559741,249985340,0.90,0.90
+1,math,new,exp_f64/core_num,0.005272358,5449876000,0.90,0.90
+1,math,new,exp2_f64/core_num,0.004913522,366624830,0.90,0.90
+1,math,new,exp_m1_f64/core_num,0.007089844,868853.1,0.90,0.90
+1,math,new,ln_f64/core_num,0.004496713,29536904,0.90,0.90
+1,math,new,log2_f64/core_num,0.005121987,42612744,0.90,0.90
+1,math,new,log10_f64/core_num,0.005060281,12827715,0.90,0.90
+1,math,new,ln_1p_f64/core_num,0.006772886,7716548.5,0.90,0.90
+1,math,new,sin_f64/core_num,0.009093682,-2323.5698,0.90,0.90
+1,math,new,cos_f64/core_num,0.009034708,235511.22,0.90,0.90
+1,math,new,tan_f64/core_num,0.018307129,-73203.78,0.90,0.90
+1,math,new,asin_f64/core_num,0.008943599,-8381.229,0.90,0.90
+1,math,new,acos_f64/core_num,0.009012955,7862363,0.90,0.90
+1,math,new,atan_f64/core_num,0.009367715,-11059.164,0.90,0.90
+1,math,new,sinh_f64/core_num,0.027985828,-398937.7,0.90,0.90
+1,math,new,cosh_f64/core_num,0.027528552,74198856,0.90,0.90
+1,math,new,tanh_f64/core_num,0.028517287,-6978.864,0.90,0.90
+1,math,new,floor_f64/core_num,0.000628124,-3093629,0.90,0.90
+1,math,new,ceil_f64/core_num,0.000628016,1867310,0.90,0.90
+1,math,new,round_f64/core_num,0.000871109,-613161,0.90,0.90
+1,math,new,trunc_f64/core_num,0.000633789,-612055,0.90,0.90
+1,math,new,fract_f64/core_num,0.000727172,-1101.25,0.90,0.90
+1,math,new,recip_f64/core_num,0.001032158,271338.16,0.90,0.90
+1,math,new,signum_f64/core_num,0.000557419,-2220,0.90,0.90
+1,math,new,to_degrees_f64/core_num,0.000546773,-1053938,0.90,0.90
+1,math,new,to_radians_f64/core_num,0.000546657,-19262.871,0.90,0.90
+1,math,new,powf_f64/core_num,0.014902929,9144735,0.90,0.90
+1,math,new,atan2_f64/core_num,0.013638128,-714410.3,0.90,0.90
+1,math,new,copysign_f64/core_num,0.00096128,157732.81,0.90,0.90
+1,math,new,hypot_f64/core_num,0.005309069,382278620,0.90,0.90
+1,math,new,rem_euclid_f64/core_num,0.004360413,12897119,0.90,0.90
+1,math,new,div_euclid_f64/core_num,0.004730383,-12347292,0.90,0.90
+1,math,new,max_f64/core_num,0.001170935,15511862,0.90,0.90
+1,math,new,min_f64/core_num,0.001170846,-15622442,0.90,0.90
+1,math,new,mul_add_f64/core_num,0.000941051,21920012,0.90,0.90
+1,math,new,clamp_f64/core_num,0.00060785,-7105,0.90,0.90
+1,math,new,asinh_f64/core_num,0.026627736,-19778.13,0.90,0.90
+1,math,new,acosh_f64/core_num,0.026307192,21693892,0.90,0.90
+1,math,new,atanh_f64/core_num,0.015916068,-14586.856,0.90,0.90
+1,math,new,round_ties_even_f64/core_num,0.000630535,-613155,0.90,0.90
+1,math,new,next_up_f64/core_num,0.000959926,-613156.25,0.90,0.90
+1,math,new,next_down_f64/core_num,0.000967447,-613156.25,0.90,0.90
+1,math,new,log_f64/core_num,0.008794723,18715476,0.90,0.90
+1,math,new,midpoint_f64/core_num,0.001602023,-552900,0.90,0.90
+1,matmul,old,matmul_1024/std_tensor,0.014077208,1254.0137,0.90,0.90
+1,matmul,old,matmul_1000/std_tensor,0.013552831,1250.4347,0.90,0.90
+1,matmul,new,matmul_1024/std_tensor,0.014351891,1254.0137,0.90,0.90
+1,matmul,new,matmul_1000/std_tensor,0.013504127,1250.4347,0.90,0.90
+1,powi,old,powi/core_num,0.27485266,500012200,0.90,0.90
+1,powi,new,powi/core_num,0.2770306,500012200,0.90,0.91
+1,rank2,old,sum/std_tensor,0.000553852,41903268,0.91,0.91
+1,rank2,old,max/std_tensor,0.000553276,230,0.91,0.91
+1,rank2,old,sum_axis_0/std_tensor,0.002353962,20724.47,0.91,0.91
+1,rank2,old,sum_axis_1/std_tensor,0.000552599,22191.09,0.91,0.91
+1,rank2,new,sum/std_tensor,0.000564178,41903268,0.91,0.91
+1,rank2,new,max/std_tensor,0.000562011,230,0.91,0.91
+1,rank2,new,sum_axis_0/std_tensor,0.002322322,20724.47,0.91,0.91
+1,rank2,new,sum_axis_1/std_tensor,0.000558966,22191.09,0.91,0.91
+1,reduce,old,sum/vector_mlir,0.002321461,167932340,0.91,0.91
+1,reduce,old,dot/vector_mlir,0.004832903,88151020,0.91,0.91
+1,reduce,old,sum/loop,0.010418201,168057400,0.91,0.91
+1,reduce,old,dot/loop,0.016770089,86144456,0.91,0.91
+1,reduce,old,sum/linalg,0.009827735,168057400,0.91,0.91
+1,reduce,old,sum/linalg_reassoc,0.002401683,167932350,0.91,0.91
+1,reduce,old,dot/linalg,0.016898496,86144456,0.91,0.91
+1,reduce,old,dot/linalg_reassoc,0.00499117,88155910,0.91,0.91
+1,reduce,new,sum/vector_mlir,0.002404199,167932340,0.91,0.92
+1,reduce,new,dot/vector_mlir,0.005124455,88151020,0.91,0.92
+1,reduce,new,sum/loop,0.013523436,168057400,0.91,0.92
+1,reduce,new,dot/loop,0.018155636,86144456,0.91,0.92
+1,reduce,new,sum/linalg,0.011042694,168057400,0.91,0.92
+1,reduce,new,sum/linalg_reassoc,0.002686265,167932350,0.91,0.92
+1,reduce,new,dot/linalg,0.018598868,86144456,0.91,0.92
+1,reduce,new,dot/linalg_reassoc,0.005179493,88155910,0.91,0.92
+1,statistics,old,sum/std_tensor,0.000556379,41902772,0.92,0.92
+1,statistics,old,variance/std_tensor,0.001132055,1.6709063,0.92,0.92
+1,statistics,old,argmax/std_tensor,0.002020523,83885870,0.92,0.92
+1,statistics,old,softmax/std_tensor,0.000860061,0.000016145434,0.92,0.92
+1,statistics,new,sum/std_tensor,0.000553919,41902772,0.92,0.92
+1,statistics,new,variance/std_tensor,0.001130923,1.6709063,0.92,0.92
+1,statistics,new,argmax/std_tensor,0.001978767,83885870,0.92,0.92
+1,statistics,new,softmax/std_tensor,0.000857301,0.000016145434,0.92,0.92
+1,benchmark_scalar,old,scalar_axpy_1m,0.000000051,,0.92,0.92
+1,benchmark_scalar,new,scalar_axpy_1m,0.00000005,,0.92,0.92
+1,benchmark_simd,old,blocked4_axpy_1m,0.000014243,,0.92,0.92
+1,benchmark_simd,new,blocked4_axpy_1m,0.000030357,,0.92,0.92
+1,cpu_fusion,old,cpu_fusion_128_unfused,0.012449752,,0.92,0.92
+1,cpu_fusion,old,cpu_fusion_128_fused,0.01219858,,0.92,0.92
+1,cpu_fusion,new,cpu_fusion_128_unfused,0.011989148,,0.92,0.92
+1,cpu_fusion,new,cpu_fusion_128_fused,0.0122014,,0.92,0.92
+1,spawn_dispatch,old,spawn_dispatch,0.00000005,,0.92,0.92
+1,spawn_dispatch,new,spawn_dispatch,0.000000053,,0.92,0.92
+1,sat_solver,old,r3-250-1,1.9954078210000001,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.92,0.92
+1,sat_solver,new,r3-250-1,2.001044097,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.92,1.01
+1,sat_solver,old,r3-250-2,1.691976919,unsat conflicts=91934 decisions=109183 propagations=3785881,0.85,0.85
+1,sat_solver,new,r3-250-2,1.694708409,unsat conflicts=91934 decisions=109183 propagations=3785881,0.85,0.85
+1,sat_solver,old,r3-250-3,1.188113947,unsat conflicts=70444 decisions=83937 propagations=2879453,0.85,0.85
+1,sat_solver,new,r3-250-3,1.192206906,unsat conflicts=70444 decisions=83937 propagations=2879453,0.85,0.86
+1,sat_solver,old,r3-250-4,6.930616434,unsat conflicts=254996 decisions=302483 propagations=10546254,0.86,0.87
+1,sat_solver,new,r3-250-4,7.057348279,unsat conflicts=254996 decisions=302483 propagations=10546254,0.87,0.97
+1,sat_solver,old,r3-250-5,3.159611821,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.97,0.97
+1,sat_solver,new,r3-250-5,3.137958861,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.97,0.98
+1,sat_solver,old,r3-250-6,1.9733948909999999,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.85,0.85
+1,sat_solver,new,r3-250-6,1.9636972639999999,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.85,1.42
+2,ml_kem,new,ML-KEM-512/keygen,1.50203699e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,new,ML-KEM-512/encaps,1.60963985e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,new,ML-KEM-512/decaps,2.1115002e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,new,ML-KEM-768/keygen,2.52126522e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,new,ML-KEM-768/encaps,2.70927461e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,new,ML-KEM-768/decaps,3.4080192e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,new,ML-KEM-1024/keygen,4.04470172e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,ml_kem,new,ML-KEM-1024/encaps,4.24285763e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,ml_kem,new,ML-KEM-1024/decaps,5.15523495e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,ml_kem,old,ML-KEM-512/keygen,2.73918609e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,old,ML-KEM-512/encaps,2.76393837e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,old,ML-KEM-512/decaps,3.52743935e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.96,0.96
+2,ml_kem,old,ML-KEM-768/keygen,4.46845186e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,old,ML-KEM-768/encaps,4.67731961e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,old,ML-KEM-768/decaps,5.75980268e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.96,0.96
+2,ml_kem,old,ML-KEM-1024/keygen,7.345484e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,ml_kem,old,ML-KEM-1024/encaps,7.42152053e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,ml_kem,old,ML-KEM-1024/decaps,8.87439988e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.96,0.96
+2,math,new,sqrt_f32/core_num,0.000785638,105364240,0.96,0.96
+2,math,new,abs_f32/core_num,0.000557833,249985330,0.96,0.96
+2,math,new,exp_f32/core_num,0.003597891,5446723600,0.96,0.96
+2,math,new,exp2_f32/core_num,0.004179179,366275330,0.96,0.96
+2,math,new,exp_m1_f32/core_num,0.00389942,869088.44,0.96,0.96
+2,math,new,ln_f32/core_num,0.00305583,29546102,0.96,0.96
+2,math,new,log2_f32/core_num,0.002946039,42633892,0.96,0.96
+2,math,new,log10_f32/core_num,0.003386171,12836363,0.96,0.96
+2,math,new,ln_1p_f32/core_num,0.00399899,7716269.5,0.96,0.96
+2,math,new,sin_f32/core_num,0.004492019,-2323.5735,0.96,0.96
+2,math,new,cos_f32/core_num,0.004471229,235506.53,0.96,0.96
+2,math,new,tan_f32/core_num,0.004929216,-73204.125,0.96,0.96
+2,math,new,asin_f32/core_num,0.00367184,-8381.266,0.96,0.96
+2,math,new,acos_f32/core_num,0.00362238,7862102.5,0.96,0.96
+2,math,new,atan_f32/core_num,0.003347179,-11059.149,0.96,0.96
+2,math,new,sinh_f32/core_num,0.005322666,-398936.7,0.96,0.96
+2,math,new,cosh_f32/core_num,0.00521707,74146430,0.96,0.96
+2,math,new,tanh_f32/core_num,0.004722947,-6978.7256,0.96,0.96
+2,math,new,floor_f32/core_num,0.000623678,-3093629,0.96,0.96
+2,math,new,ceil_f32/core_num,0.000623679,1867310,0.96,0.96
+2,math,new,round_f32/core_num,0.000871752,-613161,0.96,0.96
+2,math,new,trunc_f32/core_num,0.00062365,-612055,0.96,0.96
+2,math,new,fract_f32/core_num,0.000716399,-1101.25,0.96,0.96
+2,math,new,recip_f32/core_num,0.000771455,271516.3,0.96,0.96
+2,math,new,signum_f32/core_num,0.000554131,-2220,0.96,0.96
+2,math,new,to_degrees_f32/core_num,0.000546357,-1053858.9,0.96,0.96
+2,math,new,to_radians_f32/core_num,0.000543644,-19262.924,0.96,0.96
+2,math,new,powf_f32/core_num,0.012967569,9144602,0.96,0.96
+2,math,new,atan2_f32/core_num,0.009356434,-714499.4,0.96,0.96
+2,math,new,copysign_f32/core_num,0.000961334,157732.81,0.96,0.96
+2,math,new,hypot_f32/core_num,0.002804525,382189380,0.96,0.96
+2,math,new,rem_euclid_f32/core_num,0.004183558,12894963,0.96,0.96
+2,math,new,div_euclid_f32/core_num,0.004476212,-12347292,0.96,0.96
+2,math,new,max_f32/core_num,0.001021437,15512819,0.96,0.96
+2,math,new,min_f32/core_num,0.001021754,-15623648,0.96,0.96
+2,math,new,mul_add_f32/core_num,0.000940533,21921650,0.96,0.96
+2,math,new,clamp_f32/core_num,0.000609782,-7105,0.96,0.96
+2,math,new,asinh_f32/core_num,0.005553252,-19778.273,0.96,0.96
+2,math,new,acosh_f32/core_num,0.005087787,21694628,0.96,0.96
+2,math,new,atanh_f32/core_num,0.004548606,-14586.878,0.96,0.96
+2,math,new,round_ties_even_f32/core_num,0.0006237,-613155,0.96,0.96
+2,math,new,next_up_f32/core_num,0.000980836,-613156.2,0.96,0.96
+2,math,new,next_down_f32/core_num,0.000980917,-613156.3,0.96,0.96
+2,math,new,log_f32/core_num,0.005976101,18717350,0.96,0.96
+2,math,new,midpoint_f32/core_num,0.001555365,-552900,0.96,0.96
+2,math,new,sqrt_f64/core_num,0.001547354,105370110,0.96,0.96
+2,math,new,abs_f64/core_num,0.00055646,249985340,0.96,0.96
+2,math,new,exp_f64/core_num,0.005263535,5449876000,0.96,0.96
+2,math,new,exp2_f64/core_num,0.004906303,366624830,0.96,0.96
+2,math,new,exp_m1_f64/core_num,0.0070825,868853.1,0.96,0.96
+2,math,new,ln_f64/core_num,0.004491543,29536904,0.96,0.96
+2,math,new,log2_f64/core_num,0.005120181,42612744,0.96,0.96
+2,math,new,log10_f64/core_num,0.005056189,12827715,0.96,0.96
+2,math,new,ln_1p_f64/core_num,0.006773429,7716548.5,0.96,0.96
+2,math,new,sin_f64/core_num,0.009092572,-2323.5698,0.96,0.96
+2,math,new,cos_f64/core_num,0.009034365,235511.22,0.96,0.96
+2,math,new,tan_f64/core_num,0.018291568,-73203.78,0.96,0.96
+2,math,new,asin_f64/core_num,0.00893915,-8381.229,0.96,0.96
+2,math,new,acos_f64/core_num,0.009007768,7862363,0.96,0.96
+2,math,new,atan_f64/core_num,0.009354442,-11059.164,0.96,0.96
+2,math,new,sinh_f64/core_num,0.0278962,-398937.7,0.96,0.96
+2,math,new,cosh_f64/core_num,0.027519912,74198856,0.96,0.96
+2,math,new,tanh_f64/core_num,0.028534165,-6978.864,0.96,0.96
+2,math,new,floor_f64/core_num,0.000630693,-3093629,0.96,0.96
+2,math,new,ceil_f64/core_num,0.000628004,1867310,0.96,0.96
+2,math,new,round_f64/core_num,0.000877818,-613161,0.96,0.96
+2,math,new,trunc_f64/core_num,0.000631458,-612055,0.96,0.96
+2,math,new,fract_f64/core_num,0.00072045,-1101.25,0.96,0.96
+2,math,new,recip_f64/core_num,0.001032036,271338.16,0.96,0.96
+2,math,new,signum_f64/core_num,0.000557392,-2220,0.96,0.96
+2,math,new,to_degrees_f64/core_num,0.000546642,-1053938,0.96,0.96
+2,math,new,to_radians_f64/core_num,0.000546723,-19262.871,0.96,0.96
+2,math,new,powf_f64/core_num,0.014915384,9144735,0.96,0.96
+2,math,new,atan2_f64/core_num,0.013650136,-714410.3,0.96,0.96
+2,math,new,copysign_f64/core_num,0.000959087,157732.81,0.96,0.96
+2,math,new,hypot_f64/core_num,0.005306739,382278620,0.96,0.96
+2,math,new,rem_euclid_f64/core_num,0.004357519,12897119,0.96,0.96
+2,math,new,div_euclid_f64/core_num,0.004729592,-12347292,0.96,0.96
+2,math,new,max_f64/core_num,0.001170876,15511862,0.96,0.96
+2,math,new,min_f64/core_num,0.001170827,-15622442,0.96,0.96
+2,math,new,mul_add_f64/core_num,0.000947061,21920012,0.96,0.96
+2,math,new,clamp_f64/core_num,0.000610249,-7105,0.96,0.96
+2,math,new,asinh_f64/core_num,0.026870223,-19778.13,0.96,0.96
+2,math,new,acosh_f64/core_num,0.0264796,21693892,0.96,0.96
+2,math,new,atanh_f64/core_num,0.016140154,-14586.856,0.96,0.96
+2,math,new,round_ties_even_f64/core_num,0.000628048,-613155,0.96,0.96
+2,math,new,next_up_f64/core_num,0.000982497,-613156.25,0.96,0.96
+2,math,new,next_down_f64/core_num,0.000983259,-613156.25,0.96,0.96
+2,math,new,log_f64/core_num,0.008911025,18715476,0.96,0.96
+2,math,new,midpoint_f64/core_num,0.001606152,-552900,0.96,0.96
+2,math,old,sqrt_f32/core_num,0.000785749,105364240,0.96,0.97
+2,math,old,abs_f32/core_num,0.000555167,249985330,0.96,0.97
+2,math,old,exp_f32/core_num,0.003603814,5446723600,0.96,0.97
+2,math,old,exp2_f32/core_num,0.004182488,366275330,0.96,0.97
+2,math,old,exp_m1_f32/core_num,0.003901576,869088.44,0.96,0.97
+2,math,old,ln_f32/core_num,0.003059358,29546102,0.96,0.97
+2,math,old,log2_f32/core_num,0.002947776,42633892,0.96,0.97
+2,math,old,log10_f32/core_num,0.003386337,12836363,0.96,0.97
+2,math,old,ln_1p_f32/core_num,0.003999057,7716269.5,0.96,0.97
+2,math,old,sin_f32/core_num,0.004504207,-2323.5735,0.96,0.97
+2,math,old,cos_f32/core_num,0.004469443,235506.53,0.96,0.97
+2,math,old,tan_f32/core_num,0.004936147,-73204.125,0.96,0.97
+2,math,old,asin_f32/core_num,0.003668719,-8381.266,0.96,0.97
+2,math,old,acos_f32/core_num,0.003621728,7862102.5,0.96,0.97
+2,math,old,atan_f32/core_num,0.003348944,-11059.149,0.96,0.97
+2,math,old,sinh_f32/core_num,0.005321899,-398936.7,0.96,0.97
+2,math,old,cosh_f32/core_num,0.005218647,74146430,0.96,0.97
+2,math,old,tanh_f32/core_num,0.004728881,-6978.7256,0.96,0.97
+2,math,old,floor_f32/core_num,0.000626372,-3093629,0.96,0.97
+2,math,old,ceil_f32/core_num,0.000623661,1867310,0.96,0.97
+2,math,old,round_f32/core_num,0.000865256,-613161,0.96,0.97
+2,math,old,trunc_f32/core_num,0.000623704,-612055,0.96,0.97
+2,math,old,fract_f32/core_num,0.000719196,-1101.25,0.96,0.97
+2,math,old,recip_f32/core_num,0.000768957,271516.3,0.96,0.97
+2,math,old,signum_f32/core_num,0.000554146,-2220,0.96,0.97
+2,math,old,to_degrees_f32/core_num,0.000543663,-1053858.9,0.96,0.97
+2,math,old,to_radians_f32/core_num,0.000543655,-19262.924,0.96,0.97
+2,math,old,powf_f32/core_num,0.013008804,9144602,0.96,0.97
+2,math,old,atan2_f32/core_num,0.009356222,-714499.4,0.96,0.97
+2,math,old,copysign_f32/core_num,0.000961199,157732.81,0.96,0.97
+2,math,old,hypot_f32/core_num,0.002816898,382189380,0.96,0.97
+2,math,old,rem_euclid_f32/core_num,0.004188089,12894963,0.96,0.97
+2,math,old,div_euclid_f32/core_num,0.00447918,-12347292,0.96,0.97
+2,math,old,max_f32/core_num,0.001021537,15512819,0.96,0.97
+2,math,old,min_f32/core_num,0.001021637,-15623648,0.96,0.97
+2,math,old,mul_add_f32/core_num,0.000946114,21921650,0.96,0.97
+2,math,old,clamp_f32/core_num,0.000610208,-7105,0.96,0.97
+2,math,old,asinh_f32/core_num,0.005641699,-19778.273,0.96,0.97
+2,math,old,acosh_f32/core_num,0.005153184,21694628,0.96,0.97
+2,math,old,atanh_f32/core_num,0.004616081,-14586.878,0.96,0.97
+2,math,old,round_ties_even_f32/core_num,0.000628042,-613155,0.96,0.97
+2,math,old,next_up_f32/core_num,0.000999058,-613156.2,0.96,0.97
+2,math,old,next_down_f32/core_num,0.000996511,-613156.3,0.96,0.97
+2,math,old,log_f32/core_num,0.006092003,18717350,0.96,0.97
+2,math,old,midpoint_f32/core_num,0.001554811,-552900,0.96,0.97
+2,math,old,sqrt_f64/core_num,0.001545652,105370110,0.96,0.97
+2,math,old,abs_f64/core_num,0.000561146,249985340,0.96,0.97
+2,math,old,exp_f64/core_num,0.005265195,5449876000,0.96,0.97
+2,math,old,exp2_f64/core_num,0.004906115,366624830,0.96,0.97
+2,math,old,exp_m1_f64/core_num,0.007084966,868853.1,0.96,0.97
+2,math,old,ln_f64/core_num,0.004494087,29536904,0.96,0.97
+2,math,old,log2_f64/core_num,0.005122854,42612744,0.96,0.97
+2,math,old,log10_f64/core_num,0.005057128,12827715,0.96,0.97
+2,math,old,ln_1p_f64/core_num,0.006771671,7716548.5,0.96,0.97
+2,math,old,sin_f64/core_num,0.009092691,-2323.5698,0.96,0.97
+2,math,old,cos_f64/core_num,0.009028504,235511.22,0.96,0.97
+2,math,old,tan_f64/core_num,0.01829802,-73203.78,0.96,0.97
+2,math,old,asin_f64/core_num,0.008943208,-8381.229,0.96,0.97
+2,math,old,acos_f64/core_num,0.009011979,7862363,0.96,0.97
+2,math,old,atan_f64/core_num,0.009355252,-11059.164,0.96,0.97
+2,math,old,sinh_f64/core_num,0.02793736,-398937.7,0.96,0.97
+2,math,old,cosh_f64/core_num,0.027528638,74198856,0.96,0.97
+2,math,old,tanh_f64/core_num,0.028516743,-6978.864,0.96,0.97
+2,math,old,floor_f64/core_num,0.000634694,-3093629,0.96,0.97
+2,math,old,ceil_f64/core_num,0.000630905,1867310,0.96,0.97
+2,math,old,round_f64/core_num,0.000871346,-613161,0.96,0.97
+2,math,old,trunc_f64/core_num,0.000635212,-612055,0.96,0.97
+2,math,old,fract_f64/core_num,0.000720528,-1101.25,0.96,0.97
+2,math,old,recip_f64/core_num,0.001032138,271338.16,0.96,0.97
+2,math,old,signum_f64/core_num,0.000560116,-2220,0.96,0.97
+2,math,old,to_degrees_f64/core_num,0.000546644,-1053938,0.96,0.97
+2,math,old,to_radians_f64/core_num,0.000546652,-19262.871,0.96,0.97
+2,math,old,powf_f64/core_num,0.01490134,9144735,0.96,0.97
+2,math,old,atan2_f64/core_num,0.013643374,-714410.3,0.96,0.97
+2,math,old,copysign_f64/core_num,0.000961177,157732.81,0.96,0.97
+2,math,old,hypot_f64/core_num,0.005307668,382278620,0.96,0.97
+2,math,old,rem_euclid_f64/core_num,0.004370165,12897119,0.96,0.97
+2,math,old,div_euclid_f64/core_num,0.004723865,-12347292,0.96,0.97
+2,math,old,max_f64/core_num,0.001170695,15511862,0.96,0.97
+2,math,old,min_f64/core_num,0.001170478,-15622442,0.96,0.97
+2,math,old,mul_add_f64/core_num,0.000941941,21920012,0.96,0.97
+2,math,old,clamp_f64/core_num,0.000610198,-7105,0.96,0.97
+2,math,old,asinh_f64/core_num,0.026853532,-19778.13,0.96,0.97
+2,math,old,acosh_f64/core_num,0.026478864,21693892,0.96,0.97
+2,math,old,atanh_f64/core_num,0.016141742,-14586.856,0.96,0.97
+2,math,old,round_ties_even_f64/core_num,0.000630656,-613155,0.96,0.97
+2,math,old,next_up_f64/core_num,0.000983304,-613156.25,0.96,0.97
+2,math,old,next_down_f64/core_num,0.000982755,-613156.25,0.96,0.97
+2,math,old,log_f64/core_num,0.008909959,18715476,0.96,0.97
+2,math,old,midpoint_f64/core_num,0.001601154,-552900,0.96,0.97
+2,matmul,new,matmul_1024/std_tensor,0.014244849,1254.0137,0.97,0.97
+2,matmul,new,matmul_1000/std_tensor,0.013384472,1250.4347,0.97,0.97
+2,matmul,old,matmul_1024/std_tensor,0.014106417,1254.0137,0.97,0.97
+2,matmul,old,matmul_1000/std_tensor,0.013504354,1250.4347,0.97,0.97
+2,powi,new,powi/core_num,0.27374172,500012200,0.97,0.97
+2,powi,old,powi/core_num,0.27348682,500012200,0.97,0.97
+2,rank2,new,sum/std_tensor,0.000553106,41903268,0.97,0.97
+2,rank2,new,max/std_tensor,0.000552673,230,0.97,0.97
+2,rank2,new,sum_axis_0/std_tensor,0.002309166,20724.47,0.97,0.97
+2,rank2,new,sum_axis_1/std_tensor,0.00055238,22191.09,0.97,0.97
+2,rank2,old,sum/std_tensor,0.000552612,41903268,0.97,0.97
+2,rank2,old,max/std_tensor,0.000553581,230,0.97,0.97
+2,rank2,old,sum_axis_0/std_tensor,0.002282714,20724.47,0.97,0.97
+2,rank2,old,sum_axis_1/std_tensor,0.000550971,22191.09,0.97,0.97
+2,reduce,new,sum/vector_mlir,0.002263347,167932340,0.97,0.89
+2,reduce,new,dot/vector_mlir,0.004450478,88151020,0.97,0.89
+2,reduce,new,sum/loop,0.009531264,168057400,0.97,0.89
+2,reduce,new,dot/loop,0.011077208,86144456,0.97,0.89
+2,reduce,new,sum/linalg,0.008973572,168057400,0.97,0.89
+2,reduce,new,sum/linalg_reassoc,0.002271885,167932350,0.97,0.89
+2,reduce,new,dot/linalg,0.011154833,86144456,0.97,0.89
+2,reduce,new,dot/linalg_reassoc,0.00452912,88155910,0.97,0.89
+2,reduce,old,sum/vector_mlir,0.002272456,167932340,0.89,0.89
+2,reduce,old,dot/vector_mlir,0.00444421,88151020,0.89,0.89
+2,reduce,old,sum/loop,0.009479234,168057400,0.89,0.89
+2,reduce,old,dot/loop,0.011060511,86144456,0.89,0.89
+2,reduce,old,sum/linalg,0.008945911,168057400,0.89,0.89
+2,reduce,old,sum/linalg_reassoc,0.002276431,167932350,0.89,0.89
+2,reduce,old,dot/linalg,0.010981444,86144456,0.89,0.89
+2,reduce,old,dot/linalg_reassoc,0.004540444,88155910,0.89,0.89
+2,statistics,new,sum/std_tensor,0.000551735,41902772,0.89,0.89
+2,statistics,new,variance/std_tensor,0.001129788,1.6709063,0.89,0.89
+2,statistics,new,argmax/std_tensor,0.001982827,83885870,0.89,0.89
+2,statistics,new,softmax/std_tensor,0.000864965,0.000016145434,0.89,0.89
+2,statistics,old,sum/std_tensor,0.000551661,41902772,0.89,0.89
+2,statistics,old,variance/std_tensor,0.001130397,1.6709063,0.89,0.89
+2,statistics,old,argmax/std_tensor,0.002013854,83885870,0.89,0.89
+2,statistics,old,softmax/std_tensor,0.000862856,0.000016145434,0.89,0.89
+2,benchmark_scalar,new,scalar_axpy_1m,0.000000048,,0.89,0.89
+2,benchmark_scalar,old,scalar_axpy_1m,0.000000047,,0.89,0.89
+2,benchmark_simd,new,blocked4_axpy_1m,0.000030147,,0.89,0.89
+2,benchmark_simd,old,blocked4_axpy_1m,0.000015299,,0.89,0.89
+2,cpu_fusion,new,cpu_fusion_128_unfused,0.011909593,,0.89,0.89
+2,cpu_fusion,new,cpu_fusion_128_fused,0.012148464,,0.89,0.89
+2,cpu_fusion,old,cpu_fusion_128_unfused,0.011850317,,0.89,0.89
+2,cpu_fusion,old,cpu_fusion_128_fused,0.012093328,,0.89,0.89
+2,spawn_dispatch,new,spawn_dispatch,0.000000052,,0.89,0.89
+2,spawn_dispatch,old,spawn_dispatch,0.000000054,,0.89,0.89
+2,sat_solver,new,r3-250-1,2.016097564,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.89,0.90
+2,sat_solver,old,r3-250-1,1.998424742,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.90,0.90
+2,sat_solver,new,r3-250-2,1.676383736,unsat conflicts=91934 decisions=109183 propagations=3785881,0.90,0.90
+2,sat_solver,old,r3-250-2,1.679322902,unsat conflicts=91934 decisions=109183 propagations=3785881,0.90,0.91
+2,sat_solver,new,r3-250-3,1.181090415,unsat conflicts=70444 decisions=83937 propagations=2879453,0.91,0.91
+2,sat_solver,old,r3-250-3,1.179874946,unsat conflicts=70444 decisions=83937 propagations=2879453,0.91,0.91
+2,sat_solver,new,r3-250-4,6.859533007,unsat conflicts=254996 decisions=302483 propagations=10546254,0.91,0.92
+2,sat_solver,old,r3-250-4,6.864542107,unsat conflicts=254996 decisions=302483 propagations=10546254,0.92,0.93
+2,sat_solver,new,r3-250-5,3.149429197,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.93,0.93
+2,sat_solver,old,r3-250-5,3.14112264,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.93,0.93
+2,sat_solver,new,r3-250-6,1.960338076,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.93,0.94
+2,sat_solver,old,r3-250-6,1.950640307,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.94,0.94
+3,ml_kem,old,ML-KEM-512/keygen,2.72712056e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.94
+3,ml_kem,old,ML-KEM-512/encaps,2.76379562e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.94
+3,ml_kem,old,ML-KEM-512/decaps,3.52476207e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.94
+3,ml_kem,old,ML-KEM-768/keygen,4.4714645e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.94
+3,ml_kem,old,ML-KEM-768/encaps,4.67258101e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.94
+3,ml_kem,old,ML-KEM-768/decaps,5.76381001e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.94
+3,ml_kem,old,ML-KEM-1024/keygen,7.31653251e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.94
+3,ml_kem,old,ML-KEM-1024/encaps,7.43752499e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.94
+3,ml_kem,old,ML-KEM-1024/decaps,8.86149966e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.94
+3,ml_kem,new,ML-KEM-512/keygen,1.50327356e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.95
+3,ml_kem,new,ML-KEM-512/encaps,1.60901663e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.95
+3,ml_kem,new,ML-KEM-512/decaps,2.11393723e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.94,0.95
+3,ml_kem,new,ML-KEM-768/keygen,2.52280302e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.95
+3,ml_kem,new,ML-KEM-768/encaps,2.71191336e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.95
+3,ml_kem,new,ML-KEM-768/decaps,3.4076719e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.94,0.95
+3,ml_kem,new,ML-KEM-1024/keygen,4.04887345e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.95
+3,ml_kem,new,ML-KEM-1024/encaps,4.2453218e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.95
+3,ml_kem,new,ML-KEM-1024/decaps,5.16181101e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.94,0.95
+3,math,old,sqrt_f32/core_num,0.000785799,105364240,0.95,0.95
+3,math,old,abs_f32/core_num,0.000556518,249985330,0.95,0.95
+3,math,old,exp_f32/core_num,0.003596781,5446723600,0.95,0.95
+3,math,old,exp2_f32/core_num,0.004177692,366275330,0.95,0.95
+3,math,old,exp_m1_f32/core_num,0.003892106,869088.44,0.95,0.95
+3,math,old,ln_f32/core_num,0.003055223,29546102,0.95,0.95
+3,math,old,log2_f32/core_num,0.00294254,42633892,0.95,0.95
+3,math,old,log10_f32/core_num,0.00338016,12836363,0.95,0.95
+3,math,old,ln_1p_f32/core_num,0.003998657,7716269.5,0.95,0.95
+3,math,old,sin_f32/core_num,0.004482918,-2323.5735,0.95,0.95
+3,math,old,cos_f32/core_num,0.004467856,235506.53,0.95,0.95
+3,math,old,tan_f32/core_num,0.004935623,-73204.125,0.95,0.95
+3,math,old,asin_f32/core_num,0.003671031,-8381.266,0.95,0.95
+3,math,old,acos_f32/core_num,0.003624571,7862102.5,0.95,0.95
+3,math,old,atan_f32/core_num,0.003348342,-11059.149,0.95,0.95
+3,math,old,sinh_f32/core_num,0.005322154,-398936.7,0.95,0.95
+3,math,old,cosh_f32/core_num,0.005217285,74146430,0.95,0.95
+3,math,old,tanh_f32/core_num,0.004721881,-6978.7256,0.95,0.95
+3,math,old,floor_f32/core_num,0.000623725,-3093629,0.95,0.95
+3,math,old,ceil_f32/core_num,0.000623665,1867310,0.95,0.95
+3,math,old,round_f32/core_num,0.000865278,-613161,0.95,0.95
+3,math,old,trunc_f32/core_num,0.000626352,-612055,0.95,0.95
+3,math,old,fract_f32/core_num,0.000716414,-1101.25,0.95,0.95
+3,math,old,recip_f32/core_num,0.000768958,271516.3,0.95,0.95
+3,math,old,signum_f32/core_num,0.000554147,-2220,0.95,0.95
+3,math,old,to_degrees_f32/core_num,0.000543672,-1053858.9,0.95,0.95
+3,math,old,to_radians_f32/core_num,0.000543694,-19262.924,0.95,0.95
+3,math,old,powf_f32/core_num,0.012946827,9144602,0.95,0.95
+3,math,old,atan2_f32/core_num,0.009361993,-714499.4,0.95,0.95
+3,math,old,copysign_f32/core_num,0.000961094,157732.81,0.95,0.95
+3,math,old,hypot_f32/core_num,0.002811852,382189380,0.95,0.95
+3,math,old,rem_euclid_f32/core_num,0.004180562,12894963,0.95,0.95
+3,math,old,div_euclid_f32/core_num,0.004479095,-12347292,0.95,0.95
+3,math,old,max_f32/core_num,0.00102181,15512819,0.95,0.95
+3,math,old,min_f32/core_num,0.001021501,-15623648,0.95,0.95
+3,math,old,mul_add_f32/core_num,0.000940626,21921650,0.95,0.95
+3,math,old,clamp_f32/core_num,0.00060973,-7105,0.95,0.95
+3,math,old,asinh_f32/core_num,0.005555133,-19778.273,0.95,0.95
+3,math,old,acosh_f32/core_num,0.005088257,21694628,0.95,0.95
+3,math,old,atanh_f32/core_num,0.004547375,-14586.878,0.95,0.95
+3,math,old,round_ties_even_f32/core_num,0.000627266,-613155,0.95,0.95
+3,math,old,next_up_f32/core_num,0.000981061,-613156.2,0.95,0.95
+3,math,old,next_down_f32/core_num,0.000985102,-613156.3,0.95,0.95
+3,math,old,log_f32/core_num,0.005977427,18717350,0.95,0.95
+3,math,old,midpoint_f32/core_num,0.001555253,-552900,0.95,0.95
+3,math,old,sqrt_f64/core_num,0.001546952,105370110,0.95,0.95
+3,math,old,abs_f64/core_num,0.000555182,249985340,0.95,0.95
+3,math,old,exp_f64/core_num,0.005266349,5449876000,0.95,0.95
+3,math,old,exp2_f64/core_num,0.004905716,366624830,0.95,0.95
+3,math,old,exp_m1_f64/core_num,0.007087726,868853.1,0.95,0.95
+3,math,old,ln_f64/core_num,0.004493924,29536904,0.95,0.95
+3,math,old,log2_f64/core_num,0.005122405,42612744,0.95,0.95
+3,math,old,log10_f64/core_num,0.005056227,12827715,0.95,0.95
+3,math,old,ln_1p_f64/core_num,0.006769418,7716548.5,0.95,0.95
+3,math,old,sin_f64/core_num,0.009092865,-2323.5698,0.95,0.95
+3,math,old,cos_f64/core_num,0.009026538,235511.22,0.95,0.95
+3,math,old,tan_f64/core_num,0.018319214,-73203.78,0.95,0.95
+3,math,old,asin_f64/core_num,0.008939717,-8381.229,0.95,0.95
+3,math,old,acos_f64/core_num,0.009007074,7862363,0.95,0.95
+3,math,old,atan_f64/core_num,0.009352989,-11059.164,0.95,0.95
+3,math,old,sinh_f64/core_num,0.027936786,-398937.7,0.95,0.95
+3,math,old,cosh_f64/core_num,0.027532944,74198856,0.95,0.95
+3,math,old,tanh_f64/core_num,0.028527113,-6978.864,0.95,0.95
+3,math,old,floor_f64/core_num,0.000627931,-3093629,0.95,0.95
+3,math,old,ceil_f64/core_num,0.000631089,1867310,0.95,0.95
+3,math,old,round_f64/core_num,0.000873603,-613161,0.95,0.95
+3,math,old,trunc_f64/core_num,0.000630678,-612055,0.95,0.95
+3,math,old,fract_f64/core_num,0.000727271,-1101.25,0.95,0.95
+3,math,old,recip_f64/core_num,0.001032054,271338.16,0.95,0.95
+3,math,old,signum_f64/core_num,0.000557341,-2220,0.95,0.95
+3,math,old,to_degrees_f64/core_num,0.000546647,-1053938,0.95,0.95
+3,math,old,to_radians_f64/core_num,0.000546657,-19262.871,0.95,0.95
+3,math,old,powf_f64/core_num,0.014897806,9144735,0.95,0.95
+3,math,old,atan2_f64/core_num,0.013638459,-714410.3,0.95,0.95
+3,math,old,copysign_f64/core_num,0.000961109,157732.81,0.95,0.95
+3,math,old,hypot_f64/core_num,0.005306423,382278620,0.95,0.95
+3,math,old,rem_euclid_f64/core_num,0.004358063,12897119,0.95,0.95
+3,math,old,div_euclid_f64/core_num,0.00472898,-12347292,0.95,0.95
+3,math,old,max_f64/core_num,0.001170452,15511862,0.95,0.95
+3,math,old,min_f64/core_num,0.001170326,-15622442,0.95,0.95
+3,math,old,mul_add_f64/core_num,0.000943945,21920012,0.95,0.95
+3,math,old,clamp_f64/core_num,0.000610252,-7105,0.95,0.95
+3,math,old,asinh_f64/core_num,0.026866002,-19778.13,0.95,0.95
+3,math,old,acosh_f64/core_num,0.026476244,21693892,0.95,0.95
+3,math,old,atanh_f64/core_num,0.016137954,-14586.856,0.95,0.95
+3,math,old,round_ties_even_f64/core_num,0.000630586,-613155,0.95,0.95
+3,math,old,next_up_f64/core_num,0.000983118,-613156.25,0.95,0.95
+3,math,old,next_down_f64/core_num,0.000982686,-613156.25,0.95,0.95
+3,math,old,log_f64/core_num,0.008907178,18715476,0.95,0.95
+3,math,old,midpoint_f64/core_num,0.001604224,-552900,0.95,0.95
+3,math,new,sqrt_f32/core_num,0.000792893,105364240,0.95,0.95
+3,math,new,abs_f32/core_num,0.000563295,249985330,0.95,0.95
+3,math,new,exp_f32/core_num,0.003601243,5446723600,0.95,0.95
+3,math,new,exp2_f32/core_num,0.004177222,366275330,0.95,0.95
+3,math,new,exp_m1_f32/core_num,0.003892843,869088.44,0.95,0.95
+3,math,new,ln_f32/core_num,0.003058496,29546102,0.95,0.95
+3,math,new,log2_f32/core_num,0.002941703,42633892,0.95,0.95
+3,math,new,log10_f32/core_num,0.003387126,12836363,0.95,0.95
+3,math,new,ln_1p_f32/core_num,0.003999422,7716269.5,0.95,0.95
+3,math,new,sin_f32/core_num,0.004499122,-2323.5735,0.95,0.95
+3,math,new,cos_f32/core_num,0.004448518,235506.53,0.95,0.95
+3,math,new,tan_f32/core_num,0.004938517,-73204.125,0.95,0.95
+3,math,new,asin_f32/core_num,0.00367208,-8381.266,0.95,0.95
+3,math,new,acos_f32/core_num,0.003631813,7862102.5,0.95,0.95
+3,math,new,atan_f32/core_num,0.003350181,-11059.149,0.95,0.95
+3,math,new,sinh_f32/core_num,0.005322413,-398936.7,0.95,0.95
+3,math,new,cosh_f32/core_num,0.005217203,74146430,0.95,0.95
+3,math,new,tanh_f32/core_num,0.004728625,-6978.7256,0.95,0.95
+3,math,new,floor_f32/core_num,0.000626418,-3093629,0.95,0.95
+3,math,new,ceil_f32/core_num,0.000623684,1867310,0.95,0.95
+3,math,new,round_f32/core_num,0.000871968,-613161,0.95,0.95
+3,math,new,trunc_f32/core_num,0.000623719,-612055,0.95,0.95
+3,math,new,fract_f32/core_num,0.000716402,-1101.25,0.95,0.95
+3,math,new,recip_f32/core_num,0.000768956,271516.3,0.95,0.95
+3,math,new,signum_f32/core_num,0.000555459,-2220,0.95,0.95
+3,math,new,to_degrees_f32/core_num,0.00054369,-1053858.9,0.95,0.95
+3,math,new,to_radians_f32/core_num,0.00054368,-19262.924,0.95,0.95
+3,math,new,powf_f32/core_num,0.012987106,9144602,0.95,0.95
+3,math,new,atan2_f32/core_num,0.009356507,-714499.4,0.95,0.95
+3,math,new,copysign_f32/core_num,0.000961482,157732.81,0.95,0.95
+3,math,new,hypot_f32/core_num,0.002814421,382189380,0.95,0.95
+3,math,new,rem_euclid_f32/core_num,0.004177966,12894963,0.95,0.95
+3,math,new,div_euclid_f32/core_num,0.004487646,-12347292,0.95,0.95
+3,math,new,max_f32/core_num,0.001021621,15512819,0.95,0.95
+3,math,new,min_f32/core_num,0.001021813,-15623648,0.95,0.95
+3,math,new,mul_add_f32/core_num,0.000941056,21921650,0.95,0.95
+3,math,new,clamp_f32/core_num,0.000607819,-7105,0.95,0.95
+3,math,new,asinh_f32/core_num,0.00555604,-19778.273,0.95,0.95
+3,math,new,acosh_f32/core_num,0.005087726,21694628,0.95,0.95
+3,math,new,atanh_f32/core_num,0.004546429,-14586.878,0.95,0.95
+3,math,new,round_ties_even_f32/core_num,0.000623701,-613155,0.95,0.95
+3,math,new,next_up_f32/core_num,0.000981457,-613156.2,0.95,0.95
+3,math,new,next_down_f32/core_num,0.000980215,-613156.3,0.95,0.95
+3,math,new,log_f32/core_num,0.005979668,18717350,0.95,0.95
+3,math,new,midpoint_f32/core_num,0.001554933,-552900,0.95,0.95
+3,math,new,sqrt_f64/core_num,0.001547601,105370110,0.95,0.95
+3,math,new,abs_f64/core_num,0.000555171,249985340,0.95,0.95
+3,math,new,exp_f64/core_num,0.005263663,5449876000,0.95,0.95
+3,math,new,exp2_f64/core_num,0.004906331,366624830,0.95,0.95
+3,math,new,exp_m1_f64/core_num,0.007084204,868853.1,0.95,0.95
+3,math,new,ln_f64/core_num,0.004491377,29536904,0.95,0.95
+3,math,new,log2_f64/core_num,0.005127924,42612744,0.95,0.95
+3,math,new,log10_f64/core_num,0.005057769,12827715,0.95,0.95
+3,math,new,ln_1p_f64/core_num,0.006769409,7716548.5,0.95,0.95
+3,math,new,sin_f64/core_num,0.009093795,-2323.5698,0.95,0.95
+3,math,new,cos_f64/core_num,0.00903622,235511.22,0.95,0.95
+3,math,new,tan_f64/core_num,0.0182994,-73203.78,0.95,0.95
+3,math,new,asin_f64/core_num,0.008939637,-8381.229,0.95,0.95
+3,math,new,acos_f64/core_num,0.009008375,7862363,0.95,0.95
+3,math,new,atan_f64/core_num,0.009353077,-11059.164,0.95,0.95
+3,math,new,sinh_f64/core_num,0.02796368,-398937.7,0.95,0.95
+3,math,new,cosh_f64/core_num,0.027537001,74198856,0.95,0.95
+3,math,new,tanh_f64/core_num,0.028523888,-6978.864,0.95,0.95
+3,math,new,floor_f64/core_num,0.00062804,-3093629,0.95,0.95
+3,math,new,ceil_f64/core_num,0.00062803,1867310,0.95,0.95
+3,math,new,round_f64/core_num,0.000876306,-613161,0.95,0.95
+3,math,new,trunc_f64/core_num,0.000631217,-612055,0.95,0.95
+3,math,new,fract_f64/core_num,0.000720448,-1101.25,0.95,0.95
+3,math,new,recip_f64/core_num,0.001032164,271338.16,0.95,0.95
+3,math,new,signum_f64/core_num,0.00055741,-2220,0.95,0.95
+3,math,new,to_degrees_f64/core_num,0.000546627,-1053938,0.95,0.95
+3,math,new,to_radians_f64/core_num,0.000546645,-19262.871,0.95,0.95
+3,math,new,powf_f64/core_num,0.01489533,9144735,0.95,0.95
+3,math,new,atan2_f64/core_num,0.013639222,-714410.3,0.95,0.95
+3,math,new,copysign_f64/core_num,0.000961214,157732.81,0.95,0.95
+3,math,new,hypot_f64/core_num,0.005310586,382278620,0.95,0.95
+3,math,new,rem_euclid_f64/core_num,0.004364866,12897119,0.95,0.95
+3,math,new,div_euclid_f64/core_num,0.004741046,-12347292,0.95,0.95
+3,math,new,max_f64/core_num,0.001170433,15511862,0.95,0.95
+3,math,new,min_f64/core_num,0.001170678,-15622442,0.95,0.95
+3,math,new,mul_add_f64/core_num,0.000946202,21920012,0.95,0.95
+3,math,new,clamp_f64/core_num,0.000610213,-7105,0.95,0.95
+3,math,new,asinh_f64/core_num,0.026855545,-19778.13,0.95,0.95
+3,math,new,acosh_f64/core_num,0.026476216,21693892,0.95,0.95
+3,math,new,atanh_f64/core_num,0.016142106,-14586.856,0.95,0.95
+3,math,new,round_ties_even_f64/core_num,0.000631246,-613155,0.95,0.95
+3,math,new,next_up_f64/core_num,0.000983208,-613156.25,0.95,0.95
+3,math,new,next_down_f64/core_num,0.000979726,-613156.25,0.95,0.95
+3,math,new,log_f64/core_num,0.008912977,18715476,0.95,0.95
+3,math,new,midpoint_f64/core_num,0.001602832,-552900,0.95,0.95
+3,matmul,old,matmul_1024/std_tensor,0.014311002,1254.0137,0.95,0.95
+3,matmul,old,matmul_1000/std_tensor,0.013530174,1250.4347,0.95,0.95
+3,matmul,new,matmul_1024/std_tensor,0.014201691,1254.0137,0.95,0.95
+3,matmul,new,matmul_1000/std_tensor,0.013385518,1250.4347,0.95,0.95
+3,powi,old,powi/core_num,0.27429658,500012200,0.95,0.95
+3,powi,new,powi/core_num,0.27376193,500012200,0.95,0.95
+3,rank2,old,sum/std_tensor,0.000554441,41903268,0.95,0.95
+3,rank2,old,max/std_tensor,0.000552592,230,0.95,0.95
+3,rank2,old,sum_axis_0/std_tensor,0.002367144,20724.47,0.95,0.95
+3,rank2,old,sum_axis_1/std_tensor,0.000551165,22191.09,0.95,0.95
+3,rank2,new,sum/std_tensor,0.000551859,41903268,0.95,0.95
+3,rank2,new,max/std_tensor,0.000556255,230,0.95,0.95
+3,rank2,new,sum_axis_0/std_tensor,0.002328759,20724.47,0.95,0.95
+3,rank2,new,sum_axis_1/std_tensor,0.000551261,22191.09,0.95,0.95
+3,reduce,old,sum/vector_mlir,0.002285656,167932340,0.95,0.96
+3,reduce,old,dot/vector_mlir,0.004443508,88151020,0.95,0.96
+3,reduce,old,sum/loop,0.009750791,168057400,0.95,0.96
+3,reduce,old,dot/loop,0.011624762,86144456,0.95,0.96
+3,reduce,old,sum/linalg,0.009072274,168057400,0.95,0.96
+3,reduce,old,sum/linalg_reassoc,0.00228505,167932350,0.95,0.96
+3,reduce,old,dot/linalg,0.011842752,86144456,0.95,0.96
+3,reduce,old,dot/linalg_reassoc,0.004591819,88155910,0.95,0.96
+3,reduce,new,sum/vector_mlir,0.00227706,167932340,0.96,0.96
+3,reduce,new,dot/vector_mlir,0.004460553,88151020,0.96,0.96
+3,reduce,new,sum/loop,0.009745238,168057400,0.96,0.96
+3,reduce,new,dot/loop,0.011136416,86144456,0.96,0.96
+3,reduce,new,sum/linalg,0.009019341,168057400,0.96,0.96
+3,reduce,new,sum/linalg_reassoc,0.002281586,167932350,0.96,0.96
+3,reduce,new,dot/linalg,0.010926771,86144456,0.96,0.96
+3,reduce,new,dot/linalg_reassoc,0.004546871,88155910,0.96,0.96
+3,statistics,old,sum/std_tensor,0.000555223,41902772,0.96,0.96
+3,statistics,old,variance/std_tensor,0.001130277,1.6709063,0.96,0.96
+3,statistics,old,argmax/std_tensor,0.002009808,83885870,0.96,0.96
+3,statistics,old,softmax/std_tensor,0.000862353,0.000016145434,0.96,0.96
+3,statistics,new,sum/std_tensor,0.000549449,41902772,0.96,0.96
+3,statistics,new,variance/std_tensor,0.001129252,1.6709063,0.96,0.96
+3,statistics,new,argmax/std_tensor,0.00201919,83885870,0.96,0.96
+3,statistics,new,softmax/std_tensor,0.000859761,0.000016145434,0.96,0.96
+3,benchmark_scalar,old,scalar_axpy_1m,0.000000049,,0.96,0.96
+3,benchmark_scalar,new,scalar_axpy_1m,0.00000005,,0.96,0.96
+3,benchmark_simd,old,blocked4_axpy_1m,0.000014131,,0.96,0.96
+3,benchmark_simd,new,blocked4_axpy_1m,0.00003024,,0.96,0.96
+3,cpu_fusion,old,cpu_fusion_128_unfused,0.011997474,,0.96,0.96
+3,cpu_fusion,old,cpu_fusion_128_fused,0.012212817,,0.96,0.96
+3,cpu_fusion,new,cpu_fusion_128_unfused,0.011944875,,0.96,0.96
+3,cpu_fusion,new,cpu_fusion_128_fused,0.012199546,,0.96,0.96
+3,spawn_dispatch,old,spawn_dispatch,0.000000047,,0.96,0.96
+3,spawn_dispatch,new,spawn_dispatch,0.000000047,,0.96,0.96
+3,sat_solver,old,r3-250-1,1.9968202320000001,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.96,0.96
+3,sat_solver,new,r3-250-1,1.9985543799999999,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.96,0.96
+3,sat_solver,old,r3-250-2,1.6915833980000001,unsat conflicts=91934 decisions=109183 propagations=3785881,0.96,0.96
+3,sat_solver,new,r3-250-2,1.6842629900000001,unsat conflicts=91934 decisions=109183 propagations=3785881,0.96,0.96
+3,sat_solver,old,r3-250-3,1.181329059,unsat conflicts=70444 decisions=83937 propagations=2879453,0.96,0.96
+3,sat_solver,new,r3-250-3,1.180852699,unsat conflicts=70444 decisions=83937 propagations=2879453,0.96,0.96
+3,sat_solver,old,r3-250-4,6.88237345,unsat conflicts=254996 decisions=302483 propagations=10546254,0.96,0.97
+3,sat_solver,new,r3-250-4,6.875845168,unsat conflicts=254996 decisions=302483 propagations=10546254,0.97,0.97
+3,sat_solver,old,r3-250-5,3.139544809,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.97,0.97
+3,sat_solver,new,r3-250-5,3.145335697,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.97,0.97
+3,sat_solver,old,r3-250-6,1.9584460959999999,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.97,0.98
+3,sat_solver,new,r3-250-6,1.959665227,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.98,0.98
+4,ml_kem,new,ML-KEM-512/keygen,1.50224287e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,new,ML-KEM-512/encaps,1.60876526e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,new,ML-KEM-512/decaps,2.11387444e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,new,ML-KEM-768/keygen,2.52172539e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,new,ML-KEM-768/encaps,2.70939437e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,new,ML-KEM-768/decaps,3.40916022e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,new,ML-KEM-1024/keygen,4.04596475e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,ml_kem,new,ML-KEM-1024/encaps,4.24610955e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,ml_kem,new,ML-KEM-1024/decaps,5.15578231e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,ml_kem,old,ML-KEM-512/keygen,2.73713891e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,old,ML-KEM-512/encaps,2.77009252e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,old,ML-KEM-512/decaps,3.52854368e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.98,0.98
+4,ml_kem,old,ML-KEM-768/keygen,4.45976683e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,old,ML-KEM-768/encaps,4.66608325e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,old,ML-KEM-768/decaps,5.74231707e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.98,0.98
+4,ml_kem,old,ML-KEM-1024/keygen,7.29499422e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,ml_kem,old,ML-KEM-1024/encaps,7.41716428e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,ml_kem,old,ML-KEM-1024/decaps,8.85408917e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.98,0.98
+4,math,new,sqrt_f32/core_num,0.000790491,105364240,0.98,0.98
+4,math,new,abs_f32/core_num,0.00056245,249985330,0.98,0.98
+4,math,new,exp_f32/core_num,0.003597275,5446723600,0.98,0.98
+4,math,new,exp2_f32/core_num,0.00417812,366275330,0.98,0.98
+4,math,new,exp_m1_f32/core_num,0.003898767,869088.44,0.98,0.98
+4,math,new,ln_f32/core_num,0.003056027,29546102,0.98,0.98
+4,math,new,log2_f32/core_num,0.002946619,42633892,0.98,0.98
+4,math,new,log10_f32/core_num,0.003382139,12836363,0.98,0.98
+4,math,new,ln_1p_f32/core_num,0.003998935,7716269.5,0.98,0.98
+4,math,new,sin_f32/core_num,0.004494771,-2323.5735,0.98,0.98
+4,math,new,cos_f32/core_num,0.004461926,235506.53,0.98,0.98
+4,math,new,tan_f32/core_num,0.004928476,-73204.125,0.98,0.98
+4,math,new,asin_f32/core_num,0.003675372,-8381.266,0.98,0.98
+4,math,new,acos_f32/core_num,0.003624227,7862102.5,0.98,0.98
+4,math,new,atan_f32/core_num,0.003349017,-11059.149,0.98,0.98
+4,math,new,sinh_f32/core_num,0.005322591,-398936.7,0.98,0.98
+4,math,new,cosh_f32/core_num,0.005217266,74146430,0.98,0.98
+4,math,new,tanh_f32/core_num,0.004725407,-6978.7256,0.98,0.98
+4,math,new,floor_f32/core_num,0.000623665,-3093629,0.98,0.98
+4,math,new,ceil_f32/core_num,0.000623632,1867310,0.98,0.98
+4,math,new,round_f32/core_num,0.000871903,-613161,0.98,0.98
+4,math,new,trunc_f32/core_num,0.000623664,-612055,0.98,0.98
+4,math,new,fract_f32/core_num,0.00071638,-1101.25,0.98,0.98
+4,math,new,recip_f32/core_num,0.00076897,271516.3,0.98,0.98
+4,math,new,signum_f32/core_num,0.000554118,-2220,0.98,0.98
+4,math,new,to_degrees_f32/core_num,0.000543607,-1053858.9,0.98,0.98
+4,math,new,to_radians_f32/core_num,0.000543677,-19262.924,0.98,0.98
+4,math,new,powf_f32/core_num,0.012939432,9144602,0.98,0.98
+4,math,new,atan2_f32/core_num,0.009361097,-714499.4,0.98,0.98
+4,math,new,copysign_f32/core_num,0.000961294,157732.81,0.98,0.98
+4,math,new,hypot_f32/core_num,0.002816487,382189380,0.98,0.98
+4,math,new,rem_euclid_f32/core_num,0.004343929,12894963,0.98,0.98
+4,math,new,div_euclid_f32/core_num,0.004513936,-12347292,0.98,0.98
+4,math,new,max_f32/core_num,0.00102158,15512819,0.98,0.98
+4,math,new,min_f32/core_num,0.001021726,-15623648,0.98,0.98
+4,math,new,mul_add_f32/core_num,0.000940529,21921650,0.98,0.98
+4,math,new,clamp_f32/core_num,0.00060783,-7105,0.98,0.98
+4,math,new,asinh_f32/core_num,0.005560113,-19778.273,0.98,0.98
+4,math,new,acosh_f32/core_num,0.005087288,21694628,0.98,0.98
+4,math,new,atanh_f32/core_num,0.00455335,-14586.878,0.98,0.98
+4,math,new,round_ties_even_f32/core_num,0.000623665,-613155,0.98,0.98
+4,math,new,next_up_f32/core_num,0.00098031,-613156.2,0.98,0.98
+4,math,new,next_down_f32/core_num,0.000986168,-613156.3,0.98,0.98
+4,math,new,log_f32/core_num,0.005976991,18717350,0.98,0.98
+4,math,new,midpoint_f32/core_num,0.001555682,-552900,0.98,0.98
+4,math,new,sqrt_f64/core_num,0.001545924,105370110,0.98,0.98
+4,math,new,abs_f64/core_num,0.000555235,249985340,0.98,0.98
+4,math,new,exp_f64/core_num,0.005263705,5449876000,0.98,0.98
+4,math,new,exp2_f64/core_num,0.004908937,366624830,0.98,0.98
+4,math,new,exp_m1_f64/core_num,0.007087066,868853.1,0.98,0.98
+4,math,new,ln_f64/core_num,0.004490918,29536904,0.98,0.98
+4,math,new,log2_f64/core_num,0.005121959,42612744,0.98,0.98
+4,math,new,log10_f64/core_num,0.005061814,12827715,0.98,0.98
+4,math,new,ln_1p_f64/core_num,0.006778498,7716548.5,0.98,0.98
+4,math,new,sin_f64/core_num,0.009092633,-2323.5698,0.98,0.98
+4,math,new,cos_f64/core_num,0.009033918,235511.22,0.98,0.98
+4,math,new,tan_f64/core_num,0.018344563,-73203.78,0.98,0.98
+4,math,new,asin_f64/core_num,0.008939515,-8381.229,0.98,0.98
+4,math,new,acos_f64/core_num,0.009008157,7862363,0.98,0.98
+4,math,new,atan_f64/core_num,0.009352513,-11059.164,0.98,0.98
+4,math,new,sinh_f64/core_num,0.027931027,-398937.7,0.98,0.98
+4,math,new,cosh_f64/core_num,0.027531696,74198856,0.98,0.98
+4,math,new,tanh_f64/core_num,0.028523283,-6978.864,0.98,0.98
+4,math,new,floor_f64/core_num,0.00063109,-3093629,0.98,0.98
+4,math,new,ceil_f64/core_num,0.000628128,1867310,0.98,0.98
+4,math,new,round_f64/core_num,0.000873911,-613161,0.98,0.98
+4,math,new,trunc_f64/core_num,0.00063115,-612055,0.98,0.98
+4,math,new,fract_f64/core_num,0.000720469,-1101.25,0.98,0.98
+4,math,new,recip_f64/core_num,0.001032767,271338.16,0.98,0.98
+4,math,new,signum_f64/core_num,0.000557398,-2220,0.98,0.98
+4,math,new,to_degrees_f64/core_num,0.000546647,-1053938,0.98,0.98
+4,math,new,to_radians_f64/core_num,0.000546622,-19262.871,0.98,0.98
+4,math,new,powf_f64/core_num,0.014887444,9144735,0.98,0.98
+4,math,new,atan2_f64/core_num,0.013638402,-714410.3,0.98,0.98
+4,math,new,copysign_f64/core_num,0.000961124,157732.81,0.98,0.98
+4,math,new,hypot_f64/core_num,0.005306933,382278620,0.98,0.98
+4,math,new,rem_euclid_f64/core_num,0.004588853,12897119,0.98,0.98
+4,math,new,div_euclid_f64/core_num,0.004786257,-12347292,0.98,0.98
+4,math,new,max_f64/core_num,0.001170557,15511862,0.98,0.98
+4,math,new,min_f64/core_num,0.001170428,-15622442,0.98,0.98
+4,math,new,mul_add_f64/core_num,0.00094052,21920012,0.98,0.98
+4,math,new,clamp_f64/core_num,0.000607828,-7105,0.98,0.98
+4,math,new,asinh_f64/core_num,0.02663464,-19778.13,0.98,0.98
+4,math,new,acosh_f64/core_num,0.02630672,21693892,0.98,0.98
+4,math,new,atanh_f64/core_num,0.015920715,-14586.856,0.98,0.98
+4,math,new,round_ties_even_f64/core_num,0.000626395,-613155,0.98,0.98
+4,math,new,next_up_f64/core_num,0.000967073,-613156.25,0.98,0.98
+4,math,new,next_down_f64/core_num,0.00096717,-613156.25,0.98,0.98
+4,math,new,log_f64/core_num,0.008762452,18715476,0.98,0.98
+4,math,new,midpoint_f64/core_num,0.001604145,-552900,0.98,0.98
+4,math,old,sqrt_f32/core_num,0.000789096,105364240,0.98,0.98
+4,math,old,abs_f32/core_num,0.000559792,249985330,0.98,0.98
+4,math,old,exp_f32/core_num,0.003600291,5446723600,0.98,0.98
+4,math,old,exp2_f32/core_num,0.004177525,366275330,0.98,0.98
+4,math,old,exp_m1_f32/core_num,0.003979891,869088.44,0.98,0.98
+4,math,old,ln_f32/core_num,0.003055174,29546102,0.98,0.98
+4,math,old,log2_f32/core_num,0.002945817,42633892,0.98,0.98
+4,math,old,log10_f32/core_num,0.003379991,12836363,0.98,0.98
+4,math,old,ln_1p_f32/core_num,0.00399903,7716269.5,0.98,0.98
+4,math,old,sin_f32/core_num,0.004496987,-2323.5735,0.98,0.98
+4,math,old,cos_f32/core_num,0.004467005,235506.53,0.98,0.98
+4,math,old,tan_f32/core_num,0.004930089,-73204.125,0.98,0.98
+4,math,old,asin_f32/core_num,0.00367302,-8381.266,0.98,0.98
+4,math,old,acos_f32/core_num,0.003624438,7862102.5,0.98,0.98
+4,math,old,atan_f32/core_num,0.003349371,-11059.149,0.98,0.98
+4,math,old,sinh_f32/core_num,0.005321939,-398936.7,0.98,0.98
+4,math,old,cosh_f32/core_num,0.005217483,74146430,0.98,0.98
+4,math,old,tanh_f32/core_num,0.004722444,-6978.7256,0.98,0.98
+4,math,old,floor_f32/core_num,0.00062733,-3093629,0.98,0.98
+4,math,old,ceil_f32/core_num,0.000626349,1867310,0.98,0.98
+4,math,old,round_f32/core_num,0.000865383,-613161,0.98,0.98
+4,math,old,trunc_f32/core_num,0.000623725,-612055,0.98,0.98
+4,math,old,fract_f32/core_num,0.000716275,-1101.25,0.98,0.98
+4,math,old,recip_f32/core_num,0.000768972,271516.3,0.98,0.98
+4,math,old,signum_f32/core_num,0.000554128,-2220,0.98,0.98
+4,math,old,to_degrees_f32/core_num,0.000543628,-1053858.9,0.98,0.98
+4,math,old,to_radians_f32/core_num,0.00054365,-19262.924,0.98,0.98
+4,math,old,powf_f32/core_num,0.012972998,9144602,0.98,0.98
+4,math,old,atan2_f32/core_num,0.009355725,-714499.4,0.98,0.98
+4,math,old,copysign_f32/core_num,0.000961221,157732.81,0.98,0.98
+4,math,old,hypot_f32/core_num,0.002804371,382189380,0.98,0.98
+4,math,old,rem_euclid_f32/core_num,0.004193082,12894963,0.98,0.98
+4,math,old,div_euclid_f32/core_num,0.004479127,-12347292,0.98,0.98
+4,math,old,max_f32/core_num,0.00102164,15512819,0.98,0.98
+4,math,old,min_f32/core_num,0.001021695,-15623648,0.98,0.98
+4,math,old,mul_add_f32/core_num,0.000933809,21921650,0.98,0.98
+4,math,old,clamp_f32/core_num,0.000607821,-7105,0.98,0.98
+4,math,old,asinh_f32/core_num,0.005557702,-19778.273,0.98,0.98
+4,math,old,acosh_f32/core_num,0.005086623,21694628,0.98,0.98
+4,math,old,atanh_f32/core_num,0.004547557,-14586.878,0.98,0.98
+4,math,old,round_ties_even_f32/core_num,0.000623697,-613155,0.98,0.98
+4,math,old,next_up_f32/core_num,0.000984265,-613156.2,0.98,0.98
+4,math,old,next_down_f32/core_num,0.00097433,-613156.3,0.98,0.98
+4,math,old,log_f32/core_num,0.005976766,18717350,0.98,0.98
+4,math,old,midpoint_f32/core_num,0.001555466,-552900,0.98,0.98
+4,math,old,sqrt_f64/core_num,0.001544662,105370110,0.98,0.98
+4,math,old,abs_f64/core_num,0.000555302,249985340,0.98,0.98
+4,math,old,exp_f64/core_num,0.005263031,5449876000,0.98,0.98
+4,math,old,exp2_f64/core_num,0.00491205,366624830,0.98,0.98
+4,math,old,exp_m1_f64/core_num,0.007085142,868853.1,0.98,0.98
+4,math,old,ln_f64/core_num,0.004492477,29536904,0.98,0.98
+4,math,old,log2_f64/core_num,0.005119523,42612744,0.98,0.98
+4,math,old,log10_f64/core_num,0.005056451,12827715,0.98,0.98
+4,math,old,ln_1p_f64/core_num,0.006778649,7716548.5,0.98,0.98
+4,math,old,sin_f64/core_num,0.009094044,-2323.5698,0.98,0.98
+4,math,old,cos_f64/core_num,0.009035391,235511.22,0.98,0.98
+4,math,old,tan_f64/core_num,0.01829812,-73203.78,0.98,0.98
+4,math,old,asin_f64/core_num,0.00893907,-8381.229,0.98,0.98
+4,math,old,acos_f64/core_num,0.008977071,7862363,0.98,0.98
+4,math,old,atan_f64/core_num,0.009238792,-11059.164,0.98,0.98
+4,math,old,sinh_f64/core_num,0.027965896,-398937.7,0.98,0.98
+4,math,old,cosh_f64/core_num,0.027543211,74198856,0.98,0.98
+4,math,old,tanh_f64/core_num,0.028507318,-6978.864,0.98,0.98
+4,math,old,floor_f64/core_num,0.000628027,-3093629,0.98,0.98
+4,math,old,ceil_f64/core_num,0.000632815,1867310,0.98,0.98
+4,math,old,round_f64/core_num,0.000870984,-613161,0.98,0.98
+4,math,old,trunc_f64/core_num,0.000628174,-612055,0.98,0.98
+4,math,old,fract_f64/core_num,0.000725262,-1101.25,0.98,0.98
+4,math,old,recip_f64/core_num,0.001032137,271338.16,0.98,0.98
+4,math,old,signum_f64/core_num,0.000557405,-2220,0.98,0.98
+4,math,old,to_degrees_f64/core_num,0.000546689,-1053938,0.98,0.98
+4,math,old,to_radians_f64/core_num,0.00054923,-19262.871,0.98,0.98
+4,math,old,powf_f64/core_num,0.014899021,9144735,0.98,0.98
+4,math,old,atan2_f64/core_num,0.01363823,-714410.3,0.98,0.98
+4,math,old,copysign_f64/core_num,0.000961172,157732.81,0.98,0.98
+4,math,old,hypot_f64/core_num,0.005305936,382278620,0.98,0.98
+4,math,old,rem_euclid_f64/core_num,0.004359539,12897119,0.98,0.98
+4,math,old,div_euclid_f64/core_num,0.004731367,-12347292,0.98,0.98
+4,math,old,max_f64/core_num,0.001170372,15511862,0.98,0.98
+4,math,old,min_f64/core_num,0.001170625,-15622442,0.98,0.98
+4,math,old,mul_add_f64/core_num,0.000934749,21920012,0.98,0.98
+4,math,old,clamp_f64/core_num,0.00060784,-7105,0.98,0.98
+4,math,old,asinh_f64/core_num,0.026627041,-19778.13,0.98,0.98
+4,math,old,acosh_f64/core_num,0.026301617,21693892,0.98,0.98
+4,math,old,atanh_f64/core_num,0.015918666,-14586.856,0.98,0.98
+4,math,old,round_ties_even_f64/core_num,0.0006238,-613155,0.98,0.98
+4,math,old,next_up_f64/core_num,0.000967824,-613156.25,0.98,0.98
+4,math,old,next_down_f64/core_num,0.000967392,-613156.25,0.98,0.98
+4,math,old,log_f64/core_num,0.008779234,18715476,0.98,0.98
+4,math,old,midpoint_f64/core_num,0.001603794,-552900,0.98,0.98
+4,matmul,new,matmul_1024/std_tensor,0.014001821,1254.0137,0.98,0.98
+4,matmul,new,matmul_1000/std_tensor,0.013584301,1250.4347,0.98,0.98
+4,matmul,old,matmul_1024/std_tensor,0.014118255,1254.0137,0.98,0.98
+4,matmul,old,matmul_1000/std_tensor,0.013465966,1250.4347,0.98,0.98
+4,powi,new,powi/core_num,0.27515817,500012200,0.98,0.98
+4,powi,old,powi/core_num,0.27378014,500012200,0.98,0.98
+4,rank2,new,sum/std_tensor,0.000552312,41903268,0.98,0.98
+4,rank2,new,max/std_tensor,0.000555113,230,0.98,0.98
+4,rank2,new,sum_axis_0/std_tensor,0.002352522,20724.47,0.98,0.98
+4,rank2,new,sum_axis_1/std_tensor,0.000551012,22191.09,0.98,0.98
+4,rank2,old,sum/std_tensor,0.000550599,41903268,0.98,0.98
+4,rank2,old,max/std_tensor,0.000553047,230,0.98,0.98
+4,rank2,old,sum_axis_0/std_tensor,0.002316588,20724.47,0.98,0.98
+4,rank2,old,sum_axis_1/std_tensor,0.000550173,22191.09,0.98,0.98
+4,reduce,new,sum/vector_mlir,0.002278736,167932340,0.98,0.98
+4,reduce,new,dot/vector_mlir,0.004451614,88151020,0.98,0.98
+4,reduce,new,sum/loop,0.009758087,168057400,0.98,0.98
+4,reduce,new,dot/loop,0.011016129,86144456,0.98,0.98
+4,reduce,new,sum/linalg,0.008996941,168057400,0.98,0.98
+4,reduce,new,sum/linalg_reassoc,0.002274078,167932350,0.98,0.98
+4,reduce,new,dot/linalg,0.010974614,86144456,0.98,0.98
+4,reduce,new,dot/linalg_reassoc,0.004559266,88155910,0.98,0.98
+4,reduce,old,sum/vector_mlir,0.002274238,167932340,0.98,0.98
+4,reduce,old,dot/vector_mlir,0.004415478,88151020,0.98,0.98
+4,reduce,old,sum/loop,0.009842923,168057400,0.98,0.98
+4,reduce,old,dot/loop,0.011455257,86144456,0.98,0.98
+4,reduce,old,sum/linalg,0.009071348,168057400,0.98,0.98
+4,reduce,old,sum/linalg_reassoc,0.002285727,167932350,0.98,0.98
+4,reduce,old,dot/linalg,0.01158294,86144456,0.98,0.98
+4,reduce,old,dot/linalg_reassoc,0.004576532,88155910,0.98,0.98
+4,statistics,new,sum/std_tensor,0.000553439,41902772,0.98,0.98
+4,statistics,new,variance/std_tensor,0.001130606,1.6709063,0.98,0.98
+4,statistics,new,argmax/std_tensor,0.002014591,83885870,0.98,0.98
+4,statistics,new,softmax/std_tensor,0.000861168,0.000016145434,0.98,0.98
+4,statistics,old,sum/std_tensor,0.000551368,41902772,0.98,0.98
+4,statistics,old,variance/std_tensor,0.001127836,1.6709063,0.98,0.98
+4,statistics,old,argmax/std_tensor,0.001963892,83885870,0.98,0.98
+4,statistics,old,softmax/std_tensor,0.000881205,0.000016145434,0.98,0.98
+4,benchmark_scalar,new,scalar_axpy_1m,0.000000057,,0.98,0.98
+4,benchmark_scalar,old,scalar_axpy_1m,0.000000062,,0.98,0.98
+4,benchmark_simd,new,blocked4_axpy_1m,0.000030144,,0.98,0.98
+4,benchmark_simd,old,blocked4_axpy_1m,0.00001413,,0.98,0.98
+4,cpu_fusion,new,cpu_fusion_128_unfused,0.011946588,,0.98,0.98
+4,cpu_fusion,new,cpu_fusion_128_fused,0.012183165,,0.98,0.98
+4,cpu_fusion,old,cpu_fusion_128_unfused,0.011953705,,0.98,0.98
+4,cpu_fusion,old,cpu_fusion_128_fused,0.012196746,,0.98,0.98
+4,spawn_dispatch,new,spawn_dispatch,0.000000053,,0.98,0.98
+4,spawn_dispatch,old,spawn_dispatch,0.000000053,,0.98,0.98
+4,sat_solver,new,r3-250-1,1.9998491440000001,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.98,0.99
+4,sat_solver,old,r3-250-1,2.003415463,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.99,0.99
+4,sat_solver,new,r3-250-2,1.678953602,unsat conflicts=91934 decisions=109183 propagations=3785881,0.99,0.99
+4,sat_solver,old,r3-250-2,1.678624427,unsat conflicts=91934 decisions=109183 propagations=3785881,0.99,0.99
+4,sat_solver,new,r3-250-3,1.183798496,unsat conflicts=70444 decisions=83937 propagations=2879453,0.99,0.99
+4,sat_solver,old,r3-250-3,1.180009251,unsat conflicts=70444 decisions=83937 propagations=2879453,0.99,0.99
+4,sat_solver,new,r3-250-4,6.870813877,unsat conflicts=254996 decisions=302483 propagations=10546254,0.99,0.99
+4,sat_solver,old,r3-250-4,6.887218893,unsat conflicts=254996 decisions=302483 propagations=10546254,0.99,0.99
+4,sat_solver,new,r3-250-5,3.142970866,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.99,0.99
+4,sat_solver,old,r3-250-5,3.160012123,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.99,0.99
+4,sat_solver,new,r3-250-6,1.961740308,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.99,0.99
+4,sat_solver,old,r3-250-6,1.9542331069999999,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.99,0.99
+5,ml_kem,old,ML-KEM-512/keygen,2.7267422e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,old,ML-KEM-512/encaps,2.76534575e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,old,ML-KEM-512/decaps,3.52294354e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,old,ML-KEM-768/keygen,4.47250748e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,old,ML-KEM-768/encaps,4.67510445e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,old,ML-KEM-768/decaps,5.76538106e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,old,ML-KEM-1024/keygen,7.31236331e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,ml_kem,old,ML-KEM-1024/encaps,7.44412809e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,ml_kem,old,ML-KEM-1024/decaps,8.87820949e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,ml_kem,new,ML-KEM-512/keygen,1.50650512e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,new,ML-KEM-512/encaps,1.61258517e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,new,ML-KEM-512/decaps,2.11925953e-05,221d7d86011659313c83ce3fd0ab26797ef217e11d1f0bc76e7952fbe52a0a58 5a645120b878936d202efc4851f38e6b,0.99,0.99
+5,ml_kem,new,ML-KEM-768/keygen,2.53094395e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,new,ML-KEM-768/encaps,2.71579698e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,new,ML-KEM-768/decaps,3.41725962e-05,fe627621fe296186fce32243dd554bdda38971b47f18461f21323782dfe5ff89 1d3be04a6a14b498e365de61a700b23a,0.99,0.99
+5,ml_kem,new,ML-KEM-1024/keygen,4.05756688e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,ml_kem,new,ML-KEM-1024/encaps,4.25566919e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,ml_kem,new,ML-KEM-1024/decaps,5.17141304e-05,36d825ed3e168eb7551c83b63c38454e31d94d33da9c3bc766244ce4d4cb640c 31fd9a7bb0c8756e5172cbd88f8ef221,0.99,0.99
+5,math,old,sqrt_f32/core_num,0.000792708,105364240,0.99,0.99
+5,math,old,abs_f32/core_num,0.000555138,249985330,0.99,0.99
+5,math,old,exp_f32/core_num,0.003599165,5446723600,0.99,0.99
+5,math,old,exp2_f32/core_num,0.004177712,366275330,0.99,0.99
+5,math,old,exp_m1_f32/core_num,0.003895308,869088.44,0.99,0.99
+5,math,old,ln_f32/core_num,0.003058543,29546102,0.99,0.99
+5,math,old,log2_f32/core_num,0.00294238,42633892,0.99,0.99
+5,math,old,log10_f32/core_num,0.003375997,12836363,0.99,0.99
+5,math,old,ln_1p_f32/core_num,0.003999807,7716269.5,0.99,0.99
+5,math,old,sin_f32/core_num,0.004497973,-2323.5735,0.99,0.99
+5,math,old,cos_f32/core_num,0.00446927,235506.53,0.99,0.99
+5,math,old,tan_f32/core_num,0.004935952,-73204.125,0.99,0.99
+5,math,old,asin_f32/core_num,0.003678149,-8381.266,0.99,0.99
+5,math,old,acos_f32/core_num,0.003624942,7862102.5,0.99,0.99
+5,math,old,atan_f32/core_num,0.003346438,-11059.149,0.99,0.99
+5,math,old,sinh_f32/core_num,0.005323324,-398936.7,0.99,0.99
+5,math,old,cosh_f32/core_num,0.00521997,74146430,0.99,0.99
+5,math,old,tanh_f32/core_num,0.004729492,-6978.7256,0.99,0.99
+5,math,old,floor_f32/core_num,0.000626347,-3093629,0.99,0.99
+5,math,old,ceil_f32/core_num,0.000623599,1867310,0.99,0.99
+5,math,old,round_f32/core_num,0.0008684,-613161,0.99,0.99
+5,math,old,trunc_f32/core_num,0.00062371,-612055,0.99,0.99
+5,math,old,fract_f32/core_num,0.000716472,-1101.25,0.99,0.99
+5,math,old,recip_f32/core_num,0.00076896,271516.3,0.99,0.99
+5,math,old,signum_f32/core_num,0.000556791,-2220,0.99,0.99
+5,math,old,to_degrees_f32/core_num,0.000543664,-1053858.9,0.99,0.99
+5,math,old,to_radians_f32/core_num,0.000543703,-19262.924,0.99,0.99
+5,math,old,powf_f32/core_num,0.012976077,9144602,0.99,0.99
+5,math,old,atan2_f32/core_num,0.009362417,-714499.4,0.99,0.99
+5,math,old,copysign_f32/core_num,0.000960992,157732.81,0.99,0.99
+5,math,old,hypot_f32/core_num,0.002811879,382189380,0.99,0.99
+5,math,old,rem_euclid_f32/core_num,0.00418598,12894963,0.99,0.99
+5,math,old,div_euclid_f32/core_num,0.004477944,-12347292,0.99,0.99
+5,math,old,max_f32/core_num,0.001021557,15512819,0.99,0.99
+5,math,old,min_f32/core_num,0.001021597,-15623648,0.99,0.99
+5,math,old,mul_add_f32/core_num,0.000941313,21921650,0.99,0.99
+5,math,old,clamp_f32/core_num,0.000607852,-7105,0.99,0.99
+5,math,old,asinh_f32/core_num,0.00555513,-19778.273,0.99,0.99
+5,math,old,acosh_f32/core_num,0.005090809,21694628,0.99,0.99
+5,math,old,atanh_f32/core_num,0.004547375,-14586.878,0.99,0.99
+5,math,old,round_ties_even_f32/core_num,0.000623615,-613155,0.99,0.99
+5,math,old,next_up_f32/core_num,0.000980557,-613156.2,0.99,0.99
+5,math,old,next_down_f32/core_num,0.000980827,-613156.3,0.99,0.99
+5,math,old,log_f32/core_num,0.005985881,18717350,0.99,0.99
+5,math,old,midpoint_f32/core_num,0.00155505,-552900,0.99,0.99
+5,math,old,sqrt_f64/core_num,0.001544674,105370110,0.99,0.99
+5,math,old,abs_f64/core_num,0.000555176,249985340,0.99,0.99
+5,math,old,exp_f64/core_num,0.005268475,5449876000,0.99,0.99
+5,math,old,exp2_f64/core_num,0.004906299,366624830,0.99,0.99
+5,math,old,exp_m1_f64/core_num,0.007099192,868853.1,0.99,0.99
+5,math,old,ln_f64/core_num,0.004494278,29536904,0.99,0.99
+5,math,old,log2_f64/core_num,0.005122415,42612744,0.99,0.99
+5,math,old,log10_f64/core_num,0.005056431,12827715,0.99,0.99
+5,math,old,ln_1p_f64/core_num,0.006771171,7716548.5,0.99,0.99
+5,math,old,sin_f64/core_num,0.009095628,-2323.5698,0.99,0.99
+5,math,old,cos_f64/core_num,0.009032383,235511.22,0.99,0.99
+5,math,old,tan_f64/core_num,0.018308371,-73203.78,0.99,0.99
+5,math,old,asin_f64/core_num,0.008938775,-8381.229,0.99,0.99
+5,math,old,acos_f64/core_num,0.009013317,7862363,0.99,0.99
+5,math,old,atan_f64/core_num,0.009354086,-11059.164,0.99,0.99
+5,math,old,sinh_f64/core_num,0.027947702,-398937.7,0.99,0.99
+5,math,old,cosh_f64/core_num,0.027542088,74198856,0.99,0.99
+5,math,old,tanh_f64/core_num,0.028540483,-6978.864,0.99,0.99
+5,math,old,floor_f64/core_num,0.000628068,-3093629,0.99,0.99
+5,math,old,ceil_f64/core_num,0.000628011,1867310,0.99,0.99
+5,math,old,round_f64/core_num,0.000878189,-613161,0.99,0.99
+5,math,old,trunc_f64/core_num,0.000632784,-612055,0.99,0.99
+5,math,old,fract_f64/core_num,0.000723253,-1101.25,0.99,0.99
+5,math,old,recip_f64/core_num,0.001032006,271338.16,0.99,0.99
+5,math,old,signum_f64/core_num,0.000557419,-2220,0.99,0.99
+5,math,old,to_degrees_f64/core_num,0.000546648,-1053938,0.99,0.99
+5,math,old,to_radians_f64/core_num,0.000549248,-19262.871,0.99,0.99
+5,math,old,powf_f64/core_num,0.014918054,9144735,0.99,0.99
+5,math,old,atan2_f64/core_num,0.013640696,-714410.3,0.99,0.99
+5,math,old,copysign_f64/core_num,0.000961078,157732.81,0.99,0.99
+5,math,old,hypot_f64/core_num,0.005315624,382278620,0.99,0.99
+5,math,old,rem_euclid_f64/core_num,0.004364343,12897119,0.99,0.99
+5,math,old,div_euclid_f64/core_num,0.0047274,-12347292,0.99,0.99
+5,math,old,max_f64/core_num,0.001170552,15511862,0.99,0.99
+5,math,old,min_f64/core_num,0.001170343,-15622442,0.99,0.99
+5,math,old,mul_add_f64/core_num,0.000940655,21920012,0.99,0.99
+5,math,old,clamp_f64/core_num,0.000607835,-7105,0.99,0.99
+5,math,old,asinh_f64/core_num,0.026625697,-19778.13,0.99,0.99
+5,math,old,acosh_f64/core_num,0.02630719,21693892,0.99,0.99
+5,math,old,atanh_f64/core_num,0.015919544,-14586.856,0.99,0.99
+5,math,old,round_ties_even_f64/core_num,0.000627413,-613155,0.99,0.99
+5,math,old,next_up_f64/core_num,0.000967124,-613156.25,0.99,0.99
+5,math,old,next_down_f64/core_num,0.000964533,-613156.25,0.99,0.99
+5,math,old,log_f64/core_num,0.008780135,18715476,0.99,0.99
+5,math,old,midpoint_f64/core_num,0.001601118,-552900,0.99,0.99
+5,math,new,sqrt_f32/core_num,0.000785787,105364240,0.99,1.00
+5,math,new,abs_f32/core_num,0.000559072,249985330,0.99,1.00
+5,math,new,exp_f32/core_num,0.003608119,5446723600,0.99,1.00
+5,math,new,exp2_f32/core_num,0.00417807,366275330,0.99,1.00
+5,math,new,exp_m1_f32/core_num,0.003898724,869088.44,0.99,1.00
+5,math,new,ln_f32/core_num,0.003055105,29546102,0.99,1.00
+5,math,new,log2_f32/core_num,0.002945973,42633892,0.99,1.00
+5,math,new,log10_f32/core_num,0.003388223,12836363,0.99,1.00
+5,math,new,ln_1p_f32/core_num,0.003999867,7716269.5,0.99,1.00
+5,math,new,sin_f32/core_num,0.004479431,-2323.5735,0.99,1.00
+5,math,new,cos_f32/core_num,0.004485272,235506.53,0.99,1.00
+5,math,new,tan_f32/core_num,0.004935796,-73204.125,0.99,1.00
+5,math,new,asin_f32/core_num,0.003675062,-8381.266,0.99,1.00
+5,math,new,acos_f32/core_num,0.003625661,7862102.5,0.99,1.00
+5,math,new,atan_f32/core_num,0.003347097,-11059.149,0.99,1.00
+5,math,new,sinh_f32/core_num,0.005323213,-398936.7,0.99,1.00
+5,math,new,cosh_f32/core_num,0.005219252,74146430,0.99,1.00
+5,math,new,tanh_f32/core_num,0.004723024,-6978.7256,0.99,1.00
+5,math,new,floor_f32/core_num,0.000623728,-3093629,0.99,1.00
+5,math,new,ceil_f32/core_num,0.000623782,1867310,0.99,1.00
+5,math,new,round_f32/core_num,0.000865301,-613161,0.99,1.00
+5,math,new,trunc_f32/core_num,0.000623664,-612055,0.99,1.00
+5,math,new,fract_f32/core_num,0.000716239,-1101.25,0.99,1.00
+5,math,new,recip_f32/core_num,0.000768971,271516.3,0.99,1.00
+5,math,new,signum_f32/core_num,0.000554165,-2220,0.99,1.00
+5,math,new,to_degrees_f32/core_num,0.000543659,-1053858.9,0.99,1.00
+5,math,new,to_radians_f32/core_num,0.000543696,-19262.924,0.99,1.00
+5,math,new,powf_f32/core_num,0.012980992,9144602,0.99,1.00
+5,math,new,atan2_f32/core_num,0.009364084,-714499.4,0.99,1.00
+5,math,new,copysign_f32/core_num,0.000961249,157732.81,0.99,1.00
+5,math,new,hypot_f32/core_num,0.00280908,382189380,0.99,1.00
+5,math,new,rem_euclid_f32/core_num,0.004181174,12894963,0.99,1.00
+5,math,new,div_euclid_f32/core_num,0.004480691,-12347292,0.99,1.00
+5,math,new,max_f32/core_num,0.001021647,15512819,0.99,1.00
+5,math,new,min_f32/core_num,0.00102159,-15623648,0.99,1.00
+5,math,new,mul_add_f32/core_num,0.00094604,21921650,0.99,1.00
+5,math,new,clamp_f32/core_num,0.000610247,-7105,0.99,1.00
+5,math,new,asinh_f32/core_num,0.005642199,-19778.273,0.99,1.00
+5,math,new,acosh_f32/core_num,0.005155009,21694628,0.99,1.00
+5,math,new,atanh_f32/core_num,0.004618685,-14586.878,0.99,1.00
+5,math,new,round_ties_even_f32/core_num,0.000627946,-613155,0.99,1.00
+5,math,new,next_up_f32/core_num,0.000995707,-613156.2,0.99,1.00
+5,math,new,next_down_f32/core_num,0.000995972,-613156.3,0.99,1.00
+5,math,new,log_f32/core_num,0.00608908,18717350,0.99,1.00
+5,math,new,midpoint_f32/core_num,0.001555165,-552900,0.99,1.00
+5,math,new,sqrt_f64/core_num,0.001547083,105370110,0.99,1.00
+5,math,new,abs_f64/core_num,0.000558437,249985340,0.99,1.00
+5,math,new,exp_f64/core_num,0.005264338,5449876000,0.99,1.00
+5,math,new,exp2_f64/core_num,0.004912767,366624830,0.99,1.00
+5,math,new,exp_m1_f64/core_num,0.007088192,868853.1,0.99,1.00
+5,math,new,ln_f64/core_num,0.004494844,29536904,0.99,1.00
+5,math,new,log2_f64/core_num,0.005123017,42612744,0.99,1.00
+5,math,new,log10_f64/core_num,0.005057721,12827715,0.99,1.00
+5,math,new,ln_1p_f64/core_num,0.006779069,7716548.5,0.99,1.00
+5,math,new,sin_f64/core_num,0.009095716,-2323.5698,0.99,1.00
+5,math,new,cos_f64/core_num,0.009035287,235511.22,0.99,1.00
+5,math,new,tan_f64/core_num,0.018314404,-73203.78,0.99,1.00
+5,math,new,asin_f64/core_num,0.008950815,-8381.229,0.99,1.00
+5,math,new,acos_f64/core_num,0.009007573,7862363,0.99,1.00
+5,math,new,atan_f64/core_num,0.009355216,-11059.164,0.99,1.00
+5,math,new,sinh_f64/core_num,0.027943792,-398937.7,0.99,1.00
+5,math,new,cosh_f64/core_num,0.027552245,74198856,0.99,1.00
+5,math,new,tanh_f64/core_num,0.028542291,-6978.864,0.99,1.00
+5,math,new,floor_f64/core_num,0.000627962,-3093629,0.99,1.00
+5,math,new,ceil_f64/core_num,0.000631007,1867310,0.99,1.00
+5,math,new,round_f64/core_num,0.000877848,-613161,0.99,1.00
+5,math,new,trunc_f64/core_num,0.000627959,-612055,0.99,1.00
+5,math,new,fract_f64/core_num,0.000720531,-1101.25,0.99,1.00
+5,math,new,recip_f64/core_num,0.001032,271338.16,0.99,1.00
+5,math,new,signum_f64/core_num,0.000557364,-2220,0.99,1.00
+5,math,new,to_degrees_f64/core_num,0.000546614,-1053938,0.99,1.00
+5,math,new,to_radians_f64/core_num,0.00054666,-19262.871,0.99,1.00
+5,math,new,powf_f64/core_num,0.01493435,9144735,0.99,1.00
+5,math,new,atan2_f64/core_num,0.013646252,-714410.3,0.99,1.00
+5,math,new,copysign_f64/core_num,0.00095439,157732.81,0.99,1.00
+5,math,new,hypot_f64/core_num,0.005308865,382278620,0.99,1.00
+5,math,new,rem_euclid_f64/core_num,0.004367229,12897119,0.99,1.00
+5,math,new,div_euclid_f64/core_num,0.004731154,-12347292,0.99,1.00
+5,math,new,max_f64/core_num,0.00117045,15511862,0.99,1.00
+5,math,new,min_f64/core_num,0.001170434,-15622442,0.99,1.00
+5,math,new,mul_add_f64/core_num,0.000933863,21920012,0.99,1.00
+5,math,new,clamp_f64/core_num,0.000607847,-7105,0.99,1.00
+5,math,new,asinh_f64/core_num,0.026621701,-19778.13,0.99,1.00
+5,math,new,acosh_f64/core_num,0.026303936,21693892,0.99,1.00
+5,math,new,atanh_f64/core_num,0.01591854,-14586.856,0.99,1.00
+5,math,new,round_ties_even_f64/core_num,0.000623795,-613155,0.99,1.00
+5,math,new,next_up_f64/core_num,0.000967051,-613156.25,0.99,1.00
+5,math,new,next_down_f64/core_num,0.000967608,-613156.25,0.99,1.00
+5,math,new,log_f64/core_num,0.00879942,18715476,0.99,1.00
+5,math,new,midpoint_f64/core_num,0.001604071,-552900,0.99,1.00
+5,matmul,old,matmul_1024/std_tensor,0.014082192,1254.0137,0.84,0.84
+5,matmul,old,matmul_1000/std_tensor,0.013405348,1250.4347,0.84,0.84
+5,matmul,new,matmul_1024/std_tensor,0.014023457,1254.0137,0.84,0.84
+5,matmul,new,matmul_1000/std_tensor,0.013369379,1250.4347,0.84,0.84
+5,powi,old,powi/core_num,0.27395204,500012200,0.84,0.84
+5,powi,new,powi/core_num,0.27372816,500012200,0.84,0.84
+5,rank2,old,sum/std_tensor,0.000551238,41903268,0.84,0.84
+5,rank2,old,max/std_tensor,0.000552976,230,0.84,0.84
+5,rank2,old,sum_axis_0/std_tensor,0.002289924,20724.47,0.84,0.84
+5,rank2,old,sum_axis_1/std_tensor,0.000551471,22191.09,0.84,0.84
+5,rank2,new,sum/std_tensor,0.000549602,41903268,0.84,0.84
+5,rank2,new,max/std_tensor,0.000552025,230,0.84,0.84
+5,rank2,new,sum_axis_0/std_tensor,0.002333439,20724.47,0.84,0.84
+5,rank2,new,sum_axis_1/std_tensor,0.000551415,22191.09,0.84,0.84
+5,reduce,old,sum/vector_mlir,0.0022714,167932340,0.84,0.85
+5,reduce,old,dot/vector_mlir,0.004415255,88151020,0.84,0.85
+5,reduce,old,sum/loop,0.00975995,168057400,0.84,0.85
+5,reduce,old,dot/loop,0.011016553,86144456,0.84,0.85
+5,reduce,old,sum/linalg,0.008990625,168057400,0.84,0.85
+5,reduce,old,sum/linalg_reassoc,0.002273393,167932350,0.84,0.85
+5,reduce,old,dot/linalg,0.010956821,86144456,0.84,0.85
+5,reduce,old,dot/linalg_reassoc,0.004520825,88155910,0.84,0.85
+5,reduce,new,sum/vector_mlir,0.002274268,167932340,0.85,0.85
+5,reduce,new,dot/vector_mlir,0.004448197,88151020,0.85,0.85
+5,reduce,new,sum/loop,0.009646935,168057400,0.85,0.85
+5,reduce,new,dot/loop,0.010946769,86144456,0.85,0.85
+5,reduce,new,sum/linalg,0.008950177,168057400,0.85,0.85
+5,reduce,new,sum/linalg_reassoc,0.002270382,167932350,0.85,0.85
+5,reduce,new,dot/linalg,0.010733296,86144456,0.85,0.85
+5,reduce,new,dot/linalg_reassoc,0.004525412,88155910,0.85,0.85
+5,statistics,old,sum/std_tensor,0.000554151,41902772,0.85,0.85
+5,statistics,old,variance/std_tensor,0.001130023,1.6709063,0.85,0.85
+5,statistics,old,argmax/std_tensor,0.002018377,83885870,0.85,0.85
+5,statistics,old,softmax/std_tensor,0.000861789,0.000016145434,0.85,0.85
+5,statistics,new,sum/std_tensor,0.000551655,41902772,0.85,0.85
+5,statistics,new,variance/std_tensor,0.001130537,1.6709063,0.85,0.85
+5,statistics,new,argmax/std_tensor,0.002020774,83885870,0.85,0.85
+5,statistics,new,softmax/std_tensor,0.000860906,0.000016145434,0.85,0.85
+5,benchmark_scalar,old,scalar_axpy_1m,0.00000005,,0.85,0.85
+5,benchmark_scalar,new,scalar_axpy_1m,0.000000051,,0.85,0.85
+5,benchmark_simd,old,blocked4_axpy_1m,0.000014351,,0.85,0.85
+5,benchmark_simd,new,blocked4_axpy_1m,0.000030224,,0.85,0.85
+5,cpu_fusion,old,cpu_fusion_128_unfused,0.011927176,,0.85,0.85
+5,cpu_fusion,old,cpu_fusion_128_fused,0.012172273,,0.85,0.85
+5,cpu_fusion,new,cpu_fusion_128_unfused,0.011903962,,0.85,0.85
+5,cpu_fusion,new,cpu_fusion_128_fused,0.012177614,,0.85,0.85
+5,spawn_dispatch,old,spawn_dispatch,0.000000051,,0.85,0.85
+5,spawn_dispatch,new,spawn_dispatch,0.00000005,,0.85,0.85
+5,sat_solver,old,r3-250-1,2.000456265,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.85,0.87
+5,sat_solver,new,r3-250-1,2.000976102,sat conflicts=99836 decisions=118436 propagations=4284518 model=ok,0.87,0.87
+5,sat_solver,old,r3-250-2,1.681720804,unsat conflicts=91934 decisions=109183 propagations=3785881,0.87,0.87
+5,sat_solver,new,r3-250-2,1.6921318859999999,unsat conflicts=91934 decisions=109183 propagations=3785881,0.87,0.88
+5,sat_solver,old,r3-250-3,1.181161229,unsat conflicts=70444 decisions=83937 propagations=2879453,0.88,0.88
+5,sat_solver,new,r3-250-3,1.185591052,unsat conflicts=70444 decisions=83937 propagations=2879453,0.88,0.88
+5,sat_solver,old,r3-250-4,6.870534788,unsat conflicts=254996 decisions=302483 propagations=10546254,0.88,0.89
+5,sat_solver,new,r3-250-4,6.867971779,unsat conflicts=254996 decisions=302483 propagations=10546254,0.89,0.90
+5,sat_solver,old,r3-250-5,3.146796877,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.90,0.91
+5,sat_solver,new,r3-250-5,3.152671301,sat conflicts=139896 decisions=166437 propagations=5960299 model=ok,0.91,0.91
+5,sat_solver,old,r3-250-6,1.959098389,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.91,0.92
+5,sat_solver,new,r3-250-6,1.965409389,sat conflicts=99549 decisions=119519 propagations=4233168 model=ok,0.92,0.92

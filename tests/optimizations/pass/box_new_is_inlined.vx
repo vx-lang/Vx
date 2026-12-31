@@ -26,7 +26,9 @@ struct Node {
 
 fn make_tree(item : i64, depth : i32) -> Box<Node> {
   let mut n = Box<Node>::new(Node {
-    left : Option<Box<Node>>::None(), right : Option<Box<Node>>::None(), item : item
+    left : Option<Box<Node>>::None(),
+    right : Option<Box<Node>>::None(),
+    item : item
   });
   if depth > 0 {
     let node = n.get_mut();

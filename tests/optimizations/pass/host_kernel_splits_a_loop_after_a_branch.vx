@@ -1,0 +1,37 @@
+// The compiler splits a `spawn` loop among the CPU workers when an `if` comes before the loop.
+// The kernel asks for its worker number and the number of workers. It then stores a new start
+// and a new end of the loop. The `host_split=1` of the launch tells the runtime that it can run
+// the kernel on several workers.
+// RUN: vxc %s --emit-mlir -X mlir=--pass-pipeline="builtin.module(convert-vx-to-standard,vx-to-llvm)" 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --emit-mlir -X mlir=--pass-pipeline="builtin.module(convert-vx-to-standard,vx-to-llvm)" 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LAUNCH
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LAUNCH
+//
+// CHECK-LABEL: func.func @vx_npu_kernel_0(
+// CHECK: cf.cond_br
+// CHECK: %[[WORKER:.*]] = call @vx_host_worker_id() : () -> i64
+// CHECK: %[[WORKERS:.*]] = call @vx_host_worker_count() : () -> i64
+// CHECK: %[[SIZE:.*]] = arith.divsi %{{.*}}, %[[WORKERS]] : i64
+// CHECK: arith.muli %[[WORKER]], %[[SIZE]] : i64
+// CHECK: %[[START:.*]] = arith.addi %c0_i32, %{{.*}} : i32
+// CHECK: %[[END:.*]] = arith.addi %c0_i32, %{{.*}} : i32
+// CHECK: memref.store %[[START]], %{{.*}}[] {vx.parallel_init}
+// CHECK: memref.store %[[END]], %{{.*}}[] {vx.parallel_bound}
+//
+// LAUNCH: @vx_npu_kernel_0_str("vx_npu_kernel_0\00{{.*}}launch=4096\00host_split=1\00
+
+fn run(o : &mut Tensor<f32, [4096], Memory::GPU_HBM>, flag : bool, a : f32) -> void {
+  spawn on(Topology::GPU) {
+    let w = if flag { 1.0 + a } else { 2.0 };
+    for r in 0..4096 {
+      o[r] = o[r] + w;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut o = transfer(Tensor<f32, [4096]>::fill(0.0), Memory::GPU_HBM);
+  run(&mut o, true, 0.0);
+  print(transfer(o, Memory::CPU_DRAM)[0]);
+  return 0;
+}

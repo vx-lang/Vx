@@ -76,7 +76,7 @@ def is_docs_only_path(path: str) -> bool:
 
 
 def is_doc_example_path(path: str) -> bool:
-    """True for the files that check_doc_examples.py reads when it gets no arguments."""
+    """True for the documentation pages that check_doc_examples.py reads when it gets no arguments."""
     return path.endswith(".md") or (path.startswith("www/") and path.endswith(".html"))
 
 

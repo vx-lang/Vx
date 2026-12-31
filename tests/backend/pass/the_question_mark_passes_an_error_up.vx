@@ -25,25 +25,17 @@ impl Drop for Noisy {
 
 fn make(id : i32, fails : bool) -> Result<Noisy, Noisy> {
   if fails {
-    return Result<Noisy, Noisy>::Err(Noisy {
-      id: id
-    });
+    return Result<Noisy, Noisy>::Err(Noisy { id: id });
   }
-  return Result<Noisy, Noisy>::Ok(Noisy {
-    id: id
-  });
+  return Result<Noisy, Noisy>::Ok(Noisy { id: id });
 }
 
 // The second `?` returns the error 2. `a` and `local` are dropped on the way out.
 fn two(fails : bool) -> Result<Noisy, Noisy> {
-  let local = Noisy {
-    id: 9
-  };
+  let local = Noisy { id: 9 };
   let a = make(1, false)?;
   let b = make(2, fails)?;
-  return Result<Noisy, Noisy>::Ok(Noisy {
-    id: a.id + b.id + local.id
-  });
+  return Result<Noisy, Noisy>::Ok(Noisy { id: a.id + b.id + local.id });
 }
 
 fn first<T>(r : Result<T, i32>) -> Result<T, i32> {

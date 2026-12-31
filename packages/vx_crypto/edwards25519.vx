@@ -1,0 +1,585 @@
+//===- edwards25519.vx - Vx Crypto ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Group operations on the twisted Edwards curve edwards25519:
+//   -x^2 + y^2 = 1 + d * x^2 * y^2  over GF(2^255 - 19).
+// Applications use `vx_crypto::ed25519`. This module is one of the parts it is made of.
+//
+// Sources:
+// - RFC 8032, section 5.1 (curve parameters, basepoint B, point encoding and decoding).
+// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
+//   crypto/internal/fips140/edwards25519/edwards25519.go, scalarmult.go and tables.go.
+// - Extended twisted Edwards coordinates: Hisil, Wong, Carter and Dawson (2008),
+//   "Twisted Edwards Curves Revisited", https://eprint.iacr.org/2008/522.
+//
+// Every point stores extended coordinates (X, Y, Z, T) as tight `Fe` values from `field25519`,
+// where x = X/Z, y = Y/Z and x*y = T/Z. Every limb is a `Secret<u64>`.
+// `point_scalar_mult` and `point_scalar_base_mult` run in constant time with no secret branch
+// or secret index. `point_var_time_double_scalar_base_mult` operates on public scalar bytes
+// only, for signature verification. The single `declassify` in this file is in
+// `point_from_bytes`, where whether public input bytes lie on the curve is the public Result.
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::vec;
+import vx_crypto::field25519;
+import vx_crypto::scalar25519;
+
+/// Length of an encoded edwards25519 point in bytes.
+pub const EDWARDS25519_POINT_BYTES : i32 = 32;
+
+const EDWARDS25519_NAF_WIDTH : i32 = 5;
+
+/// Errors returned when decoding an encoded edwards25519 point.
+pub enum PointError {
+  // Input slice does not have 32 bytes.
+  BadLength,
+  // Input 32 bytes do not encode a point on the curve.
+  NotOnCurve,
+}
+
+impl Copy for PointError {}
+
+// Go edwards25519.go: Point
+/// A point on the edwards25519 curve in extended coordinates (X, Y, Z, T),
+/// where x = X/Z, y = Y/Z and x*y = T/Z.
+pub struct Point {
+  x : Fe,
+  y : Fe,
+  z : Fe,
+  t : Fe,
+}
+
+impl Copy for Point {}
+
+// Go edwards25519.go: projP1xP1
+// Holds loose field elements from addition and subtraction results; consumed by `fe_carry_mul`.
+struct ProjP1xP1 {
+  x : FeLoose,
+  y : FeLoose,
+  z : FeLoose,
+  t : FeLoose,
+}
+
+impl Copy for ProjP1xP1 {}
+
+// Go edwards25519.go: projP2
+struct ProjP2 {
+  x : Fe,
+  y : Fe,
+  z : Fe,
+}
+
+impl Copy for ProjP2 {}
+
+// Go edwards25519.go: projCached
+// Holds tight field elements so constant-time `fe_select` and `fe_swap` operate directly on them.
+struct ProjCached {
+  y_plus_x : Fe,
+  y_minus_x : Fe,
+  z : Fe,
+  t2d : Fe,
+}
+
+impl Copy for ProjCached {}
+
+// Go tables.go: projLookupTable
+// Dynamic lookup table storing [Q, 2Q, ..., 8Q] for constant-time variable-base scalar mult.
+struct ProjLookupTable {
+  p0 : ProjCached,
+  p1 : ProjCached,
+  p2 : ProjCached,
+  p3 : ProjCached,
+  p4 : ProjCached,
+  p5 : ProjCached,
+  p6 : ProjCached,
+  p7 : ProjCached,
+}
+
+impl Copy for ProjLookupTable {}
+
+// Go tables.go: nafLookupTable5
+// Dynamic lookup table storing [Q, 3Q, 5Q, ..., 15Q] for variable-time width-5 NAF scalar mult.
+struct NafLookupTable5 {
+  p0 : ProjCached,
+  p1 : ProjCached,
+  p2 : ProjCached,
+  p3 : ProjCached,
+  p4 : ProjCached,
+  p5 : ProjCached,
+  p6 : ProjCached,
+  p7 : ProjCached,
+}
+
+impl Copy for NafLookupTable5 {}
+
+// Go edwards25519.go: d = -121665 / 121666 mod p, as canonical 26/25-bit tight limbs.
+fn edwards_d() -> Fe {
+  return fe_from_tight_limbs(
+    0x35978a3u64, 0x0d37284u64, 0x3156ebdu64, 0x06a0a0eu64, 0x001c029u64,
+    0x179e898u64, 0x3a03cbbu64, 0x1ce7198u64, 0x2e2b6ffu64, 0x1480db3u64
+  );
+}
+
+// Go edwards25519.go: d2 = 2 * d mod p, as canonical 26/25-bit tight limbs.
+fn edwards_d2() -> Fe {
+  return fe_from_tight_limbs(
+    0x2b2f159u64, 0x1a6e509u64, 0x22add7au64, 0x0d4141du64, 0x0038052u64,
+    0x0f3d130u64, 0x3407977u64, 0x19ce331u64, 0x1c56dffu64, 0x0901b67u64
+  );
+}
+
+// Go edwards25519.go: projP2.Zero
+fn proj_p2_zero() -> ProjP2 {
+  return ProjP2 {
+    x : fe_zero(),
+    y : fe_one(),
+    z : fe_one(),
+  };
+}
+
+// Go edwards25519.go: projCached.Zero
+fn proj_cached_zero() -> ProjCached {
+  return ProjCached {
+    y_plus_x : fe_one(),
+    y_minus_x : fe_one(),
+    z : fe_one(),
+    t2d : fe_zero(),
+  };
+}
+
+// Go edwards25519.go: projP2.FromP1xP1
+fn proj_p2_from_p1xp1(p : &ProjP1xP1) -> ProjP2 {
+  return ProjP2 {
+    x : fe_carry_mul(p.x, p.t),
+    y : fe_carry_mul(p.y, p.z),
+    z : fe_carry_mul(p.z, p.t),
+  };
+}
+
+// Go edwards25519.go: Point.fromP1xP1
+fn point_from_p1xp1(p : &ProjP1xP1) -> Point {
+  return Point {
+    x : fe_carry_mul(p.x, p.t),
+    y : fe_carry_mul(p.y, p.z),
+    z : fe_carry_mul(p.z, p.t),
+    t : fe_carry_mul(p.x, p.y),
+  };
+}
+
+// Go edwards25519.go: Point.fromP2
+fn point_from_p2(p : &ProjP2) -> Point {
+  return Point {
+    x : fe_mul(p.x, p.z),
+    y : fe_mul(p.y, p.z),
+    z : fe_square(p.z),
+    t : fe_mul(p.x, p.y),
+  };
+}
+
+// Go edwards25519.go: projCached.FromP3
+fn proj_cached_from_p3(p : &Point, d2 : Fe) -> ProjCached {
+  // Carry into tight Fe so `fe_select` and `fe_swap` work on ProjCached entries.
+  let y_plus_x = fe_carry(fe_add(p.y, p.x));
+  let y_minus_x = fe_carry(fe_sub(p.y, p.x));
+  let t2d = fe_mul(p.t, d2);
+  return ProjCached {
+    y_plus_x : y_plus_x,
+    y_minus_x : y_minus_x,
+    z : p.z,
+    t2d : t2d,
+  };
+}
+
+// Go edwards25519.go: projP1xP1.Add
+fn proj_p1xp1_add(p : &Point, q : &ProjCached) -> ProjP1xP1 {
+  let y_plus_x = fe_add(p.y, p.x);
+  let y_minus_x = fe_sub(p.y, p.x);
+
+  let pp = fe_carry_mul(y_plus_x, fe_relax(q.y_plus_x));
+  let mm = fe_carry_mul(y_minus_x, fe_relax(q.y_minus_x));
+  let tt2d = fe_mul(p.t, q.t2d);
+  let zz = fe_mul(p.z, q.z);
+
+  // Carry needed: fiat's `fe_add` and `fe_sub` take tight inputs, whereas Go chains
+  // `ZZ2 + TT2d` and `ZZ2 - TT2d` after `ZZ2 + ZZ2`.
+  let zz2 = fe_carry(fe_add(zz, zz));
+
+  return ProjP1xP1 {
+    x : fe_sub(pp, mm),
+    y : fe_add(pp, mm),
+    z : fe_add(zz2, tt2d),
+    t : fe_sub(zz2, tt2d),
+  };
+}
+
+// Go edwards25519.go: projP1xP1.Sub
+fn proj_p1xp1_sub(p : &Point, q : &ProjCached) -> ProjP1xP1 {
+  let y_plus_x = fe_add(p.y, p.x);
+  let y_minus_x = fe_sub(p.y, p.x);
+
+  let pp = fe_carry_mul(y_plus_x, fe_relax(q.y_minus_x));
+  let mm = fe_carry_mul(y_minus_x, fe_relax(q.y_plus_x));
+  let tt2d = fe_mul(p.t, q.t2d);
+  let zz = fe_mul(p.z, q.z);
+
+  // Carry needed: fiat's `fe_add` and `fe_sub` take tight inputs, whereas Go chains
+  // `ZZ2 - TT2d` and `ZZ2 + TT2d` after `ZZ2 + ZZ2`.
+  let zz2 = fe_carry(fe_add(zz, zz));
+
+  return ProjP1xP1 {
+    x : fe_sub(pp, mm),
+    y : fe_add(pp, mm),
+    z : fe_sub(zz2, tt2d),
+    t : fe_add(zz2, tt2d),
+  };
+}
+
+// Go edwards25519.go: projP1xP1.Double
+fn proj_p1xp1_double(p : &ProjP2) -> ProjP1xP1 {
+  let xx = fe_square(p.x);
+  let yy = fe_square(p.y);
+  let zz = fe_square(p.z);
+  // Carry needed: fiat's `fe_sub` takes tight inputs, whereas Go subtracts `v.Z` from `ZZ2`.
+  let zz2 = fe_carry(fe_add(zz, zz));
+  let x_plus_y_sq = fe_carry_square(fe_add(p.x, p.y));
+
+  // Carry needed: fiat's `fe_sub` takes tight inputs for `XplusYsq - v.Y` and `ZZ2 - v.Z`.
+  let vy = fe_carry(fe_add(yy, xx));
+  let vz = fe_carry(fe_sub(yy, xx));
+
+  return ProjP1xP1 {
+    x : fe_sub(x_plus_y_sq, vy),
+    y : fe_relax(vy),
+    z : fe_relax(vz),
+    t : fe_sub(zz2, vz),
+  };
+}
+
+// Go edwards25519.go: projCached.Select
+fn proj_cached_select(cond : Choice, a : &ProjCached, b : &ProjCached) -> ProjCached {
+  return ProjCached {
+    y_plus_x : fe_select(cond, a.y_plus_x, b.y_plus_x),
+    y_minus_x : fe_select(cond, a.y_minus_x, b.y_minus_x),
+    z : fe_select(cond, a.z, b.z),
+    t2d : fe_select(cond, a.t2d, b.t2d),
+  };
+}
+
+// Go edwards25519.go: projCached.CondNeg
+fn proj_cached_cond_neg(p : &ProjCached, cond : Choice) -> ProjCached {
+  let mut y_plus_x = p.y_plus_x;
+  let mut y_minus_x = p.y_minus_x;
+  fe_swap(cond, &mut y_plus_x, &mut y_minus_x);
+  return ProjCached {
+    y_plus_x : y_plus_x,
+    y_minus_x : y_minus_x,
+    z : p.z,
+    t2d : fe_cond_negate(p.t2d, cond),
+  };
+}
+
+// Adds `step` to `prev` and converts the sum to `ProjCached`, used to build lookup tables.
+fn proj_cached_step(step : &Point, prev : &ProjCached, d2 : Fe) -> ProjCached {
+  let sum = proj_p1xp1_add(step, prev);
+  let p3 = point_from_p1xp1(&sum);
+  return proj_cached_from_p3(&p3, d2);
+}
+
+// Go tables.go: projLookupTable.FromP3
+fn proj_lookup_table_from_p3(q : &Point) -> ProjLookupTable {
+  let d2 = edwards_d2();
+  let p0 = proj_cached_from_p3(q, d2);
+  let p1 = proj_cached_step(q, &p0, d2);
+  let p2 = proj_cached_step(q, &p1, d2);
+  let p3 = proj_cached_step(q, &p2, d2);
+  let p4 = proj_cached_step(q, &p3, d2);
+  let p5 = proj_cached_step(q, &p4, d2);
+  let p6 = proj_cached_step(q, &p5, d2);
+  let p7 = proj_cached_step(q, &p6, d2);
+  return ProjLookupTable {
+    p0 : p0,
+    p1 : p1,
+    p2 : p2,
+    p3 : p3,
+    p4 : p4,
+    p5 : p5,
+    p6 : p6,
+    p7 : p7,
+  };
+}
+
+// Go tables.go: projLookupTable.SelectInto
+// Selects `x * Q` for `-8 <= x <= 8` in constant time over all 8 table entries.
+fn proj_lookup_table_select(table : &ProjLookupTable, x : Secret<i8>) -> ProjCached {
+  let xmask = x.shift_right(7u32);
+  let xabs = ((x + xmask) ^ xmask).to_u8();
+
+  let mut dest = proj_cached_zero();
+  dest = proj_cached_select(xabs.ct_eq(secret(1u8)), &table.p0, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(2u8)), &table.p1, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(3u8)), &table.p2, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(4u8)), &table.p3, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(5u8)), &table.p4, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(6u8)), &table.p5, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(7u8)), &table.p6, &dest);
+  dest = proj_cached_select(xabs.ct_eq(secret(8u8)), &table.p7, &dest);
+  let is_neg = !xmask.ct_eq(secret(0i8));
+  return proj_cached_cond_neg(&dest, is_neg);
+}
+
+// Go tables.go: nafLookupTable5.FromP3
+fn naf_lookup_table5_from_p3(q : &Point) -> NafLookupTable5 {
+  let d2 = edwards_d2();
+  let p0 = proj_cached_from_p3(q, d2);
+  let q2 = point_add(q, q);
+  let p1 = proj_cached_step(&q2, &p0, d2);
+  let p2 = proj_cached_step(&q2, &p1, d2);
+  let p3 = proj_cached_step(&q2, &p2, d2);
+  let p4 = proj_cached_step(&q2, &p3, d2);
+  let p5 = proj_cached_step(&q2, &p4, d2);
+  let p6 = proj_cached_step(&q2, &p5, d2);
+  let p7 = proj_cached_step(&q2, &p6, d2);
+  return NafLookupTable5 {
+    p0 : p0,
+    p1 : p1,
+    p2 : p2,
+    p3 : p3,
+    p4 : p4,
+    p5 : p5,
+    p6 : p6,
+    p7 : p7,
+  };
+}
+
+// Go tables.go: nafLookupTable5.SelectInto
+// Given odd public `x` with `0 < x < 16`, returns `x * Q` in variable time.
+// Panics if `x` is not an odd integer in `1..=15`.
+fn naf_lookup_table5_select(table : &NafLookupTable5, x : i8) -> ProjCached {
+  match x {
+    1i8 => {
+      return table.p0;
+    },
+    3i8 => {
+      return table.p1;
+    },
+    5i8 => {
+      return table.p2;
+    },
+    7i8 => {
+      return table.p3;
+    },
+    9i8 => {
+      return table.p4;
+    },
+    11i8 => {
+      return table.p5;
+    },
+    13i8 => {
+      return table.p6;
+    },
+    15i8 => {
+      return table.p7;
+    },
+    _ => {
+      panic("naf_lookup_table5_select: digit must be odd and in 1..=15");
+    },
+  }
+}
+
+// Go edwards25519.go: NewIdentityPoint
+/// Returns the identity point (0, 1) on edwards25519.
+pub fn point_identity() -> Point {
+  return Point {
+    x : fe_zero(),
+    y : fe_one(),
+    z : fe_one(),
+    t : fe_zero(),
+  };
+}
+
+// Go edwards25519.go: NewGeneratorPoint
+/// Returns the canonical generator B of edwards25519 (RFC 8032, section 5.1).
+pub fn point_generator() -> Point {
+  // Canonical 26/25-bit tight limbs for B.x, B.y = 4/5 mod p, and B.t = B.x * B.y mod p.
+  let x = fe_from_tight_limbs(
+    0x325d51au64, 0x18b5823u64, 0x0f6592au64, 0x104a92du64, 0x1a4b31du64,
+    0x1d6dc5cu64, 0x27118feu64, 0x07fd814u64, 0x13cd6e5u64, 0x085a4dbu64
+  );
+  let y = fe_from_tight_limbs(
+    0x2666658u64, 0x1999999u64, 0x0ccccccu64, 0x1333333u64, 0x1999999u64,
+    0x0666666u64, 0x3333333u64, 0x0ccccccu64, 0x2666666u64, 0x1999999u64
+  );
+  let t = fe_from_tight_limbs(
+    0x1b7dda3u64, 0x1a2ace9u64, 0x25eadbbu64, 0x003ba8au64, 0x083c27eu64,
+    0x0abe37du64, 0x1274732u64, 0x0ccacddu64, 0x0fd78b7u64, 0x19e1d7cu64
+  );
+  return Point { x : x, y : y, z : fe_one(), t : t };
+}
+
+// Go edwards25519.go: Point.SetBytes
+/// Decodes 32 public bytes into a point on edwards25519.
+/// Matches Go's `SetBytes`: accepts non-canonical `y` in `[p, 2^255 - 1]` and `x = 0` with the
+/// sign bit set. Returns `BadLength` if `b.len() != 32`, or `NotOnCurve` if no `x` exists.
+pub fn point_from_bytes(b : &Slice<u8>) -> Result<Point, PointError> {
+  if b.len() != EDWARDS25519_POINT_BYTES {
+    return Result<Point, PointError>::Err(PointError::BadLength);
+  }
+  let mut buf = Vec<Secret<u8>>::with_capacity(EDWARDS25519_POINT_BYTES);
+  for i in 0..EDWARDS25519_POINT_BYTES {
+    buf.push(secret(b[i]));
+  }
+  let y = fe_from_bytes(&buf.slice(0, EDWARDS25519_POINT_BYTES));
+
+  let one = fe_one();
+  let y2 = fe_square(y);
+  // Carry needed: `fe_sqrt_ratio` takes tight `Fe` inputs.
+  let u = fe_carry(fe_sub(y2, one));
+  let v = fe_carry(fe_add(fe_mul(y2, edwards_d()), one));
+
+  let sr = fe_sqrt_ratio(u, v);
+  // Whether the public input bytes decode to a point on the curve is the public Result.
+  if !sr.was_square.declassify() {
+    return Result<Point, PointError>::Err(PointError::NotOnCurve);
+  }
+
+  let sign = Choice::from_bool((b[31] >> 7u8) != 0u8);
+  let x = fe_cond_negate(sr.r, sign);
+  return Result<Point, PointError>::Ok(Point { x : x, y : y, z : one, t : fe_mul(x, y) });
+}
+
+// Go edwards25519.go: Point.Bytes
+/// Returns the canonical 32-byte little-endian encoding of `p` (RFC 8032, section 5.1.2).
+pub fn point_to_bytes(p : &Point) -> Vec<Secret<u8>> {
+  let z_inv = fe_invert(p.z);
+  let x = fe_mul(p.x, z_inv);
+  let y = fe_mul(p.y, z_inv);
+  let mut out = fe_to_bytes(y);
+  let sign = fe_is_negative(x).select(secret(0x80u8), secret(0x00u8));
+  out[31] = out[31] | sign;
+  return out;
+}
+
+// Go edwards25519.go: Point.Add
+/// Returns `p + q` on edwards25519.
+pub fn point_add(p : &Point, q : &Point) -> Point {
+  let q_cached = proj_cached_from_p3(q, edwards_d2());
+  let sum = proj_p1xp1_add(p, &q_cached);
+  return point_from_p1xp1(&sum);
+}
+
+// Go edwards25519.go: Point.Subtract
+/// Returns `p - q` on edwards25519.
+pub fn point_sub(p : &Point, q : &Point) -> Point {
+  let q_cached = proj_cached_from_p3(q, edwards_d2());
+  let diff = proj_p1xp1_sub(p, &q_cached);
+  return point_from_p1xp1(&diff);
+}
+
+// Go edwards25519.go: Point.Negate
+/// Returns `-p` on edwards25519.
+pub fn point_neg(p : &Point) -> Point {
+  return Point {
+    x : fe_neg(p.x),
+    y : p.y,
+    z : p.z,
+    t : fe_neg(p.t),
+  };
+}
+
+// Go edwards25519.go: Point.Equal
+/// Returns a `Choice` that is true when `p` and `q` represent the same point, in constant time.
+pub fn point_equal(p : &Point, q : &Point) -> Choice {
+  let t1 = fe_mul(p.x, q.z);
+  let t2 = fe_mul(q.x, p.z);
+  let t3 = fe_mul(p.y, q.z);
+  let t4 = fe_mul(q.y, p.z);
+  return fe_equal(t1, t2) & fe_equal(t3, t4);
+}
+
+// Go scalarmult.go: Point.ScalarMult
+/// Computes `[s]p` in constant time using signed radix-16 digits and an 8-entry lookup table.
+pub fn point_scalar_mult(s : &Scalar, p : &Point) -> Point {
+  let table = proj_lookup_table_from_p3(p);
+  let mut digits = scalar_signed_radix16(s);
+
+  let mut multiple = proj_lookup_table_select(&table, digits[SCALAR25519_RADIX16_DIGITS - 1]);
+  let id = point_identity();
+  let mut tmp1 = proj_p1xp1_add(&id, &multiple);
+
+  let mut i = SCALAR25519_RADIX16_DIGITS - 2;
+  while i >= 0 {
+    for _d in 0..4 {
+      let tmp2 = proj_p2_from_p1xp1(&tmp1);
+      tmp1 = proj_p1xp1_double(&tmp2);
+    }
+    let v = point_from_p1xp1(&tmp1);
+    multiple = proj_lookup_table_select(&table, digits[i]);
+    tmp1 = proj_p1xp1_add(&v, &multiple);
+    i = i - 1;
+  }
+
+  let out = point_from_p1xp1(&tmp1);
+  digits.wipe();
+  return out;
+}
+
+// Go scalarmult.go: Point.ScalarBaseMult
+// Uses the variable-base path on the generator; precomputed basepoint tables are a later task.
+/// Computes `[s]B` in constant time, where `B` is the canonical generator.
+pub fn point_scalar_base_mult(s : &Scalar) -> Point {
+  let g = point_generator();
+  return point_scalar_mult(s, &g);
+}
+
+// Go scalarmult.go: Point.VarTimeDoubleScalarBaseMult
+// Uses width-5 NAF tables for both `p` and `B`. Starts at bit 255 without Go's leading-zero
+// skip loop (scalarmult.go lines 169-175) because doubling the identity is a no-op and full
+// 252-bit scalars have at most a few leading zero digits.
+/// Computes `[a]p + [b]B` in variable time for public 32-byte scalars `a` and `b`
+/// whose top bit is 0.
+pub fn point_var_time_double_scalar_base_mult(a : &Slice<u8>, p : &Point, b : &Slice<u8>) -> Point {
+  let a_table = naf_lookup_table5_from_p3(p);
+  let b_gen = point_generator();
+  let b_table = naf_lookup_table5_from_p3(&b_gen);
+
+  let a_naf = scalar_non_adjacent_form(a, EDWARDS25519_NAF_WIDTH);
+  let b_naf = scalar_non_adjacent_form(b, EDWARDS25519_NAF_WIDTH);
+
+  let mut tmp2 = proj_p2_zero();
+  let mut i = SCALAR25519_NAF_DIGITS - 1;
+  while i >= 0 {
+    let mut tmp1 = proj_p1xp1_double(&tmp2);
+
+    if a_naf[i] > 0i8 {
+      let v = point_from_p1xp1(&tmp1);
+      let mult_a = naf_lookup_table5_select(&a_table, a_naf[i]);
+      tmp1 = proj_p1xp1_add(&v, &mult_a);
+    } else if a_naf[i] < 0i8 {
+      let v = point_from_p1xp1(&tmp1);
+      let mult_a = naf_lookup_table5_select(&a_table, 0i8 - a_naf[i]);
+      tmp1 = proj_p1xp1_sub(&v, &mult_a);
+    }
+
+    if b_naf[i] > 0i8 {
+      let v = point_from_p1xp1(&tmp1);
+      let mult_b = naf_lookup_table5_select(&b_table, b_naf[i]);
+      tmp1 = proj_p1xp1_add(&v, &mult_b);
+    } else if b_naf[i] < 0i8 {
+      let v = point_from_p1xp1(&tmp1);
+      let mult_b = naf_lookup_table5_select(&b_table, 0i8 - b_naf[i]);
+      tmp1 = proj_p1xp1_sub(&v, &mult_b);
+    }
+
+    tmp2 = proj_p2_from_p1xp1(&tmp1);
+    i = i - 1;
+  }
+
+  return point_from_p2(&tmp2);
+}

@@ -1,0 +1,57 @@
+//===- a_copy_of_an_inner_variable_copies_only_its_own_borrows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A block can declare a reference variable with the name of an outer one. A copy or a reborrow
+// of the inner variable gets only what the inner one borrows. Here the outer `r` points into
+// `v` and is not used after `let a = *r`, so `v.push` is correct.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}10 10{{$}}
+
+import std::vec;
+
+fn copy_the_inner_variable(c : bool) -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let mut w = Vec<i64>::new();
+  w.push(9i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  let mut t = w.get_ref(0);
+  if c {
+    let r = w.get_ref(0);
+    t = r;
+  } else {
+    t = w.get_ref(0);
+  }
+  v.push(2i64);
+  return *t + a;
+}
+
+fn reborrow_the_inner_variable(c : bool) -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let mut w = Vec<i64>::new();
+  w.push(9i64);
+  let r = v.get_ref(0);
+  let a = *r;
+  let mut t = w.get_ref(0);
+  if c {
+    let r = w.get_ref(0);
+    t = &*r;
+  } else {
+    t = w.get_ref(0);
+  }
+  v.push(2i64);
+  return *t + a;
+}
+
+fn main() -> i32 {
+  println!("{} {}", copy_the_inner_variable(true), reborrow_the_inner_variable(true));
+  return 0;
+}

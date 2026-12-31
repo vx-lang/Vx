@@ -46,6 +46,28 @@
 
 using namespace mlir;
 
+// Both the early libc lowering and the final C ABI pass must recognize
+// the same Vx declarations, including a function used through its address.
+namespace mlir::vx {
+SmallVector<std::pair<StringRef, LLVM::LLVMFunctionType>>
+allocatorTypes(MLIRContext *ctx) {
+  Type ptr = LLVM::LLVMPointerType::get(ctx), size = IntegerType::get(ctx, 64);
+  auto twoSizes = LLVM::LLVMFunctionType::get(ptr, {size, size});
+  return {{"malloc", LLVM::LLVMFunctionType::get(ptr, {size})},
+          {"calloc", twoSizes},
+          {"aligned_alloc", twoSizes},
+          {"realloc", LLVM::LLVMFunctionType::get(ptr, {ptr, size})},
+          {"free",
+           LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(ctx), {ptr})}};
+}
+
+LLVM::LLVMFunctionType writeType(MLIRContext *ctx) {
+  Type ptr = LLVM::LLVMPointerType::get(ctx), size = IntegerType::get(ctx, 64);
+  return LLVM::LLVMFunctionType::get(size,
+                                     {IntegerType::get(ctx, 32), ptr, size});
+}
+} // namespace mlir::vx
+
 namespace {
 
 struct Layout {
@@ -221,6 +243,64 @@ struct Param {
   Layout layout{0, 0};
   Plan plan;
 };
+
+// Vx declares these C functions with 64-bit sizes, but a C size_t has 32 bits
+// on wasm32. Each call, also one through a function pointer, goes to a wrapper
+// that checks the sizes. A size that does not fit gives C's error result: null
+// from an allocator, and -1 from write. LLVM inlines the wrapper.
+LogicalResult adaptWasmSizes(ModuleOp module, SymbolTable &symbols,
+                             StringRef name, LLVM::LLVMFunctionType vxType) {
+  auto fn = symbols.lookup<LLVM::LLVMFuncOp>(name);
+  if (!fn || !fn.isExternal() || fn.getFunctionType() != vxType)
+    return success();
+
+  ImplicitLocOpBuilder b(fn.getLoc(), fn);
+  auto wrapper = LLVM::LLVMFuncOp::create(b, ("__vx_wasm_" + name).str(),
+                                          vxType, LLVM::Linkage::Internal);
+  StringAttr wrapperName = symbols.insert(wrapper);
+  if (failed(SymbolTable::replaceAllSymbolUses(fn, wrapperName, module)))
+    return fn.emitError("cannot adapt all uses of this C function to wasm32");
+  wrapper.setAlwaysInline(true);
+  SmallVector<Type> params(vxType.getParams());
+  for (Type &param : params)
+    if (param.isInteger(64))
+      param = b.getI32Type();
+  Type vxResult = vxType.getReturnType();
+  const bool returnsSize = vxResult.isInteger(64);
+  fn.setFunctionType(LLVM::LLVMFunctionType::get(
+      returnsSize ? b.getI32Type() : vxResult, params));
+
+  Block *entry = wrapper.addEntryBlock(b);
+  Block *call = b.createBlock(&wrapper.getBody());
+  Block *overflow = b.createBlock(&wrapper.getBody());
+  b.setInsertionPointToEnd(entry);
+  Value limit = LLVM::ConstantOp::create(b, b.getI64IntegerAttr(UINT32_MAX));
+  Value fits;
+  SmallVector<Value> args;
+  for (Value arg : entry->getArguments()) {
+    if (arg.getType().isInteger(64)) {
+      Value inRange =
+          LLVM::ICmpOp::create(b, LLVM::ICmpPredicate::ule, arg, limit);
+      fits = fits ? LLVM::AndOp::create(b, fits, inRange).getResult() : inRange;
+      arg = LLVM::TruncOp::create(b, b.getI32Type(), arg);
+    }
+    args.push_back(arg);
+  }
+  assert(fits && "each adapted C function takes at least one size");
+  LLVM::CondBrOp::create(b, fits, call, ValueRange{}, overflow, ValueRange{});
+  b.setInsertionPointToEnd(overflow);
+  Value error =
+      returnsSize
+          ? LLVM::ConstantOp::create(b, b.getI64IntegerAttr(-1)).getResult()
+          : LLVM::ZeroOp::create(b, vxResult).getResult();
+  LLVM::ReturnOp::create(b, error);
+  b.setInsertionPointToEnd(call);
+  Value result = LLVM::CallOp::create(b, fn, args).getResult();
+  if (returnsSize)
+    result = LLVM::SExtOp::create(b, vxResult, result);
+  LLVM::ReturnOp::create(b, result);
+  return success();
+}
 
 struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CAbiPass)
@@ -571,6 +651,15 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
     auto named = module->getAttrOfType<StringAttr>(
         LLVM::LLVMDialect::getTargetTripleAttrName());
     triple = llvm::Triple(named ? named.str() : llvm::sys::getProcessTriple());
+    if (triple.getArch() == llvm::Triple::wasm32) {
+      SymbolTable symbols(module);
+      auto functions = vx::allocatorTypes(&getContext());
+      functions.push_back({"write", vx::writeType(&getContext())});
+      for (auto [name, type] : functions)
+        if (name != "free" &&
+            failed(adaptWasmSizes(module, symbols, name, type)))
+          return signalPassFailure();
+    }
     if (triple.getArch() == llvm::Triple::aarch64 && !triple.isOSDarwin())
       for (auto func : module.getOps<LLVM::LLVMFuncOp>())
         dropWidening(func);

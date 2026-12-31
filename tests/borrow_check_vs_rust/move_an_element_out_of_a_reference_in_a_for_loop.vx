@@ -12,9 +12,7 @@ struct B {
 
 fn main() -> i32 {
   let mut v = Vec<B>::new();
-  v.push(B {
-    n : Vec<i64>::new()
-  });
+  v.push(B { n : Vec<i64>::new() });
   for a in v.iter() {
     let b = *a;
     println!("{}", b.n.len());

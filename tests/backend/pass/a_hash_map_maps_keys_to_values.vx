@@ -177,9 +177,7 @@ fn bytes() -> void {
   let seq = text.to_bytes();
   let mut counts = HashMap<Piece, i32>::new();
   for i in 0..6 {
-    let c = counts.get_or_insert(Piece {
-      seq : &seq, at : i, k : 3
-    }, 0);
+    let c = counts.get_or_insert(Piece { seq : &seq, at : i, k : 3 }, 0);
     *c = *c + 1;
   }
   print!("bytes ");
@@ -188,9 +186,7 @@ fn bytes() -> void {
     print!(" ");
     let name = text.byte_range(at, at + 3).unwrap();
     print!("{} ", name);
-    match counts.get(&Piece {
-      seq : &seq, at : at, k : 3
-    }) {
+    match counts.get(&Piece { seq : &seq, at : at, k : 3 }) {
       Option<&i32>::Some(c) => {
         print(*c);
       },
@@ -205,15 +201,9 @@ fn bytes() -> void {
 fn drops() -> void {
   print!("drops ");
   let mut m = HashMap<i32, Noisy>::new();
-  let _none = m.insert(1, Noisy {
-    id : 1
-  });
-  let _none2 = m.insert(2, Noisy {
-    id : 2
-  });
-  match m.insert(1, Noisy {
-    id : 3
-  }) {
+  let _none = m.insert(1, Noisy { id : 1 });
+  let _none2 = m.insert(2, Noisy { id : 2 });
+  match m.insert(1, Noisy { id : 3 }) {
     Option<Noisy>::Some(old) => {
       drop(old);
     },

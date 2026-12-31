@@ -25,9 +25,7 @@ impl S {
 
 fn grow(v : &mut Vec<S>) -> i64 {
   for i in 0..1000 {
-    v.push(S {
-      n : 2
-    });
+    v.push(S { n : 2 });
   }
   return 1;
 }
@@ -64,26 +62,20 @@ fn grow_then_len(v : &mut Vec<S>, w : &Vec<S>) -> i32 {
   return w.len();
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `add` borrows 'v' before its arguments run, and uses it after them.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `add` borrows 'v' before its arguments run, and uses it after them.
 fn an_element() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   println!("{}", v[0].add(grow(&mut v)));
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+8]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `add` borrows 'v' before its arguments run, and uses it after them.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `add` borrows 'v' before its arguments run, and uses it after them.
 fn an_element_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = v[0].add(if true {
     for i in 0..1000 {
-      v.push(S {
-        n : 2
-      });
+      v.push(S { n : 2 });
     }
     1i64
   } else {
@@ -92,72 +84,58 @@ fn an_element_in_a_let() -> void {
   println!("{}", r);
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `get_ref` borrows 'v' before its arguments run, and uses it after them.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The call of `get_ref` borrows 'v' before its arguments run, and uses it after them.
 fn the_vector() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = v.get_ref(grow(&mut v) as i32 - 1).n;
   println!("{}", r);
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
 fn a_reference_argument_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = first_plus(&v, grow(&mut v));
   println!("{}", r);
 }
 
-// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
 fn a_mut_reference_argument_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = first_plus_mut(&mut v, grow(&mut v));
   println!("{}", r);
 }
 
-// CHECK: Error[E4003] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: Cannot borrow 'c' as mutable because it is also borrowed as immutable. The call of `read` borrows 'c' before its arguments run, and uses it after them.
+// CHECK: Error[E4003] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: Cannot borrow 'c' as mutable because it is also borrowed as immutable. The call of `read` borrows 'c' before its arguments run, and uses it after them.
 fn a_shared_and_a_mut_borrow_of_the_receiver() -> void {
-  let mut c = C {
-    n : 1
-  };
+  let mut c = C { n : 1 };
   println!("{}", c.read(both(&c.n, &mut c)));
 }
 
 // The checker checks the methods after the functions.
 // The `&mut` that `same` returns is in use when the later arguments run.
-// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
 fn a_reference_after_a_returned_mut_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = grow_then_read(same(&mut v), v.get_ref(0));
   println!("{}", r);
 }
 
-// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
 fn a_read_after_a_returned_mut_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = grow_then_count(same(&mut v), v.len());
   println!("{}", r);
 }
 
-// CHECK: Error[E4004] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: Cannot borrow 'v' because it is already borrowed as mutable.
 fn a_borrow_after_a_returned_mut_in_a_let() -> void {
   let mut v = Vec<S>::new();
-  v.push(S {
-    n : 1
-  });
+  v.push(S { n : 1 });
   let r = grow_then_len(same(&mut v), &v);
   println!("{}", r);
 }
@@ -215,9 +193,7 @@ fn a_receiver_of_a_generic_type<T : Counter>(c : &mut T) -> i64 {
 }
 
 fn main() -> i32 {
-  let mut c = C {
-    n : 1
-  };
+  let mut c = C { n : 1 };
   println!("{} {}", c.read_of_a_bump(), c.set_of_a_bump());
   println!("{}", a_receiver_of_a_generic_type(&mut c));
   an_element();

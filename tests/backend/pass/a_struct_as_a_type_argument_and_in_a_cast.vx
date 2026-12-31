@@ -1,0 +1,42 @@
+//===- a_struct_as_a_type_argument_and_in_a_cast.vx -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program can write the struct `Point` as the type argument of a function or of a
+// struct, and in a cast to a pointer.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}function 2{{$}}
+// CHECK: {{^}}struct 3{{$}}
+// CHECK: {{^}}pointer 4{{$}}
+
+struct Point {
+  x : i32,
+}
+
+struct Holder<T> {
+  value : T,
+}
+
+fn second<T>(a : T, b : T) -> T {
+  return b;
+}
+
+fn read(p : *mut Point) -> i32 {
+  return unsafe { (*p).x };
+}
+
+fn main() -> i32 {
+  let p = second<Point>(Point { x: 1 }, Point { x: 2 });
+  println!("function {}", p.x);
+  let h = Holder<Point> { value: Point { x: 3 } };
+  println!("struct {}", h.value.x);
+  let mut q = Point { x: 4 };
+  println!("pointer {}", read((&mut q) as *mut Point));
+  return 0;
+}

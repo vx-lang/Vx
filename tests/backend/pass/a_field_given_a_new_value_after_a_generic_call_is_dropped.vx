@@ -45,11 +45,7 @@ fn take(b : B) -> &mut i64 {
 
 fn g<T>(t : T) -> T {
   let mut y = 1i64;
-  let k = A {
-    d : B {
-      r : &mut y
-    }
-  };
+  let k = A { d : B { r : &mut y } };
   let m = take(k.d);
   *m = 2;
   return t;
@@ -59,16 +55,10 @@ fn g<T>(t : T) -> T {
 // CHECK-NEXT: {{^}}1 5{{$}}
 // CHECK-NEXT: {{^}}drop 2{{$}}
 fn main() -> i32 {
-  let mut k = K {
-    d : Noisy {
-      n : 1
-    }
-  };
+  let mut k = K { d : Noisy { n : 1 } };
   let a = eat(k.d);
   let b = g(5i64);
-  k.d = Noisy {
-    n : 2
-  };
+  k.d = Noisy { n : 2 };
   println!("{} {}", a, b);
   return 0;
 }

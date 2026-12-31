@@ -18,7 +18,7 @@ fn f(n : i32) -> i32 {
   return f(n - 1) + f(n - 1) - f(n - 1);
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   let value = comptime {
     // CHECK: Error[E8017] at {{.*}}comptime_calls_on_both_paths_of_an_if_count_together.vx:[[@LINE+1]]:5: compile-time evaluation made more than 200000 calls here, so the compiler stopped it.
     if argc > 1 {
@@ -28,4 +28,9 @@ fn main(argc : i32) -> i32 {
     }
   };
   return value;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

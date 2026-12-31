@@ -16,9 +16,7 @@ fn take(s : S) -> i64 {
 
 fn main() -> i32 {
   let mut x1 = 2i64;
-  let mut s6 = S {
-    a : x1, b : x1
-  };
+  let mut s6 = S { a : x1, b : x1 };
   s6.b = take(s6);
   return 0;
 }

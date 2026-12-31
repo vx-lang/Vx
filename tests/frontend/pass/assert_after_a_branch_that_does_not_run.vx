@@ -11,7 +11,7 @@
 // fail/comptime_reads_a_variable_written_in_a_branch.vx.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK-LABEL: func.func @main
+// CHECK-LABEL: func.func @run
 
 // The condition is false, so `v` is still 7.
 fn false_condition() -> i64 {
@@ -34,7 +34,12 @@ fn run_time_condition(argc : i32) -> i64 {
   return v;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   print(false_condition() + run_time_condition(argc));
   return 0;
+}
+
+// The compiler checks `run` without the value that `main` gives it.
+fn main() -> i32 {
+  return run(1);
 }

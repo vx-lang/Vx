@@ -379,11 +379,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::add_clause: 0 is not a literal");
       }
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       while self.num_vars() < v {
         let _added = self.new_var();
       }
@@ -663,11 +659,7 @@ impl Solver {
     for i in 0..self.proof.get(at) {
       let h = self.proof.get(at + 1 + i);
       out.push(32u8);
-      push_decimal(out, i64::from(if h > 0 {
-        h
-      } else {
-        inputs - h
-      }));
+      push_decimal(out, i64::from(if h > 0 { h } else { inputs - h }));
     }
     out.push(32u8);
     out.push(48u8);
@@ -781,11 +773,7 @@ impl Solver {
   /// Makes the first decision on variable `v` give it `value`. Later decisions give it its last
   /// value.
   pub fn set_phase(self : &mut Solver, v : i32, value : bool) -> void {
-    self.phase.set(v - 1, if value {
-      TRUE
-    } else {
-      FALSE
-    });
+    self.phase.set(v - 1, if value { TRUE } else { FALSE });
   }
 
   /// The value that the next decision on variable `v` gives it: its last value, or the value of
@@ -821,11 +809,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::set_assumptions: 0 is not a literal");
       }
-      self.freeze(if x > 0 {
-        x
-      } else {
-        -x
-      });
+      self.freeze(if x > 0 { x } else { -x });
       let l = to_lit(x);
       if self.lit_stamp.get(negate(l)) == mark {
         panic("Solver::set_assumptions: the assumptions have a literal and its negation");
@@ -1137,11 +1121,7 @@ impl Solver {
     // clauses back.
     for i in 0..lits.len() {
       let x = lits.get(i);
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       if v >= 1 && v <= self.num_vars() && self.eliminated.get(v - 1) {
         self.cancel_until(0);
       }
@@ -1158,11 +1138,7 @@ impl Solver {
       if x == 0 {
         panic("Solver::add_clause_now: 0 is not a literal");
       }
-      let v = if x > 0 {
-        x
-      } else {
-        -x
-      };
+      let v = if x > 0 { x } else { -x };
       while self.num_vars() < v {
         let _added = self.new_var();
       }
@@ -2127,11 +2103,7 @@ impl Solver {
       }
       let sig = self.arena.get(c + 2);
       for side in 0..2 {
-        let l = if side == 0 {
-          best
-        } else {
-          negate(best)
-        };
+        let l = if side == 0 { best } else { negate(best) };
         let n = self.occs[l].len();
         let mut i = 0;
         while i < n && self.ok && !self.is_deleted(c) {
@@ -2359,11 +2331,7 @@ impl Solver {
         }
         if others_false {
           let pivot = self.elim_clauses.get(first);
-          self.model.set(v, if (pivot & 1) == 0 {
-            TRUE
-          } else {
-            FALSE
-          });
+          self.model.set(v, if (pivot & 1) == 0 { TRUE } else { FALSE });
         }
         at = first + size;
       }

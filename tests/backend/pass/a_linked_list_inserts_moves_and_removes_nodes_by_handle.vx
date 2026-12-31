@@ -1,0 +1,443 @@
+//===- a_linked_list_inserts_moves_and_removes_nodes_by_handle.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each handle method of `LinkedList<T>` works at the front, in the middle, at the back and on a
+// list of one node. `contains_ref` gives false for a handle to a removed node, also after a new
+// node takes its slot. `clear`, the end of the list and a partly used `into_iter` drop the values
+// front to back. A list of 1,000,000 nodes drops with no stack overflow.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: empty_and_single ok
+// CHECK-NEXT: insert_move_remove ok
+// CHECK-NEXT: contains_ref_and_reuse ok
+// CHECK-NEXT: drop 5
+// CHECK-NEXT: drop 10
+// CHECK-NEXT: drop 20
+// CHECK-NEXT: drop 30
+// CHECK-NEXT: after clear 0
+// CHECK-NEXT: drop 200
+// CHECK-NEXT: drop 100
+// CHECK-NEXT: drop 400
+// CHECK-NEXT: drop 300
+// CHECK-NEXT: after ops 0
+// CHECK-NEXT: drop 1
+// CHECK-NEXT: drop 2
+// CHECK-NEXT: drop 3
+// CHECK-NEXT: drop 4
+// CHECK-NEXT: after end drop
+// CHECK-NEXT: drop 11
+// CHECK-NEXT: drop 14
+// CHECK-NEXT: drop 12
+// CHECK-NEXT: drop 13
+// CHECK-NEXT: after into_iter partial drop
+// CHECK-NEXT: million nodes ok 1000000
+
+import core::iter;
+import core::mem;
+import core::option;
+import std::linked_list;
+import std::root;
+import std::string;
+import std::vec;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn check_order(list : &LinkedList<i32>, expected : &Vec<i32>) -> void {
+  assert(list.len() == expected.len(), "len mismatch");
+  if expected.is_empty() {
+    assert(list.is_empty(), "expected empty");
+    assert(list.front().is_none(), "expected front None");
+    assert(list.back().is_none(), "expected back None");
+    assert(list.first().is_none(), "expected first None");
+    assert(list.last().is_none(), "expected last None");
+    return;
+  }
+  assert(!list.is_empty(), "expected non-empty");
+  assert(*list.front().unwrap() == expected.get(0), "front mismatch");
+  assert(*list.back().unwrap() == expected.get(expected.len() - 1), "back mismatch");
+
+  // Walk forward via iter.
+  let mut i = 0;
+  for x in list.iter() {
+    assert(*x == expected.get(i), "forward iter mismatch");
+    i = i + 1;
+  }
+  assert(i == expected.len(), "forward iter count");
+
+  // Walk backward via iter().rev().
+  let mut j = expected.len() - 1;
+  for x in list.iter().rev() {
+    assert(*x == expected.get(j), "reverse iter mismatch");
+    j = j - 1;
+  }
+  assert(j == -1, "reverse iter count");
+
+  // Walk forward via first and next, checking prev at head and next at tail.
+  let mut cur = list.first();
+  let mut k = 0;
+  while cur.is_some() {
+    let r = cur.unwrap();
+    assert(list.contains_ref(r), "live handle in walk");
+    assert(*list.get(r) == expected.get(k), "first/next value mismatch");
+    if k == 0 {
+      assert(list.prev(r).is_none(), "head prev must be None");
+    } else {
+      let p = list.prev(r).unwrap();
+      assert(*list.get(p) == expected.get(k - 1), "prev value mismatch");
+    }
+    cur = list.next(r);
+    k = k + 1;
+  }
+  assert(k == expected.len(), "first/next count mismatch");
+
+  // Walk backward via last and prev.
+  let mut bcur = list.last();
+  let mut m = expected.len() - 1;
+  while bcur.is_some() {
+    let r = bcur.unwrap();
+    assert(*list.get(r) == expected.get(m), "last/prev value mismatch");
+    if m == expected.len() - 1 {
+      assert(list.next(r).is_none(), "tail next must be None");
+    }
+    bcur = list.prev(r);
+    m = m - 1;
+  }
+  assert(m == -1, "last/prev count mismatch");
+}
+
+fn check_empty_and_single(zero : i32) -> void {
+  let mut list = LinkedList<i32>::with_capacity(4 + zero);
+  let empty = Vec<i32>::new();
+  check_order(&list, &empty);
+  assert(list.front_mut().is_none(), "empty front_mut");
+  assert(list.back_mut().is_none(), "empty back_mut");
+  assert(list.pop_front().is_none(), "empty pop_front");
+  assert(list.pop_back().is_none(), "empty pop_back");
+
+  // Single-node operations.
+  let r = list.push_back(10 + zero);
+  let mut exp = Vec<i32>::new();
+  exp.push(10 + zero);
+  check_order(&list, &exp);
+  assert(list.first().is_some(), "single first");
+  assert(list.last().is_some(), "single last");
+  assert(list.next(r).is_none(), "single next");
+  assert(list.prev(r).is_none(), "single prev");
+  let got = list.get(r);
+  assert(*got == 10 + zero, "single get");
+
+  // move_to_front and move_to_back on a single node change nothing.
+  list.move_to_front(r);
+  check_order(&list, &exp);
+  list.move_to_back(r);
+  check_order(&list, &exp);
+
+  // get_mut on a single node.
+  let vp = list.get_mut(r);
+  *vp = 15 + zero;
+  exp.set(0, 15 + zero);
+  check_order(&list, &exp);
+
+  // insert_before on a single node.
+  let rb = list.insert_before(r, 5 + zero);
+  let mut exp2 = Vec<i32>::new();
+  exp2.push(5 + zero);
+  exp2.push(15 + zero);
+  check_order(&list, &exp2);
+  assert(list.remove(rb) == 5 + zero, "remove front of two");
+  check_order(&list, &exp);
+
+  // insert_after on a single node.
+  let ra = list.insert_after(r, 25 + zero);
+  let mut exp3 = Vec<i32>::new();
+  exp3.push(15 + zero);
+  exp3.push(25 + zero);
+  check_order(&list, &exp3);
+  assert(list.remove(ra) == 25 + zero, "remove back of two");
+  check_order(&list, &exp);
+
+  // remove single node leaves list empty.
+  assert(list.remove(r) == 15 + zero, "remove single");
+  check_order(&list, &empty);
+  assert(!list.contains_ref(r), "removed single handle invalid");
+
+  // pop_front and pop_back on single-node lists leave head and tail empty.
+  let _pf = list.push_front(7 + zero);
+  assert(list.pop_front().unwrap() == 7 + zero, "single pop_front");
+  check_order(&list, &empty);
+  let _pb = list.push_back(8 + zero);
+  assert(list.pop_back().unwrap() == 8 + zero, "single pop_back");
+  check_order(&list, &empty);
+
+  println!("empty_and_single ok");
+}
+
+fn check_insert_move_remove(zero : i32) -> void {
+  let mut list = LinkedList<i32>::new();
+  let r10 = list.push_back(10 + zero);
+  let r30 = list.push_back(30 + zero);
+  let r20 = list.insert_before(r30, 20 + zero);
+  let r5 = list.insert_before(r10, 5 + zero);
+  let r15 = list.insert_after(r10, 15 + zero);
+  let r35 = list.insert_after(r30, 35 + zero);
+
+  // List is [5, 10, 15, 20, 30, 35].
+  let mut exp = Vec<i32>::new();
+  exp.push(5 + zero);
+  exp.push(10 + zero);
+  exp.push(15 + zero);
+  exp.push(20 + zero);
+  exp.push(30 + zero);
+  exp.push(35 + zero);
+  check_order(&list, &exp);
+
+  // move_to_front: already front (no-op), middle, back.
+  list.move_to_front(r5);
+  check_order(&list, &exp);
+
+  list.move_to_front(r20);
+  // [20, 5, 10, 15, 30, 35]
+  exp.set(0, 20 + zero);
+  exp.set(1, 5 + zero);
+  exp.set(2, 10 + zero);
+  exp.set(3, 15 + zero);
+  exp.set(4, 30 + zero);
+  exp.set(5, 35 + zero);
+  check_order(&list, &exp);
+
+  list.move_to_front(r35);
+  // [35, 20, 5, 10, 15, 30]
+  exp.set(0, 35 + zero);
+  exp.set(1, 20 + zero);
+  exp.set(2, 5 + zero);
+  exp.set(3, 10 + zero);
+  exp.set(4, 15 + zero);
+  exp.set(5, 30 + zero);
+  check_order(&list, &exp);
+
+  // move_to_back: already back (no-op), middle, front.
+  list.move_to_back(r30);
+  check_order(&list, &exp);
+
+  list.move_to_back(r5);
+  // [35, 20, 10, 15, 30, 5]
+  exp.set(0, 35 + zero);
+  exp.set(1, 20 + zero);
+  exp.set(2, 10 + zero);
+  exp.set(3, 15 + zero);
+  exp.set(4, 30 + zero);
+  exp.set(5, 5 + zero);
+  check_order(&list, &exp);
+
+  list.move_to_back(r35);
+  // [20, 10, 15, 30, 5, 35]
+  exp.set(0, 20 + zero);
+  exp.set(1, 10 + zero);
+  exp.set(2, 15 + zero);
+  exp.set(3, 30 + zero);
+  exp.set(4, 5 + zero);
+  exp.set(5, 35 + zero);
+  check_order(&list, &exp);
+
+  // get_mut at front, middle, back.
+  let f = list.get_mut(r20);
+  *f = 21 + zero;
+  let mid = list.get_mut(r15);
+  *mid = 16 + zero;
+  let bk = list.get_mut(r35);
+  *bk = 36 + zero;
+  exp.set(0, 21 + zero);
+  exp.set(2, 16 + zero);
+  exp.set(5, 36 + zero);
+  check_order(&list, &exp);
+
+  // remove middle, front, back.
+  assert(list.remove(r15) == 16 + zero, "remove middle");
+  assert(list.remove(r20) == 21 + zero, "remove front");
+  assert(list.remove(r35) == 36 + zero, "remove back");
+
+  let mut exp_rem = Vec<i32>::new();
+  exp_rem.push(10 + zero);
+  exp_rem.push(30 + zero);
+  exp_rem.push(5 + zero);
+  check_order(&list, &exp_rem);
+
+  assert(!list.contains_ref(r15), "middle handle invalid");
+  assert(!list.contains_ref(r20), "front handle invalid");
+  assert(!list.contains_ref(r35), "back handle invalid");
+  assert(list.contains_ref(r10), "r10 still valid");
+  assert(list.contains_ref(r30), "r30 still valid");
+  assert(list.contains_ref(r5), "r5 still valid");
+
+  println!("insert_move_remove ok");
+}
+
+fn check_contains_ref_and_reuse(zero : i32) -> void {
+  // Reference list `probe` never frees a slot, so probe_i has (index: i, generation: 0).
+  let mut probe = LinkedList<i32>::new();
+  let _p0 = probe.push_back(0 + zero);
+  let p1 = probe.push_back(1 + zero);
+  let p2 = probe.push_back(2 + zero);
+  let p3 = probe.push_back(3 + zero);
+
+  // 1. remove invalidates handle and next push reuses slot 0 (not slot 1).
+  let mut a = LinkedList<i32>::new();
+  let a0 = a.push_back(100 + zero);
+  assert(a.contains_ref(a0), "a0 live");
+  assert(!a.contains_ref(p1), "out-of-bounds index == len is false");
+  assert(!a.contains_ref(p2), "out-of-bounds index > len is false");
+  assert(a.remove(a0) == 100 + zero, "remove a0");
+  assert(!a.contains_ref(a0), "a0 dead after remove");
+  let a1 = a.push_back(200 + zero);
+  assert(!a.contains_ref(a0), "a0 still dead after slot holds new node");
+  assert(a.contains_ref(a1), "a1 live");
+  assert(*a.get(a1) == 200 + zero, "a1 value");
+  // If `a` had not reused slot 0, `a1` would sit at (index: 1, gen: 0), matching `p1`.
+  assert(!a.contains_ref(p1), "remove freed slot 0 for reuse");
+
+  // 2. pop_front invalidates handle and next push reuses slot 0.
+  let mut b = LinkedList<i32>::new();
+  let b0 = b.push_front(10 + zero);
+  assert(b.pop_front().unwrap() == 10 + zero, "pop_front b0");
+  assert(!b.contains_ref(b0), "b0 dead after pop_front");
+  let b1 = b.push_front(20 + zero);
+  assert(!b.contains_ref(b0), "b0 still dead after reuse");
+  assert(b.contains_ref(b1), "b1 live");
+  assert(!b.contains_ref(p1), "pop_front freed slot 0 for reuse");
+
+  // 3. pop_back invalidates handle and next push reuses slot 0.
+  let mut c = LinkedList<i32>::new();
+  let c0 = c.push_back(30 + zero);
+  assert(c.pop_back().unwrap() == 30 + zero, "pop_back c0");
+  assert(!c.contains_ref(c0), "c0 dead after pop_back");
+  let c1 = c.push_back(40 + zero);
+  assert(!c.contains_ref(c0), "c0 still dead after reuse");
+  assert(c.contains_ref(c1), "c1 live");
+  assert(!c.contains_ref(p1), "pop_back freed slot 0 for reuse");
+
+  // 4. clear invalidates all handles and next pushes reuse the freed slots.
+  let mut d = LinkedList<i32>::new();
+  let d0 = d.push_back(1 + zero);
+  let d1 = d.push_back(2 + zero);
+  d.clear();
+  assert(!d.contains_ref(d0), "d0 dead after clear");
+  assert(!d.contains_ref(d1), "d1 dead after clear");
+  let d2 = d.push_back(3 + zero);
+  let d3 = d.push_back(4 + zero);
+  assert(!d.contains_ref(d0), "d0 dead after clear and reuse");
+  assert(!d.contains_ref(d1), "d1 dead after clear and reuse");
+  assert(d.contains_ref(d2), "d2 live");
+  assert(d.contains_ref(d3), "d3 live");
+  // Without reuse, d2 and d3 would sit at slots 2 and 3 with gen 0, matching p2 and p3.
+  assert(!d.contains_ref(p2), "clear freed slot for reuse (p2)");
+  assert(!d.contains_ref(p3), "clear freed slot for reuse (p3)");
+
+  // Cross-list confirmation: a second list that goes through the same push-remove-push has
+  // a live node at (slot 0, gen 1), so its handle matches `a`'s reused slot 0.
+  assert(a.contains_ref(b1), "both reused slot 0 at gen 1");
+  assert(*a.get(b1) == 200 + zero, "cross-list handle reads reused slot 0");
+
+  // 5. Two nodes removed from one slot: the handles of both stay dead.
+  let mut e = LinkedList<i32>::new();
+  let h1 = e.push_back(1 + zero);
+  assert(e.remove(h1) == 1 + zero, "remove the first node of the slot");
+  let h2 = e.push_back(2 + zero);
+  assert(e.remove(h2) == 2 + zero, "remove the second node of the slot");
+  let h3 = e.push_back(3 + zero);
+  assert(!e.contains_ref(h1), "first handle dead after two removals");
+  assert(!e.contains_ref(h2), "second handle dead after its removal");
+  assert(e.contains_ref(h3), "third handle live");
+  assert(*e.get(h3) == 3 + zero, "third value");
+
+  println!("contains_ref_and_reuse ok");
+}
+
+fn check_drop_order(zero : i32) -> void {
+  // 1. clear drops values front to back.
+  let mut list1 = LinkedList<Noisy>::new();
+  let _r1 = list1.push_back(Noisy { id : 10 + zero });
+  let _r2 = list1.push_back(Noisy { id : 20 + zero });
+  let _r3 = list1.push_back(Noisy { id : 30 + zero });
+  let _r4 = list1.push_front(Noisy { id : 5 + zero });
+  list1.clear();
+  println!("after clear {}", list1.len());
+  drop(list1);
+
+  // 2. remove, pop_front, pop_back each drop once.
+  let mut list2 = LinkedList<Noisy>::new();
+  let _a = list2.push_back(Noisy { id : 100 + zero });
+  let b = list2.push_back(Noisy { id : 200 + zero });
+  let _c = list2.push_back(Noisy { id : 300 + zero });
+  let _d = list2.push_back(Noisy { id : 400 + zero });
+  drop(list2.remove(b));
+  drop(list2.pop_front());
+  drop(list2.pop_back());
+  drop(list2.pop_front());
+  println!("after ops {}", list2.len());
+  drop(list2);
+
+  // 3. Dropping the list drops values front to back, even when slots are out of order.
+  let mut list3 = LinkedList<Noisy>::new();
+  let n3 = list3.push_back(Noisy { id : 3 + zero });
+  let n1 = list3.push_front(Noisy { id : 1 + zero });
+  let _n4 = list3.push_back(Noisy { id : 4 + zero });
+  let _n2 = list3.insert_after(n1, Noisy { id : 2 + zero });
+  let _keep = n3;
+  drop(list3);
+  println!("after end drop");
+
+  // 4. Dropping a partially consumed ListIntoIter drops remaining values front to back.
+  let mut list4 = LinkedList<Noisy>::new();
+  let _x1 = list4.push_back(Noisy { id : 11 + zero });
+  let _x2 = list4.push_back(Noisy { id : 12 + zero });
+  let _x3 = list4.push_back(Noisy { id : 13 + zero });
+  let _x4 = list4.push_back(Noisy { id : 14 + zero });
+  let mut it = list4.into_iter();
+  drop(it.next());
+  drop(it.next_back());
+  drop(it);
+  println!("after into_iter partial drop");
+}
+
+fn check_million_nodes(zero : i32) -> void {
+  let count = 1000000 + zero;
+  let mut big = LinkedList<i32>::with_capacity(count);
+  for i in 0..count {
+    let _r = big.push_back(i);
+  }
+  assert(big.len() == count, "million len");
+  let f = big.front().unwrap();
+  assert(*f == zero, "million front");
+  let b = big.back().unwrap();
+  assert(*b == count - 1, "million back");
+  let saved = big.len();
+  drop(big);
+  println!("million nodes ok {}", saved);
+}
+
+fn run(n : i32) -> void {
+  let zero = n - 1;
+  check_empty_and_single(zero);
+  check_insert_move_remove(zero);
+  check_contains_ref_and_reuse(zero);
+  check_drop_order(zero);
+  check_million_nodes(zero);
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let _r = root;
+  run(args.len());
+  return 0;
+}

@@ -111,8 +111,8 @@ impl crate::hir::TypeChecker<'_> {
         let mut tiles: HashMap<String, (ElementType, Vec<u64>)> = HashMap::new();
         for placements in self.traffic.memory_placements.values() {
             for p in placements.values() {
-                if let (Some(name), Some(tile)) = (&p.holder, &p.shared_tile) {
-                    tiles.insert(name.clone(), tile.clone());
+                if let (Some(local), Some(tile)) = (p.holder, &p.shared_tile) {
+                    tiles.insert(self.locals[local.0 as usize].name.to_string(), tile.clone());
                 }
             }
         }
@@ -288,9 +288,10 @@ impl crate::hir::TypeChecker<'_> {
         }
         for placements in self.traffic.memory_placements.values_mut() {
             placements.retain(|_, p| {
-                !p.holder
-                    .as_ref()
-                    .is_some_and(|name| registers.contains(name) || in_registers.contains_key(name))
+                !p.holder.is_some_and(|local| {
+                    let name: &str = self.locals[local.0 as usize].name.as_ref();
+                    registers.contains(name) || in_registers.contains_key(name)
+                })
             });
             for p in placements.values_mut() {
                 if let Some(held) = p.held_e6009.take() {
@@ -482,7 +483,7 @@ impl Walk<'_> {
     fn stmts(
         &self,
         stmts: &[Statement],
-        owner: Option<SubgroupOwner<'_>>,
+        owner: Option<SubgroupOwner>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
@@ -526,7 +527,7 @@ impl Walk<'_> {
     fn stmt_expr(
         &self,
         e: &Expr,
-        owner: Option<SubgroupOwner<'_>>,
+        owner: Option<SubgroupOwner>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {
@@ -569,12 +570,12 @@ impl Walk<'_> {
 
     /// The tile of which `e` is the row of the subgroup, `t[w]`, when `t` has a row for each
     /// active subgroup (`owner.trips <= sizes[0]`).
-    fn row_of<'e>(&self, e: &'e Expr, owner: Option<SubgroupOwner<'_>>) -> Option<&'e str> {
+    fn row_of<'e>(&self, e: &'e Expr, owner: Option<SubgroupOwner>) -> Option<&'e str> {
         let (Expr::IndexAccess(ix), Some(owner)) = (e, owner) else {
             return None;
         };
         match (&*ix.base, &*ix.index) {
-            (Expr::Identifier(t), Expr::Identifier(i)) if i.name.as_ref() == owner.iter => {
+            (Expr::Identifier(t), Expr::Identifier(i)) if i.local == Some(owner.iter) => {
                 let (_, sizes) = self.tiles.get(t.name.as_ref())?;
                 (sizes.len() == 3 && owner.trips <= sizes[0]).then_some(t.name.as_ref())
             }
@@ -589,7 +590,7 @@ impl Walk<'_> {
     fn lane_call(
         &self,
         fc: &crate::syntax::expr::FunctionCallExpr,
-        owner: Option<SubgroupOwner<'_>>,
+        owner: Option<SubgroupOwner>,
         uses: &mut Uses,
     ) {
         use crate::hir::check::lanes::{lane_routine, LaneOp};
@@ -649,7 +650,7 @@ impl Walk<'_> {
     fn matmul(
         &self,
         m: &crate::hir::check::lanes::LaneMatmul,
-        owner: Option<SubgroupOwner<'_>>,
+        owner: Option<SubgroupOwner>,
         kind: Option<LevelKind>,
         uses: &mut Uses,
     ) {

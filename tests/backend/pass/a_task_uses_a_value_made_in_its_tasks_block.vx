@@ -132,9 +132,7 @@ fn leaves_early(stop : bool) -> i32 {
 
 fn a_struct_with_a_drop() -> void {
   tasks {
-    let l = Loud {
-      id: 9
-    };
+    let l = Loud { id: 9 };
     spawn {
       println!("task sees loud {}", l.id);
     };

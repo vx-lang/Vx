@@ -1,0 +1,29 @@
+//===- mlir_block_returns_t_with_a_struct_named_t.vx -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In `same<T>`, the `returns : T` of an `mlir!` block is the type parameter `T`, not the
+// struct `T`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}same 42{{$}}
+
+struct T {
+  x : i64,
+}
+
+fn same<T>(x : T) -> T {
+  return mlir!( inputs : (%a = x : i32), returns : T, dialects : ["arith"]) {
+      macro.yield %a : i32
+    };
+}
+
+fn main() -> i32 {
+  println!("same {}", same(42));
+  return 0;
+}

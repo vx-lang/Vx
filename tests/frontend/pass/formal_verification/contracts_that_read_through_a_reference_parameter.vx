@@ -1,0 +1,127 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// No code can change `*r` while a function with the parameter `r : &i64` runs. So the prover
+// gives `*r` a name, and a contract can talk about it. At a call `f(&x)`, `*r` in the contract of
+// `f` is `x`. The prover proves each `ensures` and `requires` below with no warning.
+// `contracts_that_read_through_a_reference_parameter_that_do_not_hold.vx` has the proofs that the
+// prover must refuse.
+
+import core::convert;
+
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+fn _three(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  return *r;
+}
+
+fn _plus_one(r : &i64) -> i64
+requires *r < 100i64
+ensures return == *r + 1i64 {
+  return *r + 1i64;
+}
+
+fn _a_variable_that_reads_it(r : &i64) -> i64
+requires *r < 100i64
+ensures return == *r + 2i64 {
+  let y = *r;
+  return y + 2i64;
+}
+
+fn _two_references(a : &i64, b : &i64) -> i64
+requires 0i64 <= *a && *a < *b
+ensures return > 0i64 {
+  return *b - *a;
+}
+
+fn _the_range_of_its_type(r : &u8) -> i64
+ensures return < 256i64 {
+  return i64::from(*r);
+}
+
+fn _a_call_with_a_variable(x : i64) -> i64
+requires x == 3i64
+ensures return == 4i64 {
+  let a = _three(&x);
+  return _plus_one(&x) + a - 3i64;
+}
+
+fn _a_call_with_a_field(p : Point) -> i64
+requires p.x == 3i64
+ensures return == 3i64 {
+  return _three(&p.x);
+}
+
+fn _a_call_with_an_element(t : Tensor<i64, [4]>) -> i64
+requires t[1] == 3i64
+ensures return == 4i64 {
+  return _plus_one(&t[1]);
+}
+
+fn _a_call_that_passes_the_reference_on(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 4i64 {
+  let a = _three(r);
+  return _plus_one(r) + a - 3i64;
+}
+
+fn _a_call_with_a_local_reference(x : i64) -> i64
+requires x == 3i64
+ensures return == 4i64 {
+  let r = &x;
+  return _plus_one(r);
+}
+
+fn _a_call_with_a_reference_made_from_it(r : &i64) -> i64
+requires *r == 3i64
+ensures return == 3i64 {
+  return _three(&*r);
+}
+
+fn _plus_one_and_set_five(r : &i64, s : &mut i64) -> i64
+requires *r < 100i64
+ensures return == *r + 1i64 {
+  *s = 5i64;
+  return *r + 1i64;
+}
+
+// The call changes `z`, so the prover keeps no fact `y == _plus_one_and_set_five(&x, &mut z)`.
+// The fact about `y` comes from the `ensures` of the call alone.
+fn _a_result_of_a_call_that_changes_an_argument(x : i64) -> i64
+requires x < 10i64
+ensures return == x + 1i64 {
+  let mut z = 0i64;
+  let y = _plus_one_and_set_five(&x, &mut z);
+  return y;
+}
+
+fn _a_result_of_a_call_with_a_local_reference(x : i64) -> i64
+requires x < 10i64
+ensures return == x + 1i64 {
+  let mut z = 0i64;
+  let r = &x;
+  let y = _plus_one_and_set_five(r, &mut z);
+  return y;
+}
+
+// The names `x` and `r` of the caller are not the parameters `x` and `r` of `_one_and_two`.
+fn _one_and_two(r : &i64, x : &i64) -> i64
+requires *r == 1i64 && *x == 2i64 {
+  return *r + *x;
+}
+
+fn _arguments_with_the_names_of_the_parameters() -> i64 {
+  let x = 1i64;
+  let r = 2i64;
+  return _one_and_two(&x, &r);
+}
+
+fn main() -> i32 {
+  return 0;
+}

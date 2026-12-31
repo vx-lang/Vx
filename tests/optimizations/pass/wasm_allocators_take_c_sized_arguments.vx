@@ -1,0 +1,34 @@
+// C's size_t has 32 bits on wasm32. A Vx program still passes a 64-bit size.
+// REQUIRES: llvm-webassembly
+// RUN: cat tests/wasm_alloc/calls/*.vx > %t.vx
+// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --emit-llvm | mlir-translate --mlir-to-llvmir > %t.ll
+// RUN: FileCheck %s < %t.ll
+// RUN: FileCheck %s --check-prefix=STDERR < %t.ll
+// STDERR-NOT: vx_stderr_write
+// A size above 2^32 - 1 gives -1 or null with no call to C. A function pointer to malloc
+// points at the check, not at C's malloc.
+// RUN: FileCheck %s --check-prefix=WRAP < %t.ll
+// WRAP-LABEL: define internal i64 @__vx_wasm_write(
+// WRAP: icmp ule i64 %{{[0-9]+}}, 4294967295
+// WRAP: call i32 @write(
+// WRAP: sext i32
+// WRAP: ret i64 -1
+// WRAP-LABEL: define internal ptr @__vx_wasm_malloc(
+// WRAP: icmp ule i64 %{{[0-9]+}}, 4294967295
+// WRAP: call ptr @malloc(i32
+// WRAP: ret ptr null
+// WRAP-LABEL: }
+// WRAP: call ptr @invoke(ptr @__vx_wasm_malloc,
+// LLVM verifies the module when it builds the object file. The tensor size check must not
+// need compiler-rt's __multi3, which a plain wasm32 link does not have.
+// RUN: vxc %t.vx --host tests/wasm_alloc/host.vx --action emit-obj -o %t.o
+// RUN: llvm-nm -u %t.o | FileCheck %s --check-prefix=OBJ --implicit-check-not=__multi3
+// OBJ: U malloc
+// RUN: vxc tests/optimizations/pass/gpu_only_function_gets_a_host_stub.vx --host tests/wasm_alloc/host.vx --machine fleet/a100-40.vx --emit-llvm | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=GPU # flat-codegen
+// GPU-DAG: declare i32 @write(i32{{[^,]*}}, ptr{{[^,]*}}, i32
+// CHECK-DAG: declare ptr @malloc(i32
+// CHECK-DAG: declare ptr @calloc(i32{{[^,]*}}, i32
+// CHECK-DAG: declare ptr @realloc(ptr{{[^,]*}}, i32
+// CHECK-DAG: declare ptr @aligned_alloc(i32{{[^,]*}}, i32
+// CHECK-DAG: declare void @free(ptr
+// CHECK-DAG: declare i32 @write(i32{{[^,]*}}, ptr{{[^,]*}}, i32

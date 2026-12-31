@@ -1,0 +1,63 @@
+//===- a_wiped_tensor_keeps_its_zeroing_write.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `sum_of_noise` fills a tensor of 256 `i16` values, adds them, and wipes the tensor.
+// `sum_of_matrix` does the same with a tensor of 4 by 256. No code reads the values after the
+// wipe, so at -O3 the optimizer would remove a plain write of zeros. The checks find the volatile
+// `memset` of 0 over all of each tensor, 512 and 2048 bytes, then the empty assembly statement
+// that gets its address. Both functions are `pub`, so that LLVM keeps them as functions of their
+// own for the checks to read.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// RUN: vxc %s -O3 --run 2>&1 | FileCheck %s --check-prefix=OUT
+// CHECK-LABEL: define hidden {{.*}}i32 @sum_of_noise(
+// CHECK: call void @llvm.memset.p0.i64(ptr{{( nonnull)?}} [[NOISE:%[^ ,]+]], i8 0, i64 512, i1 true)
+// CHECK-NEXT: call void asm sideeffect "", "r,~{memory}"(ptr{{( nonnull)?}} [[NOISE]])
+// CHECK: ret i32
+// CHECK-LABEL: define hidden {{.*}}i32 @sum_of_matrix(
+// CHECK: call void @llvm.memset.p0.i64(ptr{{( nonnull)?}} [[MATRIX:%[^ ,]+]], i8 0, i64 2048, i1 true)
+// CHECK-NEXT: call void asm sideeffect "", "r,~{memory}"(ptr{{( nonnull)?}} [[MATRIX]])
+// CHECK: ret i32
+//
+// OUT: 33408 133632
+import core::convert;
+import core::reset;
+
+pub fn sum_of_noise(x : i16) -> i32 {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  for i in 0..256 {
+    f[i] = x + (i as i16);
+  }
+  let mut sum = 0;
+  for i in 0..256 {
+    sum = sum + i32::from(f[i]);
+  }
+  f.wipe();
+  return sum;
+}
+
+pub fn sum_of_matrix(x : i16) -> i32 {
+  let mut m : Tensor<i16, [4, 256]> = Tensor<i16, [4, 256]>::new();
+  for r in 0..4 {
+    for i in 0..256 {
+      m[r][i] = x + (i as i16);
+    }
+  }
+  let mut sum = 0;
+  for r in 0..4 {
+    for i in 0..256 {
+      sum = sum + i32::from(m[r][i]);
+    }
+  }
+  m.wipe();
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("{} {}", sum_of_noise(3i16), sum_of_matrix(3i16));
+  return 0;
+}

@@ -1,0 +1,30 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=DROP
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=LADDER
+//
+// X25519 keeps each number modulo p in a `Fe`, with its 16 limbs in a vector on the heap. Each
+// step of the ladder makes new numbers and drops old ones. The checks read the LLVM IR with no
+// `-O` option, where each function stays whole. The `drop` of `Fe` gives its vector of limbs to
+// `Vec::wipe`, and `x25519` calls that `drop`.
+//
+// DROP-LABEL: define hidden void @"Fe$drop"(
+// DROP-SAME: ptr noalias [[FE:%[0-9]+]])
+// DROP-NEXT: [[LIMBS:%[0-9]+]] = getelementptr {{.*}}, ptr [[FE]], i32 0, i32 0
+// DROP-NEXT: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[LIMBS]])
+// DROP-NEXT: ret void
+//
+// LADDER-LABEL: define hidden {{.*}}@x25519(
+// LADDER: call void @"Fe$drop"(
+import core::ct;
+import core::slice;
+import std::ct_bytes;
+import std::root;
+import std::vec;
+import vx_pqc::x25519;
+
+fn main(root : Root) -> i32 {
+  let scalar = SecretBytes::random(&root.entropy, 32);
+  let base = x25519_base_point();
+  let public = x25519(&scalar.slice(0, 32), &base.slice(0, 32));
+  println!("public key of 0: {}", x25519_is_all_zero(&public.slice(0, 32)).declassify());
+  return 0;
+}
