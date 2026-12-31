@@ -9,10 +9,11 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_vec_after_a_move' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_read_in_an_or' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_read_under_a_not' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_that_a_loop_moves' cannot prove postcondition
 //
-// The prover reads `p[i]` as an element of `u` only when it knows that `p` points into `u`, and
-// `p` reads elements of the type of `u`. Each function below asks for a value that the program
-// does not give, so the prover refuses it.
+// The prover reads `p[i]` as an element of `u` only when it knows the element of `u` that `p`
+// points at, and `p` reads elements of the type of `u`. Each function below asks for a value that
+// the program does not give, so the prover refuses it.
 
 fn _set(q : *mut i64, x : i64) -> i64
 ensures return == x {
@@ -20,6 +21,7 @@ ensures return == x {
   return x;
 }
 
+import core::ptr;
 import std::vec;
 
 // The second read gives 7, so the result is -4.
@@ -118,6 +120,28 @@ fn _a_read_under_a_not(p : *mut i64, n : i64) -> i64
 requires !(p[0] > 3i64) || n > 0i64
 ensures return > 0i64 {
   return n;
+}
+
+// In the second pass, `p` points at `v[1]`. So `x` is 20 and `y` is 3, and the result is 17.
+fn _a_pointer_that_a_loop_moves(n : i64) -> i64
+ensures return == 0i64 {
+  let mut v = Vec<i64>::new();
+  v.push(n);
+  v.push(n);
+  v[0] = 3i64;
+  v[1] = 20i64;
+  let mut p = v.as_mut_ptr();
+  let mut i = 0i64;
+  while i < 2i64 invariant 0i64 <= i invariant i <= 2i64 invariant valid(p, 2i64 - i) {
+    let x = unsafe { *p };
+    let y = v[0];
+    if i == 1i64 {
+      return x - y;
+    }
+    p = add_mut(p, 1);
+    i = i + 1i64;
+  }
+  return 0i64;
 }
 
 fn main() -> i32 {
