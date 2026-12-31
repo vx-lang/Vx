@@ -7,16 +7,19 @@
 //===----------------------------------------------------------------------===//
 // `main` gets the right to read the environment in `root.env`, and passes `&root.env` to the
 // function that reads a variable. A variable that is set gives its value, and an empty one gives
-// an empty `String`. A missing variable, an empty name and a name with `=` give `NotPresent`. A
-// value that is not UTF-8 gives `NotUnicode`. The legacy code generator prints a `String` that
-// `from_literal` made with no text (#3972), so its run checks the text after each name.
+// an empty `String`. A value with non-ASCII UTF-8 text gives its byte length. A missing variable,
+// an empty name and a name with `=` give `NotPresent`. A value that is not UTF-8 gives
+// `NotUnicode`. The legacy code generator prints a `String` that `from_literal` made with no text
+// (#3972), so its run checks the text after each name.
 //
-// RUN: env VX_GREETING="hello there" VX_EMPTY= VX_BYTES="$(printf 'a\377b')" vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// RUN: env VX_GREETING="hello there" VX_EMPTY= VX_BYTES="$(printf 'a\377b')" vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=Error
+// RUN: env VX_GREETING="hello there" VX_EMPTY= VX_UTF8="café" VX_BYTES="$(printf 'a\377b')" vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_GREETING="hello there" VX_EMPTY= VX_UTF8="café" VX_BYTES="$(printf 'a\377b')" vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=Error
 // CHECK: VX_GREETING has 11 bytes
 // CHECK-NEXT: VX_GREETING is hello there
 // CHECK-NEXT: VX_EMPTY has 0 bytes
 // CHECK-NEXT: VX_EMPTY is
+// CHECK-NEXT: VX_UTF8 has 5 bytes
+// CHECK-NEXT: VX_UTF8 is café
 // CHECK-NEXT: VX_MISSING is not set
 // CHECK-NEXT: the empty name is not set
 // CHECK-NEXT: VX_GREETING=hello is not set
@@ -25,6 +28,8 @@
 // LEGACY-NEXT: is hello there
 // LEGACY-NEXT: has 0 bytes
 // LEGACY-NEXT: is
+// LEGACY-NEXT: has 5 bytes
+// LEGACY-NEXT: is café
 // LEGACY-NEXT: is not set
 // LEGACY-NEXT: is not set
 // LEGACY-NEXT: is not set
@@ -59,6 +64,8 @@ fn main(root : Root) -> i32 {
   show(&root.env, &greeting, String::from_literal("VX_GREETING"));
   let empty = String::from_literal("VX_EMPTY");
   show(&root.env, &empty, String::from_literal("VX_EMPTY"));
+  let utf8 = String::from_literal("VX_UTF8");
+  show(&root.env, &utf8, String::from_literal("VX_UTF8"));
   let missing = String::from_literal("VX_MISSING");
   show(&root.env, &missing, String::from_literal("VX_MISSING"));
   let no_name = String::from_literal("the empty name");

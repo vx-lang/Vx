@@ -94,6 +94,15 @@ impl String {
     return Result<String, Utf8Error>::Ok(String { bytes : bytes });
   }
 
+  /// A `String` of the `n` bytes at `p`, which must be UTF-8. It copies a 0 byte like any other.
+  ///
+  /// Unsafe because the caller must prove that `p` points at `n` bytes that are valid UTF-8.
+  pkg unsafe fn from_utf8_unchecked(p : *const u8, n : i32) -> String {
+    let mut bytes = Vec<u8>::with_capacity(n);
+    let _copied = unsafe { bytes.extend_from_raw(p, n) };
+    return String { bytes : bytes };
+  }
+
   /// A copy of the bytes of `bytes`, which must be UTF-8.
   pub fn from_utf8(bytes : &Vec<u8>) -> Result<String, Utf8Error> {
     return String::from_bytes(bytes.as_ptr(), bytes.len());
