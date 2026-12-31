@@ -1058,7 +1058,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(i) = self.scopes.iter().rposition(|s| s.contains_key(&*name)) {
             let outer = crate::hir::env::Holder {
                 name: name.to_string(),
-                local: self.local_of(name),
+                local: Some(self.scopes[i][&*name].local),
             };
             self.borrow.hold_at_least_to(&outer, i + 1);
         }
@@ -1073,7 +1073,10 @@ impl<'a> TypeChecker<'a> {
             .as_ref()
             .is_some_and(|ann| matches!(ann, Type::Scalar(_)))
         {
-            AssignmentTarget::ValueOnly(name.clone())
+            AssignmentTarget::ValueOnly {
+                name: name.clone(),
+                local: Some(declared),
+            }
         } else {
             AssignmentTarget::BorrowHolder {
                 name: name.clone(),
@@ -1628,7 +1631,8 @@ impl<'a> TypeChecker<'a> {
     /// was read before the change.
     pub(crate) fn keep_ensures_about_changed_arguments(&mut self, call: &Expr) {
         use crate::hir::check::raw::expr_mentions;
-        let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(call) else {
+        let call_expr = crate::syntax::bare_unsafe_value(call);
+        let Expr::FunctionCall(call) = call_expr else {
             return;
         };
         let Some((params, return_type, ensures)) = self.declared_callee(call) else {
@@ -1657,11 +1661,14 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // A parameter whose argument gives no fact: not a place, or read before the change.
+        let written_through_a_pointer =
+            self.arguments_a_raw_pointer_write_can_change(call_expr, params, &call.args);
         let unusable: Vec<&crate::symbol::Symbol> = params
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
                 places[i].is_none()
+                    || written_through_a_pointer.contains(&&params[i].0)
                     || (!through_mut(i)
                         && changed
                             .iter()
@@ -1701,6 +1708,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|e| !expr_mentions(e, "return"))
             .filter(names_a_changed_parameter)
             .filter(|e| !unusable.iter().any(|p| expr_mentions(e, p)))
+            .filter_map(|e| self.with_the_old_values_of_the_call(&e, call, params))
             .map(|e| hir::prover::substitute_names(&e, &names))
             .filter(hir::prover::is_modelled)
             .collect();
@@ -1753,16 +1761,24 @@ impl<'a> TypeChecker<'a> {
         );
         names.insert("return".into(), place.clone());
         let param_names: Vec<_> = params.iter().map(|(p, _)| p.clone()).collect();
+        let written_through_a_pointer =
+            self.arguments_a_raw_pointer_write_can_change(value, params, &call.args);
         let facts: Vec<_> = ensures
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            .map(|e| {
+            .filter_map(|e| {
                 let typed = self.typed_callee_contract(
                     e,
                     params,
                     return_type,
                     crate::hir::check::range_quantifiers::ClauseUse::Fact,
                 );
+                if (written_through_a_pointer.iter())
+                    .any(|p| crate::hir::check::raw::expr_mentions(&typed, p))
+                {
+                    return None;
+                }
+                let typed = self.with_the_old_values_of_the_call(&typed, call, params)?;
                 let typed = crate::hir::check::reference_places::read_through_borrowed_arguments(
                     &typed,
                     &param_names,
@@ -1770,7 +1786,7 @@ impl<'a> TypeChecker<'a> {
                 );
                 let at_call = hir::prover::substitute_names(&typed, &names);
                 // An argument `r` after `let r = &x;` gives `*r`, which is `x`.
-                self.read_through_references_in(&at_call).unwrap_or(at_call)
+                Some(self.read_through_references_in(&at_call).unwrap_or(at_call))
             })
             .filter(hir::prover::is_modelled)
             .filter(|e| {
@@ -3239,7 +3255,10 @@ impl<'a> TypeChecker<'a> {
         } in holders
         {
             if for_caller {
-                self.borrow.held_until_return.insert(holder.to_string());
+                self.borrow.held_until_return.insert(Holder {
+                    name: holder.to_string(),
+                    local,
+                });
             }
             if holder.as_ref() == target.name && local == target.local {
                 continue;
@@ -3472,7 +3491,7 @@ impl<'a> TypeChecker<'a> {
             place = format!("*{place}");
         }
         let Some(note) = shared else {
-            self.refuse_assigning_what_a_call_holds(&root, &path, &place, &lhs.span());
+            self.refuse_assigning_what_a_call_holds(root_use, &path, &place, &lhs.span());
             return;
         };
         self.errors.error_with_code(
@@ -3554,12 +3573,14 @@ impl<'a> TypeChecker<'a> {
         // The check is what turns `v[i]` into that call, so the place is looked at after it.
         let before_lhs = self.borrow.snapshot();
         self.checking_assign_lhs = true;
+        self.last_deref_is_borrow = false;
         // `b = a` replaces the whole of `b`, and `b += a` reads it.
         let lhs_ty = if op.is_none() {
             self.check_whole_value(lhs, |c, e| c.check_expr_type_flag(e, false))
         } else {
             self.check_expr_type_flag(lhs, false)
         };
+        let derefs_borrow = self.last_deref_is_borrow;
         self.checking_assign_lhs = false;
         self.check_field_change(lhs, "this assignment changes");
         // `(*v.index_mut(i)).n = x`, from `v[i].n = x`, writes through such a reference too.
@@ -3619,22 +3640,27 @@ impl<'a> TypeChecker<'a> {
         let mut holders = Vec::new();
         if let Expr::Identifier(id) = &*lhs {
             self.current_assignment_target = if scalar_id {
-                AssignmentTarget::ValueOnly(id.name.clone())
+                AssignmentTarget::ValueOnly {
+                    name: id.name.clone(),
+                    local: id.local,
+                }
             } else {
                 self.borrow_holder_target(id)
             };
         } else if let Some((base, root_use)) =
             base.and_then(|base| Some((base, crate::hir::places::root_use_through(base)?.0)))
         {
-            let root = root_use.name.clone();
             if reference_free {
-                let name = if matches!(lhs, Expr::Dereference(_)) {
-                    self.store_target_var_of(lhs)
+                let target = if matches!(lhs, Expr::Dereference(_)) {
+                    self.store_target_use_of(lhs)
                 } else {
-                    Some(root)
+                    Some(root_use.clone())
                 };
-                self.current_assignment_target =
-                    name.map(AssignmentTarget::ValueOnly).unwrap_or_default();
+                self.current_assignment_target = (target.map(|t| AssignmentTarget::ValueOnly {
+                    name: t.name,
+                    local: t.local,
+                }))
+                .unwrap_or_default();
             } else {
                 if !self.speculating && op.is_none() {
                     holders = self.store_holders_through(base, root_use);
@@ -3656,7 +3682,10 @@ impl<'a> TypeChecker<'a> {
                 .and_then(|(e, _)| crate::hir::places::root_use_through(e))
             {
                 self.current_assignment_target = if reference_free {
-                    AssignmentTarget::ValueOnly(root_use.name.clone())
+                    AssignmentTarget::ValueOnly {
+                        name: root_use.name.clone(),
+                        local: root_use.local,
+                    }
                 } else {
                     self.borrow_holder_target(root_use)
                 };
@@ -3684,6 +3713,9 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+        if copies_into_tensor && derefs_borrow {
+            self.check_tensor_written_through_reference_is_visible(&lhs_ty, &lhs.span());
+        }
         // The right-hand side is read before the write, so `o = o` still reads a moved `o`.
         self.restore_moved(moved_before);
         // `r = v` gives `r` a new value, so the borrows `r` held end, unless `v` reads `r`. A
@@ -3696,7 +3728,7 @@ impl<'a> TypeChecker<'a> {
                 reads_target |=
                     matches!(e, Expr::Identifier(i) if target.may_be_used_as(&i.name, i.local));
             });
-            let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
+            let held_until_return = self.borrow.held_until_return.contains(&target);
             if !held_until_return && !self.speculating {
                 if !reads_target {
                     // The end stays after the statement, also when an outer variable has the
@@ -4019,7 +4051,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         if self.writes_through_a_raw_pointer(lhs) {
-            self.end_the_facts_that_a_raw_pointer_can_change();
+            self.end_the_facts_that_a_raw_pointer_write_can_change(lhs);
         }
         self.add_facts(new_fact);
         self.add_facts(field_fact.flatten());
@@ -4625,7 +4657,7 @@ impl<'a> TypeChecker<'a> {
             // so we can prove future Verified<T> return conditions!
             // `range(a, b).all(f)` gives its facts from the condition as the program wrote it. A
             // variable in scope hides a module `const` of its name in `a` and `b`.
-            let hides = |name: &crate::symbol::Symbol| self.lookup(name.as_ref()).is_some();
+            let hides = |name: &crate::symbol::Symbol| self.has_a_variable_named(name.as_ref());
             let expanded = self.expand_range_quantifiers(
                 &written,
                 &hides,
@@ -4858,7 +4890,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The parameters, return type and `ensures` that the declaration of `name` states.
     #[allow(clippy::type_complexity)]
-    fn declared_callee(
+    pub(crate) fn declared_callee(
         &self,
         call: &FunctionCallExpr,
     ) -> Option<(&[(crate::symbol::Symbol, Type)], &Type, &[Expr])> {
@@ -6066,8 +6098,10 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: _,
                 name,
+                local,
                 type_args,
                 args,
+                span,
                 ..
             }) => {
                 // Ignored on purpose: the checker has already instantiated the call and
@@ -6078,7 +6112,11 @@ impl<'a> TypeChecker<'a> {
                     Some(func) => func,
                     // A closure held in a variable: `add(41)` names the variable, and the
                     // body lives in the `Closure_N_call` the literal generated.
-                    None => self.closure_call_body(name.as_ref())?,
+                    None => self.closure_call_body(&IdentifierExpr {
+                        local: *local,
+                        name: name.clone(),
+                        span: *span,
+                    })?,
                 };
                 // A generated closure body takes its captured environment as a first
                 // parameter, and the call passes a struct for it. The environment is not a
@@ -6307,12 +6345,14 @@ impl<'a> TypeChecker<'a> {
             .map(|(func, _)| func)
     }
 
-    /// The generated body behind a closure held in a variable.
+    /// The generated body behind a closure held in a variable. `callee` is the use of the
+    /// variable, found by its ID. A call with no ID calls a function, not a variable.
     ///
     /// `let add = | y | comptime { .. }; add(41)` names `add`, which is a value of type
     /// `Closure_N`. What can be run is the `Closure_N_call` the literal generated.
-    fn closure_call_body(&self, name: &str) -> Option<&Function> {
-        let (Type::Struct(struct_name, _), _) = self.lookup(name)? else {
+    fn closure_call_body(&self, callee: &IdentifierExpr) -> Option<&Function> {
+        callee.local?;
+        let Type::Struct(struct_name, _) = self.type_of_local(callee)? else {
             return None;
         };
         self.closure_body_of(struct_name.as_ref())
@@ -6346,15 +6386,10 @@ impl<'a> TypeChecker<'a> {
         args: &[Expr],
         env: &HashMap<crate::symbol::Symbol, Value>,
     ) -> Option<Value> {
-        let Expr::Identifier(IdentifierExpr {
-            local: _,
-            name,
-            span: _,
-        }) = callee
-        else {
+        let Expr::Identifier(callee) = callee else {
             return None;
         };
-        let func = self.closure_call_body(name.as_ref())?;
+        let func = self.closure_call_body(callee)?;
         // The first parameter is the captured environment, which the call does not write.
         let skip = func.params.len().checked_sub(args.len())?;
         let mut local_env = HashMap::new();
@@ -7781,27 +7816,32 @@ fn main() -> i32 { return f(9); }";
         checker.push_scope();
         let first = checker.new_local("n", crate::syntax::LocalKind::Let);
         checker.insert_local("n".into(), i32_ty.clone(), first);
-        checker.mark_used_keep_drop("n");
+        let first_use = use_of("n", Some(first));
+        checker.mark_used_keep_drop(&first_use);
         let second = checker.new_local("n", crate::syntax::LocalKind::Let);
         checker.insert_local("n".into(), i32_ty.clone(), second);
+        let second_use = use_of("n", Some(second));
         assert!(checker
             .borrow
             .moved_vars
             .contains(&(first, "n".to_string())));
-        assert!(!checker.is_moved("n"));
-        let first_use = use_of("n", Some(first));
         assert!(checker.is_moved_use(&first_use));
-        assert!(!checker.is_moved_use(&use_of("n", Some(second))));
+        assert!(!checker.is_moved_use(&second_use));
         // A second check of a binder, as in a loop body, starts its variable with no moves.
-        checker.mark_used_keep_drop("n");
-        assert!(checker.is_moved("n"));
+        checker.mark_used_keep_drop(&second_use);
+        assert!(checker.is_moved_use(&second_use));
         checker.insert_local("n".into(), i32_ty, second);
-        assert!(!checker.is_moved("n"));
+        assert!(!checker.is_moved_use(&second_use));
         // A new value for the hidden `n` ends only its own move.
-        checker.mark_used_keep_drop("n");
+        checker.mark_used_keep_drop(&second_use);
         checker.unconsume(&first_use);
         assert!(!checker.is_moved_use(&first_use));
-        assert!(checker.is_moved("n"));
+        assert!(checker.is_moved_use(&second_use));
+        // A mark through the ID of the hidden `n` marks only that `n`.
+        checker.unconsume(&second_use);
+        checker.mark_used_keep_drop(&first_use);
+        assert!(checker.is_moved_use(&first_use));
+        assert!(!checker.is_moved_use(&second_use));
     }
 
     /// `let p : *const i32 = ..; let p = 0;` in one scope. The pointer value of the hidden `p`
@@ -7829,6 +7869,33 @@ fn main() -> i32 { return f(9); }";
             .is_none());
     }
 
+    /// `let p : *const i32 = ..; let p = 0;` in one scope. The hidden `p` is a pointer, so a
+    /// store through it reaches memory that the function does not own. The later `p` is a
+    /// number. A name with no ID names no variable.
+    #[test]
+    fn a_hidden_pointer_is_a_reference_by_its_id() {
+        use crate::hir::borrow_cx::BorrowedVar;
+        let env = GlobalAstEnv::build(&[]);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        let i32_ty = Type::Scalar(ElementType::I32);
+        checker.push_scope();
+        let first = checker.new_local("p", crate::syntax::LocalKind::Let);
+        let pointer = Type::Pointer(Box::new(i32_ty.clone()), None, false);
+        checker.insert_local("p".into(), pointer, first);
+        let later = checker.new_local("p", crate::syntax::LocalKind::Let);
+        checker.insert_local("p".into(), i32_ty, later);
+        let var = |local| BorrowedVar {
+            name: "p".into(),
+            local,
+        };
+        assert!(checker.is_reference_var(&var(Some(first))));
+        assert!(!checker.is_reference_var(&var(Some(later))));
+        assert!(!checker.is_reference_var(&var(None)));
+    }
+
     /// A parameter `p`, and `let p = ..;` in the same scope that hides it. The name finds the
     /// later `p`, which has no entries. The hidden parameter keeps its entries by its ID.
     #[test]
@@ -7850,10 +7917,8 @@ fn main() -> i32 { return f(9); }";
         checker.insert_local("p".into(), i32_ty.clone(), param);
         checker.record_param(param, i32_ty.clone());
         set_all(&mut checker, param);
-        assert_eq!(checker.current_param("p"), Some(&i32_ty));
         let later = checker.new_local("p", crate::syntax::LocalKind::Let);
         checker.insert_local("p".into(), i32_ty.clone(), later);
-        assert_eq!(checker.current_param("p"), None);
         assert_eq!(
             checker.current_param_use(&use_of("p", Some(param))),
             Some(&i32_ty)
@@ -8096,6 +8161,54 @@ fn make() -> Wrap<Boxed<i32>> {
             .filter(|d| d.code == Some(crate::diagnostic::DiagnosticCode::E4009))
             .count();
         assert_eq!(refused, 1, "{errors:#?}");
+    }
+
+    /// A `comptime` lambda `step`, then a later `let step = 5` that hides it. A call through
+    /// the ID of the first `step` runs the body of the lambda. The name `step` finds the
+    /// second `step`, which is a number, not a closure.
+    #[test]
+    fn a_call_of_a_hidden_closure_finds_its_body_by_id() {
+        let src = "fn f() -> i64 {
+  let step = |v : i64| comptime { v + 1i64 };
+  let step = 5i64;
+  return step;
+}";
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        let mut program = crate::parser::Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let programs = vec![program.clone()];
+        let env = GlobalAstEnv::build(&programs);
+        let f = &mut program.functions[0];
+        crate::syntax::locals::number_locals(f);
+        let (Statement::LetDecl(first), Statement::LetDecl(second)) = (&f.body[0], &f.body[1])
+        else {
+            panic!("the first two statements are the two `let`s of `step`");
+        };
+        let (closure, number) = (first.local, second.local);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        checker.locals = std::mem::take(&mut f.locals);
+        checker.push_scope();
+        checker
+            .borrow
+            .enter_block(TypeChecker::block_uses(&f.body, None));
+        for (i, stmt) in f.body[..2].iter_mut().enumerate() {
+            checker.borrow.set_stmt(i);
+            checker.check_statement(stmt, &Type::Scalar(ElementType::I64), false);
+        }
+        assert!(
+            checker.errors.inner.is_empty(),
+            "{:#?}",
+            checker.errors.inner
+        );
+        let body = checker.closure_call_body(&use_of("step", closure));
+        assert!(body.is_some_and(|func| TypeChecker::is_closure_body(func.name.as_ref())));
+        assert!(checker.closure_call_body(&use_of("step", number)).is_none());
+        // A call with no ID calls a function `step`, and no function has that name.
+        assert!(checker.closure_call_body(&use_of("step", None)).is_none());
     }
 }
 

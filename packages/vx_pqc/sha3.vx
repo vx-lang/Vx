@@ -13,6 +13,7 @@
 // message. A message whose length is not a whole number of bytes ends with `finish_bits`.
 //===----------------------------------------------------------------------===//
 import core::convert;
+import core::reset;
 import core::slice;
 import std::vec;
 
@@ -103,10 +104,21 @@ pub struct Keccak {
   squeezing : bool,
 }
 
+// A sponge that absorbed a key keeps bytes of it in its lanes, so the `Drop` wipes them.
+impl Drop for Keccak {
+  fn drop(self : &mut Keccak) -> void {
+    self.lanes.wipe();
+  }
+}
+
 impl Keccak {
   fn with_rate(rate : i32, domain : u32) -> Keccak {
     return Keccak {
-      lanes : Tensor<u64, [25]>::new(), rate : rate, pos : 0, domain : domain, squeezing : false
+      lanes : Tensor<u64, [25]>::new(),
+      rate : rate,
+      pos : 0,
+      domain : domain,
+      squeezing : false
     };
   }
 

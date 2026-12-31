@@ -283,18 +283,43 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/across_loops_with_auto_schedule_levels_carry_their_level.vx", // needs -f
         "frontend/pass/no_trusted_code_allows_declassify_in_a_package.vx", // needs --package
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_aead.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_blake2.vx",      // needs --package
+        "frontend/pass/packages/vx_crypto_blake2_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_chacha20.vx",    // needs --package
+        "frontend/pass/packages/vx_crypto_chacha20_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_curve25519_parts_stop_on_bad_input.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519.vx",     // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_ed25519_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_edwards25519.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_edwards25519_stays_constant_time.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
+        "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
+        "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scalar25519.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scalar25519_wipes_its_state.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_scrypt.vx",      // needs --package
+        "frontend/pass/packages/vx_crypto_scrypt_at_its_memory_limit.vx", // needs --package
         "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
         "frontend/pass/packages/vx_pqc_fn_dsa_check.vx",   // needs --package
         "frontend/pass/packages/vx_pqc_hybrid.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem.vx",         // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_cctv.vx",    // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_decaps_wipes_its_copy_of_the_key.vx", // needs --package
+        "frontend/pass/packages/vx_pqc_ml_kem_wipes_its_secret_tensors_and_sponge_states.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ml_kem_with_random_keys.vx", // needs --package
         "frontend/pass/packages/vx_pqc_ntt_dsa.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_ntt_kem.vx",        // needs --package
         "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_poly.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_sha2.vx",           // needs --package
+        "frontend/pass/packages/vx_pqc_sha2_a_clone_goes_on_alone.vx", // needs --package
+        "frontend/pass/packages/vx_pqc_sha2_wipes_its_state_block_and_schedule.vx", // needs --package
         "frontend/pass/packages/vx_pqc_sha3.vx",           // needs --package
         "frontend/pass/packages/vx_pqc_shake_x4.vx",       // needs --package
         "frontend/pass/packages/vx_pqc_slh_dsa.vx",        // needs --package

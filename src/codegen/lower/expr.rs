@@ -4200,6 +4200,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         let FunctionCallExpr {
             owner_type_args: _,
             name,
+            local,
             args,
             type_args,
             by_the_compiler,
@@ -4812,10 +4813,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         }
 
         // A local that holds a function pointer hides a function of the same name, as it does in
-        // the checker.
-        let local_fn = gen.value_named(name).is_some()
+        // the checker. The numbering pass gives the call the ID of that local.
+        let callee_value = local.and_then(|l| gen.env.get(&l).copied());
+        let callee_type = local.and_then(|l| gen.ast_env.get(&l));
+        let local_fn = callee_value.is_some()
             && matches!(
-                gen.ast_type_named(name),
+                callee_type,
                 Some(syntax::Type::Function(..) | syntax::Type::Closure(..))
             );
         if let (false, Some((ret_ty, arg_tys))) = (local_fn, gen.functions.get(name).cloned()) {
@@ -4841,9 +4844,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 .add_attributes(&[(Identifier::new(gen.context, "callee"), name_attr.into())]);
             let reference = gen.returns_reference(name);
             finish_call(gen, current_b, builder, ret_ty, ret_slot, reference)
-        } else if let Some((ptr_val, func_ty)) = gen.value_named(name) {
+        } else if let Some((ptr_val, func_ty)) = callee_value {
+            let callee_type = local.and_then(|l| gen.ast_env.get(&l)).cloned();
             let is_closure = func_ty == closure_pair_ty(gen);
-            let params = match gen.ast_type_named(name) {
+            let params = match &callee_type {
                 Some(syntax::Type::Function(params, ..) | syntax::Type::Closure(params, _)) => {
                     params.clone()
                 }
@@ -4854,7 +4858,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let (actual_func_ty, ret_ty, reference, slotted) = if func_ty == gen.ptr_ty
                 || is_closure
             {
-                let ret = match gen.ast_type_named(name) {
+                let ret = match &callee_type {
                     Some(syntax::Type::Function(_, ret, _)) if !is_closure => ret.as_ref().clone(),
                     Some(syntax::Type::Closure(_, ret)) if is_closure => ret.as_ref().clone(),
                     _ => panic!("Missing signature for function pointer '{}'", name),

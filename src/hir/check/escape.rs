@@ -739,16 +739,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The variable that `lhs` writes, when `lhs` is `*r` and `r` is a local bound to
-    /// `&mut` of that variable. The checks that take its name get it only while a later `let`
-    /// does not hide that name.
-    pub(crate) fn store_target_var_of(&self, lhs: &Expr) -> Option<crate::symbol::Symbol> {
-        let var = self.store_target_use_of(lhs)?;
-        (self.local_of(&var.name) == var.local).then_some(var.name)
-    }
-
-    /// The variable that `lhs` writes, as [`Self::store_target_var_of`] finds it, as a use with
-    /// its ID. A later `let` can hide its name.
-    fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
+    /// `&mut` of that variable, as a use with its ID. A later `let` can hide its name.
+    pub(crate) fn store_target_use_of(&self, lhs: &Expr) -> Option<IdentifierExpr> {
         let Expr::Dereference(d) = lhs else {
             return None;
         };
@@ -1158,7 +1150,12 @@ impl<'a> TypeChecker<'a> {
                     .iter()
                     .any(|var| !self.borrow.borrowed_by(var).is_empty());
                 if for_caller && (!records.is_empty() || passes_a_borrow) {
-                    self.borrow.held_until_return.insert(holder.to_string());
+                    self.borrow
+                        .held_until_return
+                        .insert(crate::hir::env::Holder {
+                            name: holder.to_string(),
+                            local,
+                        });
                 }
                 for (var, record) in records {
                     self.borrow.record(&var, record);
@@ -1282,15 +1279,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The variable that `name` finds here, as a holder of what a store puts in it.
-    pub(crate) fn store_holder(&self, name: &crate::symbol::Symbol) -> StoreHolder {
-        self.store_holder_of_use(&IdentifierExpr {
-            name: name.clone(),
-            span: crate::syntax::Span::default(),
-            local: self.local_of(name),
-        })
-    }
-
     /// The variable of the use `id`, as a holder of what a store puts in it.
     pub(crate) fn store_holder_of_use(&self, id: &IdentifierExpr) -> StoreHolder {
         let local = self.holder_of_use(id).local;
@@ -1315,7 +1303,7 @@ impl<'a> TypeChecker<'a> {
             if !reached.contains(&holder) {
                 pending.extend(
                     self.borrow
-                        .mut_borrowed_by(&holder, |name| self.store_holder(name)),
+                        .mut_borrowed_by(&holder, |var| self.store_holder_of_use(&var.as_use())),
                 );
                 reached.push(holder);
             }
@@ -1709,16 +1697,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Is `name` a reference or pointer, so that storing through it reaches memory this
-    /// function does not own?
-    pub(crate) fn is_reference_variable(&self, name: &crate::symbol::Symbol) -> bool {
-        matches!(
-            self.lookup(name.as_ref()).map(|(t, _)| t),
-            Some(Type::Ref(..)) | Some(Type::Borrow { .. }) | Some(Type::Pointer(..))
-        )
+    /// Is the variable `var` a reference or pointer, so that storing through it reaches memory
+    /// this function does not own? This finds the variable by its ID. A name with no ID names no
+    /// variable, so the answer is no.
+    pub(crate) fn is_reference_var(&self, var: &crate::hir::borrow_cx::BorrowedVar) -> bool {
+        var.local.is_some() && self.is_reference_use(&var.as_use())
     }
 
-    /// [`Self::is_reference_variable`] for the variable of the use `id`.
+    /// [`Self::is_reference_var`] for the variable of the use `id`.
     pub(crate) fn is_reference_use(&self, id: &IdentifierExpr) -> bool {
         matches!(
             self.type_of_local(id),

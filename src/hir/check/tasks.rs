@@ -1674,7 +1674,7 @@ impl TypeChecker<'_> {
         self.tasks.joining = false;
         // A second join of the same task is a use after a move, also for a `Copy` result.
         if !consume {
-            self.mark_used_keep_drop(&id.name);
+            self.mark_used_keep_drop(id);
         }
         if self.tasks.ending_joins.contains(&span) && !in_other_task {
             self.borrow.end_task(&task);

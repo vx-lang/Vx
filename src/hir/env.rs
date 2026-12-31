@@ -721,6 +721,12 @@ impl<'a> GlobalAstEnv<'a> {
                 for stmt in &func.body {
                     collect_comptime_seeds(stmt, &mut pending);
                 }
+                // The checker runs `"a" == "b"` while compiling, as a call of the text compare.
+                crate::syntax::visit_exprs(&func.body, &mut |e| {
+                    if crate::hir::check::operators::compares_two_literals(e) {
+                        pending.push(crate::hir::check::operators::TEXT_EQUALS.to_string());
+                    }
+                });
                 // A comptime function runs only while compiling, wherever it is called from.
                 if TypeChecker::is_comptime_fn(func) {
                     pending.push(func.name.to_string());
@@ -857,8 +863,11 @@ pub(crate) enum AssignmentTarget {
         depth: usize,
     },
     /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
-    /// name for placement tracking without attaching borrows to it.
-    ValueOnly(crate::symbol::Symbol),
+    /// name and ID for placement tracking without attaching borrows to it.
+    ValueOnly {
+        name: crate::symbol::Symbol,
+        local: Option<crate::syntax::LocalId>,
+    },
     /// A `match` scrutinee expression, keeping unheld borrows alive at its scope depth until the
     /// match arms copy them onto pattern bindings.
     Scrutinee(usize),
@@ -867,7 +876,15 @@ pub(crate) enum AssignmentTarget {
 impl AssignmentTarget {
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
-            Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
+            Self::BorrowHolder { name, .. } | Self::ValueOnly { name, .. } => Some(name),
+            Self::None | Self::Scrutinee(_) => None,
+        }
+    }
+
+    /// The ID of the variable that the value goes into, when it goes into one.
+    pub(crate) fn local(&self) -> Option<crate::syntax::LocalId> {
+        match self {
+            Self::BorrowHolder { local, .. } | Self::ValueOnly { local, .. } => *local,
             Self::None | Self::Scrutinee(_) => None,
         }
     }
@@ -1095,6 +1112,9 @@ pub struct TypeChecker<'a> {
     /// Set while checking the left-hand side of an assignment (plain or compound): a container
     /// index there is a *store* place, so the `v[i]` -> `v.get(i)` read rewrite must not fire.
     pub(crate) checking_assign_lhs: bool,
+    /// Whether the last dereference checked was through a reference (`&` or `&mut`) rather than
+    /// a raw pointer. `check_assign_stmt` reads it right after checking the left-hand side.
+    pub(crate) last_deref_is_borrow: bool,
     /// Set just before the checker looks at a range that stands where a range can be: the bound
     /// of a `for` loop or an index. `check_range_expr` clears it, and refuses a range anywhere
     /// else, because a range is not a value.
@@ -1170,6 +1190,10 @@ pub struct TypeChecker<'a> {
     pub(crate) places_behind_references: crate::hir::check::reference_places::ReferencePlaces,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
+    /// The names of the values of the arguments before the last call that the checker checked,
+    /// for the `old(..)` in the `ensures` of its callee.
+    pub(crate) old_values_at_the_last_call:
+        Option<crate::hir::check::old_in_ensures::OldValuesAtACall>,
     /// The values that the function must give back with their invariant, at each `return`.
     pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
     /// The function that the checker checks has `without invariant`.
@@ -1322,6 +1346,7 @@ impl<'a> TypeChecker<'a> {
             closure_copies: Vec::new(),
             let_closure: None,
             checking_assign_lhs: false,
+            last_deref_is_borrow: false,
             range_can_be_here: false,
             borrowed_name: None,
             whole_value_name: None,
@@ -1345,6 +1370,7 @@ impl<'a> TypeChecker<'a> {
             references_from_raw_pointers: std::collections::HashSet::new(),
             places_behind_references: Default::default(),
             old_values: crate::hir::check::old_values::OldValues::default(),
+            old_values_at_the_last_call: None,
             invariant_goals: Vec::new(),
             secret_reads: std::collections::HashSet::new(),
             without_invariant: false,
@@ -1694,8 +1720,15 @@ impl<'a> TypeChecker<'a> {
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
     pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
-        let previous = self.lookup(name).map(|_| self.store_holder(name));
-        let var = self.borrowed_var(name);
+        // The one question about the name itself: which variable it finds before the new `let`.
+        // The rest finds that variable by its ID.
+        let hidden = IdentifierExpr {
+            name: name.clone(),
+            span: crate::syntax::Span::default(),
+            local: self.local_of(name),
+        };
+        let previous = hidden.local.map(|_| self.store_holder_of_use(&hidden));
+        let var = self.borrowed_var_of_use(&hidden);
         self.borrow.shadow(var, self.scopes.len(), previous);
     }
 
@@ -1720,7 +1753,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The local that `name` is in the innermost scope that declares it.
-    pub(crate) fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
+    fn local_of(&self, name: &str) -> Option<crate::syntax::LocalId> {
         Some(self.scopes.iter().rev().find_map(|s| s.get(name))?.local)
     }
 
@@ -1773,26 +1806,6 @@ impl<'a> TypeChecker<'a> {
         crate::hir::borrow_cx::BorrowedVar {
             name: id.name.clone(),
             local: self.local_of_this_use(id),
-        }
-    }
-
-    /// The variable that `name` finds here, as a holder: the source of a copy, or a holder whose
-    /// borrows the checker looks up. In the value of `let r = r.f`, `r` is the outer `r`.
-    pub(crate) fn visible_holder(&self, name: &str) -> Holder {
-        Holder {
-            name: name.to_string(),
-            local: self.local_of(name),
-        }
-    }
-
-    /// What `name` finds here, as a key of the borrow table.
-    pub(crate) fn borrowed_var(&self, name: &str) -> crate::hir::borrow_cx::BorrowedVar {
-        match self.local_of(name) {
-            Some(local) => self.borrowed_local(local),
-            None => crate::hir::borrow_cx::BorrowedVar {
-                name: name.into(),
-                local: None,
-            },
         }
     }
 
@@ -1911,6 +1924,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
         self.give_local_ids(&mut e, &[]);
         self.read_through_references(&mut e);
+        self.read_through_raw_pointers(&mut e);
         e
     }
 
@@ -1940,6 +1954,7 @@ impl<'a> TypeChecker<'a> {
     /// Adds one fact for the prover.
     pub(crate) fn add_fact(&mut self, fact: Expr) {
         let fact = self.with_local_ids(fact);
+        let fact = self.without_reads_through_raw_pointers(&fact);
         self.consteval
             .constraints
             .push(crate::hir::check_state::Fact::new(fact));
@@ -2273,21 +2288,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Record that a linear variable has been moved out of.
-    ///
-    /// The binding stays. Marking rather than deleting is what lets the variable be given a
-    /// new value afterwards -- an assignment is a write, so whatever the name held before is
-    /// beside the point, and there has to be something left to write to.
-    ///
-    /// The mark goes in the same scope as the binding, so the two live and die together.
-    /// Putting it in the innermost scope instead made them come apart: the deletion reached
-    /// an outer scope and stayed, while the mark was thrown away the moment the block
-    /// closed. What was left was a name that was neither defined nor moved, reported as an
-    /// undefined variable two lines after its own declaration.
-    pub fn consume(&mut self, name: &str) {
-        self.consume_use(&IdentifierExpr::new(name.into(), Span::default()));
-    }
-
     /// The move of the variable that the use `id` names, found by its ID. The set of moved
     /// variables of its scope still holds names.
     pub(crate) fn consume_use(&mut self, id: &IdentifierExpr) {
@@ -2308,11 +2308,12 @@ impl<'a> TypeChecker<'a> {
         insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
     }
 
-    /// Mark `name` as moved for the checks of later uses, but keep its drop at the end of its
-    /// scope, because the variable still owns its value.
-    pub(crate) fn mark_used_keep_drop(&mut self, name: &str) {
-        if let Some(local) = self.local_of(name) {
-            insert_shared(&mut self.borrow.moved_vars, (local, name.to_string()));
+    /// Mark the variable of the use `id` as moved for the checks of later uses, but keep its drop
+    /// at the end of its scope, because the variable still owns its value. This finds the
+    /// variable by its ID.
+    pub(crate) fn mark_used_keep_drop(&mut self, id: &IdentifierExpr) {
+        if let Some(local) = self.local_of_use(id) {
+            insert_shared(&mut self.borrow.moved_vars, (local, id.name.to_string()));
         }
     }
 
@@ -2390,12 +2391,6 @@ impl<'a> TypeChecker<'a> {
     /// Records the parameter `local` of the function or closure whose scope is open now.
     pub(crate) fn record_param(&mut self, local: crate::syntax::LocalId, ty: Type) {
         self.borrow.current_params.insert(local, ty);
-    }
-
-    /// The type of the parameter that `name` names here. `None` when `name` names a local
-    /// variable, also one that hides a parameter.
-    pub(crate) fn current_param(&self, name: &str) -> Option<&Type> {
-        self.borrow.current_params.get(&self.local_of(name)?)
     }
 
     /// The type of the parameter that the use `id` names. `None` when `id` names a local
@@ -2529,9 +2524,11 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The moved field of `root` that `root.path` is, or is inside: `p.a` for `p.a.c` after
-    /// `let x = p.a`. With an empty `path`, any moved field of `root`.
-    pub(crate) fn moved_field(&self, root: &str, path: &[String]) -> Option<String> {
-        let local = self.local_of(root)?;
+    /// `let x = p.a`. With an empty `path`, any moved field of `root`. `root_use` is the use of
+    /// the variable `root`.
+    pub(crate) fn moved_field(&self, root_use: &IdentifierExpr, path: &[String]) -> Option<String> {
+        let root = root_use.name.as_ref();
+        let (local, ..) = self.local_with_depth(root_use)?;
         let place = Self::field_place(root, path);
         self.borrow
             .moved_vars
@@ -2613,34 +2610,16 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
-    /// Whether the variable that `name` finds here is moved.
-    pub fn is_moved(&self, name: &str) -> bool {
-        self.local_of(name)
-            .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, name.to_string())))
-    }
-
     /// Whether the variable that the use `id` names is moved. This finds the variable by its ID.
     pub(crate) fn is_moved_use(&self, id: &IdentifierExpr) -> bool {
         self.local_of_use(id)
             .is_some_and(|local| (self.borrow.moved_vars).contains(&(local, id.name.to_string())))
     }
 
-    pub fn lookup(&self, name: &str) -> Option<&(Type, Topology)> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(var) = scope.get(name) {
-                return Some(&var.ty);
-            }
-        }
-        None
-    }
-
-    pub fn lookup_with_depth(&self, name: &str) -> Option<(&Type, &Topology, usize)> {
-        for (i, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some(ScopeVar { ty: (ty, top), .. }) = scope.get(name) {
-                return Some((ty, top, i));
-            }
-        }
-        None
+    /// Whether a variable of the name `name` is in scope. Ask this only about the name itself,
+    /// such as whether a variable hides a constant of that name.
+    pub(crate) fn has_a_variable_named(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name))
     }
 
     /// The ID, the type and the index of the scope of the variable that the use `id` names,
@@ -3585,6 +3564,7 @@ impl<'a> TypeChecker<'a> {
         let outer_invariant_goals = self.start_invariant_proofs(func);
         let outer_secret_reads = std::mem::take(&mut self.secret_reads);
         self.start_pointer_facts(func, &param_locals);
+        self.name_the_old_values_of_the_ensures(func, &param_locals);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a

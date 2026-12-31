@@ -115,7 +115,60 @@ fn params_accept(m: &Function, arg_types: &[Type]) -> bool {
     m.params
         .iter()
         .zip(arg_types)
-        .all(|((_, p), a)| matches!(p, Type::Generic(..)) || p == a)
+        .all(|((_, p), a)| matches!(p, Type::Generic(..)) || same_for_impl_choice(p, a))
+}
+
+/// Whether a parameter of type `param` and an argument of type `arg` are the same type when a
+/// call chooses an impl. Two details do not count. A struct or an enum can have a declaration
+/// ID on one side only: a `-j` compile gives one to each type in a signature, and a struct
+/// literal has none. Then the names decide, as in `is_assignable`. The region of a reference does
+/// not count either. The check of the arguments after the choice checks both details.
+fn same_for_impl_choice(param: &Type, arg: &Type) -> bool {
+    let all = |ps: &[Type], args: &[Type]| {
+        ps.len() == args.len() && ps.iter().zip(args).all(|(p, a)| same_for_impl_choice(p, a))
+    };
+    match (param, arg) {
+        (
+            Type::Struct(p, p_id) | Type::Enum(p, p_id),
+            Type::Struct(a, a_id) | Type::Enum(a, a_id),
+        ) => p == a && (p_id.is_none() || a_id.is_none() || p_id == a_id),
+        (
+            Type::Borrow {
+                inner: p,
+                mem_space: p_space,
+                is_mut: p_mut,
+                ..
+            },
+            Type::Borrow {
+                inner: a,
+                mem_space: a_space,
+                is_mut: a_mut,
+                ..
+            },
+        ) => p_space == a_space && p_mut == a_mut && same_for_impl_choice(p, a),
+        (Type::Pointer(p, p_place, p_mut), Type::Pointer(a, a_place, a_mut)) => {
+            p_place == a_place && p_mut == a_mut && same_for_impl_choice(p, a)
+        }
+        (Type::Ref(p, p_space), Type::Ref(a, a_space)) => {
+            p_space == a_space && same_for_impl_choice(p, a)
+        }
+        (Type::Pinned(p, p_top), Type::Pinned(a, a_top)) => {
+            p_top == a_top && same_for_impl_choice(p, a)
+        }
+        (Type::Verified(p), Type::Verified(a))
+        | (Type::Distinct(p), Type::Distinct(a))
+        | (Type::DisjointRanges(p), Type::DisjointRanges(a)) => same_for_impl_choice(p, a),
+        (Type::GenericInstance(p, p_args), Type::GenericInstance(a, a_args)) => {
+            same_for_impl_choice(p, a) && all(p_args, a_args)
+        }
+        (Type::Function(p_params, p_ret, p_unsafe), Type::Function(a_params, a_ret, a_unsafe)) => {
+            p_unsafe == a_unsafe && same_for_impl_choice(p_ret, a_ret) && all(p_params, a_params)
+        }
+        (Type::Closure(p_params, p_ret), Type::Closure(a_params, a_ret)) => {
+            same_for_impl_choice(p_ret, a_ret) && all(p_params, a_params)
+        }
+        _ => param == arg,
+    }
 }
 
 fn impl_display(trait_name: &crate::symbol::Symbol, ib: &decl::ImplBlock) -> String {
@@ -848,7 +901,7 @@ impl<'a> TypeChecker<'a> {
         let Some((root, root_path)) = self.arg_reborrow_var(receiver) else {
             return;
         };
-        if self.is_reference_variable(&root.name) {
+        if self.is_reference_var(&root) {
             return;
         }
         for (arg, ty) in args.iter().zip(checked_arg_types) {
@@ -1041,7 +1094,7 @@ impl<'a> TypeChecker<'a> {
             if summary.includes(slot) {
                 deriving.insert(base.clone());
                 if let Some(pty @ Type::Borrow { .. }) = param {
-                    if !matches!(arg, Expr::Borrow(_)) && self.is_reference_variable(&base.name) {
+                    if !matches!(arg, Expr::Borrow(_)) && self.is_reference_var(&base) {
                         let is_mut = Self::is_mut_ref(pty);
                         self.track_reference_arg_borrow(
                             &base,
@@ -2128,6 +2181,12 @@ impl<'a> TypeChecker<'a> {
                         &param_types,
                         args,
                         &arg_types,
+                        span,
+                    );
+                    self.check_call_requires(
+                        resolved_name.as_ref(),
+                        resolved_name.as_ref(),
+                        args,
                         span,
                     );
                     mono_ret
@@ -3563,6 +3622,8 @@ impl<'a> TypeChecker<'a> {
                 self.summarize_instance(&inst_func, false);
                 self.mono.functions.push((inst_func, 0));
             }
+            // The check needs the instance, which has the `requires` of the method.
+            self.check_call_requires(inst_name.as_ref(), resolved_name.as_ref(), args, span);
 
             inst_ret
         } else {
@@ -6641,5 +6702,82 @@ mod path_separator_tests {
             Some(3)
         );
         assert_eq!(top_level_path_sep("new"), None);
+    }
+}
+
+#[cfg(test)]
+mod impl_choice_tests {
+    use super::same_for_impl_choice;
+    use crate::gid::TypeId;
+    use crate::syntax::Type;
+
+    fn named(name: &str, id: Option<TypeId>) -> Type {
+        Type::Struct(name.into(), id)
+    }
+
+    fn reference(inner: Type, region_id: usize) -> Type {
+        Type::Borrow {
+            inner: Box::new(inner),
+            mem_space: None,
+            is_mut: false,
+            region_id,
+        }
+    }
+
+    /// A `-j` compile gives the parameter an ID, and a struct literal has none.
+    #[test]
+    fn a_struct_with_an_id_on_one_side_only_is_the_same() {
+        let id = Some(TypeId::new(1, 2, 0, 0));
+        assert!(same_for_impl_choice(&named("F", id), &named("F", None)));
+        assert!(same_for_impl_choice(&named("F", None), &named("F", id)));
+        assert!(!same_for_impl_choice(&named("F", id), &named("G", None)));
+    }
+
+    /// Two structs with one name, declared in two modules, have two IDs.
+    #[test]
+    fn two_structs_with_one_name_and_two_ids_are_not_the_same() {
+        let a = Some(TypeId::new(1, 2, 0, 0));
+        let b = Some(TypeId::new(3, 4, 0, 0));
+        assert!(!same_for_impl_choice(&named("F", a), &named("F", b)));
+    }
+
+    /// `From<&F>` has a reference with any region, and `&f` has the region of `f`.
+    #[test]
+    fn the_region_of_a_reference_does_not_count() {
+        let param = reference(named("F", None), 4095);
+        assert!(same_for_impl_choice(
+            &param,
+            &reference(named("F", None), 2)
+        ));
+        assert!(!same_for_impl_choice(
+            &param,
+            &reference(named("G", None), 2)
+        ));
+        let Type::Borrow { inner, .. } = &param else {
+            unreachable!()
+        };
+        let mutable = Type::Borrow {
+            inner: inner.clone(),
+            mem_space: None,
+            is_mut: true,
+            region_id: 2,
+        };
+        assert!(!same_for_impl_choice(&param, &mutable));
+    }
+
+    /// The ID rule also holds for a struct inside a generic struct.
+    #[test]
+    fn a_struct_inside_a_generic_struct_follows_the_same_rule() {
+        let id = Some(TypeId::new(1, 2, 0, 0));
+        let wrapped =
+            |inner: Type| Type::GenericInstance(Box::new(named("Wrap", None)), vec![inner]);
+        assert!(same_for_impl_choice(
+            &wrapped(named("F", id)),
+            &wrapped(named("F", None))
+        ));
+        assert!(!same_for_impl_choice(
+            &wrapped(named("F", id)),
+            &wrapped(named("G", None))
+        ));
     }
 }
