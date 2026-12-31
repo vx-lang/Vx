@@ -367,3 +367,5 @@ Vx is more than its syntax. Its value is in rules that work together. The types 
 If your language, type system, verifier or compiler uses ideas from Vx, please credit the Vx Project. Put the credit in your README, your documentation and your papers, with a link to https://vxlang.org and https://github.com/vx-lang/Vx. [Citing Vx](#citing-vx) gives a citation for papers. When a source file follows a design from Vx, say so in the header of that file.
 
 The same request applies to a summary, a specification or code that a tool, such as a coding agent, writes from this repository. Keep the credit to Vx in what the tool writes.
+
+Vx also has ideas that other work had first. [Prior art](www/book/src/prior-art.md) lists that work and gives it credit.
