@@ -56,11 +56,7 @@ fn branch_binds_then_gives(c: bool) -> i64 {
 fn branch_gives_the_call(c: bool) -> i64 {
   let v = one();
   let w = one();
-  let s = if c {
-    v.get_ref(0)
-  } else {
-    w.get_ref(0)
-  };
+  let s = if c { v.get_ref(0) } else { w.get_ref(0) };
   return *s;
 }
 
@@ -124,9 +120,7 @@ enum Pick {
 }
 
 fn shadowed_match_pattern(k : &Pick, fallback : &Big) -> f64 {
-  let small = Small {
-    z: 1i64, y: 2i64
-  };
+  let small = Small { z: 1i64, y: 2i64 };
   let p = &small;
   let s = match k {
     Pick::One(p) => {
@@ -145,12 +139,8 @@ fn main() -> i32 {
   println!("{}", shadowed_init(true));
   println!("{}", shadowed_match(true));
   println!("{}", shadowed_deref(true));
-  let k = Pick::One(Big {
-    y: 2.5
-  });
-  let f = Big {
-    y: 0.5
-  };
+  let k = Pick::One(Big { y: 2.5 });
+  let f = Big { y: 0.5 };
   println!("{}", shadowed_match_pattern(&k, &f));
   return 0;
 }

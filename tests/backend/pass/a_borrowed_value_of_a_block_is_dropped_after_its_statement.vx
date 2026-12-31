@@ -24,9 +24,7 @@ impl Drop for Noisy {
 }
 
 fn noisy(id : i32) -> Noisy {
-  return Noisy {
-    id : id
-  };
+  return Noisy { id : id };
 }
 
 fn made(id : i32) -> Result<Noisy, i32> {

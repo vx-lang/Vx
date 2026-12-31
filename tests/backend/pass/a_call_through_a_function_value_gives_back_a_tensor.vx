@@ -62,9 +62,7 @@ fn main() -> i32 {
     t
   };
   println!("a closure: {}", sum(&apply_closure(c as |i32| -> Tensor<i32, [4]>, 4)));
-  let ops = Ops {
-    op : first_doubled
-  };
+  let ops = Ops { op : first_doubled };
   println!("a field: {}", sum(&(ops.op)(fill(5))));
   return 0;
 }

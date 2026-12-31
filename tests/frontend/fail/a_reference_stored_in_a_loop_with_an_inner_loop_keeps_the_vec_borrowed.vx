@@ -26,12 +26,8 @@ fn one() -> Vec<i64> {
 fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut g = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -41,9 +37,7 @@ fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
       g.r = v.get_ref(0);
       h.r = g.r;
     }
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
   }
   return total;
 }
@@ -52,15 +46,11 @@ fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
 fn a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
-    let mut g = Holder {
-      r : &zero
-    };
+    let mut g = Holder { r : &zero };
     for j in 0..2 {
       h.r = g.r;
       g.r = v.get_ref(0);

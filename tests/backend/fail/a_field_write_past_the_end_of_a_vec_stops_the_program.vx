@@ -23,9 +23,7 @@ struct Slot {
 
 fn main() -> i32 {
   let mut v = Vec<Slot>::new();
-  v.push(Slot {
-    n : 0
-  });
+  v.push(Slot { n : 0 });
   v[0].n = 5;
   println!("{}", v[0].n);
   v[1].n = 6;

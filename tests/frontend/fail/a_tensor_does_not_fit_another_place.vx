@@ -1,0 +1,82 @@
+//===- a_tensor_does_not_fit_another_place.vx -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor fits only a type that names its own memory and device. A memory name
+// means device 0, so `Memory::GPU_HBM` is not the memory of `Topology::GPU[1]`.
+// A topology name means its default memory. `Topology::Gpu` can also see
+// `Memory::Shared`, but a tensor there does not fit `Topology::Gpu`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory Shared {
+  within: Memory::HBM, capacity: 64 KiB, managed: explicit, scope: sm
+}
+Topology Gpu {
+  arch: nvptx64, memory: Memory::HBM,
+  visible: [Memory::HBM, Memory::Shared],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s
+}
+
+fn host() -> Tensor<f32, [4]> {
+  return Tensor<f32, [4]>::fill(1.0);
+}
+
+fn in_host_memory(t : Tensor<f32, [4], Memory::CPU_DRAM>) -> void {}
+
+fn in_npu_memory(t : Tensor<f32, [4], Memory::NPU_HBM>) -> void {}
+
+fn in_gpu_memory(t : Tensor<f32, [4], Memory::GPU_HBM>) -> void {}
+
+fn in_shared_memory(t : Tensor<f32, [4], Memory::Shared>) -> void {}
+
+fn on_gpu(t : Tensor<f32, [4], Topology::Gpu>) -> void {}
+
+fn writes(p : *mut f32 in Memory::HBM) -> void {}
+
+fn network_memory() -> void {
+  let a = Tensor<f32, [4]>::fill(1.0);
+  let b = Tensor<f32, [4]>::fill(1.0);
+  // CHECK: Error[E3003]{{.*}}'in_host_memory'. Expected Tensor<f32, [4], Memory::CPU_DRAM>, got Tensor<f32, [4], Memory::NIC_RAM>
+  in_host_memory(transfer(a, Memory::NIC_RAM));
+  // CHECK: Error[E3003]{{.*}}'in_npu_memory'. Expected Tensor<f32, [4], Memory::NPU_HBM>, got Tensor<f32, [4], Memory::NIC_RAM>
+  in_npu_memory(transfer(b, Memory::NIC_RAM));
+}
+
+fn second_gpu(t : Tensor<f32, [4], Topology::GPU[1]>) -> void {
+  // CHECK: Error[E3003]{{.*}}'in_gpu_memory'
+  in_gpu_memory(t);
+}
+
+// Both pointers point into one memory, so the error is about `*const`.
+fn read_only_pointer(p : *const f32 in Topology::Gpu) -> void {
+  // CHECK: Error[E3003]{{.*}}'writes'. Expected *mut f32 in Memory::HBM, got *const f32 in Topology::Gpu
+  writes(p);
+}
+
+fn default_memory_to_shared(t : Tensor<f32, [4], Topology::Gpu>) -> void {
+  // CHECK: Error[E3003]{{.*}}'in_shared_memory'. Expected Tensor<f32, [4], Memory::Shared>, got Tensor<f32, [4], Topology::Gpu>
+  in_shared_memory(t);
+}
+
+fn shared_to_default_memory(t : Tensor<f32, [4], Memory::Shared>) -> void {
+  // CHECK: Error[E3003]{{.*}}'on_gpu'. Expected Tensor<f32, [4], Topology::Gpu>, got Tensor<f32, [4], Memory::Shared>
+  on_gpu(t);
+}
+
+fn shared_variable() -> void {
+  // CHECK: Error[E3001]{{.*}}'s' is declared Tensor<f32, [4], Memory::Shared> but its initializer is Tensor<f32, [4], Topology::Gpu>
+  let s : Tensor<f32, [4], Memory::Shared> = transfer(host(), Topology::Gpu);
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -126,6 +126,6 @@ fn main() -> i32 {
 // carrying the kernel name, its topology id, the topology's name, the trip of its parallel loop,
 // and the function and the source line of the loop -- the ABI a worker reads.
 // LLVM: llvm.func {{(hidden )?}}@vx_plugin_dispatch_async(!llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i64) -> i64
-// LLVM: llvm.mlir.global internal constant @[[K:[a-z0-9_]+]]_str("[[K]]\00abi=1\00topo=100\00toponame=NPU[0]\00launch=4\00function=main\00source={{.*}}ane_conv.vx:{{[0-9]+}}\00")
+// LLVM: llvm.mlir.global internal constant @[[K:[a-z0-9_]+]]_str("[[K]]\00abi=1\00topo=100\00toponame=NPU[0]\00launch=4\00host_split=1\00function=main\00source={{.*}}ane_conv.vx:{{[0-9]+}}\00")
 // LLVM: llvm.call @vx_plugin_dispatch_async(
 // LLVM: llvm.func {{(hidden )?}}@[[K]](

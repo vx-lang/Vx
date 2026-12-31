@@ -37,10 +37,7 @@ fn first(v : &Vec<i64>, k : i32) -> i64 {
 fn make() -> S {
   let mut x = Vec<i64>::new();
   x.push(1);
-  return S {
-    x : x,
-    y : Vec<i64>::new()
-  };
+  return S { x : x, y : Vec<i64>::new() };
 }
 
 impl S {
@@ -85,12 +82,10 @@ fn a_mut_borrow_of_the_struct() -> void {
   println!("{}", ax.len());
 }
 
-// CHECK: Error[E4007] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
 fn a_struct_that_holds_the_borrow() -> void {
   let a = make();
-  let h = Holder {
-    r : &a
-  };
+  let h = Holder { r : &a };
   let ax = a.x;
   println!("{} {}", ax.len(), h.r.x.len());
 }
@@ -129,14 +124,11 @@ fn the_receiver_of_the_call() -> void {
 }
 
 // A field of the result of the call is read: the argument is still checked.
-// CHECK: Error[E4007] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
+// CHECK: Error[E4007] {{.*}}:[[@LINE+6]]:{{[0-9]+}}: `a.x` is moved while it is borrowed, and the borrow is used after the move
 fn an_argument_of_a_call_whose_field_is_read() -> void {
   let mut v = Vec<S>::new();
   v.push(make());
-  let a = S {
-    x : Vec<i64>::new(),
-    y : Vec<i64>::new()
-  };
+  let a = S { x : Vec<i64>::new(), y : Vec<i64>::new() };
   let pb = &a;
   let n = v.get_ref(take(a.x) - 1).y.len();
   println!("{} {}", n, pb.x.len());

@@ -204,7 +204,7 @@ fn only_scratch_drops_after(stmts: &[Statement], idx: usize) -> bool {
     stmts[idx + 1..].iter().all(|s| match s {
         Statement::Drop(d) => stmts[..idx]
             .iter()
-            .any(|p| matches!(p, Statement::LetDecl(l) if l.name == d.name)),
+            .any(|p| matches!(p, Statement::LetDecl(l) if d.frees_the_local_of(l))),
         _ => false,
     })
 }

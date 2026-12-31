@@ -106,7 +106,14 @@ fn open(n : i64) -> Option<Conn> {
     return Option<Conn>::None;
   }
   return Option<Conn>::Some(Conn {
-    id : n, f1 : 0, f2 : 0, f3 : 0, f4 : 0, f5 : 0, f6 : 0, f7 : 0
+    id : n,
+    f1 : 0,
+    f2 : 0,
+    f3 : 0,
+    f4 : 0,
+    f5 : 0,
+    f6 : 0,
+    f7 : 0
   });
 }
 

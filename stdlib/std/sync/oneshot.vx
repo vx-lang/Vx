@@ -10,6 +10,7 @@
 // It is a `channel` with room for one value. The `send` of a `OneshotSender` takes the sender by
 // value, so the type allows only one `send`. That `send` never waits: the one slot is free.
 //===----------------------------------------------------------------------===//
+import core::cell;
 import core::marker;
 import core::panic;
 import core::result;
@@ -38,11 +39,7 @@ impl<T> HostOnly for OneshotReceiver<T> {}
 /// A channel for one value.
 pub fn oneshot<T : Send + Owned>(at : Caller) -> (OneshotSender<T>, OneshotReceiver<T>) {
   let (tx, rx) = channel<T>(1, at);
-  return (OneshotSender<T> {
-    end : tx
-  }, OneshotReceiver<T> {
-    end : rx
-  });
+  return (OneshotSender<T> { end : tx }, OneshotReceiver<T> { end : rx });
 }
 
 impl<T>
@@ -53,13 +50,16 @@ OneshotSender<T> {
     let words = self.end.words;
     if word(words, RECEIVER).load(AtomicOrdering::SeqCst) == 0 {
       return Result<void, SendError<T>>::Err(SendError<T> {
-        value : v, cancelled : false, timed_out : false
+        value : v,
+        cancelled : false,
+        timed_out : false
       });
     }
     // The send number 0 of the channel, and slot 0, which is free.
     word(words, SENDS).store(1, AtomicOrdering::Relaxed);
     let data = self.end.data;
-    unsafe { data[0] = v; }
+    let place = slot_at(data, 0);
+    unsafe { place[0] = v; }
     word(words, SLOTS).store(1, AtomicOrdering::Release);
     notify(words);
     return Result<void, SendError<T>>::Ok();

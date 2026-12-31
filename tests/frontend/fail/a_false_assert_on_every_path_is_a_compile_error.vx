@@ -35,6 +35,11 @@ fn in_the_only_arm(x : i32) -> i32 {
   return 0;
 }
 
-fn main(argc : i32) -> i32 {
+fn run(argc : i32) -> i32 {
   return in_the_body() + in_a_branch_that_runs() + in_the_only_arm(argc);
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

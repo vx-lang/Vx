@@ -1,0 +1,22 @@
+// `q4.p` is a `&mut` reference, and `set` takes `&mut self` and a `&i64`. The program calls
+// `q4.set(q4.p)`. The argument reborrows through `q4` while `set` changes `q4`.
+//
+// RUST: E0502
+// VX: E4003
+struct M {
+  p : &mut i64,
+  n : i64,
+}
+
+impl M {
+  fn set(self : &mut Self, x : &i64) -> void {
+    self.n = *x;
+  }
+}
+
+fn main() -> i32 {
+  let mut x1 = 8i64;
+  let mut q4 = M { p : &mut x1, n : 0i64 };
+  q4.set(q4.p);
+  return 0;
+}

@@ -15,6 +15,7 @@
 //
 // The word `RECEIVER` of the channel counts the `WorkReceiver`s that are not dropped.
 //===----------------------------------------------------------------------===//
+import core::cell;
 import core::clone;
 import core::marker;
 import core::mem;
@@ -31,7 +32,7 @@ import std::time;
 /// one `WorkReceiver`.
 pub struct WorkReceiver<T> {
   words : *mut AtomicI64,
-  data : *mut T,
+  data : *mut SharedCell<T>,
   cap : i64,
   // The line that made the work queue, for the deadlock report.
   made : Location,
@@ -46,7 +47,10 @@ impl<T> ReceiverOfAChannel for WorkReceiver<T> {}
 pub fn work_queue<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, WorkReceiver<T>) {
   let (tx, rx) = channel<T>(n, at);
   let r = WorkReceiver<T> {
-    words : rx.words, data : rx.data, cap : rx.cap, made : rx.made
+    words : rx.words,
+    data : rx.data,
+    cap : rx.cap,
+    made : rx.made
   };
   // The `WorkReceiver` takes over the end that `rx` holds.
   forget(rx);
@@ -175,7 +179,10 @@ impl<T> Clone for WorkReceiver<T> {
     word(self.words, RECEIVER).fetch_add(1, AtomicOrdering::SeqCst);
     word(self.words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
     return WorkReceiver<T> {
-      words : self.words, data : self.data, cap : self.cap, made : self.made
+      words : self.words,
+      data : self.data,
+      cap : self.cap,
+      made : self.made
     };
   }
 }

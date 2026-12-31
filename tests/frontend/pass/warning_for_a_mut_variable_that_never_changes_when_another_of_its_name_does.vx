@@ -1,0 +1,64 @@
+//===- warning_for_a_mut_variable_that_never_changes_when_another_of_its_name_does.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let mut` variable that never changes gets W1004, also when another variable of its name
+// changes. A task that takes a variable works on its own copy. A change of the copy is a change
+// of the variable, and the copy gets no W1004 of its own at the `spawn`.
+//
+// RUN: vxc %s --action print-ast 2>&1 | grep -o 'Warning\[W1004\].*' | LC_ALL=C sort | FileCheck %s --implicit-check-not=W1004
+
+fn an_inner_variable_changes(v : i32) -> i32 {
+  // CHECK: Warning[W1004] at {{.*}}.vx:[[@LINE+1]]:3: `x` is declared `mut`
+  let mut x = v;
+  if v > 0 {
+    let mut x = 2;
+    x = x + v;
+    return x;
+  }
+  return x;
+}
+
+fn an_outer_variable_changes(v : i32) -> i32 {
+  let mut y = v;
+  if v > 0 {
+    // CHECK: Warning[W1004] at {{.*}}.vx:[[@LINE+1]]:5: `y` is declared `mut`
+    let mut y = 2;
+    return y + v;
+  }
+  y = y + 1;
+  return y;
+}
+
+fn a_task_changes_the_variable_that_it_takes(go : bool) -> void {
+  tasks {
+    if go {
+      let mut b = Tensor<f32, [4]>::fill(2.0);
+      spawn {
+        b[0] = 3.0;
+        println!("b {}", b[0]);
+      };
+    }
+  };
+}
+
+fn a_task_reads_the_variable_that_it_takes(go : bool) -> void {
+  tasks {
+    if go {
+      // CHECK: Warning[W1004] at {{.*}}.vx:[[@LINE+1]]:7: `c` is declared `mut`
+      let mut c = Tensor<f32, [4]>::fill(2.0);
+      spawn {
+        println!("c {}", c[0]);
+      };
+    }
+  };
+}
+
+fn main() -> i32 {
+  a_task_changes_the_variable_that_it_takes(true);
+  a_task_reads_the_variable_that_it_takes(true);
+  return an_inner_variable_changes(1) + an_outer_variable_changes(1);
+}

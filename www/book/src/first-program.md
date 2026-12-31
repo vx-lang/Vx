@@ -44,6 +44,37 @@ fn main() -> i32 {
 }
 ```
 
+## What `main` can take
+
+`main` has three forms, and each one returns an `i32`:
+
+| Form | What the program gets |
+| --- | --- |
+| `fn main() -> i32` | Nothing. It can compute and print. |
+| `fn main(root : Root) -> i32` | Its rights, in `root`. |
+| `fn main(root : Root, args : Vec<String>) -> i32` | Its rights, and the words of its command line. |
+
+A right lets code use the operating system. `root.files` is the right to open files,
+`root.network` the right to open connections, and `root.env` the right to read environment
+variables. A function can use a right only when its caller gives it the right, so the parameters
+of a function show what it can do. [Files, input and time](files-input-time.md) shows each right.
+`print!` and `println!` need no right, so this chapter uses the first form.
+
+`args` holds each word of the command line. Usually the first word is the name of the program,
+but whoever starts the program chooses each word. A word that is not UTF-8 text stops the program
+before `main` runs. A program that does not read its command line takes only `root`, and such a
+word does not stop it.
+
+```rust
+fn main(_root : Root, args : Vec<String>) -> i32 {
+    println!("{} words", args.len());
+    return 0;
+}
+```
+
+A `main` without a `Root` takes no parameters. Vx has no global function such as Rust's
+`std::env::args()`, so a program reads its command line only through `args`.
+
 ## Compiling ahead of time
 
 The JIT is convenient for iterating. For anything you intend to keep, write the program to a file

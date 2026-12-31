@@ -675,7 +675,9 @@ pub enum DiagnosticCode {
     E5001,
     /// An operation that only an `unsafe` block allows, outside one. An access through a raw
     /// pointer, `*p`, `p[i]`, `p.field` or a method call `p.f()`, is one: the compiler cannot
-    /// know that the value is still at the address. So is `assume`.
+    /// know that the value is still at the address. So is `assume`, and so is a cast from a
+    /// `*const` pointer to a `*mut` pointer, because a `*const T` can point to memory that a `&`
+    /// borrow keeps unchanged.
     E5002,
     /// Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or
     /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or
@@ -1060,6 +1062,10 @@ pub enum DiagnosticCode {
     /// the function. So the clause tells it that the call changes the tensor, and another task
     /// may then use the tensor only in atomic operations.
     E8021,
+    /// An `old(..)` that the prover cannot read. `old(p)` is the parameter `p` as it was where
+    /// the function starts, so only an `ensures` can use it. It takes the name of one parameter,
+    /// and the prover reads it only as an integer, such as `old(c).n` for a field `n : i32`.
+    E8022,
     /// A branch, a division, a shift amount or an index depends on a secret value. The time of
     /// each of these can depend on the value, so the time can show the secret. A value is secret
     /// when it comes from the field of a `Secret<T>` or a `Choice`, also through local variables.

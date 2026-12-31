@@ -1251,11 +1251,7 @@ impl Session {
   }
 
   fn bool_node(self : &mut Session, v : bool) -> i32 {
-    return self.node(T_BOOL, 0, -1, -1, -1, if v {
-      1
-    } else {
-      0
-    }, 0);
+    return self.node(T_BOOL, 0, -1, -1, -1, if v { 1 } else { 0 }, 0);
   }
 
   // The value of the Int constant `t`.
@@ -1306,11 +1302,7 @@ impl Session {
       let order = self.num(a).cmp(&self.num(b));
       return self.bool_node(order == Ordering::Less || (!strict && order == Ordering::Equal));
     }
-    return self.node2(if strict {
-      T_LT
-    } else {
-      T_LE
-    }, 0, a, b);
+    return self.node2(if strict { T_LT } else { T_LE }, 0, a, b);
   }
 
   // `a = b`, for two terms of the same sort.
@@ -1892,11 +1884,7 @@ impl Session {
       let kv = self.num(k);
       if self.is_num(a) && !kv.is_zero() {
         let av = self.num(a);
-        let v = if op == T_MOD {
-          av.rem_euclid(&kv)
-        } else {
-          av.div_euclid(&kv)
-        };
+        let v = if op == T_MOD { av.rem_euclid(&kv) } else { av.div_euclid(&kv) };
         return self.num_node(v);
       }
       return self.node2(op, INT, a, k);
@@ -2508,11 +2496,7 @@ impl Session {
     let mut now = Vec<i32>::new();
     for i in 0..self.sat.num_assigned() {
       let l = self.sat.assigned(i);
-      let v = if l > 0 {
-        l
-      } else {
-        -l
-      };
+      let v = if l > 0 { l } else { -l };
       if v < self.var_atom.len() && self.var_atom.get(v) >= 0 {
         now.push(l);
       }
@@ -2529,11 +2513,7 @@ impl Session {
     self.changed_rows.clear();
     for k in same..now.len() {
       let l = now.get(k);
-      let v = if l > 0 {
-        l
-      } else {
-        -l
-      };
+      let v = if l > 0 { l } else { -l };
       let i = self.var_atom.get(v);
       let row = self.atom_row.get(i);
       let b = self.atom_bound_of(i);
@@ -2654,11 +2634,7 @@ impl Session {
             if !seen.get(a) {
               seen.set(a, true);
               let v = self.atom_var.get(a);
-              clause.push(if self.lia.cert_is_upper(n, i) {
-                -v
-              } else {
-                v
-              });
+              clause.push(if self.lia.cert_is_upper(n, i) { -v } else { v });
             }
           }
         }
@@ -2696,11 +2672,7 @@ impl Session {
           } else {
             out.push(32u8);
             let v = self.atom_var.get(self.lia.cert_reason(n, i));
-            put_int(&mut out, if self.lia.cert_is_upper(n, i) {
-              v
-            } else {
-              -v
-            });
+            put_int(&mut out, if self.lia.cert_is_upper(n, i) { v } else { -v });
           }
           out.push(41u8);
         }
@@ -2768,16 +2740,8 @@ impl Session {
       end_b = j + self.sum_count.get(b);
     }
     while i < end_a || j < end_b {
-      let va = if i < end_a {
-        self.sum_var.get(i)
-      } else {
-        2147483647
-      };
-      let vb = if j < end_b {
-        self.sum_var.get(j)
-      } else {
-        2147483647
-      };
+      let va = if i < end_a { self.sum_var.get(i) } else { 2147483647 };
+      let vb = if j < end_b { self.sum_var.get(j) } else { 2147483647 };
       if va < vb {
         let x = self.sum_coeff.get_ref(i).mul(ka);
         if !x.is_zero() {
@@ -2873,11 +2837,7 @@ impl Session {
           q = self.quotient_by_sum(sa, sd);
         }
       }
-      s = self.var_sum(if k == T_DIV {
-        q
-      } else {
-        q + 1
-      });
+      s = self.var_sum(if k == T_DIV { q } else { q + 1 });
     } else if k == T_ITE {
       s = self.int_ite(t);
     } else if k == T_APPLY {
@@ -2996,16 +2956,8 @@ impl Session {
   // product keeps `a` and `b` in this order, so its lemmas come in the order of the query.
   fn product(self : &mut Session, a : i32, b : i32) -> i32 {
     let swap = self.sum_before(b, a);
-    let first = if swap {
-      b
-    } else {
-      a
-    };
-    let second = if swap {
-      a
-    } else {
-      b
-    };
+    let first = if swap { b } else { a };
+    let second = if swap { a } else { b };
     let mut key = self.full_key(first);
     key.push_ascii(42u8);
     key.push_str(&self.full_key(second));
@@ -3573,11 +3525,7 @@ impl Session {
           let c = self.atom_term_coeff.get_ref(j).clone();
           let room = b.sub(&rest);
           let high = at_most != c.is_negative();
-          let v = if high {
-            floor_div(&room, &c)
-          } else {
-            floor_div(&room.negate(), &c).negate()
-          };
+          let v = if high { floor_div(&room, &c) } else { floor_div(&room.negate(), &c).negate() };
           if high {
             if !self.var_has_high.get(x) || v.cmp(self.var_high.get_ref(x)) == Ordering::Less {
               self.var_has_high.set(x, true);
@@ -3634,11 +3582,7 @@ impl Session {
       let c = self.sum_coeff.get_ref(i);
       // A positive coefficient takes the bound of the same side, and a negative one the other.
       let same = !c.is_negative();
-      let use_high = if same {
-        high
-      } else {
-        !high
-      };
+      let use_high = if same { high } else { !high };
       if use_high {
         if !self.var_has_high.get(x) {
           return false;
@@ -3698,11 +3642,7 @@ impl Session {
     } else {
       -self.le_literal(sb, t)
     };
-    let le = if case <= 2 {
-      -self.le_literal(e, &c.sub(&one))
-    } else {
-      self.le_literal(e, &c)
-    };
+    let le = if case <= 2 { -self.le_literal(e, &c.sub(&one)) } else { self.le_literal(e, &c) };
     let mut clause = Vec<i32>::new();
     clause.push(la);
     clause.push(lb);
@@ -3760,31 +3700,11 @@ impl Session {
           let ve = self.sum_value(self.prod_b.get(j));
           let vq = self.lia.value(self.prod_var.get(j)).numerator();
           for w in 0..2 {
-            let u = if w == 0 {
-              sign_to(&va, &vc)
-            } else {
-              sign_to(&va, &ve)
-            };
-            let v = if w == 0 {
-              sign_to(&vb, &ve)
-            } else {
-              sign_to(&vb, &vc)
-            };
-            let same = if u * v == 1 {
-              vq.clone()
-            } else {
-              vq.negate()
-            };
-            let sx = if w == 0 {
-              self.prod_a.get(j)
-            } else {
-              self.prod_b.get(j)
-            };
-            let sy = if w == 0 {
-              self.prod_b.get(j)
-            } else {
-              self.prod_a.get(j)
-            };
+            let u = if w == 0 { sign_to(&va, &vc) } else { sign_to(&va, &ve) };
+            let v = if w == 0 { sign_to(&vb, &ve) } else { sign_to(&vb, &vc) };
+            let same = if u * v == 1 { vq.clone() } else { vq.negate() };
+            let sx = if w == 0 { self.prod_a.get(j) } else { self.prod_b.get(j) };
+            let sy = if w == 0 { self.prod_b.get(j) } else { self.prod_a.get(j) };
             if u != 0 && v != 0 && vp.cmp(&same) != Ordering::Equal {
               let sa = self.prod_a.get(i);
               let sb = self.prod_b.get(i);
@@ -3909,16 +3829,8 @@ impl Session {
     let sb = self.prod_b.get(i);
     let sc = self.prod_a.get(j);
     let se = self.prod_b.get(j);
-    let sx = if w == 0 {
-      sc
-    } else {
-      se
-    };
-    let sy = if w == 0 {
-      se
-    } else {
-      sc
-    };
+    let sx = if w == 0 { sc } else { se };
+    let sy = if w == 0 { se } else { sc };
     let p = self.prod_var.get(i);
     let q = self.prod_var.get(j);
     let sp = self.var_sum(p);
@@ -3926,21 +3838,9 @@ impl Session {
     let one = BigInt::from_i64(1i64);
     let minus_one = one.negate();
     let zero = BigInt::zero();
-    let ku = if u == 1 {
-      minus_one.clone()
-    } else {
-      one.clone()
-    };
-    let kv = if v == 1 {
-      minus_one.clone()
-    } else {
-      one.clone()
-    };
-    let kuv = if u * v == 1 {
-      minus_one.clone()
-    } else {
-      one.clone()
-    };
+    let ku = if u == 1 { minus_one.clone() } else { one.clone() };
+    let kv = if v == 1 { minus_one.clone() } else { one.clone() };
+    let kuv = if u * v == 1 { minus_one.clone() } else { one.clone() };
     let d = self.combine(sa, &one, sx, &ku);
     let f = self.combine(sb, &one, sy, &kv);
     let g = self.combine(sp, &one, sq, &kuv);
@@ -4104,11 +4004,7 @@ impl Session {
     for i in first..(first + n) {
       vars.push(self.sum_var.get(i));
       let c = self.sum_coeff.get_ref(i).div_euclid(&g);
-      coeffs.push(if flip {
-        c.negate()
-      } else {
-        c
-      });
+      coeffs.push(if flip { c.negate() } else { c });
     }
     // `g > 0`, so this rounds down.
     let b = bound.div_euclid(&g);
@@ -4245,11 +4141,7 @@ impl Session {
     }
     let at = self.blast(t);
     let l = self.bits.get(at);
-    self.lits.push(if neg {
-      -l
-    } else {
-      l
-    });
+    self.lits.push(if neg { -l } else { l });
   }
 
   fn is_constant(self : &Session, t : i32) -> bool {
@@ -4452,11 +4344,7 @@ impl Session {
   // atom has it.
   fn int_value(self : &Session, t : i32) -> BigInt {
     let n = self.param(t, 0);
-    let v = if n < self.name_var.len() {
-      self.name_var.get(n)
-    } else {
-      -1
-    };
+    let v = if n < self.name_var.len() { self.name_var.get(n) } else { -1 };
     if v < 0 || !self.lia_model_ok {
       return BigInt::zero();
     }
@@ -4470,11 +4358,7 @@ impl Session {
     if n < self.fixed.len() && self.fixed.get(n) != -1 {
       return self.fixed_bit(self.fixed.get(n), i);
     }
-    let at = if t < self.memo.len() {
-      self.memo.get(t)
-    } else {
-      -1
-    };
+    let at = if t < self.memo.len() { self.memo.get(t) } else { -1 };
     if at < 0 {
       return false;
     }
@@ -4566,16 +4450,8 @@ impl Session {
       return TRUE_LIT;
     }
     let negated = (a < 0) != (b < 0);
-    let va = if a < 0 {
-      -a
-    } else {
-      a
-    };
-    let vb = if b < 0 {
-      -b
-    } else {
-      b
-    };
+    let va = if a < 0 { -a } else { a };
+    let vb = if b < 0 { -b } else { b };
     let x = min(va, vb);
     let y = max(va, vb);
     let key = pair_key(x, y);
@@ -4676,11 +4552,7 @@ impl Session {
   // they start. `k` is T_BVSHL, T_BVLSHR or T_BVASHR. The gates follow the rule for shifts at the
   // top of this file: one stage for each `j` with `2^j < w`, then the `ite` gates of `big`.
   fn shift_bits(self : &mut Session, xa : i32, sa : i32, w : i32, k : i32) -> i32 {
-    let fill = if k == T_BVASHR {
-      self.bits.get(xa + w - 1)
-    } else {
-      FALSE_LIT
-    };
+    let fill = if k == T_BVASHR { self.bits.get(xa + w - 1) } else { FALSE_LIT };
     let mut stage = xa;
     let mut j = 0;
     let mut d = 1;
@@ -4688,16 +4560,8 @@ impl Session {
       let c = self.bits.get(sa + j);
       let next = self.bits.len();
       for i in 0..w {
-        let from = if k == T_BVSHL {
-          i - d
-        } else {
-          i + d
-        };
-        let moved = if from < 0 || from >= w {
-          fill
-        } else {
-          self.bits.get(stage + from)
-        };
+        let from = if k == T_BVSHL { i - d } else { i + d };
+        let moved = if from < 0 || from >= w { fill } else { self.bits.get(stage + from) };
         let kept = self.bits.get(stage + i);
         let r = self.ite_gate(c, moved, kept);
         self.bits.push(r);
@@ -4751,35 +4615,15 @@ impl Session {
     let a0 = self.arg(t, 0);
     let a1 = self.arg(t, 1);
     let a2 = self.arg(t, 2);
-    let sa = if a0 >= 0 {
-      self.blast(a0)
-    } else {
-      -1
-    };
-    let sb = if a1 >= 0 {
-      self.blast(a1)
-    } else {
-      -1
-    };
-    let sc = if a2 >= 0 {
-      self.blast(a2)
-    } else {
-      -1
-    };
-    let wa = if a0 >= 0 {
-      self.width(a0)
-    } else {
-      0
-    };
+    let sa = if a0 >= 0 { self.blast(a0) } else { -1 };
+    let sb = if a1 >= 0 { self.blast(a1) } else { -1 };
+    let sc = if a2 >= 0 { self.blast(a2) } else { -1 };
+    let wa = if a0 >= 0 { self.width(a0) } else { 0 };
     let p = self.param(t, 0);
     let q = self.param(t, 1);
     let mut start = self.bits.len();
     if k == T_NAME {
-      let n = if w == 0 {
-        1
-      } else {
-        w
-      };
+      let n = if w == 0 { 1 } else { w };
       let f = self.fixed.get(p);
       for i in 0..n {
         if f == -1 {
@@ -4792,18 +4636,10 @@ impl Session {
         }
       }
     } else if k == T_BOOL {
-      self.bits.push(if p == 1 {
-        TRUE_LIT
-      } else {
-        FALSE_LIT
-      });
+      self.bits.push(if p == 1 { TRUE_LIT } else { FALSE_LIT });
     } else if k == T_BITS {
       for i in 0..w {
-        self.bits.push(if self.const_bits.get(p + i) == 1i8 {
-          TRUE_LIT
-        } else {
-          FALSE_LIT
-        });
+        self.bits.push(if self.const_bits.get(p + i) == 1i8 { TRUE_LIT } else { FALSE_LIT });
       }
     } else if k == T_NOT {
       let x = self.bits.get(sa);
@@ -4833,11 +4669,7 @@ impl Session {
       }
       self.bits.push(r);
     } else if k == T_ITE {
-      let n = if w == 0 {
-        1
-      } else {
-        w
-      };
+      let n = if w == 0 { 1 } else { w };
       let c = self.bits.get(sa);
       for i in 0..n {
         let x = self.bits.get(sb + i);
@@ -4910,11 +4742,7 @@ impl Session {
       start = sa + q;
     } else if k == T_ZERO_EXTEND || k == T_SIGN_EXTEND {
       self.copy_bits(sa, wa);
-      let fill = if k == T_ZERO_EXTEND {
-        FALSE_LIT
-      } else {
-        self.bits.get(sa + wa - 1)
-      };
+      let fill = if k == T_ZERO_EXTEND { FALSE_LIT } else { self.bits.get(sa + wa - 1) };
       for _i in 0..p {
         self.bits.push(fill);
       }
@@ -4925,11 +4753,7 @@ impl Session {
     } else if k == T_ROTATE_LEFT || k == T_ROTATE_RIGHT {
       // Bit i of a rotation to the left by p is bit i - p of x.
       for i in 0..w {
-        let from = if k == T_ROTATE_LEFT {
-          (i - p + w) % w
-        } else {
-          (i + p) % w
-        };
+        let from = if k == T_ROTATE_LEFT { (i - p + w) % w } else { (i + p) % w };
         let x = self.bits.get(sa + from);
         self.bits.push(x);
       }

@@ -11,7 +11,7 @@
 // Default code generator only: the legacy one refuses a range index with an error message.
 //
 // REQUIRES: flat-codegen
-// EXPECT: 7 9 5 0 1 6 4 4 7 4 8 3 6
+// EXPECT: 7 9 5 0 1 6 4 4 4 54 7 4 8 3 6
 fn two_dimensions() -> f32 {
   let mut q = Tensor<f32, [4, 2]>::new();
   let mut r = q[1..3];
@@ -78,6 +78,37 @@ fn passed_to_a_function() -> f32 {
   return corner_sum(&q[1..3]);
 }
 
+// A function value reads the same range, not rows 0 and 1.
+fn call_on_range(f : fn(&Tensor<f32, [2, 3]>) -> f32, q : &Tensor<f32, [4, 3]>) -> f32 {
+  return f(&q[1..3]);
+}
+
+fn passed_through_a_function_value() -> f32 {
+  let mut q = Tensor<f32, [4, 3]>::new();
+  q[2][2] = 4.0;
+  return call_on_range(corner_sum, &q);
+}
+
+fn same_five(t : &Tensor<f32, [5]>) -> &Tensor<f32, [5]> {
+  return t;
+}
+
+// Row 1 of a `[2, 5]` tensor starts 20 bytes in, not at a multiple of 16. A vector read through
+// the returned reference must not assume 16-byte alignment, and must read row 1.
+fn vector_read_of_returned_row_reference() -> f32 {
+  let f : fn(&Tensor<f32, [5]>) -> &Tensor<f32, [5]> = same_five;
+  let mut m = Tensor<f32, [2, 5]>::fill(1.0);
+  m[1][0] = 10.0;
+  m[1][1] = 20.0;
+  m[1][2] = 30.0;
+  m[1][3] = 40.0;
+  m[1][4] = 50.0;
+  let mut out = Tensor<f32, [1, 4]>::new();
+  let r = f(&m[1]);
+  out[0] = r[0..4] + 2.0;
+  return out[0][0] + out[0][3];
+}
+
 // A range of a tensor with one dimension is a tensor, not a number.
 fn one_dimension() -> f32 {
   let mut v = Tensor<f32, [6]>::new();
@@ -138,6 +169,10 @@ fn main() -> i32 {
   print(declared_type() as i32);
   print!(" ");
   print(passed_to_a_function() as i32);
+  print!(" ");
+  print(passed_through_a_function_value() as i32);
+  print!(" ");
+  print(vector_read_of_returned_row_reference() as i32);
   print!(" ");
   print(one_dimension() as i32);
   print!(" ");

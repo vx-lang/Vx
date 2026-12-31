@@ -308,8 +308,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-            self.consteval
-                .add_facts(clauses.iter().map(|(c, _)| c.clone()));
+            self.add_facts(clauses.iter().map(|(c, _)| c.clone()));
             if comes_back && self.is_of_this_file(decl) {
                 goals.push(InvariantGoal {
                     type_name: shown_type(decl, &args),
@@ -486,18 +485,20 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The facts of the invariant for each value that the variable `name` holds. The checker
+    /// The facts of the invariant for each value that the variable `var` holds. The checker
     /// adds them after a call that can change the variable, and for the result of a call, because
-    /// each function of the file gives the invariant back.
-    pub(crate) fn assume_invariants_of(&mut self, name: &str) {
-        let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
+    /// each function of the file gives the invariant back. A variable whose scope ended gets no
+    /// facts.
+    pub(crate) fn assume_invariants_of_var(&mut self, var: &crate::hir::prover::Var) {
+        let root = IdentifierExpr {
+            local: var.local,
+            name: var.name.clone(),
+            span: Span::default(),
+        };
+        let Some(ty) = self.type_of_local(&root).cloned() else {
             return;
         };
-        let root = Expr::Identifier(IdentifierExpr {
-            local: None,
-            name: name.into(),
-            span: Span::default(),
-        });
+        let root = Expr::Identifier(root);
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         self.add_invariant_facts(places);
@@ -511,8 +512,7 @@ impl<'a> TypeChecker<'a> {
         {
             if self.invariant_facts_count(decl) {
                 let clauses = Self::modelled_invariant_clauses(decl, &args, &place);
-                self.consteval
-                    .add_facts(clauses.into_iter().map(|(c, _)| c));
+                self.add_facts(clauses.into_iter().map(|(c, _)| c));
             }
         }
     }
@@ -566,17 +566,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Whether the invariant of each value that `name` holds can be proved now. The invariant of
+    /// Whether the invariant of each value that `var` holds can be proved now. The invariant of
     /// a type of another file always holds here.
-    pub(crate) fn invariants_of_hold(&mut self, name: &str) -> bool {
-        let Some(ty) = self.lookup(name).map(|(t, _)| t.clone()) else {
+    pub(crate) fn invariants_of_hold(&mut self, var: &crate::hir::prover::Var) -> bool {
+        let root = var.as_use();
+        let Some(ty) = self.type_of_local(&root).cloned() else {
             return false;
         };
-        let root = Expr::Identifier(IdentifierExpr {
-            local: None,
-            name: name.into(),
-            span: Span::default(),
-        });
+        let root = Expr::Identifier(root);
         let mut places = Vec::new();
         self.invariant_places(root, &ty, Reach::Back, Purpose::Facts, 0, &mut places);
         if places.is_empty() || !places.iter().all(|p| self.invariant_facts_count(p.decl)) {
@@ -700,21 +697,16 @@ impl<'a> TypeChecker<'a> {
         let Some(captures) = self.mono.closure_captures_stack.last() else {
             return Vec::new();
         };
-        let mut names: Vec<&crate::symbol::Symbol> = captures.keys().collect();
-        names.sort();
+        // A variable of the body can hide a capture, so each capture is found by its ID.
+        let mut captures: Vec<_> = captures.iter().collect();
+        captures.sort_by(|a, b| a.1 .0.cmp(&b.1 .0));
         let mut out = Vec::new();
-        for name in names {
-            let Some((ty, _)) = self.lookup(name.as_ref()) else {
-                continue;
-            };
+        for (&local, (name, ty)) in captures {
             // The closure borrows a variable that its body changes `&mut`.
-            let reach = if self.changed_vars.contains(name.as_ref()) {
-                Reach::Back
-            } else {
-                Reach::Own
-            };
+            let changed = self.changed_vars.contains(&local);
+            let reach = if changed { Reach::Back } else { Reach::Own };
             let root = Expr::Identifier(IdentifierExpr {
-                local: None,
+                local: Some(local),
                 name: name.clone(),
                 span: Span::default(),
             });
@@ -895,7 +887,10 @@ fn const_parameter_value(decl: &StructDecl, param: usize, args: &[Type]) -> Expr
 
 /// `clause` with each field `self.f` replaced by the value of `f` in a struct literal.
 fn replace_fields(clause: &Expr, fields: &[(crate::symbol::Symbol, Expr)]) -> Expr {
-    let this: crate::symbol::Symbol = "self".into();
+    let this = crate::hir::prover::Var {
+        name: "self".into(),
+        local: None,
+    };
     fields.iter().fold(clause.clone(), |clause, (f, e)| {
         crate::hir::check::raw::substitute_field(&clause, &this, std::slice::from_ref(f), e)
     })

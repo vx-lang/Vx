@@ -25,16 +25,8 @@ fn main() -> i32 {
   let mask = 0b1111_0000u8;
   let neg = -0x2A;
   let hex_minus = 0x1E-5;
-  let half : i32 = if 1_000.5 == 1000.5 {
-    1
-  } else {
-    0
-  };
-  let same : i32 = if 0x10 == 16 {
-    1
-  } else {
-    0
-  };
+  let half : i32 = if 1_000.5 == 1000.5 { 1 } else { 0 };
+  let same : i32 = if 0x10 == 16 { 1 } else { 0 };
   print(hex);
   print(" ");
   print(bin);

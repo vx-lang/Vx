@@ -1,0 +1,29 @@
+//===- empty_array_with_a_capacity_of_2_to_the_61_minus_3_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean stops `Array.emptyWithCapacity c` when `8 * c + 24` overflows a `u64`, from `c = 2^61 - 3`.
+// Below that, the array works as an empty array. Lean can run out of memory for 2^61 - 4, but
+// the runtime reserves only a small part of the capacity.
+import lean_core::array;
+import lean_core::nat;
+
+fn push_one(capacity : u64) -> u64 {
+  let a = lean_mk_empty_array_with_capacity<i64>(&lean_uint64_to_nat(capacity));
+  return lean_array_push(a, 1i64).len();
+}
+
+fn main() -> i32 {
+  println!("2^40: size {}", push_one(1099511627776u64));
+  println!("2^61 - 4: size {}", push_one(2305843009213693948u64));
+  println!("2^61 - 3: size {}", push_one(2305843009213693949u64));
+  return 0;
+}
+
+// EXPECT: 2^40: size 1
+// EXPECT: 2^61 - 4: size 1
+// EXIT: -6
+// STDERR: panic: CowArray: Array.emptyWithCapacity of more than 2^61 - 4 elements

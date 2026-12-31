@@ -17,6 +17,9 @@ when writing Vx with Rust habits.
 - `const N : i64 = 4;` is a value known while compiling. The type is required.
 - `fn add(a : i64, b : i64) -> i64 { .. }`. Parameter and return types are required, and a
   function with no result returns `void`.
+- `fn main() -> i32` gets nothing. `fn main(root : Root) -> i32` gets the rights of the program,
+  and `fn main(root : Root, args : Vec<String>) -> i32` also gets its command line
+  ([Your first program](first-program.md#what-main-can-take)).
 - `struct Point { x : i64, y : i64 }`, built with `Point { x : 1, y : 2 }`. Directly before a
   block, as in the condition of an `if`, put a struct literal in parentheses:
   `if (Point { x : 1, y : 2 }).x > 0 { .. }`. There, `if ok {}` is a name and an empty block.
@@ -118,6 +121,9 @@ fn main() -> i32 {
 - `std::hash_map` (`HashMap<K, V>`: `insert`, `get`, `get_mut`, `get_or_insert`, `remove`,
   `contains_key`, `len`, `keys`, `values`) and `std::hash_set` (`HashSet<T>`: `insert`,
   `contains`, `remove`, `len`, `iter`). A key needs `Hash` and `Eq`.
+- `std::linked_list` (`LinkedList<T>`: `push_front`, `push_back`, `pop_front`, `pop_back`,
+  `iter`). A push gives a `ListRef<T>`, and `get`, `remove`, `insert_after` and
+  `move_to_front` take it in constant time.
 
 ## Three programs
 

@@ -7,11 +7,13 @@
 // CHECK: Error[E8001] {{.*}} Function '_a_pointer_in_a_field' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_the_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_a_struct_with_the_pointer' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_call_that_gets_a_const_pointer_to_the_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_range_of_elements' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_copy_of_a_tensor' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_closure_that_writes_through_the_pointer' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_closure_variable' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_call_that_read_the_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pointer_read_through_a_pointer' cannot prove postcondition
 // CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
 // CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
 // CHECK: Error[E8006] {{.*}} this call to '_needs_three' may not meet its precondition
@@ -35,8 +37,14 @@ fn _write_seven(p : *mut i64) -> void {
   unsafe { *p = 7i64; }
 }
 
-fn _write_seven_through(h : &Holder) -> void {
+fn _write_seven_through(h : &mut Holder) -> void {
   let q = h.p;
+  unsafe { *q = 7i64; }
+}
+
+// A write through a `*const` is an error, but the `*mut` that it points to can write.
+fn _write_seven_behind(p : *const *mut i64) -> void {
+  let q = unsafe { *p };
   unsafe { *q = 7i64; }
 }
 
@@ -88,9 +96,7 @@ ensures return == 3i64 {
 fn _a_pointer_in_a_field(v : &mut Vec<i64>) -> i64
 requires 0i32 < v.len()
 ensures return == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let h = Holder { p : v.as_mut_ptr() };
   v[0i32] = 3i64;
   unsafe { *h.p = 7i64; }
   return v[0i32];
@@ -108,11 +114,18 @@ ensures return == 3i64 {
 fn _a_call_that_gets_a_struct_with_the_pointer(v : &mut Vec<i64>) -> i64
 requires 0i32 < v.len()
 ensures return == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let mut h = Holder { p : v.as_mut_ptr() };
   v[0i32] = 3i64;
-  _write_seven_through(&h);
+  _write_seven_through(&mut h);
+  return v[0i32];
+}
+
+fn _a_call_that_gets_a_const_pointer_to_the_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  v[0i32] = 3i64;
+  _write_seven_behind((&p) as *const *mut i64);
   return v[0i32];
 }
 
@@ -176,6 +189,17 @@ ensures return == 1i64 {
   return 0i64;
 }
 
+// `unsafe { *q }` reads the `*mut` that `q` points to.
+fn _a_pointer_read_through_a_pointer(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 3i64 {
+  let p = v.as_mut_ptr();
+  let q = (&p) as *const *mut i64;
+  v[0i32] = 3i64;
+  _write_seven(unsafe { *q });
+  return v[0i32];
+}
+
 // The second pass of each loop below reads 7.
 fn _a_write_in_a_loop(v : &mut Vec<i64>) -> i32
 requires 0i32 < v.len() && v[0i32] == 3i64 {
@@ -199,12 +223,10 @@ requires 0i32 < v.len() && v[0i32] == 3i64 {
 
 fn _a_struct_in_a_loop(v : &mut Vec<i64>) -> i32
 requires 0i32 < v.len() && v[0i32] == 3i64 {
-  let h = Holder {
-    p : v.as_mut_ptr()
-  };
+  let mut h = Holder { p : v.as_mut_ptr() };
   for k in 0i32..2i32 {
     _needs_three(v[0i32]);
-    _write_seven_through(&h);
+    _write_seven_through(&mut h);
   }
   return 0i32;
 }
@@ -244,6 +266,32 @@ requires 0i32 < v.len() && v[0i32] == 3i64 {
   for k in 0i32..2i32 {
     _needs_three(v[0i32]);
     w(7i64);
+  }
+  return 0i32;
+}
+
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:5: this call to '_needs_three' may not meet
+fn _a_pointer_read_through_a_pointer_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  let q = (&p) as *const *mut i64;
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    _write_seven(unsafe { *q });
+  }
+  return 0i32;
+}
+
+// `&*q` is a `&*mut i64`, so `*r` is the pointer.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:5: this call to '_needs_three' may not meet
+fn _a_reference_to_the_pointer_in_a_loop(v : &mut Vec<i64>) -> i32
+requires 0i32 < v.len() && v[0i32] == 3i64 {
+  let p = v.as_mut_ptr();
+  let q = (&p) as *const *mut i64;
+  for k in 0i32..2i32 {
+    _needs_three(v[0i32]);
+    let r = unsafe { &*q };
+    _write_seven(*r);
   }
   return 0i32;
 }

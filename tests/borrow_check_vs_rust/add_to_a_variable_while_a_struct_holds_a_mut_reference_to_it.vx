@@ -10,9 +10,7 @@ struct Wrap {
 
 fn main() -> i32 {
   let mut x = 22i64;
-  let wrapper = Wrap {
-    w : &mut x
-  };
+  let wrapper = Wrap { w : &mut x };
   x += 1i64;
   *wrapper.w += 1i64;
   return 0;

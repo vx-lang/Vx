@@ -1,0 +1,42 @@
+//===- string_from_c_str_replaces_bytes_that_are_not_utf8.vx ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `String::from_c_str` and `push_c_str` copy a C string. A `String` holds only UTF-8 text, so
+// each byte that is not UTF-8 becomes U+FFFD, the 3 bytes 239 191 189. Text that is UTF-8 is
+// copied as it is.
+import std::string;
+import std::vec;
+
+/// The C string `c`, the byte 255, `!` and a NUL, which ends it.
+fn not_utf8() -> Vec<u8> {
+  let mut raw : Vec<u8> = Vec::new();
+  raw.push(99u8);
+  raw.push(255u8);
+  raw.push(33u8);
+  raw.push(0u8);
+  return raw;
+}
+
+fn main() -> i32 {
+  let raw = not_utf8();
+  let s = unsafe { String::from_c_str(raw.as_ptr() as *const i8) };
+  println!("from_c_str: {} has {} bytes", s, s.len());
+  println!("bytes 1 to 3: {} {} {}", s.byte(1), s.byte(2), s.byte(3));
+
+  let mut t = String::from_literal("ok ");
+  unsafe { t.push_c_str(raw.as_ptr() as *const i8) };
+  println!("push_c_str: {} has {} bytes", t, t.len());
+
+  let u = String::from_literal("café");
+  println!("UTF-8 text: {} has {} bytes", u, u.len());
+  return 0;
+}
+
+// EXPECT: from_c_str: c�! has 5 bytes
+// EXPECT: bytes 1 to 3: 239 191 189
+// EXPECT: push_c_str: ok c�! has 8 bytes
+// EXPECT: UTF-8 text: café has 5 bytes

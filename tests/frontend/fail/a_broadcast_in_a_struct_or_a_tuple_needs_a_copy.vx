@@ -36,10 +36,8 @@ struct Owner {
 fn owner_of_a_broadcast() -> f32 {
   let row = Tensor<f32, [4]>::fill(2.0);
   let wide = row.broadcast([3, 4]);
-  // CHECK: Error[E4011] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: this stores a view of `row` in the field `t`
-  let own = Owner {
-    t: wide
-  };
+  // CHECK: Error[E4011] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this stores a view of `row` in the field `t`
+  let own = Owner { t: wide };
   return own.t[2][3];
 }
 
@@ -48,33 +46,21 @@ fn main() -> i32 {
   let wide = row.broadcast([3, 4]);
   // A copy has its elements in one block, so these are fine.
   let copy = wide.clone();
-  let fine = Holder {
-    t: &copy
-  };
+  let fine = Holder { t: &copy };
   let fine_pair = (&copy, 2);
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+2]]:8: this is a broadcast, or a view made from one, and the field `t` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
-  let h = Holder {
-    t: &wide
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:23: this is a broadcast, or a view made from one, and the field `t` needs the elements of a tensor in one block of memory. A broadcast repeats its elements and does not copy them. Pass a copy, made with `.clone()`
+  let h = Holder { t: &wide };
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and a tuple needs the elements
   let p = (&wide, 1);
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `r` needs
-  let a = RowHolder {
-    r: &wide[1]
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `r` needs
+  let a = RowHolder { r: &wide[1] };
   // A literal inside a literal gets one error.
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+3]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `t` needs
-  let o = Outer {
-    inner: Holder {
-      t: &wide
-    }, n: 1
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `t` needs
+  let o = Outer { inner: Holder { t: &wide }, n: 1 };
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and a tuple needs
   let q = ((&wide, 1), 2);
-  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `v` needs
-  let b = Boxed {
-    v: &wide
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and the field `v` needs
+  let b = Boxed { v: &wide };
   println!("{} {} {} {} {} {} {} {}", fine.t[2][1], fine_pair.0[2][1], h.t[2][1], p.0[2][1], a.r[1], o.inner.t[2][1], q.0.0[2][1], b.v[2][1]);
   println!("{}", owner_of_a_broadcast());
   return 0;

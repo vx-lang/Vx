@@ -1,0 +1,90 @@
+//===- matmul_with_other_work_gets_no_label.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The label `kind=matmul` tells the runtime to call a matmul library in place of a whole `spawn`
+// region. So a region with other work, or with a matmul that may not run, must not have it. The
+// text for the runtime holds the label between `abi=` and `topo=`, and then the name of the
+// function that holds the region.
+//
+// RUN: vxc %s --emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --emit-llvm 2>&1 | FileCheck %s
+// CHECK-DAG: abi={{[0-9]+}}\00topo=500\00{{.*}}\00function=store_after\00
+// CHECK-DAG: abi={{[0-9]+}}\00topo=500\00{{.*}}\00function=loop_after\00
+// CHECK-DAG: abi={{[0-9]+}}\00topo=500\00{{.*}}\00function=only_if\00
+// CHECK-DAG: abi={{[0-9]+}}\00topo=500\00{{.*}}\00function=result\00
+// CHECK-DAG: abi={{[0-9]+}}\00kind=matmul\00roles=a:0,b:1,out:2\00outkind=buffer\00topo=500\00{{.*}}\00function=only_a_matmul\00
+// CHECK-DAG: abi={{[0-9]+}}\00kind=matmul\00roles=a:0,b:1,out:2\00outkind=slot\00topo=500\00{{.*}}\00function=new_tensor\00
+//
+// The GPU code generator cannot take a matmul, so a region with no label runs on the CPU. The
+// next check counts the warnings about that: exactly three regions get one. The warning does not
+// name the function. `result` also runs on the CPU, but a region that ends in a number it
+// computes gets no such warning.
+// RUN: vxc %s --emit-llvm 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not="runs on the CPU"
+// RUN: vxc %s --legacy-codegen --emit-llvm 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not="runs on the CPU"
+// WARN-COUNT-3: Warning: a GPU region runs on the CPU, because the GPU code generator cannot take the op 'linalg.matmul'.
+
+fn store_after(a : &Tensor<f32, [2, 2], Memory::GPU_HBM>, b : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  c : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  d : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::GPU[0]) {
+    matmul_into(c, a, b);
+    d[0][0] = 100.0;
+  }
+}
+
+fn loop_after(a : &Tensor<f32, [2, 2], Memory::GPU_HBM>, b : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  c : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::GPU[0]) {
+    matmul_into(c, a, b);
+    for i in 0..2 {
+      c[i][0] = c[i][0] + 10.0;
+    }
+  }
+}
+
+fn only_if(flag : bool, a : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  b : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  c : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::GPU[0]) {
+    if flag {
+      matmul_into(c, a, b);
+    }
+  }
+  return;
+}
+
+fn result(a : &Tensor<f32, [2, 2], Memory::GPU_HBM>, b : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  c : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>) -> void {
+  let r = spawn on(Topology::GPU[0]) {
+    matmul_into(c, a, b);
+    42
+  };
+  println!("{}", r);
+}
+
+fn only_a_matmul(a : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  b : &Tensor<f32, [2, 2], Memory::GPU_HBM>,
+  c : &mut Tensor<f32, [2, 2], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::GPU[0]) {
+    matmul_into(c, a, b);
+  }
+}
+
+// The region makes a new tensor for the product, and `c` gets it. The size is not known at compile
+// time, so the compiler adds checks of the size before it makes the tensor. They are not work of
+// the program, and a matmul library makes the tensor itself.
+fn new_tensor(
+  a : Tensor<f32, [?, ?], Memory::GPU_HBM>,
+  b : Tensor<f32, [?, ?], Memory::GPU_HBM>
+) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  let mut c = unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 3]) };
+  spawn on(Topology::GPU[0]) {
+    let t = a @ b;
+    c = t;
+  }
+  return c;
+}

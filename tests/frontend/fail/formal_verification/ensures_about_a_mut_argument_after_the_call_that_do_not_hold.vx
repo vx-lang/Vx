@@ -27,9 +27,7 @@ ensures c.n == c.cap {
 // `fill` can change `c.cap` too, so 5 is not known after the call.
 fn the_call_can_change_cap() -> i32
 ensures return == 5 {
-  let mut c = Counter {
-    n : 1, cap : 5
-  };
+  let mut c = Counter { n : 1, cap : 5 };
   fill(&mut c);
   return c.n;
 }

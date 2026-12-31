@@ -19,7 +19,7 @@ fn put(p : *mut i8, c : i8) -> i64 {
 }
 
 fn fresh() -> *mut i8 {
-  return "q" as *mut i8;
+  return unsafe { "q" as *mut i8 };
 }
 
 fn show(name : *const i8, s : *const i8) -> i32 {
@@ -48,7 +48,7 @@ fn main() -> i32 {
   print!("; ");
 
   let alias = comptime {
-    let a = "xy" as *mut i8;
+    let a = unsafe { "xy" as *mut i8 };
     let b = a;
     unsafe { b[0i64] = 65i8; }
     a as *const i8
@@ -56,7 +56,7 @@ fn main() -> i32 {
   show("alias", alias);
 
   let callee = comptime {
-    let a = "xy" as *mut i8;
+    let a = unsafe { "xy" as *mut i8 };
     put(a, 66i8);
     a as *const i8
   };
@@ -72,14 +72,14 @@ fn main() -> i32 {
 
   let min = comptime {
     let v : i64 = -9223372036854775807i64 - 1i64;
-    let buf = "                    " as *mut i8;
+    let buf = unsafe { "                    " as *mut i8 };
     unsafe { buf[v.write_decimal(buf, 0i64)] = 0i8; }
     buf as *const i8
   };
   show("min", min);
   let max = comptime {
     let v : i64 = 9223372036854775807i64;
-    let buf = "                    " as *mut i8;
+    let buf = unsafe { "                    " as *mut i8 };
     unsafe { buf[v.write_decimal(buf, 0i64)] = 0i8; }
     buf as *const i8
   };

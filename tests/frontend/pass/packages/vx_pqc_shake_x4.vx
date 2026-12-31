@@ -1,9 +1,11 @@
-// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // RUN: vxc -O2 --legacy-codegen --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 //
 // `vx_pqc::shake_x4` hashes four messages at once. Each of its four outputs must be the output
 // of the single SHAKE of `vx_pqc::sha3` for that message. The test of sha3.vx checks the single
-// SHAKE against NIST's vectors. The four messages of each test differ.
+// SHAKE against NIST's vectors. The four messages of each test differ. `--no-trusted-code vx_pqc`
+// stops the compile if the package has trusted code, such as an `unsafe` block, an `mlir!` block
+// or a C function.
 //
 // - Lengths: each message length from 0 bytes to 2 blocks and 9 bytes. Each output is 1 block
 //   and 37 bytes, so it needs a second block and ends with bytes that fill no whole lane.

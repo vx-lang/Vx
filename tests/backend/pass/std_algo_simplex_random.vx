@@ -57,7 +57,10 @@ fn random_problem(rng : &mut Random) -> Problem {
   let vars = 1 + rng.below(4);
   let count = 1 + rng.below(6);
   let mut p = Problem {
-    vars : vars, coeffs : Vec<i64>::new(), kinds : Vec<i32>::new(), bounds : Vec<i64>::new()
+    vars : vars,
+    coeffs : Vec<i64>::new(),
+    kinds : Vec<i32>::new(),
+    bounds : Vec<i64>::new()
   };
   for _c in 0..count {
     let mut any = false;
@@ -178,9 +181,7 @@ fn certificate_holds(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
 }
 
 fn main() -> i32 {
-  let mut rng = Random {
-    state : 12345u64
-  };
+  let mut rng = Random { state : 12345u64 };
   let mut sat_count = 0;
   let mut unsat_count = 0;
   let mut bad = 0;

@@ -12,7 +12,7 @@ fn main() -> i32 {
 // say "used by this program", because the program does not use these functions.
 // unused_functions_with_type_errors_in_the_standard_library.vx imports the same library as a
 // part of the standard library, where these errors stay hidden.
-// CHECK-DAG: Error[E2002] at {{.*}}library_with_type_errors.vx:30:10: in `calls_a_missing_function`, imported from `tests::modules::library_with_type_errors`: Undefined function 'missing_function'
-// CHECK-DAG: Error[E2002] at {{.*}}library_with_type_errors.vx:25:26: in `calls_wrong_field`, imported from `tests::modules::library_with_type_errors`: Undefined function 'no_such_function'
-// CHECK-DAG: Error at {{.*}}library_with_type_errors.vx:20:3: in `wrong_field`, imported from `tests::modules::library_with_type_errors`: Struct 'Point' has no field 'y'
+// CHECK-DAG: Error[E2002] at {{.*}}library_with_type_errors.vx:28:10: in `calls_a_missing_function`, imported from `tests::modules::library_with_type_errors`: Undefined function 'missing_function'
+// CHECK-DAG: Error[E2002] at {{.*}}library_with_type_errors.vx:23:26: in `calls_wrong_field`, imported from `tests::modules::library_with_type_errors`: Undefined function 'no_such_function'
+// CHECK-DAG: Error at {{.*}}library_with_type_errors.vx:18:3: in `wrong_field`, imported from `tests::modules::library_with_type_errors`: Struct 'Point' has no field 'y'
 // CHECK: 3 error(s) emitted

@@ -23,4 +23,5 @@ pub mod stack;
 pub(crate) mod task_threads;
 pub mod tasks;
 pub(crate) mod tsan;
+pub mod valgrind;
 pub mod wait;

@@ -9,33 +9,21 @@
 fn _a_number(x : i64, y : i64, k : bool) -> i64
 requires x == 1 && y == 1
 ensures return == 1 {
-  let v = if k {
-    x
-  } else {
-    y
-  };
+  let v = if k { x } else { y };
   return v;
 }
 
 fn _a_tensor(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
 requires a[0] == 1 && c[0] == 1
 ensures return == 1 {
-  let r = if k {
-    a
-  } else {
-    c
-  };
+  let r = if k { a } else { c };
   return r[0];
 }
 
 // The prover knows the condition of each branch.
 fn _a_condition(x : i64) -> i64
 ensures (x < 3 && return == 1) || (x >= 3 && return == 2) {
-  let v = if x < 3 {
-    1i64
-  } else {
-    2i64
-  };
+  let v = if x < 3 { 1i64 } else { 2i64 };
   return v;
 }
 
@@ -54,21 +42,13 @@ ensures return >= 0 && return <= 10 {
 fn _a_value_that_computes(x : i64) -> i64
 requires x >= 0 && x < 100
 ensures return >= 0 && return < 50 {
-  let v = if x % 2 == 0 {
-    x / 2
-  } else {
-    (x - 1) / 2
-  };
+  let v = if x % 2 == 0 { x / 2 } else { (x - 1) / 2 };
   return v;
 }
 
 fn _a_mutable_variable(x : i64) -> i64
 ensures return >= 1 {
-  let mut v = if x > 0 {
-    x
-  } else {
-    1i64
-  };
+  let mut v = if x > 0 { x } else { 1i64 };
   if v > 5 {
     v = 5;
   }
@@ -91,11 +71,7 @@ ensures return == 1 {
 // The new `x` hides the parameter `x`. The `x` in each branch is the parameter.
 fn _a_let_that_hides_a_parameter(x : i64) -> i64
 ensures x <= 5 || return == x {
-  let x = if x > 5 {
-    x
-  } else {
-    1i64
-  };
+  let x = if x > 5 { x } else { 1i64 };
   return x;
 }
 

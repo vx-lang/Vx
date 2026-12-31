@@ -1,0 +1,35 @@
+//===- a_const_generic_takes_the_value_of_a_variable_extent.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor type can name a variable as an extent, as `k` in `Tensor<i32, [k]>`. A call of a
+// function with a `const N` extent then gives `N` the value of `k`, as `sum_of<4>` would. The
+// body reads `N` in an expression and in a type.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sum 9, copy 4 5{{$}}
+
+fn sum_of<const N : i32>(t : &Tensor<i32, [N]>) -> i32 {
+  return t[0] + N;
+}
+
+// A new tensor of `N` elements, with the first element of `t` last. It gives its extent and its
+// element 3, which is the last one when `N` is 4.
+fn copy_of<const N : i32>(t : &Tensor<i32, [N]>) -> (i32, i32) {
+  let mut c = Tensor<i32, [N]>::new();
+  c[N - 1] = t[0];
+  return (c.extent(0), c[3]);
+}
+
+fn main() -> i32 {
+  let k = 4;
+  let mut v = Tensor<i32, [k]>::new();
+  v[0] = 5;
+  let c = copy_of(&v);
+  println!("sum {}, copy {} {}", sum_of(&v), c._0, c._1);
+  return 0;
+}

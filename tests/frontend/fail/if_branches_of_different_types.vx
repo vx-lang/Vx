@@ -36,35 +36,15 @@ fn main() -> i32 {
   let x : i32 = 1;
   let y : f32 = 2.0;
   let c = true;
-  let _n = if c {
-    x
-  } else {
-    y
-  };
-  let _t = if c {
-    a
-  } else {
-    b
-  };
-  let _s = if c {
-    make(3)
-  } else {
-    Color::Red
-  };
+  let _n = if c { x } else { y };
+  let _t = if c { a } else { b };
+  let _s = if c { make(3) } else { Color::Red };
   let e = Tensor<f32, [4]>::new();
   let d = Tensor<f32, [?]>::new([4]);
-  let _u = if c {
-    e
-  } else {
-    d
-  };
+  let _u = if c { e } else { d };
   let f = Tensor<f32, [4]>::new();
   let g = Tensor<f32, [?]>::new([4]);
-  let _v = if c {
-    g
-  } else {
-    f
-  };
+  let _v = if c { g } else { f };
   let _blue = Color::Blue;
   let _empty = Shape::Empty;
   return 0;

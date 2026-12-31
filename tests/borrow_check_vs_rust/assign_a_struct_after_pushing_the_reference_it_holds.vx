@@ -1,0 +1,26 @@
+// `q5.p` points at `x3`, and `get_p` returns `q.p`. The program pushes `get_p(&q5)` to `w4`. Then
+// it gives `q5` a new value while `w4` is in use. `w4` points at `x3`, not into `q5`.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn get_p(q : &R) -> &i64 {
+  return q.p;
+}
+
+fn main() -> i32 {
+  let mut x2 = 7i64;
+  let mut x3 = 3i64;
+  let mut q5 = R { p : &x3, n : 1i64 };
+  let mut w4 = Vec<&i64>::new();
+  w4.push(get_p(&q5));
+  q5 = R { p : &x2, n : 2i64 };
+  println!("{} {}", w4.len(), q5.n);
+  return 0;
+}

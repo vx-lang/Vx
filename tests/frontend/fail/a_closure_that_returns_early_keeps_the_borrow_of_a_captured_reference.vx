@@ -1,0 +1,68 @@
+//===- a_closure_that_returns_early_keeps_the_borrow_of_a_captured_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each closure frees the buffer that the captured `r` points into. Then it can `return` before
+// `r` gets a new value, and the code after the call reads `*r`. So the write is an error.
+
+import std::vec;
+
+fn replace_the_vector() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(41i64);
+  let z = 0i64;
+  let s = &z;
+  let mut r = v.get_ref(0);
+  let f = | c : bool | {
+    let mut w = Vec<i64>::new();
+    w.push(7i64);
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `v` is assigned while it is borrowed
+    v = w;
+    if c {
+      return 0i64;
+    }
+    r = s;
+    0i64
+  };
+  f(true);
+  return *r;
+}
+
+// The borrow comes from the previous pass of a loop in the closure.
+fn replace_through_a_reference_in_a_loop() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(41i64);
+  let z = 0i64;
+  let s = &z;
+  let mut r = &z;
+  let m = &mut v;
+  let f = | c : bool | {
+    let mut i = 0i64;
+    while i < 2i64 {
+      let mut w = Vec<i64>::new();
+      w.push(i);
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `*m` is assigned while it is borrowed
+      *m = w;
+      if c && i == 1i64 {
+        return 0i64;
+      }
+      r = m.get_ref(0);
+      i = i + 1i64;
+    }
+    r = s;
+    0i64
+  };
+  f(true);
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", replace_the_vector());
+  println!("{}", replace_through_a_reference_in_a_loop());
+  return 0;
+}

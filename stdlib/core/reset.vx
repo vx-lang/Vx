@@ -9,7 +9,8 @@
 // leave no copy of its bytes in memory. But no code reads memory after its `Drop`, so the
 // optimizer removes a plain write there as a dead store: `write_bytes` of `core::ptr` does not
 // survive. `write_bytes_volatile` makes a volatile write, and then gives the address to an empty
-// assembly statement that may read all memory. The optimizer keeps both.
+// assembly statement that may read all memory. The optimizer keeps both. `wipe` does the same for
+// a tensor of numbers, with no `unsafe` at the call: a tensor has no `Drop`, so its owner wipes it.
 //
 // The limits, as in the `zeroize` crate of Rust:
 // - A move copies the bytes of a value, and leaves the old copy on the stack.
@@ -34,3 +35,86 @@ pub unsafe fn write_bytes_volatile<T>(dst : *mut T, byte : u8, count : usize) ->
 pub unsafe fn reset<T>(dst : *mut T, count : usize) -> void {
   unsafe { write_bytes_volatile(dst, 0u8, count); }
 }
+
+/// Stamps `wipe` for the tensors of one number type, of rank 1 and rank 2. A tensor has no `Drop`,
+/// so a function that keeps a secret in a tensor calls `wipe` on it before it returns.
+macro_rules stamp_tensor_wipe {
+  ($t : ident, $mlir : ident, $bytes : expr) => {
+    impl Tensor<$t, [?]> {
+      /// Sets each element to 0 with a write that the optimizer keeps. A row of a matrix works. The
+      /// program stops when the elements are not next to each other in memory.
+      pub fn wipe(self : &mut Tensor<$t, [?]>) -> void {
+        let next_to_each_other = unsafe { mlir!( inputs : (%t = self : memref<?x$mlir>), returns : bool, dialects : ["memref", "arith"]) {
+            %b, %off, %n, %st = memref.extract_strided_metadata %t : memref<?x$mlir> -> memref<$mlir>, index, index, index
+            %one = arith.constant 1 : index
+            %c = arith.cmpi eq, %st, %one : index
+            macro.yield %c : i1
+          } };
+        assert(next_to_each_other, "Tensor::wipe: the elements are not next to each other in memory");
+        unsafe { mlir!( inputs : (%t = self : memref<?x$mlir>), clobbers : [self], dialects : ["memref", "arith", "llvm"]) {
+            %a = memref.extract_aligned_pointer_as_index %t : memref<?x$mlir> -> index
+            %b, %off, %n, %st = memref.extract_strided_metadata %t : memref<?x$mlir> -> memref<$mlir>, index, index, index
+            %ai = arith.index_cast %a : index to i64
+            %base = llvm.inttoptr %ai : i64 to !llvm.ptr
+            %oi = arith.index_cast %off : index to i64
+            %p = llvm.getelementptr %base[%oi] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
+            %ni = arith.index_cast %n : index to i64
+            %size = arith.constant $bytes : i64
+            %count = arith.muli %ni, %size : i64
+            %zero = arith.constant 0 : i8
+            "llvm.intr.memset"(%p, %zero, %count) < {
+              isVolatile = true
+            }> : (!llvm.ptr, i8, i64) -> ()
+            llvm.inline_asm has_side_effects "", "r,~{memory}" %p : (!llvm.ptr) -> ()
+            macro.yield
+          } };
+      }
+    }
+
+    impl Tensor<$t, [?, ?]> {
+      /// Sets each element to 0 with a write that the optimizer keeps. The program stops when the
+      /// rows are not next to each other in memory.
+      pub fn wipe(self : &mut Tensor<$t, [?, ?]>) -> void {
+        let next_to_each_other = unsafe { mlir!( inputs : (%t = self : memref<?x?x$mlir>), returns : bool, dialects : ["memref", "arith"]) {
+            %b, %off, %n0, %n1, %st0, %st1 = memref.extract_strided_metadata %t : memref<?x?x$mlir> -> memref<$mlir>, index, index, index, index, index
+            %one = arith.constant 1 : index
+            %inner = arith.cmpi eq, %st1, %one : index
+            %outer = arith.cmpi eq, %st0, %n1 : index
+            %c = arith.andi %inner, %outer : i1
+            macro.yield %c : i1
+          } };
+        assert(next_to_each_other, "Tensor::wipe: the rows are not next to each other in memory");
+        unsafe { mlir!( inputs : (%t = self : memref<?x?x$mlir>), clobbers : [self], dialects : ["memref", "arith", "llvm"]) {
+            %a = memref.extract_aligned_pointer_as_index %t : memref<?x?x$mlir> -> index
+            %b, %off, %n0, %n1, %st0, %st1 = memref.extract_strided_metadata %t : memref<?x?x$mlir> -> memref<$mlir>, index, index, index, index, index
+            %ai = arith.index_cast %a : index to i64
+            %base = llvm.inttoptr %ai : i64 to !llvm.ptr
+            %oi = arith.index_cast %off : index to i64
+            %p = llvm.getelementptr %base[%oi] : (!llvm.ptr, i64) -> !llvm.ptr, $mlir
+            %n0i = arith.index_cast %n0 : index to i64
+            %n1i = arith.index_cast %n1 : index to i64
+            %ni = arith.muli %n0i, %n1i : i64
+            %size = arith.constant $bytes : i64
+            %count = arith.muli %ni, %size : i64
+            %zero = arith.constant 0 : i8
+            "llvm.intr.memset"(%p, %zero, %count) < {
+              isVolatile = true
+            }> : (!llvm.ptr, i8, i64) -> ()
+            llvm.inline_asm has_side_effects "", "r,~{memory}" %p : (!llvm.ptr) -> ()
+            macro.yield
+          } };
+      }
+    }
+  }
+}
+
+stamp_tensor_wipe!(i8 , i8 , 1);
+stamp_tensor_wipe!(i16 , i16 , 2);
+stamp_tensor_wipe!(i32 , i32 , 4);
+stamp_tensor_wipe!(i64 , i64 , 8);
+stamp_tensor_wipe!(u8 , i8 , 1);
+stamp_tensor_wipe!(u16 , i16 , 2);
+stamp_tensor_wipe!(u32 , i32 , 4);
+stamp_tensor_wipe!(u64 , i64 , 8);
+stamp_tensor_wipe!(f32 , f32 , 4);
+stamp_tensor_wipe!(f64 , f64 , 8);

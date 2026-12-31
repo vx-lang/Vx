@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 // No two ranges `[tiles[t][0], tiles[t][1])` of a `DisjointRanges` table overlap. Each function
 // here still lets two blocks use the same element of `y`, or it breaks the rules of the table.
+// Only `a_let_after_the_region` gets no error.
 //
 // RUN: not vxc %s --host default --machine fleet/h100-sxm.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -119,6 +120,39 @@ pub fn a_table_that_is_not_disjoint_ranges(y : &mut Tensor<f32, [?, ?], Memory::
     }
   }
   return;
+}
+
+// The `let` hides the parameter `tiles` with a table whose ranges may overlap.
+pub fn a_hidden_table(y : &mut Tensor<f32, [?, ?], Memory::HBM>, tiles : &DisjointRanges<Tensor<i32, [?, 2], Memory::HBM>>, other : &Tensor<i32, [?, 2], Memory::HBM>) -> void {
+  let tiles = other;
+  spawn on(Topology::Device) {
+    for t in 0..tiles.len() across blocks {
+      for r in 0..4 across lanes(32) {
+        let row = (tiles[t][0] as i64) + (r as i64);
+        if row < (tiles[t][1] as i64) {
+          // CHECK: Error[E6032] at {{.*}}:[[#@LINE+1]]:11: two passes of this block loop may write the same element of `y`: an index of the write must fix `t`
+          y[row][0] = 1.0;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// The region reads the parameter `tiles`. The `let` after the region declares another `tiles`.
+pub fn a_let_after_the_region(y : &mut Tensor<f32, [?, ?], Memory::HBM>, tiles : &DisjointRanges<Tensor<i32, [?, 2], Memory::HBM>>, n : i32) -> i32 {
+  spawn on(Topology::Device) {
+    for t in 0..tiles.len() across blocks {
+      for r in 0..4 across lanes(32) {
+        let row = (tiles[t][0] as i64) + (r as i64);
+        if row < (tiles[t][1] as i64) {
+          y[row][0] = 1.0;
+        }
+      }
+    }
+  }
+  let tiles = n + 1;
+  return tiles;
 }
 
 // A write could make two ranges overlap.

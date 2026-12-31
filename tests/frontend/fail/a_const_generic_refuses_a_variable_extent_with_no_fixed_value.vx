@@ -1,0 +1,37 @@
+//===- a_const_generic_refuses_a_variable_extent_with_no_fixed_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `const N` extent takes the value of a variable that a tensor type names, as `k` in
+// `Tensor<i32, [k]>`. The value at the call must be the extent. So a `mut` variable, which can
+// change after the tensor is made, gives no value. Nor does a variable that a later `let` hides:
+// the `k` at the call is another variable.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK-DAG: :25:{{.*}}'N' needs a compile-time extent, but dimension 0 of the argument is the variable 'k'
+// CHECK-DAG: :32:{{.*}}'N' needs a compile-time extent, but dimension 0 of the argument is the variable 'k'
+
+fn sum_of<const N : i32>(t : &Tensor<i32, [N]>) -> i32 {
+  return t[0] + N;
+}
+
+fn changed() -> i32 {
+  let mut k = 4;
+  let v = Tensor<i32, [k]>::new();
+  k = 6;
+  return sum_of(&v) + k;
+}
+
+fn hidden() -> i32 {
+  let k = 4;
+  let v = Tensor<i32, [k]>::new();
+  let k = 7;
+  return sum_of(&v) + k;
+}
+
+fn main() -> i32 {
+  return changed() + hidden();
+}

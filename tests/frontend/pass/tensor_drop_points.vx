@@ -126,6 +126,15 @@ fn made_in_an_arm(c : bool) -> f32 {
   return s;
 }
 
+// A raw pointer taken through a reference: the tensor that the reference borrows waits for the
+// end of its block.
+fn raw_pointer_through_a_reference() -> void {
+  let q = Tensor<f32, [4]>::new();
+  let r = &q;
+  let p = r.as_ptr();
+  let x = 1.0;
+}
+
 fn main() -> i32 {
   return 0;
 }
@@ -148,6 +157,7 @@ fn main() -> i32 {
 
 // CHECK-DAG: drop in raw_pointer_taken: a, before the return on line 108
 // CHECK-DAG: drop in raw_pointer_from_a_row: q, at the end of its block
+// CHECK-DAG: drop in raw_pointer_through_a_reference: q, at the end of its block
 // CHECK-DAG: drop in made_in_an_arm: a, after the statement on line 123
 
 // NONE-NOT: drop in moved:
@@ -156,3 +166,20 @@ fn main() -> i32 {
 // NONE-NOT: drop in in_a_loop: a, before the break
 // NONE-NOT: drop in returned_from_a_branch: a{{.*}}before the return
 // NONE-NOT: drop in returned_from_a_branch: b, before the return on line 99
+
+// A later variable with the name of a borrower does not borrow: `q` is dropped after the last
+// use of the row `r`, not after the `r` of each branch.
+// CHECK-DAG: drop in a_later_variable_with_the_name_of_a_borrower: q, after the statement on line [[#@LINE+4]]
+fn a_later_variable_with_the_name_of_a_borrower(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 4]>::new();
+  let r = q[1];
+  let x = r[0];
+  let t = if c {
+    let r = Tensor<f32, [4]>::new();
+    r
+  } else {
+    let r = Tensor<f32, [4]>::new();
+    r
+  };
+  return x + t[0];
+}

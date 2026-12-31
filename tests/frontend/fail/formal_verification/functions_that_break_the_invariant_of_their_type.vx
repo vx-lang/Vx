@@ -36,9 +36,7 @@ struct Buffer {
 }
 
 fn bad_make(cap : i32) -> Counter {
-  return Counter {
-    n : 0i32, cap : cap
-  };
+  return Counter { n : 0i32, cap : cap };
 }
 
 fn bad_bump(c : &mut Counter) -> i32 {
@@ -51,9 +49,7 @@ fn bad_reset(c : &mut Counter) -> void {
 }
 
 fn returned_local() -> Counter {
-  let mut d = Counter {
-    n : 0i32, cap : 4i32
-  };
+  let mut d = Counter { n : 0i32, cap : 4i32 };
   d.n = 9i32;
   return d;
 }
@@ -119,14 +115,14 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E8019] at {{.*}}.vx:39:10: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for this struct literal
-// CHECK: Error[E8019] at {{.*}}.vx:46:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:49:4: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:58:3: {{.*}} of `Counter` for `d` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:61:4: {{.*}} of `Counter` for `h.counter` at this `return`
-// CHECK: Error[E8006] at {{.*}}.vx:79:5: this call to 'needs_a_count' may not meet its precondition
-// CHECK: Error[E8019] at {{.*}}.vx:80:5: {{.*}} of `Counter` for `c` before this call to `bump`
-// CHECK: Error[E8019] at {{.*}}.vx:76:4: {{.*}} of `Counter` for `c` at this `return`
-// CHECK: Error[E8001] at {{.*}}.vx:93:3: Function 'a_write_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8001] at {{.*}}.vx:101:3: Function 'a_call_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8001] at {{.*}}.vx:110:3: Function 'a_borrow_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8019] at {{.*}}.vx:114:3: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:44:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:47:4: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:54:3: {{.*}} of `Counter` for `d` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:57:4: {{.*}} of `Counter` for `h.counter` at this `return`
+// CHECK: Error[E8006] at {{.*}}.vx:75:5: this call to 'needs_a_count' may not meet its precondition
+// CHECK: Error[E8019] at {{.*}}.vx:76:5: {{.*}} of `Counter` for `c` before this call to `bump`
+// CHECK: Error[E8019] at {{.*}}.vx:72:4: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8001] at {{.*}}.vx:89:3: Function 'a_write_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:97:3: Function 'a_call_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:106:3: Function 'a_borrow_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8019] at {{.*}}.vx:110:3: {{.*}} of `Counter` for `c` at this `return`

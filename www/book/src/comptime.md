@@ -140,26 +140,28 @@ fn main() -> i32 {
 }
 ```
 
-A check that depends on a value known only when the program runs, such as `argc`, is an error
-(E3033). The compiler cannot decide it:
+A check that depends on a value known only when the program runs, such as the number of words
+on the command line, is an error (E3033). The compiler cannot decide it:
 
 ```rust
-fn main(argc : i32) -> i32 {
+fn main(_root : Root, args : Vec<String>) -> i32 {
+    let words = args.len();
     comptime {
-        assert(argc > 0, "at least one argument");   // error[E3033]
+        assert(words > 0, "at least one word");   // error[E3033]
     }
     return 0;
 }
 ```
 
 A check on a path that runs only for some run-time values, such as one branch of an `if` on
-`argc`, is an error (E3033) when it fails on that path. The path may never run, but the
+`words`, is an error (E3033) when it fails on that path. The path may never run, but the
 compiler cannot know that:
 
 ```rust
-fn main(argc : i32) -> i32 {
+fn main(_root : Root, args : Vec<String>) -> i32 {
+    let words = args.len();
     let x = comptime {
-        if argc > 1 {
+        if words > 1 {
             let _q = 1i64 / 0i64;   // error[E3033]: this division stops the program
         };
         3

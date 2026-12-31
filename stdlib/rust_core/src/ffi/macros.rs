@@ -152,104 +152,11 @@ macro_rules! instantiate_hash_set_ffi {
     };
 }
 
-/// Macro to instantiate C-ABI compatible FFI wrappers for `String`.
+/// Macro to instantiate the C-ABI helpers that `std::string` calls. They read and write
+/// plain bytes, so they do not depend on the layout of a Vx `String`.
 #[macro_export]
 macro_rules! instantiate_string_ffi {
     () => {
-        #[no_mangle]
-        pub extern "C" fn vx_string_new() -> *mut std::ffi::c_void {
-            let s: Box<String> = Box::new(String::new());
-            Box::into_raw(s) as *mut std::ffi::c_void
-        }
-
-        /// A string of `len` NUL bytes, for the caller to overwrite through
-        /// `vx_string_as_mut_ptr` with the same number of ASCII bytes.
-        #[no_mangle]
-        pub extern "C" fn vx_string_with_len(len: i64) -> *mut std::ffi::c_void {
-            assert!(len >= 0, "vx_string_with_len: negative length {len}");
-            // NUL bytes are valid UTF-8, so the unchecked conversion holds.
-            let s: Box<String> =
-                Box::new(unsafe { String::from_utf8_unchecked(vec![0u8; len as usize]) });
-            Box::into_raw(s) as *mut std::ffi::c_void
-        }
-
-        /// Adds `n` NUL bytes to the end of the string, and gives the address of the first
-        /// of them, for the caller to overwrite with `n` ASCII bytes. The address holds until
-        /// the string changes again.
-        #[no_mangle]
-        pub extern "C" fn vx_string_extend_zeroed(ptr: *mut std::ffi::c_void, n: i64) -> *mut u8 {
-            assert!(!ptr.is_null(), "vx_string_extend_zeroed: null string");
-            assert!(n >= 0, "vx_string_extend_zeroed: negative length {n}");
-            let s = unsafe { &mut *(ptr as *mut String) };
-            // NUL bytes are valid UTF-8, so the string stays valid until the caller writes.
-            let bytes = unsafe { s.as_mut_vec() };
-            let at = bytes.len();
-            bytes.resize(at + n as usize, 0);
-            unsafe { bytes.as_mut_ptr().add(at) }
-        }
-
-        /// The string's bytes, writable. Writing anything but ASCII breaks the UTF-8
-        /// invariant, which is why no Vx caller outside `std::string` should see this.
-        #[no_mangle]
-        pub extern "C" fn vx_string_as_mut_ptr(ptr: *mut std::ffi::c_void) -> *mut u8 {
-            assert!(!ptr.is_null(), "vx_string_as_mut_ptr: null string");
-            let s = unsafe { &mut *(ptr as *mut String) };
-            unsafe { s.as_mut_vec().as_mut_ptr() }
-        }
-
-        /// The string's bytes, for reading only.
-        #[no_mangle]
-        pub extern "C" fn vx_string_bytes(ptr: *mut std::ffi::c_void) -> *const u8 {
-            assert!(!ptr.is_null(), "vx_string_bytes: null string");
-            unsafe { (*(ptr as *mut String)).as_ptr() }
-        }
-
-        #[no_mangle]
-        pub extern "C" fn vx_string_from_c_str(
-            c_str: *const std::ffi::c_char,
-        ) -> *mut std::ffi::c_void {
-            if c_str.is_null() {
-                return vx_string_new();
-            }
-            let c_str = unsafe { std::ffi::CStr::from_ptr(c_str) };
-            let s: Box<String> = Box::new(c_str.to_string_lossy().into_owned());
-            Box::into_raw(s) as *mut std::ffi::c_void
-        }
-
-        /// A copy of a NUL-terminated C string, or null when its bytes are not UTF-8.
-        /// `vx_string_from_c_str` replaces such bytes instead.
-        #[no_mangle]
-        pub extern "C" fn vx_string_try_from_c_str(
-            c_str: *const std::ffi::c_char,
-        ) -> *mut std::ffi::c_void {
-            if c_str.is_null() {
-                return vx_string_new();
-            }
-            let c_str = unsafe { std::ffi::CStr::from_ptr(c_str) };
-            match c_str.to_str() {
-                Ok(text) => Box::into_raw(Box::new(text.to_owned())) as *mut std::ffi::c_void,
-                Err(_) => std::ptr::null_mut(),
-            }
-        }
-
-        /// A copy of the `len` bytes at `ptr`, or null when they are not UTF-8. It copies a
-        /// 0 byte like any other byte.
-        #[no_mangle]
-        pub extern "C" fn vx_string_try_from_bytes(
-            ptr: *const u8,
-            len: i64,
-        ) -> *mut std::ffi::c_void {
-            assert!(
-                !ptr.is_null() && len >= 0,
-                "vx_string_try_from_bytes: bad buffer"
-            );
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-            match std::str::from_utf8(bytes) {
-                Ok(text) => Box::into_raw(Box::new(text.to_owned())) as *mut std::ffi::c_void,
-                Err(_) => std::ptr::null_mut(),
-            }
-        }
-
         /// How many of the `len` bytes at `ptr` are UTF-8 before the first byte that is not.
         #[no_mangle]
         pub extern "C" fn vx_utf8_valid_up_to(ptr: *const u8, len: i64) -> i64 {
@@ -296,105 +203,19 @@ macro_rules! instantiate_string_ffi {
             vx_parse_float(ptr, len, out)
         }
 
+        /// The `len` bytes at `ptr` as UTF-8, with each run of bytes that is not UTF-8
+        /// replaced by U+FFFD, as Rust's `String::from_utf8_lossy` does. Gives the length of
+        /// the result in bytes. Writes the result to `out` when `out` is not null. The caller
+        /// calls it once with a null `out` to learn the length, and again to write.
         #[no_mangle]
-        pub extern "C" fn vx_string_push_c_str(
-            ptr: *mut std::ffi::c_void,
-            c_str: *const std::ffi::c_char,
-        ) {
-            if ptr.is_null() || c_str.is_null() {
-                return;
+        pub extern "C" fn vx_utf8_lossy(ptr: *const u8, len: i64, out: *mut u8) -> i64 {
+            assert!(!ptr.is_null() && len >= 0, "vx_utf8_lossy: bad buffer");
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let text = String::from_utf8_lossy(bytes);
+            if !out.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
             }
-            let s = unsafe { &mut *(ptr as *mut String) };
-            let c_str = unsafe { std::ffi::CStr::from_ptr(c_str) };
-            s.push_str(&c_str.to_string_lossy());
-        }
-
-        /// Append the bytes of `other` to `ptr`. The two may be the same string.
-        #[no_mangle]
-        pub extern "C" fn vx_string_push_str(
-            ptr: *mut std::ffi::c_void,
-            other: *mut std::ffi::c_void,
-        ) {
-            assert!(
-                !ptr.is_null() && !other.is_null(),
-                "vx_string_push_str: null string"
-            );
-            if ptr == other {
-                let s = unsafe { &mut *(ptr as *mut String) };
-                let copy = s.clone();
-                s.push_str(&copy);
-                return;
-            }
-            let s = unsafe { &mut *(ptr as *mut String) };
-            let other = unsafe { &*(other as *const String) };
-            s.push_str(other);
-        }
-
-        #[no_mangle]
-        pub extern "C" fn vx_string_len(ptr: *mut std::ffi::c_void) -> usize {
-            if ptr.is_null() {
-                return 0;
-            }
-            let s = unsafe { &*(ptr as *mut String) };
-            s.len()
-        }
-
-        /// 1 when the two strings hold the same bytes, else 0. A null string is empty.
-        #[no_mangle]
-        pub extern "C" fn vx_string_eq(a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> i32 {
-            let bytes = |p: *mut std::ffi::c_void| {
-                if p.is_null() {
-                    ""
-                } else {
-                    unsafe { (*(p as *mut String)).as_str() }
-                }
-            };
-            (bytes(a) == bytes(b)) as i32
-        }
-
-        #[no_mangle]
-        pub extern "C" fn vx_string_as_c_str(
-            ptr: *mut std::ffi::c_void,
-        ) -> *const std::ffi::c_char {
-            if ptr.is_null() {
-                return std::ptr::null();
-            }
-            // The copy belongs to the caller, who releases it with `vx_string_free_c_str`. A
-            // pointer into the string itself would dangle once the string drops or grows.
-            let s = unsafe { &*(ptr as *mut String) };
-            let c_string = std::ffi::CString::new(s.clone()).unwrap();
-            c_string.into_raw()
-        }
-
-        /// `vx_string_as_c_str`, but null when the string holds a NUL byte, because a C string
-        /// ends at its first NUL. A panic here would stop the whole process.
-        #[no_mangle]
-        pub extern "C" fn vx_string_try_as_c_str(
-            ptr: *mut std::ffi::c_void,
-        ) -> *const std::ffi::c_char {
-            if ptr.is_null() {
-                return std::ptr::null();
-            }
-            let s = unsafe { &*(ptr as *mut String) };
-            match std::ffi::CString::new(s.clone()) {
-                Ok(c_string) => c_string.into_raw(),
-                Err(_) => std::ptr::null(),
-            }
-        }
-
-        #[no_mangle]
-        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) -> i32 {
-            if !c_str.is_null() {
-                let _ = unsafe { std::ffi::CString::from_raw(c_str) };
-            }
-            0
-        }
-
-        #[no_mangle]
-        pub extern "C" fn vx_string_drop(ptr: *mut std::ffi::c_void) {
-            if !ptr.is_null() {
-                let _ = unsafe { Box::from_raw(ptr as *mut String) };
-            }
+            text.len() as i64
         }
     };
 }
@@ -1259,7 +1080,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The local address of the socket, as `getsockname` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_local_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
@@ -1272,7 +1093,7 @@ macro_rules! instantiate_tcp_stream_ffi {
         /// The address of the peer of the socket, as `getpeername` gives it.
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_peer_addr(
-            ptr: *mut std::ffi::c_void,
+            ptr: *const std::ffi::c_void,
             out: *mut u8,
             cap: u64,
             len: *mut u64,
@@ -1361,7 +1182,7 @@ macro_rules! instantiate_tcp_stream_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_tcp_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_tcp_stream_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::TcpStream) })
         }
@@ -1469,7 +1290,7 @@ macro_rules! instantiate_udp_socket_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_udp_socket_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_udp_socket_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::UdpSocket) })
         }
@@ -1534,7 +1355,7 @@ macro_rules! instantiate_tcp_listener_ffi {
 
         /// The file descriptor of the socket, for a `select` to watch.
         #[no_mangle]
-        pub extern "C" fn vx_tcp_listener_fd(ptr: *mut std::ffi::c_void) -> i32 {
+        pub extern "C" fn vx_tcp_listener_fd(ptr: *const std::ffi::c_void) -> i32 {
             assert!(!ptr.is_null(), "a select on a socket that is gone");
             std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::net::TcpListener) })
         }

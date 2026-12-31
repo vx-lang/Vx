@@ -1,0 +1,23 @@
+// `s3.r` points at `y`, and `s3.n` gets an `i64` that the program reads through `id(&x2)`. The
+// program then borrows `x2` as `&mut` while `s3` is in use. `s3` does not hold `&x2`.
+//
+// RUST: accepts
+// VX: accepts
+struct S {
+  r : &i64,
+  n : i64,
+}
+
+fn id(a : &i64) -> &i64 {
+  return a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 6i64;
+  let mut y = 7i64;
+  let mut s3 = S { r : &y, n : *id(&x2) };
+  let mut m5 = &mut x2;
+  *m5 = 1i64;
+  println!("{} {}", *s3.r, s3.n);
+  return 0;
+}

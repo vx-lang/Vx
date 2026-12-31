@@ -58,9 +58,7 @@ fn one() -> Vec<i64> {
 fn a_reference_kept_in_a_local_before_the_call() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -76,18 +74,12 @@ fn a_reference_kept_in_a_local_before_the_call() -> i64 {
 fn a_reference_that_an_if_gives_a_local() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let r = if i < 5 {
-        v.get_ref(0)
-      } else {
-        v.get_ref(0)
-      };
+      let r = if i < 5 { v.get_ref(0) } else { v.get_ref(0) };
       keep(&mut h, r);
     }
   }
@@ -98,9 +90,7 @@ fn a_reference_that_an_if_gives_a_local() -> i64 {
 fn a_reference_passed_through_a_function() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -115,12 +105,8 @@ fn a_reference_passed_through_a_function() -> i64 {
 fn a_reference_passed_through_a_method_argument() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let h2 = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let h2 = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -135,9 +121,7 @@ fn a_reference_passed_through_a_method_argument() -> i64 {
 fn a_reference_inside_an_enum_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
@@ -152,9 +136,7 @@ fn a_reference_inside_an_enum_value() -> i64 {
 fn an_enum_value_kept_in_a_local() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);

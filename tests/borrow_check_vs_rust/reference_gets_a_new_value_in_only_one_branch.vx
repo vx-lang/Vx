@@ -1,0 +1,24 @@
+// `r` borrows `x`. The program changes `x`, and then gives `r` a new reference in only one branch
+// of an `if`. When `c` is false, the program reads the old reference after the change.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(m : &mut i64) -> void {
+  *m = *m + 1i64;
+}
+
+fn f(c : bool) -> i64 {
+  let mut x = 1i64;
+  let y = 2i64;
+  let mut r = &x;
+  bump(&mut x);
+  if c {
+    r = &y;
+  }
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", f(true));
+  return 0;
+}

@@ -71,9 +71,7 @@ fn after_the_last_use() -> void {
 fn a_method() -> void {
   let x1 = 9i64;
   let mut x2 = 7i64;
-  let p = P {
-    n : 1
-  };
+  let p = P { n : 1 };
   let r = p.pick(id(&x1), &x2);
   x2 = 5;
   let s = p.pick_of_three(&x1, id(&x2), &x2);

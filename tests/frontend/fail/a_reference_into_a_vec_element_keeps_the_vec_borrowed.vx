@@ -18,9 +18,7 @@ struct P {
 
 fn one() -> Vec<P> {
   let mut q = Vec<P>::new();
-  q.push(P {
-    a : 5i64
-  });
+  q.push(P { a : 5i64 });
   return q;
 }
 
@@ -29,9 +27,7 @@ fn a_number_read_through_a_reference() -> i64 {
   let r = &q[0];
   let x = r.a;
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'q' as mutable
-  q.push(P {
-    a : x
-  });
+  q.push(P { a : x });
   return r.a;
 }
 
@@ -39,9 +35,7 @@ fn a_reference_to_a_number_field() -> i64 {
   let mut q = one();
   let x = &q[0].a;
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'q' as mutable
-  q.push(P {
-    a : 1i64
-  });
+  q.push(P { a : 1i64 });
   return *x;
 }
 
@@ -56,9 +50,7 @@ fn a_number_let_hides_a_reference() -> i64 {
     println!("{}", x);
   }
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'q' as mutable
-  q.push(P {
-    a : 1i64
-  });
+  q.push(P { a : 1i64 });
   return x.a;
 }
 
@@ -75,9 +67,7 @@ fn a_number_assignment_under_a_hidden_reference() -> i64 {
     println!("{}", x);
   }
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'q' as mutable
-  q.push(P {
-    a : 1i64
-  });
+  q.push(P { a : 1i64 });
   return x.a;
 }
 
@@ -96,9 +86,7 @@ fn a_number_let_beside_a_borrow_of_the_outer_variable() -> i32 {
     println!("{}", x);
   }
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'q' as mutable
-  q.push(P {
-    a : 1i64
-  });
+  q.push(P { a : 1i64 });
   return x.len();
 }
 

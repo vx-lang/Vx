@@ -1,0 +1,15 @@
+// `m8` is a `&mut` borrow of `x2`. The call `take(&x2, *m8 == 5)` borrows `x2` in its first argument,
+// and its second argument reads `*m8` after that. So `m8` is in use when `&x2` is made.
+//
+// RUST: E0502
+// VX: E4004
+fn take(a : &i64, c : bool) -> i64 {
+  return *a;
+}
+
+fn main() -> i32 {
+  let mut x2 = 5i64;
+  let mut m8 = &mut x2;
+  let mut n9 = take(&x2, *m8 == 5i64);
+  return 0;
+}

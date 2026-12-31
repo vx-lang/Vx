@@ -65,9 +65,7 @@ fn on_an_enum(l : Light) -> i32 {
 fn a_struct_result(x : i32) -> Pair {
   match x {
     0 => {
-      return Pair {
-        a : 1, b : 2
-      };
+      return Pair { a : 1, b : 2 };
     }
     // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:5: this arm can end
     _ => {}

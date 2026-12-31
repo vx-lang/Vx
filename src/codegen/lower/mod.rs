@@ -447,11 +447,20 @@ fn lower_match_arm_body<'c>(
                     .to_string(),
             ));
         };
-        if got != want {
-            return Err(LowerError::ParseType(format!(
-                "`match` arms disagree on value type: expected {want}, this arm yields {got}"
-            )));
-        }
+        let val = if got != want {
+            // A static and a dynamic memref of one element type and rank are the same
+            // buffer; the arm's value only needs a cast. `Tensor::fill` gives the dynamic
+            // form, while the merge block takes its type from the annotation.
+            if gen.is_memref(&got) && gen.is_memref(&want) {
+                gen.coerce_type(&b, val, got, want)?
+            } else {
+                return Err(LowerError::ParseType(format!(
+                    "`match` arms disagree on value type: expected {want}, this arm yields {got}"
+                )));
+            }
+        } else {
+            val
+        };
         operands.push(val);
     }
     b.append_operation(
@@ -1146,6 +1155,14 @@ pub fn generate_match_chain<'c>(
         // scrutinee's enum), so this edge is unreachable -- but it still has to satisfy the
         // merge block's argument, and an undef says "unreachable" where a zero would be
         // indistinguishable from a real result.
+        //
+        // `llvm.mlir.undef` only accepts LLVM dialect types, and a tensor is a `memref`,
+        // which is not one. This edge carries no value, so an `llvm.unreachable`
+        // says the same thing for every type.
+        if value_ty.is_some_and(crate::codegen::generator::is_any_memref) {
+            block.append_operation(OperationBuilder::new("llvm.unreachable", gen.loc()).build()?);
+            return Ok(block);
+        }
         let mut operands = Vec::new();
         if let Some(ty) = value_ty {
             let undef = block.append_operation(
