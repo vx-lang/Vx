@@ -11,9 +11,11 @@
 // "hello!", is not equal to it. A `match` arm with a string literal compares the text in the
 // same way, also when the subject is a call. A variable of the program named `match_subject`
 // keeps its own value in such arms. When both sides are literals, the comparison runs while
-// compiling, and `both_literals` has no call left.
+// compiling, and `both_literals` has no call left. The `-j 2` line compiles the program with the
+// parallel compiler.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FOLD
 // RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FOLD
