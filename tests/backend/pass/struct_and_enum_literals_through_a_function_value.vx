@@ -184,7 +184,7 @@ fn main() -> i32 {
   let ticket = ticket_value;
   println!("ticket {}", ticket(Ticket { id : 7 }));
 
-  // Structs that own heap memory arrive intact and are freed by the called function.
+  // Structs with a Vec or tensor field arrive with their values intact.
   // CHECK-NEXT: {{^}}vec field 30{{$}}
   let mut items = Vec<i64>::new();
   items.push(10);
@@ -260,6 +260,7 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}}open size temporary 10{{$}}
   // CHECK-NEXT: {{^}}open size by reference 7{{$}}
   // CHECK-NEXT: {{^}}closure with an open size 18{{$}}
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 0>} : (memref<?xf32>) -> f32
   // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 0>} : (memref<?xf32>) -> f32
   // MLIR-DAG: call_indirect {{%[a-z0-9_]+\(%[a-z0-9_]+\)}} : (memref<?xf32>) -> f32
   // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 1>} : (!llvm.ptr, memref<?xf32>) -> f32
