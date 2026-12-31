@@ -35,6 +35,14 @@ impl Iterator for Range {
     self.at = self.at + 1i64;
     return Option<i64>::Some(v);
   }
+
+  /// How many values are left in the span.
+  fn size_hint(self : &Range) -> Option<i64> {
+    if self.at >= self.end {
+      return Option<i64>::Some(0i64);
+    }
+    return Option<i64>::Some(self.end - self.at);
+  }
 }
 
 impl DoubleEndedIterator for Range {
