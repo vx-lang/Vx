@@ -1515,7 +1515,7 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) if id.name.as_ref() == "return" => {
                 self.current_return_type.clone()?
             }
-            Expr::Identifier(id) => self.lookup(id.name.as_ref())?.0.clone(),
+            Expr::Identifier(id) => self.type_of_local(id)?.clone(),
             Expr::MemberAccess(m) => {
                 let base = self.type_of_a_place(&m.base)?;
                 let fields = self.fields_of_struct_type(&base)?;
