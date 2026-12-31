@@ -11,59 +11,33 @@ import core::ops;
 import core::num;
 import core::ptr;
 import core::result;
+import std::alloc;
 import std::vec;
 
 extern {
-  /// The Rust core behind `String::new`.
-  pub fn vx_string_new() -> *mut i8;
-  /// The Rust core behind `String::from_c_str`.
-  pub fn vx_string_from_c_str(ptr : *const i8) -> *mut i8;
-  /// A copy of a NUL-terminated C string, or null when its bytes are not UTF-8.
-  pkg fn vx_string_try_from_c_str(ptr : *const i8) -> *mut i8;
-  /// A copy of `len` bytes, or null when they are not UTF-8.
-  pkg fn vx_string_try_from_bytes(ptr : *const u8, len : i64) -> *mut i8;
   /// How many of `len` bytes are UTF-8 before the first byte that is not.
   pkg fn vx_utf8_valid_up_to(ptr : *const u8, len : i64) -> i64;
+  /// The `len` bytes at `ptr` as UTF-8, with each run of bytes that is not UTF-8 replaced by
+  /// U+FFFD, as Rust's `from_utf8_lossy` does. It gives the length of the result. It writes the
+  /// result to `out` when `out` is not null.
+  pkg fn vx_utf8_lossy(ptr : *const u8, len : i64, out : *mut u8) -> i64;
   /// Rust's `parse` of `len` bytes as an `f64`, written to `out`. Gives 0 for a number, 1 for
   /// no bytes and 2 for text that is not a number.
   pkg fn vx_parse_f64(ptr : *const u8, len : i64, out : *mut f64) -> i32;
   /// `vx_parse_f64` for an `f32`.
   pkg fn vx_parse_f32(ptr : *const u8, len : i64, out : *mut f32) -> i32;
-  /// The Rust core behind `String::push_c_str`.
-  pub fn vx_string_push_c_str(ptr : *mut i8, c_str : *const i8) -> i32;
-  /// The Rust core behind `String::len`.
-  pub fn vx_string_len(ptr : *const i8) -> i32;
-  /// The Rust core behind `==` on two strings: 1 when they hold the same bytes.
-  pub fn vx_string_eq(a : *const i8, b : *const i8) -> i32;
-  /// The Rust core behind `String::as_c_str`. It allocates a NUL-terminated copy, and the
-  /// caller owns it.
-  pub fn vx_string_as_c_str(ptr : *const i8) -> *const i8;
-  /// `vx_string_as_c_str`, but null when the string holds a NUL byte. `std::net` uses it.
-  pub fn vx_string_try_as_c_str(ptr : *const i8) -> *const i8;
-  /// The Rust core behind `String::free_c_str`. It releases what `vx_string_as_c_str` or
-  /// `vx_string_try_as_c_str` returned. It always returns 0. The code generators call it
-  /// too, after they print a `String`, and they expect an `i32`.
-  pub fn vx_string_free_c_str(ptr : *const i8) -> i32;
-  /// The Rust core behind `String::drop`.
-  pub fn vx_string_drop(ptr : *mut i8) -> i32;
-  /// A string of `len` NUL bytes, for `to_string` to overwrite with digits.
-  pub fn vx_string_with_len(len : i64) -> *mut i8;
-  /// The bytes of a string made by `vx_string_with_len`, writable.
-  pub fn vx_string_as_mut_ptr(ptr : *mut i8) -> *mut i8;
-  /// Adds `n` NUL bytes to the end of a string, and gives the address of the first of them, to
-  /// overwrite with `n` ASCII bytes.
-  pkg fn vx_string_extend_zeroed(ptr : *mut i8, n : i64) -> *mut i8;
-  /// The bytes of a string, for reading only.
-  pkg fn vx_string_bytes(ptr : *const i8) -> *const u8;
-  /// Append the bytes of `other` to `ptr`. The two may be the same string.
-  pkg fn vx_string_push_str(ptr : *mut i8, other : *const i8) -> void;
+  /// Print the `len` bytes at `ptr`, which are UTF-8. The code generators call it to print a
+  /// `String`, and they expect an `i32`. It always returns 0.
+  pub fn vx_print_bytes(ptr : *const u8, len : i32) -> i32;
 }
 
-/// A growable, owned string, held by the Rust core behind an opaque pointer.
+/// A growable, owned string of UTF-8 text.
 ///
-/// Released when it is dropped.
+/// It holds its bytes in a `Vec<u8>`, so making a string costs one heap allocation. The code
+/// generators print a `String` by reading the `data` and `len` fields of `bytes`. Released when
+/// it is dropped.
 pub struct String {
-  pkg get ptr : *mut i8,
+  bytes : Vec<u8>,
 }
 
 /// Why bytes are not a `String`: the bytes from `valid_up_to` on are not UTF-8.
@@ -71,30 +45,28 @@ pub struct Utf8Error {
   pub get pkg set valid_up_to : i32,
 }
 
-// The Rust core owns the text, and no method changes it through `&String`.
-unsafe impl Send for String {}
-unsafe impl Sync for String {}
+/// The alignment of the NUL-terminated copies that `as_c_str` makes.
+fn c_str_align() -> i64 {
+  return 16;
+}
 
 impl String {
   /// An empty string.
   pub fn new ()->String {
-    let ptr = unsafe { vx_string_new() };
     String {
-      ptr:
-      ptr
+      bytes:
+      Vec<u8>::new()
     }
   }
 
-  /// A copy of a NUL-terminated C string.
+  /// A copy of a NUL-terminated C string. Each run of bytes that is not UTF-8 becomes U+FFFD.
   ///
   /// Unsafe because nothing here checks that `c_str` is a valid pointer to a NUL-terminated
   /// run of bytes. The copy is owned by the new `String`; the argument is not taken.
   pub unsafe fn from_c_str(c_str : *const i8) -> String {
-    let ptr = unsafe { vx_string_from_c_str(c_str) };
-    String {
-      ptr:
-      ptr
-    }
+    let mut s = String::new();
+    unsafe { s.push_c_str(c_str) };
+    return s;
   }
 
   /// A copy of the text of a string literal, as in `String::from_literal("hello")`.
@@ -102,11 +74,7 @@ impl String {
   /// The argument is a string literal, or a `let` without `mut` whose value is a string literal.
   /// The compiler refuses any other argument (E3074), so a call needs no `unsafe`.
   pub fn from_literal(literal : *const i8) -> String {
-    let ptr = unsafe { vx_string_from_c_str(literal) };
-    String {
-      ptr:
-      ptr
-    }
+    return unsafe { String::from_c_str(literal) };
   }
 
   /// A copy of the `n` bytes at `p`, which must be UTF-8. It copies a 0 byte like any other.
@@ -117,12 +85,13 @@ impl String {
   requires valid(p, n)
   requires initialized(p, n)
   {
-    let ptr = unsafe { vx_string_try_from_bytes(p, n as i64) };
-    if is_null_mut(ptr) {
-      let good = unsafe { vx_utf8_valid_up_to(p, n as i64) };
+    let good = unsafe { vx_utf8_valid_up_to(p, n as i64) };
+    if good != n as i64 {
       return Result<String, Utf8Error>::Err(Utf8Error { valid_up_to : good as i32 });
     }
-    return Result<String, Utf8Error>::Ok(String { ptr : ptr });
+    let mut bytes = Vec<u8>::with_capacity(n);
+    let _copied = unsafe { bytes.extend_from_raw(p, n) };
+    return Result<String, Utf8Error>::Ok(String { bytes : bytes });
   }
 
   /// A copy of the bytes of `bytes`, which must be UTF-8.
@@ -130,34 +99,72 @@ impl String {
     return String::from_bytes(bytes.as_ptr(), bytes.len());
   }
 
-  /// The string that `ptr` holds, such as one from `vx_string_with_len`.
-  ///
-  /// Unsafe because `ptr` must come from a string function of the Rust core, and no other value
-  /// may own it. The new `String` frees it when it drops.
-  pub unsafe fn from_raw(ptr : *mut i8) -> String {
-    String {
-      ptr:
-      ptr
+  /// A string of `n` bytes that are all 0, for `std` code to overwrite with ASCII bytes
+  /// through `as_mut_bytes`.
+  pkg fn zeroed(n : i64) -> String {
+    if n < 0i64 || n > 2147483647i64 {
+      panic("String: zeroed got a negative length, or a length that does not fit in an i32");
     }
+    return String {
+      bytes : unsafe { Vec<u8>::zeroed(n as i32) }
+    };
   }
 
-  /// Append a NUL-terminated C string, with the same requirement `from_c_str` has.
+  /// The bytes, writable. Unsafe because the caller must leave them UTF-8.
+  pkg unsafe fn as_mut_bytes(self : &mut String) -> *mut i8 {
+    return self.bytes.as_mut_ptr() as *mut i8;
+  }
+
+  /// The bytes, for reading only.
+  pkg fn as_bytes(self : &String) -> *const u8 {
+    return self.bytes.as_ptr();
+  }
+
+  /// Add `n` bytes that are all 0 to the end, and give the address of the first of them, for
+  /// `std` code to overwrite with ASCII bytes. The address holds until the string changes.
+  pkg unsafe fn extend_zeroed(self : &mut String, n : i64) -> *mut i8 {
+    if n < 0i64 || (self.len() as i64) + n > 2147483647i64 {
+      panic("String: extend_zeroed got a negative length, or a length that does not fit in an i32");
+    }
+    let at = self.len();
+    self.bytes.reserve(n as i32);
+    let p : *mut u8 = add_mut(self.bytes.as_mut_ptr(), at as usize);
+    unsafe {
+      write_bytes(p, 0u8, n as usize);
+      self.bytes.set_len(at + n as i32);
+    }
+    return p as *mut i8;
+  }
+
+  /// Append a NUL-terminated C string, with the same requirement `from_c_str` has. Each run of
+  /// bytes that is not UTF-8 becomes U+FFFD. It always returns 0.
   pub unsafe fn push_c_str(self : *mut String, c_str : *const i8) -> i32 {
-    return unsafe { vx_string_push_c_str(self.ptr, c_str) };
+    if is_null(c_str) {
+      return 0;
+    }
+    let n = unsafe { c_str_length(c_str) } as i64;
+    let src = c_str as *const u8;
+    let good = unsafe { vx_utf8_valid_up_to(src, n) };
+    if good == n {
+      let _copied = unsafe { (*self).bytes.extend_from_raw(src, n as i32) };
+      return 0;
+    }
+    let lossy = unsafe { vx_utf8_lossy(src, n, null_mut<u8>()) };
+    let out = unsafe { (*self).extend_zeroed(lossy) } as *mut u8;
+    let _written = unsafe { vx_utf8_lossy(src, n, out) };
+    return 0;
   }
 
   /// The length in bytes, not in characters: this counts UTF-8 code units.
   pub fn len(self : &String) -> i32 {
-    return unsafe { vx_string_len(self.ptr) };
+    return self.bytes.len();
   }
 
   /// A copy of the bytes of the string, in a new `Vec<u8>`.
   pub fn to_bytes(self : &String) -> Vec<u8> {
     let n = self.len();
     let mut out = Vec<u8>::with_capacity(n);
-    // The Rust core keeps the `n` bytes of the string at this pointer.
-    let p = unsafe { vx_string_bytes(self.ptr) };
-    let _copied = unsafe { out.extend_from_raw(p, n) };
+    let _copied = unsafe { out.extend_from_raw(self.bytes.as_ptr(), n) };
     return out;
   }
 
@@ -166,13 +173,14 @@ impl String {
     if i < 0 || i >= self.len() {
       panic("String: byte index out of bounds");
     }
-    let p = unsafe { vx_string_bytes(self.ptr) };
-    return unsafe { read(add(p, i as usize)) };
+    return self.bytes[i];
   }
 
   /// Append the bytes of `other` to the end.
   pub fn push_str(self : &mut String, other : &String) -> void {
-    unsafe { vx_string_push_str(self.ptr, other.ptr) };
+    let _copied = unsafe {
+      self.bytes.extend_from_raw(other.bytes.as_ptr(), other.len())
+    };
   }
 
   /// Append one ASCII byte, such as `32u8` for a space. A byte of 128 or more is not a
@@ -181,8 +189,7 @@ impl String {
     if b >= 128u8 {
       panic("String: push_ascii of a byte that is not ASCII");
     }
-    let p = unsafe { vx_string_extend_zeroed(self.ptr, 1i64) };
-    unsafe { *p = b as i8; }
+    let _pushed = self.bytes.push(b);
   }
 
   /// A copy of the bytes from `from` up to, not including, `to`, as a new `String`.
@@ -193,14 +200,15 @@ impl String {
     if from < 0 || from > to || to > self.len() {
       panic("String: byte range out of bounds");
     }
-    let start = add(unsafe { vx_string_bytes(self.ptr) }, from as usize);
-    let n = (to - from) as i64;
-    let ptr = unsafe { vx_string_try_from_bytes(start, n) };
-    if is_null_mut(ptr) {
-      let good = unsafe { vx_utf8_valid_up_to(start, n) };
+    let start = add(self.bytes.as_ptr(), from as usize);
+    let n = to - from;
+    let good = unsafe { vx_utf8_valid_up_to(start, n as i64) };
+    if good != n as i64 {
       return Result<String, Utf8Error>::Err(Utf8Error { valid_up_to : good as i32 });
     }
-    return Result<String, Utf8Error>::Ok(String { ptr : ptr });
+    let mut bytes = Vec<u8>::with_capacity(n);
+    let _copied = unsafe { bytes.extend_from_raw(start, n) };
+    return Result<String, Utf8Error>::Ok(String { bytes : bytes });
   }
 
   /// A NUL-terminated copy of the contents.
@@ -211,24 +219,47 @@ impl String {
   /// drops, so it stays valid until you release it.
   ///
   /// A C string ends at its first NUL byte, so a string that holds a NUL byte has no copy.
-  /// For such a string, the Rust core panics, and the program stops.
+  /// For such a string, the program stops.
   pub fn as_c_str(self : &String) -> *const i8 {
-    return unsafe { vx_string_as_c_str(self.ptr) };
+    let c = self.try_as_c_str();
+    if is_null(c) {
+      panic("String: as_c_str of a string that holds a NUL byte");
+    }
+    return c;
   }
 
-  /// Release a copy that `as_c_str` returned.
+  /// `as_c_str`, but null when the string holds a NUL byte.
+  pub fn try_as_c_str(self : &String) -> *const i8 {
+    let n = self.len();
+    for i in 0..n {
+      if self.bytes[i] == 0u8 {
+        return null<i8>();
+      }
+    }
+    let p : *mut i8 = alloc((n as i64) + 1i64, c_str_align());
+    if is_null_mut(p) {
+      panic("String: no memory for the copy that as_c_str makes");
+    }
+    unsafe {
+      copy_nonoverlapping(self.bytes.as_ptr() as *const i8, p, n as usize);
+      p[n] = 0i8;
+    }
+    return p as *const i8;
+  }
+
+  /// Release a copy that `as_c_str` or `try_as_c_str` returned. Null is a no-op.
   ///
   /// Unsafe because nothing here checks that `c_str` came from `as_c_str`, or that it is not
   /// released yet. After this call, do not read through `c_str`.
   pub unsafe fn free_c_str(c_str : *const i8) -> void {
-    let _released = unsafe { vx_string_free_c_str(c_str) };
+    unsafe { dealloc(c_str as *mut i8, c_str_align()) };
   }
 }
 
 /// Two strings are equal when they hold the same bytes, as in Rust.
 impl PartialEq for String {
   fn eq(self : &String, other : &String) -> bool {
-    return unsafe { vx_string_eq(self.ptr, other.ptr) } != 0;
+    return self.bytes == other.bytes;
   }
 }
 
@@ -239,17 +270,10 @@ impl Eq for String {}
 impl Hash for String {
   fn hash<H : Hasher>(self : &String, state : &mut H) -> i32 {
     let n = self.len();
-    let p = unsafe { vx_string_bytes(self.ptr) };
     for i in 0..n {
-      let _byte = state.write_u8(unsafe { p[i] });
+      let _byte = state.write_u8(self.bytes[i]);
     }
     return state.write_u8(255u8);
-  }
-}
-
-impl Drop for String {
-  fn drop(self : &mut String) -> void {
-    let _released = unsafe { vx_string_drop(self.ptr) };
   }
 }
 
@@ -263,17 +287,15 @@ macro_rules stamp_to_string {
       /// This number in decimal, as Rust's `{}` prints it. A float gets the fewest digits that
       /// read back as the same value, as in `0.1`, `-2` or `inf`.
       pub fn to_string(self : $t) -> String {
-        let ptr = unsafe { vx_string_with_len(self.decimal_len()) };
-        unsafe { self.write_decimal(vx_string_as_mut_ptr(ptr), 0i64) };
-        return String {
-          ptr : ptr
-        };
+        let mut s = String::zeroed(self.decimal_len());
+        unsafe { self.write_decimal(s.as_mut_bytes(), 0i64) };
+        return s;
       }
 
       /// Append this number in decimal to `s`, as `to_string` writes it. It makes no `String`
       /// of its own, as `s.push_str(&v.to_string())` does.
       pub fn append_to(self : $t, s : &mut String) -> void {
-        let at = unsafe { vx_string_extend_zeroed(s.ptr, self.decimal_len()) };
+        let at = unsafe { s.extend_zeroed(self.decimal_len()) };
         unsafe { self.write_decimal(at, 0i64) };
       }
     }

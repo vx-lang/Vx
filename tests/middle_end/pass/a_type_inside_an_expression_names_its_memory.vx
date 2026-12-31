@@ -1,0 +1,88 @@
+//===- a_type_inside_an_expression_names_its_memory.vx ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The type `Tensor<f32, [4], Topology::Gpu[1]>` names `Memory::HBM`, the memory that
+// `Gpu` declares. It names that memory also inside an expression: in `uninit()` and
+// `new()`, and in a `match` arm.
+//
+// RUN: vxc %s --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s -j 2 --action emit-mlir 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>/dev/null | FileCheck %s
+//
+// The number of `Memory::HBM`, from a copy out of host memory.
+// CHECK-LABEL: func.func @transfer_to_gpu_1(
+// CHECK: target_topology = [[HBM:[0-9]+]] : i32{{.*}}space = "HBM"
+//
+// CHECK-LABEL: func.func @send_uninit(
+// CHECK: vx.alloc({{.*}}target_topology = [[HBM]] : i32
+// CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
+//
+// `new()` fills the tensor on the host, and then copies it to the GPU.
+// CHECK-LABEL: func.func @send_new(
+// CHECK: "vx.transfer"({{.*}}target_topology = [[HBM]] : i32
+// CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
+//
+// CHECK-LABEL: func.func @send_let_in_match_arm(
+// CHECK: "vx.transfer"({{.*}}source_topology = [[HBM]] : i32, space = "OtherHBM"
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Memory OtherHBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+Topology Gpu {
+  arch: nvptx64,
+  memory: Memory::HBM,
+  count: 2,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 64 GB/s,
+  transfer Memory::HBM -> Memory::OtherHBM : 64 GB/s
+}
+Topology OtherGpu {
+  arch: nvptx64,
+  memory: Memory::OtherHBM,
+  visible: [Memory::OtherHBM]
+}
+
+// The order of the functions is the order of the checks. Without `-j`, the
+// compiler writes the functions that `main` calls in reverse alphabetical order.
+fn transfer_to_gpu_1() -> Tensor<f32, [4], Topology::Gpu[1]> {
+  return transfer(Tensor<f32, [4]>::fill(1.0), Topology::Gpu[1]);
+}
+
+fn send_uninit() -> void {
+  let t = unsafe { Tensor<f32, [4], Topology::Gpu[1]>::uninit() };
+  let _g = transfer(t, Topology::OtherGpu);
+  return;
+}
+
+fn send_new() -> void {
+  let t = Tensor<f32, [4], Topology::Gpu[1]>::new();
+  let _g = transfer(t, Topology::OtherGpu);
+  return;
+}
+
+fn send_let_in_match_arm(n : i32) -> void {
+  match n {
+    1 => {
+      let t : Tensor<f32, [4], Topology::Gpu[1]> = transfer_to_gpu_1();
+      let _g = transfer(t, Topology::OtherGpu);
+    }
+    _ => {}
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let _t = transfer_to_gpu_1();
+  send_uninit();
+  send_new();
+  send_let_in_match_arm(1);
+  return 0;
+}

@@ -309,6 +309,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/across_loops_get_a_launch_check_only_when_an_index_may_wrap.vx",
         // needs --machine
+        "optimizations/pass/across_loops_with_two_tensors_or_two_block_loops_get_launch_checks.vx",
+        // needs --machine
         "optimizations/pass/an_across_loop_whose_index_wraps_stops_at_the_launch.vx",
         // needs --machine
         "optimizations/pass/two_tensors_in_a_gpu_kernel_share_local_memory.vx",
@@ -361,6 +363,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/methods_that_return_a_reference_to_a_tensor_field.vx",
         // needs --machine
+        "optimizations/pass/names_of_borrowed_host_variables_in_an_apple_gpu_kernel.vx",
+        // needs --machine
         "optimizations/pass/a_tensor_that_a_called_function_writes_is_not_const_on_the_apple_gpu.vx",
         // needs --machine
         "optimizations/pass/blocks_write_at_rows_from_a_distinct_tensor.vx",
@@ -400,6 +404,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_tensor_parameter_names_its_run_time_extents.vx",
         // needs --machine
         "optimizations/pass/matmul_in_memory_the_host_cannot_read.vx",
+        // needs --machine
+        "optimizations/pass/gpu_neg_and_abs_keep_the_sign_of_a_nan_in_ptx.vx",
     ];
     // Each program is its own run of vxc, so the programs run in parallel. `collect` keeps the
     // order of the corpus, so the messages below do not change from run to run.

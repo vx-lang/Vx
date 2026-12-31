@@ -6,26 +6,27 @@
 //
 //===----------------------------------------------------------------------===//
 // `println!` and `print!` only read what they print. So a `String` that a call gives them is
-// dropped after the statement, once for each print.
+// dropped after the statement, once for each print. A `String` drops as the `Vec<u8>` that holds
+// its bytes.
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // CHECK-LABEL: func.func @main() -> i32
 // CHECK: call @make_greeting(
 // CHECK-NOT: drop
-// CHECK: call @vx_string_as_c_str(
-// CHECK-NOT: {{drop|vx_string_as_c_str}}
-// CHECK: call @String$drop(
+// CHECK: call @vx_print_bytes(
+// CHECK-NOT: {{drop|vx_print_bytes}}
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK-NOT: drop
 // CHECK: call @make_greeting(
 // CHECK-NOT: drop
-// CHECK: call @vx_string_as_c_str(
-// CHECK-NOT: {{drop|vx_string_as_c_str}}
-// CHECK: call @String$drop(
+// CHECK: call @vx_print_bytes(
+// CHECK-NOT: {{drop|vx_print_bytes}}
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK-NOT: drop
 // CHECK: call @Result$String$i32$unwrap$String$i32(
 // CHECK-NOT: drop
-// CHECK: call @vx_string_as_c_str(
-// CHECK-NOT: {{drop|vx_string_as_c_str}}
-// CHECK: call @String$drop(
+// CHECK: call @vx_print_bytes(
+// CHECK-NOT: {{drop|vx_print_bytes}}
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK-NOT: drop
 // CHECK: return
 import core::result;

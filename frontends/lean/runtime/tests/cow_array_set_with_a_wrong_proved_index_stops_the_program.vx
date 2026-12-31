@@ -1,0 +1,32 @@
+//===- cow_array_set_with_a_wrong_proved_index_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_array_uset` takes an index that Lean proved in range, as `Array.uset` does. A proof can
+// come from `sorry`, so the function still checks the index. A wrong index stops the program.
+// It does not print Lean's message and go on, as `a.set! i v` does.
+//
+// The index is 2^32 + 2. A `Vec` index is an `i32`, and without the check the index would convert
+// to 2 and change the last element.
+import lean_core::array;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(10i64);
+  v.push(11i64);
+  v.push(12i64);
+  let a = CowArray<i64>::from_vec(v);
+  let a = lean_array_uset(a, 2u64, 22i64);
+  println!("last {}", *a.get_ref(2u64));
+  let a = lean_array_uset(a, 4294967298u64, 33i64);
+  println!("past the end {}", *a.get_ref(2u64));
+  return 0;
+}
+
+// EXPECT: last 22
+// EXIT: -6
+// STDERR: panic: CowArray: an index that Lean proved in range is out of range

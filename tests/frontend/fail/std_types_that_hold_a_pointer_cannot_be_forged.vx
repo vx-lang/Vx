@@ -20,6 +20,7 @@ import std::net;
 import std::string;
 import std::sync::arc;
 import std::sync::channel;
+import std::vec;
 
 fn add_one(_env : *mut i8, x : i64) -> i64 {
   return x + 1;
@@ -35,8 +36,8 @@ fn main() -> i32 {
   file.ptr = p;
   // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:16: this struct literal sets the field `ptr` of `TcpStream`. The field is private in `net.vx`, so only code in `net.vx` can change it{{$}}
   let stream = TcpStream { ptr : p };
-  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:14: this struct literal sets the field `ptr` of `String`. The field is `pkg get` in `string.vx`, so only code in `string.vx` can change it{{$}}
-  let copy = String { ptr : p };
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:14: this struct literal sets the field `bytes` of `String`. The field is private in `string.vx`, so only code in `string.vx` can change it{{$}}
+  let copy = String { bytes : Vec<u8>::new() };
   // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal sets the field `ptr` of `Box`. The field is `pub get` in `box.vx`, so only code in `box.vx` can change it{{$}}
   let boxed = Box<i8> { ptr : p };
   // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:17: this struct literal sets the field `env` of `Closure1`. The field is `pub get` in `ops.vx`, so only code in `ops.vx` can change it{{$}}

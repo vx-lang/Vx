@@ -1442,6 +1442,7 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok(crate::arch::EdgeCost::Shared);
         }
+        let number = self.peek().clone();
         let mantissa = self.parse_number_text("a transfer cost or link bandwidth")?;
         let is_rate = matches!(
             &self.peek().kind,
@@ -1451,6 +1452,9 @@ impl<'a> Parser<'a> {
             let unit = self.parse_byte_unit()?;
             let bytes = self.scaled_bytes(&mantissa, unit)?;
             let per = self.parse_rate_denominator()?;
+            if bytes == 0 {
+                return Err(self.error_at(&number, "transfer link bandwidth must be positive"));
+            }
             Ok(crate::arch::EdgeCost::Rate(crate::syntax::Bandwidth {
                 bytes,
                 per,

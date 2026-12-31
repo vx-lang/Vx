@@ -6,5 +6,7 @@ The only Vx package of the Lean frontend that may hold `unsafe` code. Section 5.
 - `shared.vx`: `Shared<T>`, a value on the heap with an atomic count of its owners, as a Lean
   object is. `Unique<T>` is its value when the count is 1, so that the caller can change it in
   place.
+- `stderr.vx`: writes the message of a Lean `panic!` to standard error. A Lean function that
+  panics has no IO right, so safe Vx cannot write it.
 
 `frontends/lean/tests/runtime_runner.py` runs the tests in `../tests/`.

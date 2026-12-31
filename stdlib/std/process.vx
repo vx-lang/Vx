@@ -24,8 +24,9 @@ extern {
   /// `vx_process_arg` adds one argument, and `vx_process_run` starts the program, waits, and
   /// frees the command. It gives 0 and the exit code, 1 when the program did not start, or 2 and
   /// the signal that stopped the program.
-  fn vx_process_new(program : *const i8) -> *mut i8;
-  fn vx_process_arg(command : *mut i8, arg : *const i8) -> void;
+  /// The program and each argument are `len` bytes at a pointer.
+  fn vx_process_new(program : *const u8, len : i64) -> *mut i8;
+  fn vx_process_arg(command : *mut i8, arg : *const u8, len : i64) -> void;
   fn vx_process_run(command : *mut i8, code : *mut i32) -> i32;
   /// The Rust core behind `current_uid`, `effective_uid` and `process_id`.
   fn vx_process_uid() -> u32;
@@ -80,11 +81,13 @@ impl Processes {
   /// A name with no `/` names a program in a folder of `PATH`. The program gets the standard
   /// input, output and error, and the environment variables, of this program.
   pub fn run(self : &Processes, program : &String, args : &Vec<String>) -> Result<i32, ProcessError> {
-    let command = unsafe { vx_process_new(program.ptr) };
+    let command = unsafe {
+      vx_process_new(program.as_bytes(), program.len() as i64)
+    };
     let mut i = 0;
     while i < args.len() {
       let arg = args.get_ref(i);
-      unsafe { vx_process_arg(command, arg.ptr) };
+      unsafe { vx_process_arg(command, arg.as_bytes(), arg.len() as i64) };
       i = i + 1;
     }
     let mut code : i32 = 0;

@@ -7,17 +7,18 @@
 //===----------------------------------------------------------------------===//
 // `println!` and `print!` only read a `String` that is a variable, a field, `*r` or `v[i]`,
 // so a program can print it again. `main` drops `v` and `n` once each, and `show` drops nothing.
+// `n` drops as the `Vec<u8>` that holds the bytes of its `String`.
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // CHECK-LABEL: func.func @main() -> i32
-// CHECK-COUNT-7: call @vx_string_as_c_str(
-// CHECK-NOT: call @vx_string_as_c_str(
+// CHECK-COUNT-7: call @vx_print_bytes(
+// CHECK-NOT: call @vx_print_bytes(
 // CHECK: call @Vec$String$drop$String(
 // CHECK-NOT: drop
-// CHECK: call @String$drop(
+// CHECK: call @Vec$u8$drop$u8(
 // CHECK-NOT: drop
 // CHECK: return
 // CHECK-LABEL: func.func @show(
-// CHECK-COUNT-2: call @vx_string_as_c_str(
+// CHECK-COUNT-2: call @vx_print_bytes(
 // CHECK-NOT: drop
 // CHECK: return
 import std::string;
