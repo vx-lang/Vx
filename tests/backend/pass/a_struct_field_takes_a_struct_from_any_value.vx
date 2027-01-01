@@ -1,0 +1,104 @@
+//===- a_struct_field_takes_a_struct_from_any_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A field whose type is a struct takes a new struct from `f()?`, from an `if`, from a `match` and
+// from a field of another struct. The default code generator compiles each of these stores. It
+// used to refuse them, and then the whole program went to the AST code generator.
+// `VX_NO_AST_FALLBACK=1` makes such a refusal an error. `Res` prints its id when it is dropped, so
+// the checks also show that each value is dropped once: the old value of a field when the field
+// gets a new one, and `p` when `?` returns early.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}built{{$}}
+// CHECK-NEXT: {{^}}ok 10 2{{$}}
+// CHECK-NEXT: {{^}}drop 10{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NEXT: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NEXT: {{^}}err 1{{$}}
+// CHECK-NEXT: {{^}}drop 4{{$}}
+// CHECK-NEXT: {{^}}after if{{$}}
+// CHECK-NEXT: {{^}}drop 3{{$}}
+// CHECK-NEXT: {{^}}after match{{$}}
+// CHECK-NEXT: {{^}}drop 7{{$}}
+// CHECK-NEXT: {{^}}after field{{$}}
+// CHECK-NEXT: {{^}}drop 12{{$}}
+// CHECK-NEXT: {{^}}drop 11{{$}}
+// CHECK-NEXT: {{^}}drop 5{{$}}
+
+import core::result;
+
+struct Res {
+  id : i64,
+}
+
+impl Drop for Res {
+  fn drop(self : &mut Res) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+struct Pair {
+  a : Res,
+  b : Res,
+}
+
+fn make(id : i64) -> Result<Res, i32> {
+  if id < 0 {
+    return Result<Res, i32>::Err(1);
+  }
+  return Result<Res, i32>::Ok(Res { id: id });
+}
+
+fn build(id : i64) -> Result<Pair, i32> {
+  let mut p = Pair { a: Res { id: 1 }, b: Res { id: 2 } };
+  p.a = make(id)?;
+  println!("built");
+  return Result<Pair, i32>::Ok(p);
+}
+
+fn main() -> i32 {
+  match build(10) {
+    Result::Ok(p) => {
+      println!("ok {} {}", p.a.id, p.b.id);
+    }
+    Result::Err(c) => {
+      println!("err {}", c);
+    }
+  }
+  match build(-1) {
+    Result::Ok(p) => {
+      println!("ok {} {}", p.a.id, p.b.id);
+    }
+    Result::Err(c) => {
+      println!("err {}", c);
+    }
+  }
+  let mut q = Pair { a: Res { id: 3 }, b: Res { id: 4 } };
+  let k : i32 = 1;
+  q.b = if k > 0 {
+    Res { id: 5 }
+  } else {
+    Res { id: 6 }
+  };
+  println!("after if");
+  q.a = match k {
+    1 => {
+      Res { id: 7 }
+    }
+    _ => {
+      Res { id: 8 }
+    }
+  };
+  println!("after match");
+  let other = Pair { a: Res { id: 11 }, b: Res { id: 12 } };
+  q.a = other.a;
+  println!("after field");
+  return 0;
+}

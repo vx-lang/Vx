@@ -8330,12 +8330,17 @@ impl<'r> Lowerer<'r> {
             let access = encode_field_index(field_index);
             let nested =
                 matches!(field.ty, FieldTy::Nominal(n) if !self.registry.is_payload_free_enum(n));
-            // A local or a call gives the struct as a value, and a construction gives its slot,
-            // which is loaded below. Other shapes, such as an `if` used as a value, may give a
-            // slot too, so they decline.
+            // A local, a call or a field read gives the struct as a value. So does an `if` or a
+            // `match`, `?` among them: each loads its value from its result slot. A construction
+            // gives its slot, which is loaded below. Other shapes decline.
             let gives_value = matches!(
                 rhs,
-                Expr::Identifier(_) | Expr::FunctionCall(_) | Expr::MethodCall(_)
+                Expr::Identifier(_)
+                    | Expr::FunctionCall(_)
+                    | Expr::MethodCall(_)
+                    | Expr::MemberAccess(_)
+                    | Expr::If(_)
+                    | Expr::Match(_)
             );
             if nested && !construction_tail(rhs) && !gives_value {
                 return Err(Decline::TypeNotModelled {
