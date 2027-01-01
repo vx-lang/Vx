@@ -132,9 +132,15 @@ impl FnEmit<'_> {
             .then(|| crate::bytecode::EnumPayloadIndex::decode(ins.imm));
         // A payload comes after the tag, in an enum that has one.
         let field_idx = match payload_index {
-            Some(index) => (index.field as usize)
-                .checked_add(usize::from(agg.null_variant.is_none()))
-                .ok_or(crate::emitter_gap!())?,
+            Some(index) => {
+                let has_explicit_tag = matches!(
+                    agg.enum_tag_layout,
+                    Some(crate::layout::EnumTagLayout::Explicit { .. })
+                );
+                (index.field as usize)
+                    .checked_add(usize::from(has_explicit_tag))
+                    .ok_or(crate::emitter_gap!())?
+            }
             None => agg.field_index(ins.imm)?,
         };
         // The field's declared MLIR type drives the load: a scalar field yields its element

@@ -691,7 +691,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                 },
             ],
             variant_payloads: vec![],
-            null_variant: None,
+            enum_tag_layout: None,
         },
         "the worker must retain the struct's complete generated layout"
     );
@@ -1862,7 +1862,17 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                 vec![payload(ElementType::U64)],
                 vec![]
             ],
-            null_variant: None,
+            enum_tag_layout: Some(crate::layout::EnumTagLayout::Explicit {
+                storage: crate::layout::EnumStorageLayout {
+                    size: 16,
+                    align: 8,
+                    slots: vec![crate::layout::EnumPayloadSlot {
+                        offset: 8,
+                        size: 8,
+                        align: 8,
+                    }],
+                },
+            }),
         },
         "a shared i64 slot must retain the actual i8 and u64 variant types"
     );
@@ -1927,13 +1937,21 @@ fn an_enum_of_a_reference_or_nothing_has_no_tag() {
                 Type::Pointer(..) => "raw pointer",
                 _ => "box",
             };
-            format!("{payload} {} {:?}", l.size_bytes, l.null_variant)
+            let tag = match &l.enum_tag_layout {
+                Some(crate::layout::EnumTagLayout::Niche { .. }) => "no explicit tag",
+                _ => "explicit tag",
+            };
+            format!("{payload} {} {tag}", l.size_bytes)
         })
         .collect();
     layouts.sort();
     assert_eq!(
         layouts,
-        ["box 16 None", "raw pointer 16 None", "reference 8 Some(0)"]
+        [
+            "box 16 explicit tag",
+            "raw pointer 16 explicit tag",
+            "reference 8 no explicit tag"
+        ]
     );
 }
 

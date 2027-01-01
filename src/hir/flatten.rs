@@ -5505,21 +5505,50 @@ impl<'r> Lowerer<'r> {
         self.enum_field_index(gid, index)
     }
 
-    /// A `Bool` that is true when the enum in `slot` holds the variant `ordinal`. An enum with no
-    /// tag holds its null variant when its pointer is null.
+    /// A `Bool` that is true when the enum in `slot` holds the variant `ordinal`.
     fn emit_variant_test(&mut self, slot: Register, gid: TypeId, ordinal: u64) -> Lowered<Val> {
-        let null_variant = self
-            .generated_layout(gid)
+        let layout = self.generated_layout(gid).ok_or(Decline::TypeNotModelled {
+            what: "an enum with no modelled instance layout",
+        })?;
+        let tag_layout = layout
+            .enum_tag_layout
+            .as_ref()
             .ok_or(Decline::TypeNotModelled {
-                what: "an enum with no modelled instance layout",
-            })?
-            .null_variant;
-        let (ty, value, op) = match null_variant {
-            None => (ElementType::I32, ordinal, RelationalOp::Eq),
-            Some(null) if u64::from(null) == ordinal => (ElementType::I64, 0, RelationalOp::Eq),
-            Some(_) => (ElementType::I64, 0, RelationalOp::NotEq),
+                what: "an enum with no modelled tag layout",
+            })?;
+        let (field_index, ty, value, op) = match tag_layout {
+            crate::layout::EnumTagLayout::Explicit { .. } => {
+                (0, ElementType::I32, ordinal, RelationalOp::Eq)
+            }
+            crate::layout::EnumTagLayout::Niche { tag, .. } => {
+                let index = usize::try_from(ordinal).map_err(|_| Decline::TypeNotModelled {
+                    what: "an enum variant ordinal that does not fit a slot index",
+                })?;
+                let tag_kind = tag.variants.get(index).ok_or(Decline::TypeNotModelled {
+                    what: "an enum variant outside its niche tag layout",
+                })?;
+                let ty = element_for_bits(tag.width)?;
+                match tag_kind {
+                    crate::layout::EnumVariantTag::Sentinel(sentinel) => {
+                        (tag.slot, ty, *sentinel, RelationalOp::Eq)
+                    }
+                    crate::layout::EnumVariantTag::Payload => {
+                        let sentinel = tag
+                            .variants
+                            .iter()
+                            .find_map(|v| match v {
+                                crate::layout::EnumVariantTag::Sentinel(value) => Some(*value),
+                                crate::layout::EnumVariantTag::Payload => None,
+                            })
+                            .ok_or(Decline::TypeNotModelled {
+                                what: "a niche tag without a sentinel variant",
+                            })?;
+                        (tag.slot, ty, sentinel, RelationalOp::NotEq)
+                    }
+                }
+            }
         };
-        let field = self.enum_field_index(gid, 0)?;
+        let field = self.enum_field_index(gid, field_index)?;
         let stored = self.emit_value(Opcode::FieldLoad, slot, Register(0), ty.clone(), field);
         let expected = self.emit_value(Opcode::Const, Register(0), Register(0), ty, value);
         Ok(self.emit_value(
@@ -5583,19 +5612,42 @@ impl<'r> Lowerer<'r> {
         if starts_lifetime {
             self.start_lifetime(&slot);
         }
-        // An enum with no tag stores a null pointer for its null variant, and nothing else.
-        let tag = match self.generated_layout(gid).and_then(|l| l.null_variant) {
-            None => Some((ElementType::I32, ordinal)),
-            Some(null) if u64::from(null) == ordinal => Some((ElementType::I64, 0)),
-            Some(_) => None,
+        let tag_layout = self
+            .generated_layout(gid)
+            .ok_or(Decline::TypeNotModelled {
+                what: "an enum with no modelled instance layout",
+            })?
+            .enum_tag_layout
+            .clone()
+            .ok_or(Decline::TypeNotModelled {
+                what: "an enum with no modelled tag layout",
+            })?;
+        let tag = match &tag_layout {
+            crate::layout::EnumTagLayout::Explicit { .. } => Some((0, ElementType::I32, ordinal)),
+            crate::layout::EnumTagLayout::Niche { tag, .. } => {
+                let index = usize::try_from(ordinal).map_err(|_| Decline::TypeNotModelled {
+                    what: "an enum variant ordinal that does not fit a slot index",
+                })?;
+                match tag.variants.get(index) {
+                    Some(crate::layout::EnumVariantTag::Sentinel(value)) => {
+                        Some((tag.slot, element_for_bits(tag.width)?, *value))
+                    }
+                    Some(crate::layout::EnumVariantTag::Payload) => None,
+                    None => {
+                        return Err(Decline::TypeNotModelled {
+                            what: "an enum variant outside its niche tag layout",
+                        });
+                    }
+                }
+            }
         };
-        if let Some((ty, value)) = tag {
+        if let Some((field_index, ty, value)) = tag {
             let tag = self.emit_value(Opcode::Const, Register(0), Register(0), ty, value);
             self.emit_effect(
                 Opcode::FieldStore,
                 slot.reg,
                 tag.reg,
-                self.enum_field_index(gid, 0)?,
+                self.enum_field_index(gid, field_index)?,
             );
         }
         if let Some(payload) = &ev.payload {
@@ -6351,7 +6403,7 @@ impl<'r> Lowerer<'r> {
                 align_bytes: align,
                 fields,
                 variant_payloads: Vec::new(),
-                null_variant: None,
+                enum_tag_layout: None,
             };
             self.instance_layouts
                 .insert(gid, storage.unwrap_or_else(|| layout.type_definition()));
@@ -6411,6 +6463,48 @@ impl<'r> Lowerer<'r> {
                 .undeclared_storage(ty)
                 .map(|(size, align, ..)| (size, align)),
         }
+    }
+
+    fn payload_info(&mut self, ty: &Type) -> Option<crate::layout::PayloadInfo> {
+        let (size, align) = self.payload_size_align(ty)?;
+        let domain = if matches!(ty, Type::Scalar(ElementType::Bool)) {
+            crate::layout::ValueDomain::boolean()
+        } else if self.is_never_null_pointer(ty) {
+            crate::layout::ValueDomain::nonzero_pointer()
+        } else if self.is_tag_only_enum(ty) {
+            let variants = match ty {
+                Type::Struct(name, _) | Type::Enum(name, _) => self
+                    .registry
+                    .enum_data
+                    .get(name)
+                    .map(|data| data.variants.len() as u64)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            crate::layout::ValueDomain::tag_only_enum(variants)
+        } else if matches!(
+            ty,
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..)
+        ) {
+            let gid = self.resolve_concrete_layout(ty)?;
+            self.generated_layout(gid)
+                .and_then(|layout| layout.enum_tag_layout.as_ref())
+                .and_then(|layout| layout.payload_domain())
+                .unwrap_or_else(|| {
+                    crate::layout::ValueDomain::full(
+                        u32::try_from(size.saturating_mul(8)).unwrap_or(u32::MAX),
+                    )
+                })
+        } else {
+            crate::layout::ValueDomain::full(
+                u32::try_from(size.saturating_mul(8)).unwrap_or(u32::MAX),
+            )
+        };
+        Some(crate::layout::PayloadInfo {
+            size,
+            align,
+            domain,
+        })
     }
 
     /// Whether a type is an enum whose variants carry nothing, such as `Ordering`. Such an enum is
@@ -6501,44 +6595,26 @@ impl<'r> Lowerer<'r> {
         for types in &payload_types {
             let mut payloads = Vec::new();
             for ty in types {
-                payloads.push(self.payload_size_align(ty)?);
+                payloads.push(self.payload_info(ty)?);
             }
             variants.push(payloads);
         }
-        // `Option<&T>` and `Option<Box<T>>` need no tag: their `None` is a null pointer.
-        let null_variant = match payload_types.as_slice() {
-            [none, some] | [some, none] if none.is_empty() => match some.as_slice() {
-                [pointer] if self.is_never_null_pointer(pointer) => {
-                    u32::try_from(payload_types.iter().position(Vec::is_empty)?).ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let mut storage = crate::layout::enum_storage_layout(&variants)?;
-        if null_variant.is_some() {
-            storage = crate::layout::EnumStorageLayout {
-                size: 8,
-                align: 8,
-                slots: vec![crate::layout::EnumPayloadSlot {
+        let tag_layout = crate::layout::enum_tag_layout(&variants)?;
+        let storage = tag_layout.storage().clone();
+        let mut fields = Vec::new();
+        if matches!(tag_layout, crate::layout::EnumTagLayout::Explicit { .. }) {
+            fields.push(crate::layout::GeneratedFieldLayout {
+                layout: crate::layout::FieldLayout {
+                    name: "tag".into(),
                     offset: 0,
-                    size: 8,
-                    align: 8,
-                }],
-            };
+                    size: 4,
+                    ty: FieldTy::Scalar(ElementType::I32),
+                },
+                mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
+                aggregate_id: None,
+                pointer_target_id: None,
+            });
         }
-        let tag = (null_variant.is_none()).then(|| crate::layout::GeneratedFieldLayout {
-            layout: crate::layout::FieldLayout {
-                name: "tag".into(),
-                offset: 0,
-                size: 4,
-                ty: FieldTy::Scalar(ElementType::I32),
-            },
-            mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
-            aggregate_id: None,
-            pointer_target_id: None,
-        });
-        let mut fields: Vec<_> = tag.into_iter().collect();
         for (index, slot) in storage.slots.iter().enumerate() {
             // Payload types can contain padding or sub-byte fields. Copy the slot's storage words instead.
             let mlir = crate::layout::enum_slot_storage(slot)?;
@@ -6574,7 +6650,7 @@ impl<'r> Lowerer<'r> {
                 align_bytes: storage.align,
                 fields,
                 variant_payloads,
-                null_variant,
+                enum_tag_layout: Some(tag_layout),
             };
             self.instance_layouts.insert(gid, layout.type_definition());
             self.record_generated_layout(layout);
@@ -10279,6 +10355,19 @@ fn binop_opcode(op: &BinaryOp) -> Option<Opcode> {
         BinaryOp::Shr => Opcode::Shr,
         BinaryOp::MatMul => Opcode::Matmul,
     })
+}
+
+/// The scalar type for an integer storage width.
+fn element_for_bits(width: u32) -> Lowered<ElementType> {
+    match width {
+        8 => Ok(ElementType::I8),
+        16 => Ok(ElementType::I16),
+        32 => Ok(ElementType::I32),
+        64 => Ok(ElementType::I64),
+        _ => Err(Decline::TypeNotModelled {
+            what: "an enum niche tag width that is not an integer type",
+        }),
+    }
 }
 
 /// The `Cmp` relation code stored in `imm` (kept in sync with codegen's decoding).

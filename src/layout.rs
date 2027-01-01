@@ -42,9 +42,8 @@ pub struct GeneratedAggregateLayout {
     /// Actual payload types and metadata in declaration order for each enum variant.
     /// Struct layouts have no variants.
     pub variant_payloads: Vec<Vec<GeneratedPayloadLayout>>,
-    /// An enum with this set has no tag. Its only field holds the payload of its other variant,
-    /// a pointer that is never null, and a null pointer there means this variant.
-    pub null_variant: Option<u32>,
+    /// How an enum stores its tag. Struct layouts have no enum tag layout.
+    pub enum_tag_layout: Option<EnumTagLayout>,
 }
 
 /// One generated field, in LLVM struct field order.
@@ -69,7 +68,7 @@ impl GeneratedAggregateLayout {
             && self.size_bytes == other.size_bytes
             && self.align_bytes == other.align_bytes
             && self.fields == other.fields
-            && self.null_variant == other.null_variant
+            && self.enum_tag_layout == other.enum_tag_layout
             && self.variant_payloads.len() == other.variant_payloads.len()
             && self
                 .variant_payloads
@@ -90,7 +89,11 @@ impl GeneratedAggregateLayout {
 
     /// The storage field of an enum payload, which comes after the tag when there is one.
     pub fn payload_field(&self, payload: usize) -> usize {
-        payload + usize::from(self.null_variant.is_none())
+        payload
+            + usize::from(matches!(
+                self.enum_tag_layout,
+                Some(EnumTagLayout::Explicit { .. })
+            ))
     }
 
     pub fn field_offsets(&self) -> Vec<u64> {
@@ -146,7 +149,7 @@ pub fn closure_pair_layout() -> GeneratedAggregateLayout {
         align_bytes: 8,
         fields: vec![field("env", 0), field("func", 8)],
         variant_payloads: Vec::new(),
-        null_variant: None,
+        enum_tag_layout: None,
     }
 }
 
@@ -259,6 +262,137 @@ pub struct EnumStorageLayout {
     pub slots: Vec<EnumPayloadSlot>,
 }
 
+/// Values a payload can hold, in a form that can carry a tag when some values are unused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueDomain {
+    OccupiedRange { lo: u64, hi: u64, width: u32 },
+    NonZero { width: u32 },
+    Full { width: u32 },
+}
+
+impl ValueDomain {
+    pub fn boolean() -> Self {
+        Self::OccupiedRange {
+            lo: 0,
+            hi: 1,
+            width: 8,
+        }
+    }
+
+    pub fn tag_only_enum(variants: u64) -> Self {
+        Self::OccupiedRange {
+            lo: 0,
+            hi: variants.saturating_sub(1),
+            width: 32,
+        }
+    }
+
+    pub fn nonzero_pointer() -> Self {
+        Self::NonZero { width: 64 }
+    }
+
+    pub fn full(width: u32) -> Self {
+        Self::Full { width }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::OccupiedRange { width, .. } | Self::NonZero { width } | Self::Full { width } => {
+                *width
+            }
+        }
+    }
+
+    fn free_tag_value(&self) -> Option<u64> {
+        match self {
+            Self::Full { .. } => None,
+            Self::NonZero { .. } => Some(0),
+            Self::OccupiedRange { lo, hi, width } => {
+                let max = if *width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << *width) - 1
+                };
+                if *lo > *hi || *hi > max {
+                    return None;
+                }
+                if *hi < max {
+                    Some(*hi + 1)
+                } else if *lo > 0 {
+                    Some(*lo - 1)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn occupy_tag_value(&self, value: u64) -> Self {
+        match self {
+            Self::Full { width } => Self::Full { width: *width },
+            Self::NonZero { width } => Self::Full { width: *width },
+            Self::OccupiedRange { lo, hi, width } => Self::OccupiedRange {
+                lo: (*lo).min(value),
+                hi: (*hi).max(value),
+                width: *width,
+            },
+        }
+    }
+}
+
+/// Layout facts about one enum payload value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadInfo {
+    pub size: u64,
+    pub align: u64,
+    pub domain: ValueDomain,
+}
+
+/// How one enum variant stores its value in the slot that carries a niche tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumVariantTag {
+    Payload,
+    Sentinel(u64),
+}
+
+/// A tag stored in unused values of one payload slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NicheTag {
+    pub slot: usize,
+    pub width: u32,
+    pub tag_offset: u64,
+    pub variants: Vec<EnumVariantTag>,
+    pub occupied: ValueDomain,
+}
+
+/// An enum's tag either has its own field or shares a payload slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumTagLayout {
+    Explicit {
+        storage: EnumStorageLayout,
+    },
+    Niche {
+        storage: EnumStorageLayout,
+        tag: NicheTag,
+    },
+}
+
+impl EnumTagLayout {
+    pub fn storage(&self) -> &EnumStorageLayout {
+        match self {
+            Self::Explicit { storage } | Self::Niche { storage, .. } => storage,
+        }
+    }
+
+    /// Values a nested enum can take, when its tag sits at the start of its storage.
+    pub fn payload_domain(&self) -> Option<ValueDomain> {
+        match self {
+            Self::Niche { tag, .. } if tag.tag_offset == 0 => Some(tag.occupied.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Round a byte offset up without accepting invalid alignment or overflowing.
 pub fn checked_align_up(size: u64, align: u64) -> Option<u64> {
     if !align.is_power_of_two() {
@@ -267,14 +401,20 @@ pub fn checked_align_up(size: u64, align: u64) -> Option<u64> {
     Some(size.checked_add(align - 1)? & !(align - 1))
 }
 
-/// Each position must fit every variant's value and satisfy every variant's alignment.
-pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLayout> {
+fn enum_storage_layout_from_sizes(
+    variants: &[Vec<(u64, u64)>],
+    start_size: u64,
+    start_align: u64,
+) -> Option<EnumStorageLayout> {
     fn round(size: u64, align: u64) -> Option<u64> {
         checked_align_up(size, align)
     }
+    if !start_align.is_power_of_two() {
+        return None;
+    }
     let mut result = EnumStorageLayout {
-        size: 4,
-        align: 4,
+        size: round(start_size, start_align)?,
+        align: start_align,
         slots: Vec::new(),
     };
     for field in 0..variants.iter().map(Vec::len).max().unwrap_or(0) {
@@ -301,6 +441,68 @@ pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLa
     result.size = round(result.size, result.align)?;
     usize::try_from(result.size).ok()?;
     Some(result)
+}
+
+/// Each position must fit every variant's value and satisfy every variant's alignment.
+pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLayout> {
+    enum_storage_layout_from_sizes(variants, 4, 4)
+}
+
+/// Storage layout with the enum's explicit tag space taken from `start_size` and `start_align`.
+pub fn enum_storage_layout_from(
+    variants: &[Vec<PayloadInfo>],
+    start_size: u64,
+    start_align: u64,
+) -> Option<EnumStorageLayout> {
+    let sizes: Vec<Vec<(u64, u64)>> = variants
+        .iter()
+        .map(|variant| variant.iter().map(|p| (p.size, p.align)).collect())
+        .collect();
+    enum_storage_layout_from_sizes(&sizes, start_size, start_align)
+}
+
+/// Place a two-variant enum's tag in an unused value of one payload when possible.
+/// Otherwise keep a separate tag. Other variants still use an explicit tag.
+pub fn enum_tag_layout(variants: &[Vec<PayloadInfo>]) -> Option<EnumTagLayout> {
+    let explicit = EnumTagLayout::Explicit {
+        storage: enum_storage_layout_from(variants, 4, 4)?,
+    };
+    if variants.len() != 2 {
+        return Some(explicit);
+    }
+    let arity = variants.iter().map(Vec::len).max().unwrap_or(0);
+    for slot in 0..arity {
+        let present: Vec<_> = variants
+            .iter()
+            .enumerate()
+            .filter_map(|(variant, payloads)| payloads.get(slot).map(|p| (variant, p)))
+            .collect();
+        let [(payload_variant, payload)] = present.as_slice() else {
+            continue;
+        };
+        if u64::from(payload.domain.width()) != payload.size.saturating_mul(8) {
+            continue;
+        }
+        let Some(sentinel) = payload.domain.free_tag_value() else {
+            continue;
+        };
+        let absent_variant = 1 - *payload_variant;
+        let storage = enum_storage_layout_from(variants, 0, 1)?;
+        let tag_offset = storage.slots.get(slot)?.offset;
+        let mut tags = vec![EnumVariantTag::Payload; 2];
+        tags[absent_variant] = EnumVariantTag::Sentinel(sentinel);
+        return Some(EnumTagLayout::Niche {
+            storage,
+            tag: NicheTag {
+                slot,
+                width: payload.domain.width(),
+                tag_offset,
+                variants: tags,
+                occupied: payload.domain.occupy_tag_value(sentinel),
+            },
+        });
+    }
+    Some(explicit)
 }
 
 /// One physical field supplies both the slot's alignment and its padded capacity.
@@ -622,6 +824,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn enum_niche_layout_uses_unused_payload_values() {
+        let boolean = PayloadInfo {
+            size: 1,
+            align: 1,
+            domain: ValueDomain::boolean(),
+        };
+        let option_bool = enum_tag_layout(&[vec![boolean.clone()], vec![]]).unwrap();
+        assert_eq!(
+            option_bool,
+            EnumTagLayout::Niche {
+                storage: EnumStorageLayout {
+                    size: 1,
+                    align: 1,
+                    slots: vec![EnumPayloadSlot {
+                        offset: 0,
+                        size: 1,
+                        align: 1,
+                    }],
+                },
+                tag: NicheTag {
+                    slot: 0,
+                    width: 8,
+                    tag_offset: 0,
+                    variants: vec![EnumVariantTag::Payload, EnumVariantTag::Sentinel(2)],
+                    occupied: ValueDomain::OccupiedRange {
+                        lo: 0,
+                        hi: 2,
+                        width: 8,
+                    },
+                },
+            }
+        );
+
+        let full_byte = PayloadInfo {
+            size: 1,
+            align: 1,
+            domain: ValueDomain::full(8),
+        };
+        let shared_slot =
+            enum_tag_layout(&[vec![full_byte.clone(), boolean], vec![full_byte]]).unwrap();
+        let EnumTagLayout::Niche { tag, storage } = shared_slot else {
+            panic!("the bool in slot 1 has unused values for the tag");
+        };
+        assert_eq!((tag.slot, tag.width, tag.tag_offset), (1, 8, 1));
+        assert_eq!(
+            tag.variants,
+            vec![EnumVariantTag::Payload, EnumVariantTag::Sentinel(2)]
+        );
+        assert_eq!((storage.size, storage.align), (2, 1));
+
+        let pointer = enum_tag_layout(&[
+            vec![PayloadInfo {
+                size: 8,
+                align: 8,
+                domain: ValueDomain::nonzero_pointer(),
+            }],
+            vec![],
+        ])
+        .unwrap();
+        let EnumTagLayout::Niche { tag, .. } = pointer else {
+            panic!("a non-null pointer has a free null value");
+        };
+        assert_eq!(tag.width, 64);
+        assert_eq!(tag.variants[1], EnumVariantTag::Sentinel(0));
+        assert_eq!(tag.occupied, ValueDomain::full(64));
+    }
+
+    #[test]
+    fn nested_niche_domains_include_the_sentinel_values() {
+        let color = enum_tag_layout(&[
+            vec![PayloadInfo {
+                size: 4,
+                align: 4,
+                domain: ValueDomain::tag_only_enum(3),
+            }],
+            vec![],
+        ])
+        .unwrap();
+        let EnumTagLayout::Niche { tag, .. } = &color else {
+            panic!("a three-value enum has an unused value for the tag");
+        };
+        assert_eq!(tag.variants[1], EnumVariantTag::Sentinel(3));
+        let inner = color.payload_domain().unwrap();
+        let outer = enum_tag_layout(&[
+            vec![PayloadInfo {
+                size: 4,
+                align: 4,
+                domain: inner,
+            }],
+            vec![],
+        ])
+        .unwrap();
+        let EnumTagLayout::Niche { tag, .. } = outer else {
+            panic!("the nested enum leaves a value for the outer tag");
+        };
+        assert_eq!(tag.variants[1], EnumVariantTag::Sentinel(4));
+    }
+
     #[rstest::rstest]
     #[case::zero_alignment(8, 0)]
     #[case::invalid_alignment(9, 3)]
@@ -697,7 +998,7 @@ mod tests {
                 aggregate_id: None,
                 pointer_target_id: Some(node),
             }]],
-            null_variant: None,
+            enum_tag_layout: None,
         };
         (record, identities)
     }

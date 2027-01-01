@@ -155,9 +155,8 @@ pub struct MeliorGenerator<'c> {
     /// The length of each LLVM array type that `llvm_array` made. The MLIR C API cannot read the
     /// length back from the type, and `llvm_type_size_align` needs it.
     pub(crate) llvm_array_lengths: std::cell::RefCell<HashMap<Type<'c>, u32>>,
-    /// The enums with no tag, by struct name, and the variant that a null pointer stands for.
-    /// Such an enum is its one slot, a pointer that its other variant never leaves null.
-    pub(crate) tagless_enums: std::cell::RefCell<HashMap<String, usize>>,
+    /// The tag layout of each payload-carrying enum, by struct name.
+    pub(crate) enum_tag_layouts: std::cell::RefCell<HashMap<String, crate::layout::EnumTagLayout>>,
     /// `Box` and `NonNull`, when they are the standard ones: their pointer is never null.
     pub(crate) never_null_structs: std::collections::HashSet<crate::symbol::Symbol>,
     pub continue_blocks: Vec<*const melior::ir::Block<'c>>,
@@ -537,6 +536,14 @@ pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
 /// variant and the position.
 pub(crate) type EnumPayloads<'c> =
     std::collections::HashMap<String, std::collections::HashMap<(String, usize), Type<'c>>>;
+
+/// Lowered payload facts for an enum before its struct name and tag storage are chosen.
+struct EnumPayloadLayout<'c> {
+    slots: Vec<Type<'c>>,
+    variants: Vec<Vec<crate::layout::PayloadInfo>>,
+    payloads: Vec<((String, usize), Type<'c>)>,
+    tensor_payloads: Vec<((String, usize), Type<'c>)>,
+}
 
 /// A drop waiting for the value of the statement it precedes.
 pub(crate) enum WaitingDrop<'c> {
@@ -1318,7 +1325,7 @@ impl<'c> MeliorGenerator<'c> {
             enum_payloads: Default::default(),
             enum_tensor_payloads: Default::default(),
             llvm_array_lengths: Default::default(),
-            tagless_enums: Default::default(),
+            enum_tag_layouts: Default::default(),
             never_null_structs: Default::default(),
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
@@ -2828,8 +2835,7 @@ impl<'c> MeliorGenerator<'c> {
         Some((align_up(offset, align), align))
     }
 
-    ///
-    /// The type of an enum's single payload slot.
+    /// The lowered slot types and payload value domains of an enum.
     ///
     /// One slot holds every variant, so it is sized for the widest of them. Taking the
     /// first variant that had a payload made the slot too narrow for all the others, and
@@ -2839,33 +2845,36 @@ impl<'c> MeliorGenerator<'c> {
     /// A payload with no width of its own -- a pointer, or a nested aggregate -- keeps
     /// the old rule and takes the slot only if nothing else has claimed it. When payloads of
     /// different kinds meet at one position, such as a struct and a number, the slot is bytes.
-    fn enum_payload_slot_ty(
+    fn enum_payload_layout(
         &self,
-        struct_name: &str,
         enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
         mapping: Option<&std::collections::HashMap<crate::symbol::Symbol, syntax::Type>>,
-    ) -> Result<Vec<Type<'c>>, LowerError> {
-        // One slot per payload position, each holding what any variant puts there: numbers of
-        // any width fit the widest, but a struct needs its slot to itself.
+    ) -> Result<EnumPayloadLayout<'c>, LowerError> {
         let arity = enum_def
             .iter()
             .filter_map(|(_, p)| p.as_ref().map(Vec::len))
             .max()
             .unwrap_or(0);
+        let mut variants: Vec<Vec<crate::layout::PayloadInfo>> =
+            (0..enum_def.len()).map(|_| Vec::new()).collect();
         if arity == 0 {
-            return Ok(vec![self.none_ty]);
+            return Ok(EnumPayloadLayout {
+                slots: vec![self.none_ty],
+                variants,
+                payloads: Vec::new(),
+                tensor_payloads: Vec::new(),
+            });
         }
         let mut slots = Vec::with_capacity(arity);
+        let mut payloads = Vec::new();
+        let mut tensor_payloads = Vec::new();
         for position in 0..arity {
-            // `none` until a variant claims the slot.
             let mut slot = self.none_ty;
             let mut widest = 0u32;
-            // Numbers of different kinds, such as `i32` and `f32`, share an integer slot. A float
-            // goes in as its bits; an integer in a float slot could read back as a denormal.
             let mut scalars: Vec<Type<'c>> = Vec::new();
             let mut by_variant: Vec<(String, Type<'c>)> = Vec::new();
             let mut mixed = false;
-            for (v_name, payload) in enum_def {
+            for (variant_index, (v_name, payload)) in enum_def.iter().enumerate() {
                 let Some(types) = payload else { continue };
                 let Some(ty) = types.get(position) else {
                     continue;
@@ -2874,31 +2883,33 @@ impl<'c> MeliorGenerator<'c> {
                     Some(m) => ty.substitute(m),
                     None => ty.clone(),
                 };
-                // At run time a `Distinct` tensor is its tensor.
                 let ty = match ty {
                     syntax::Type::Distinct(inner) | syntax::Type::DisjointRanges(inner) => *inner,
                     ty => ty,
                 };
                 let mut lowered = self.lower_type(&ty)?;
-                // A tensor is its descriptor, as in a struct field, so its shape travels with it.
-                // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
-                // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
-                // and the match arm would read raw memory through it. The arm reads the
-                // descriptor back as the tensor itself, not as the cell a borrow of it is, so
-                // what the variant records is the tensor's own memref, dynamically shaped as
-                // every tensor this backend allocates is.
+                let mut tensor = false;
                 if let (Some(tensor_ty), true) = (tensor_payload_of(&ty), lowered.is_mem_ref()) {
                     let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
                     let tensor_memref = memref_without_extents(self.lower_type(tensor_ty)?);
-                    self.enum_tensor_payloads
-                        .borrow_mut()
-                        .entry(struct_name.to_string())
-                        .or_default()
-                        .insert((v_name.to_string(), position), tensor_memref);
+                    tensor_payloads.push(((v_name.to_string(), position), tensor_memref));
                     lowered = self.tensor_descriptor_ty(rank);
+                    tensor = true;
                 } else if lowered.is_mem_ref() {
                     lowered = self.ptr_ty;
                 }
+                let (size, align) = self.llvm_type_size_align(lowered).ok_or_else(|| {
+                    LowerError::from(format!(
+                        "the legacy code generator cannot measure enum payload type {ty}"
+                    ))
+                })?;
+                let info = crate::layout::PayloadInfo {
+                    size: size as u64,
+                    align: align as u64,
+                    domain: self.enum_payload_domain(&ty, lowered, tensor, size),
+                };
+                variants[variant_index].push(info);
+                payloads.push(((v_name.to_string(), position), lowered));
                 by_variant.push((v_name.to_string(), lowered));
                 let bits = scalar_bits(lowered);
                 if slot != self.none_ty
@@ -2919,12 +2930,6 @@ impl<'c> MeliorGenerator<'c> {
                     _ => {}
                 }
             }
-            let mut payloads = self.enum_payloads.borrow_mut();
-            let types = payloads.entry(struct_name.to_string()).or_default();
-            for (variant, ty) in &by_variant {
-                types.insert((variant.clone(), position), *ty);
-            }
-            drop(payloads);
             if mixed {
                 slot = self.enum_byte_slot(&by_variant)?;
             } else if scalars.len() > 1 && scalars.iter().any(|t| t.is_float()) {
@@ -2932,7 +2937,66 @@ impl<'c> MeliorGenerator<'c> {
             }
             slots.push(slot);
         }
-        Ok(slots)
+        Ok(EnumPayloadLayout {
+            slots,
+            variants,
+            payloads,
+            tensor_payloads,
+        })
+    }
+
+    fn enum_payload_domain(
+        &self,
+        ty: &syntax::Type,
+        lowered: Type<'c>,
+        tensor: bool,
+        size: usize,
+    ) -> crate::layout::ValueDomain {
+        if !tensor && matches!(ty, syntax::Type::Scalar(syntax::ElementType::Bool)) {
+            return crate::layout::ValueDomain::boolean();
+        }
+        if !tensor && self.is_never_null_pointer(ty) {
+            return crate::layout::ValueDomain::nonzero_pointer();
+        }
+        if !tensor {
+            let base = match ty {
+                syntax::Type::GenericInstance(base, _) => base.as_ref(),
+                other => other,
+            };
+            if let syntax::Type::Struct(name, _) | syntax::Type::Enum(name, _) = base {
+                if let Some(enum_def) = self.enums.get(name) {
+                    if !enum_has_payload(enum_def) {
+                        return crate::layout::ValueDomain::tag_only_enum(enum_def.len() as u64);
+                    }
+                }
+            }
+        }
+        if !tensor {
+            let nested = llvm_struct_name(lowered)
+                .and_then(|name| self.enum_tag_layouts.borrow().get(&name).cloned())
+                .and_then(|layout| layout.payload_domain());
+            if let Some(domain) = nested {
+                return domain;
+            }
+        }
+        crate::layout::ValueDomain::full(u32::try_from(size.saturating_mul(8)).unwrap_or(u32::MAX))
+    }
+
+    fn record_enum_payload_layout(&self, struct_name: &str, layout: &EnumPayloadLayout<'c>) {
+        if !layout.payloads.is_empty() {
+            let mut payloads = self.enum_payloads.borrow_mut();
+            let types = payloads.entry(struct_name.to_string()).or_default();
+            for ((variant, position), ty) in &layout.payloads {
+                types.insert((variant.clone(), *position), *ty);
+            }
+        }
+        if !layout.tensor_payloads.is_empty() {
+            let mut tensors = self.enum_tensor_payloads.borrow_mut();
+            let types = tensors.entry(struct_name.to_string()).or_default();
+            for ((variant, position), ty) in &layout.tensor_payloads {
+                types.insert((variant.clone(), *position), *ty);
+            }
+        }
     }
 
     /// A slot of bytes that holds the payload of any of these variants, when their payloads are
@@ -3105,47 +3169,37 @@ impl<'c> MeliorGenerator<'c> {
         self.generic_enum_type(name, enum_def).ok()
     }
 
-    /// The struct type of an enum with payloads: an `i32` tag and then the slots, or the one slot
-    /// of an enum with no tag.
+    /// The struct type of an enum with payloads: an `i32` tag and then the slots, or just the
+    /// slots when the tag shares a payload.
     fn enum_struct_type(
         &self,
         name: &str,
         slots: &[Type<'c>],
-        null_variant: Option<usize>,
+        tag_layout: crate::layout::EnumTagLayout,
     ) -> Result<Type<'c>, LowerError> {
         let mut fields = Vec::with_capacity(slots.len() + 1);
-        match null_variant {
-            Some(null) => {
-                self.tagless_enums
-                    .borrow_mut()
-                    .insert(name.to_string(), null);
-            }
-            None => fields.push(self.i32_ty),
+        if matches!(tag_layout, crate::layout::EnumTagLayout::Explicit { .. }) {
+            fields.push(self.i32_ty);
         }
-        fields.extend_from_slice(slots);
-        self.named_struct(name, &fields)
-    }
-
-    /// The variant that a null pointer stands for, when an enum needs no tag. The enum has two
-    /// variants: one with no payload, and one whose single payload is never null.
-    fn null_variant(
-        &self,
-        enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
-        mapping: Option<&std::collections::HashMap<crate::symbol::Symbol, syntax::Type>>,
-    ) -> Option<usize> {
-        let [(_, first), (_, second)] = enum_def else {
-            return None;
-        };
-        let (null, pointer) = match (first.as_deref(), second.as_deref()) {
-            (None | Some([]), Some([pointer])) => (0, pointer),
-            (Some([pointer]), None | Some([])) => (1, pointer),
-            _ => return None,
-        };
-        let pointer = match mapping {
-            Some(m) => pointer.substitute(m),
-            None => pointer.clone(),
-        };
-        self.is_never_null_pointer(&pointer).then_some(null)
+        for (index, slot) in slots.iter().enumerate() {
+            let mut field = *slot;
+            if let crate::layout::EnumTagLayout::Niche { tag, .. } = &tag_layout {
+                if tag.slot == index {
+                    if let Some(width) = signless_int_bits(field) {
+                        if width < tag.width {
+                            field = melior::ir::r#type::IntegerType::new(self.context, tag.width)
+                                .into();
+                        }
+                    }
+                }
+            }
+            fields.push(field);
+        }
+        let ty = self.named_struct(name, &fields)?;
+        self.enum_tag_layouts
+            .borrow_mut()
+            .insert(name.to_string(), tag_layout);
+        Ok(ty)
     }
 
     /// Whether a value of this type is a pointer that is never null: a host reference, a `Box`
@@ -3165,10 +3219,85 @@ impl<'c> MeliorGenerator<'c> {
         }
     }
 
-    /// The variant that a null pointer stands for, when the enum of this struct type has no tag.
-    pub(crate) fn tagless_null_variant(&self, enum_ty: Type<'c>) -> Option<usize> {
+    /// The tag layout of a payload-carrying enum struct type.
+    pub(crate) fn enum_tag_layout(
+        &self,
+        enum_ty: Type<'c>,
+    ) -> Option<crate::layout::EnumTagLayout> {
         let name = llvm_struct_name(enum_ty)?;
-        self.tagless_enums.borrow().get(&name).copied()
+        self.enum_tag_layouts.borrow().get(&name).cloned()
+    }
+
+    /// The physical payload fields of an enum struct, without an explicit tag.
+    pub(crate) fn enum_payload_slots(&self, enum_ty: Type<'c>) -> Vec<Type<'c>> {
+        if llvm_struct_name(enum_ty).is_none() {
+            return Vec::new();
+        }
+        let mut fields = llvm_struct_fields(enum_ty);
+        match self.enum_tag_layout(enum_ty) {
+            Some(crate::layout::EnumTagLayout::Explicit { .. }) => {
+                fields.remove(0);
+            }
+            Some(crate::layout::EnumTagLayout::Niche { .. }) => {}
+            None if fields
+                .first()
+                .is_some_and(|ty| signless_int_bits(*ty) == Some(32)) =>
+            {
+                fields.remove(0);
+            }
+            None => {}
+        }
+        fields
+    }
+
+    /// The field path and scalar type of an enum's niche tag inside the enum value.
+    pub(crate) fn niche_tag_path(
+        &self,
+        enum_ty: Type<'c>,
+        tag: &crate::layout::NicheTag,
+    ) -> Result<(Vec<i64>, Type<'c>), LowerError> {
+        let mut fields = llvm_struct_fields(enum_ty);
+        let mut current = *fields.get(tag.slot).ok_or_else(|| {
+            LowerError::from(format!(
+                "the niche tag slot {} is outside enum type {enum_ty}",
+                tag.slot
+            ))
+        })?;
+        let mut path = vec![tag.slot as i64];
+        loop {
+            if (current.is_llvm_pointer_type() && tag.width == 64)
+                || signless_int_bits(current) == Some(tag.width)
+            {
+                return Ok((path, current));
+            }
+            let inner_slot = llvm_struct_name(current).and_then(|name| {
+                let layouts = self.enum_tag_layouts.borrow();
+                match layouts.get(&name) {
+                    Some(crate::layout::EnumTagLayout::Niche { tag, .. }) => Some(tag.slot),
+                    _ => None,
+                }
+            });
+            if let Some(slot) = inner_slot {
+                fields = llvm_struct_fields(current);
+                current = *fields.get(slot).ok_or_else(|| {
+                    LowerError::from(format!(
+                        "the nested niche tag slot {slot} is outside enum type {current}"
+                    ))
+                })?;
+                path.push(slot as i64);
+                continue;
+            }
+            fields = llvm_struct_fields(current);
+            if fields.len() == 1 {
+                current = fields[0];
+                path.push(0);
+                continue;
+            }
+            return Err(LowerError::from(format!(
+                "cannot find the scalar niche tag of width {} in enum type {enum_ty}",
+                tag.width
+            )));
+        }
     }
 
     /// Whether `ty` is an LLVM array, such as `!llvm.array<8 x i8>`. Every array type has the
@@ -3207,8 +3336,12 @@ impl<'c> MeliorGenerator<'c> {
         name: &str,
         enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
     ) -> Result<Type<'c>, LowerError> {
-        let slots = self.enum_payload_slot_ty(name, enum_def, None)?;
-        self.enum_struct_type(name, &slots, self.null_variant(enum_def, None))
+        let payload = self.enum_payload_layout(enum_def, None)?;
+        let tag_layout = crate::layout::enum_tag_layout(&payload.variants).ok_or_else(|| {
+            LowerError::from(format!("enum `{name}` has an unsupported payload layout"))
+        })?;
+        self.record_enum_payload_layout(name, &payload);
+        self.enum_struct_type(name, &payload.slots, tag_layout)
     }
 
     /// The type arguments of a generic instance, joined into a name that is safe inside a
@@ -3399,16 +3532,25 @@ impl<'c> MeliorGenerator<'c> {
                         }
                     }
                     let args_str = self.type_args_name(args)?;
+                    let payload = self.enum_payload_layout(&enum_def, Some(&mapping))?;
+                    let tag_layout =
+                        crate::layout::enum_tag_layout(&payload.variants).ok_or_else(|| {
+                            LowerError::from(format!(
+                                "generic enum `{name}` has an unsupported payload layout"
+                            ))
+                        })?;
                     // `&T` and `*mut T` have the same name here, but only an `Option` of
-                    // the first has no tag. So an enum with no tag gets a name of its own.
-                    let null_variant = self.null_variant(&enum_def, Some(&mapping));
-                    let struct_name = match null_variant {
-                        Some(_) => format!("{name}_{args_str}_nonnull"),
-                        None => format!("{name}_{args_str}"),
+                    // the first has no tag. So an enum with a shared tag gets a name of its own.
+                    let struct_name = match &tag_layout {
+                        crate::layout::EnumTagLayout::Niche { .. } => {
+                            format!("{name}_{args_str}_nonnull")
+                        }
+                        crate::layout::EnumTagLayout::Explicit { .. } => {
+                            format!("{name}_{args_str}")
+                        }
                     };
-                    let slots =
-                        self.enum_payload_slot_ty(&struct_name, &enum_def, Some(&mapping))?;
-                    self.enum_struct_type(&struct_name, &slots, null_variant)
+                    self.record_enum_payload_layout(&struct_name, &payload);
+                    self.enum_struct_type(&struct_name, &payload.slots, tag_layout)
                 } else {
                     Err(LowerError::from(format!(
                         "generic struct or enum `{}` not found during codegen",
