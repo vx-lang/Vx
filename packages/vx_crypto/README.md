@@ -142,7 +142,7 @@ forge 24-byte-nonce messages under the same key.
 | `BLAKE2B_MAX_BYTES` | `pub const BLAKE2B_MAX_BYTES : i32 = 64` | Largest digest length in bytes |
 | `BLAKE2B_MAX_KEY_BYTES` | `pub const BLAKE2B_MAX_KEY_BYTES : i32 = 64` | Largest key length in bytes |
 | `BLAKE2B_XOF_MAX_UNKNOWN_BYTES` | `pub const BLAKE2B_XOF_MAX_UNKNOWN_BYTES : u64 = 274877906944` | Largest BLAKE2Xb output in unknown-length mode: 2^32 pieces of 64 bytes (256 GiB) |
-| `BLAKE2X_UNKNOWN_LENGTH` | `pub const BLAKE2X_UNKNOWN_LENGTH : i32 = 0` | XOF length for an output of unknown length (Go's `OutputLengthUnknown`) |
+| `BLAKE2X_UNKNOWN_LENGTH` | `pub const BLAKE2X_UNKNOWN_LENGTH : i32 = 0` | XOF length for an output of unknown length |
 | `Blake2Error` | `pub enum Blake2Error { BadSize, BadKeyLength, KeyRequired, Finished, TooLong }` | Errors from BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs |
 | `Blake2b::new` | `pub fn new(size : i32, key : &Slice<Secret<u8>>) -> Result<Blake2b, Blake2Error>` | Streaming state for a `size`-byte digest (1 to 64) and a key of 0 to 64 bytes. An empty key gives an unkeyed hash |
 | `Blake2b::update` | `pub fn update(self : &mut Blake2b, msg : &Slice<u8>) -> Result<void, Blake2Error>` | Absorbs public message bytes |
@@ -152,7 +152,7 @@ forge 24-byte-nonce messages under the same key.
 | `blake2b_512`, `blake2b_384`, `blake2b_256` | `pub fn blake2b_512(msg : &Slice<u8>) -> Vec<u8>` | Unkeyed 64-, 48-, and 32-byte digests of public `msg` |
 | `blake2b_mac` | `pub fn blake2b_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | Keyed `size`-byte digest |
 | `blake2b_add_counter` | `pub fn blake2b_add_counter(t0 : u64, t1 : u64, inc : u64) -> (u64, u64)` | Adds to the 128-bit byte counter (public so that tests reach the carry into the high word) |
-| `Blake2Xb::new` | `pub fn new(length : u32, key : &Slice<Secret<u8>>) -> Result<Blake2Xb, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `0xFFFFFFFF` gives `TooLong`, as in Go |
+| `Blake2Xb::new` | `pub fn new(length : u32, key : &Slice<Secret<u8>>) -> Result<Blake2Xb, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `0xFFFFFFFF` gives `TooLong`: BLAKE2X keeps that value for an unknown length |
 | `Blake2Xb::update`, `Blake2Xb::update_secret` | `pub fn update(self : &mut Blake2Xb, msg : &Slice<u8>) -> Result<void, Blake2Error>` | Absorb public or secret input before the first `read` |
 | `Blake2Xb::read` | `pub fn read(self : &mut Blake2Xb, n : i32) -> Result<SecretBytes, Blake2Error>` | Reads the next `n` output bytes. Reading past the length, or past 2^32 pieces of 64 bytes, gives `TooLong` |
 
@@ -171,9 +171,9 @@ forge 24-byte-nonce messages under the same key.
 | `blake2s_hash` | `pub fn blake2s_hash(size : i32, msg : &Slice<u8>) -> Result<Vec<u8>, Blake2Error>` | Unkeyed `size`-byte digest of public `msg` |
 | `blake2s_256` | `pub fn blake2s_256(msg : &Slice<u8>) -> Vec<u8>` | Unkeyed 32-byte digest of public `msg` |
 | `blake2s_mac` | `pub fn blake2s_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | Keyed `size`-byte digest |
-| `blake2s_128_mac` | `pub fn blake2s_128_mac(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | 16-byte keyed digest. An empty key gives `KeyRequired`, as Go's `New128` refuses it |
+| `blake2s_128_mac` | `pub fn blake2s_128_mac(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error>` | 16-byte keyed digest. A MAC needs a key, so an empty key gives `KeyRequired` |
 | `blake2s_add_counter` | `pub fn blake2s_add_counter(t0 : u32, t1 : u32, inc : u32) -> (u32, u32)` | Adds to the 64-bit byte counter (public so that tests reach the carry into the high word) |
-| `Blake2Xs::new` | `pub fn new(length : u16, key : &Slice<Secret<u8>>) -> Result<Blake2Xs, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `65535` gives `TooLong`, as in Go |
+| `Blake2Xs::new` | `pub fn new(length : u16, key : &Slice<Secret<u8>>) -> Result<Blake2Xs, Blake2Error>` | XOF state for `length` output bytes, or `BLAKE2X_UNKNOWN_LENGTH`. A length of `65535` gives `TooLong`: BLAKE2X keeps that value for an unknown length |
 
 ### `vx_crypto::ed25519`
 
@@ -392,7 +392,6 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | `golang.org/x/crypto` (`hkdf`, `pbkdf2`, `scrypt`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `hkdf`, `pbkdf2`, and `scrypt` |
 | RFC 7693, *The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC)* | November 2015 | IETF Trust | BLAKE2b and BLAKE2s specification (sections 2 and 3) and test vectors (Appendices A, B, and E) |
 | BLAKE2X note by Aumasson, Neves, Wilcox-O'Hearn, and Winnerlein | `blake2x.pdf` on blake2.net | Specification only, no text or code copied | BLAKE2Xb and BLAKE2Xs parameter blocks |
-| `golang.org/x/crypto` (`blake2b`, `blake2s`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `blake2b` and `blake2s` |
 | `BLAKE2/BLAKE2` | `ed1974ea8343` | CC0-1.0, OpenSSL, or Apache-2.0 | Test vectors in `blake2b-kat.txt`, `blake2s-kat.txt`, and `blake2-kat.json` |
 | RFC 8032, *Edwards-Curve Digital Signature Algorithm (EdDSA)* | January 2017 | IETF Trust | Ed25519, Ed25519ctx, and Ed25519ph (section 5.1), the Python code of section 6 (for test vectors), and test vectors (sections 7.1 to 7.3) |
 | `mit-plv/fiat-crypto` (`fiat-c/src/curve25519_32.c`) | `88d4884b1206` | MIT, Apache-2.0, or BSD-1-Clause | Field arithmetic of `field25519.vx`, ported function by function |
@@ -420,7 +419,7 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `hmac.vx` | LLVM IR check that `Hmac::new` wipes the key block after it hashes the two padded keys, `Hmac::reset` and `Hmac::finish` drop the SHA-2 state that they replace or clone, and the drop of an `Hmac` drops its three SHA-2 states | `vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx` |
 | `hkdf.vx` | RFC 5869 (A.1 to A.3: 3 vectors), `golang.org/x/crypto/hkdf` (4 SHA-256 vectors, multi-read, and 255-block limit), Wycheproof (86 HKDF-SHA-256 and 83 HKDF-SHA-512 cases), and 28 extra vectors | `vx_crypto_hkdf.vx` |
 | `pbkdf2.vx`, `scrypt.vx` | RFC 7914 (sections 8 to 12, including `N = 2^20, r = 8`), `golang.org/x/crypto` (5 PBKDF2, 7 scrypt `good`, and 7 scrypt `bad` vectors), Wycheproof (60 PBKDF2-HMAC-SHA-256 and 58 PBKDF2-HMAC-SHA-512 cases), and 119 extra key and parameter vectors | `vx_crypto_scrypt.vx` |
-| `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), `golang.org/x/crypto` (`hashes`, `hashes128`, `hashes2X`, the unknown-length XOF vectors, and `TestSelfTest`), 132 extra vectors from Python's `hashlib`, and 4 long BLAKE2X vectors past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
+| `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), and vectors of this project: 45 BLAKE2s-128 MACs, 20 unknown-length XOF reads, 132 BLAKE2b and BLAKE2s edge cases, and 4 long BLAKE2X outputs past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
 | `blake2s.vx` (past 4 GiB) | 2 Python `hashlib.blake2s` vectors at 2^32 bytes (carry in `finish`) and 2^32 + 65 bytes (keyed, carry in `update` and `update_secret`) | `vx_crypto_blake2s_past_4_gib.vx` |
 | `blake2b.vx`, `blake2s.vx` | LLVM IR check that `Blake2b::drop`, `Blake2b::finish`, `Blake2s::drop`, and `Blake2s::finish` wipe `h` and `buf`, and `Blake2Xb::drop` and `Blake2Xs::drop` wipe `root` and `out_buf` | `vx_crypto_blake2_wipes_its_state.vx` |
 | `field25519.vx` | Go's `field` tests, every operation against Python integers on random and edge values, limbs at fiat-crypto's tight and loose bounds, and `sqrt_ratio` against the ristretto draft and by its properties | `vx_crypto_field25519.vx` |
@@ -536,7 +535,7 @@ python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/t
 python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py --limits > packages/vx_crypto/tests/vectors/scrypt_limits.txt
-python3 -I packages/vx_crypto/tests/vectors/blake2.py /path/to/blake2-ref /path/to/go-crypto > packages/vx_crypto/tests/vectors/blake2.txt
+python3 -I packages/vx_crypto/tests/vectors/blake2.py /path/to/blake2-ref > packages/vx_crypto/tests/vectors/blake2.txt
 python3 -I packages/vx_crypto/tests/vectors/blake2.py --limits > packages/vx_crypto/tests/vectors/blake2_limits.txt
 python3 -I packages/vx_crypto/tests/vectors/field25519.py > packages/vx_crypto/tests/vectors/field25519.txt
 python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/tests/vectors/scalar25519.txt
@@ -546,3 +545,6 @@ python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstr
 
 `chacha20.py`, `poly1305.py` and `aead.py` need the Python package `cryptography`, which computes
 the outputs of the vectors of this project with OpenSSL.
+
+`blake2.py` needs the Python package `cryptography` and the `openssl` command, which check the
+outputs of the vectors of this project with OpenSSL.

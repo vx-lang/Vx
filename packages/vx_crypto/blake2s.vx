@@ -13,8 +13,6 @@
 //   and 3 (the algorithm) and Appendices B and E (test vectors, used by the test program).
 // - Jean-Philippe Aumasson, Samuel Neves, Zooko Wilcox-O'Hearn, Christian Winnerlein, "BLAKE2X"
 //   (blake2.net, blake2x.pdf).
-// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-// Authors), blake2s/blake2s.go, blake2s/blake2s_generic.go, and blake2s/blake2x.go.
 //
 // The hash state and input buffer hold `Secret` values so vxc forbids branches and indexes that
 // depend on key material or secret messages. `Drop` wipes the state and buffers with `Vec::wipe`.
@@ -557,8 +555,9 @@ pub fn blake2s_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Re
   return state.finish();
 }
 
-/// Computes a 16-byte BLAKE2s-128 MAC for `key` (1 to 32 bytes) and `msg`, as Go's `New128`.
-/// Returns `KeyRequired` when `key` is empty, and `BadKeyLength` when `key` exceeds 32 bytes.
+/// Computes a 16-byte BLAKE2s-128 MAC for `key` (1 to 32 bytes) and `msg`.
+/// A MAC needs a key, so an empty key returns `KeyRequired`.
+/// A key longer than 32 bytes returns `BadKeyLength`.
 pub fn blake2s_128_mac(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error> {
   if key.len() == 0 {
     return Result<SecretBytes, Blake2Error>::Err(Blake2Error::KeyRequired);
@@ -567,7 +566,8 @@ pub fn blake2s_128_mac(key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<Sec
 }
 
 /// BLAKE2Xs extendable output function (XOF), keyed or unkeyed.
-/// Follows `golang.org/x/crypto/blake2s/blake2x.go`. `Drop` wipes the root hash and output buffer.
+/// Implements BLAKE2X (blake2.net, blake2x.pdf).
+/// `Drop` wipes the root hash and output buffer.
 pub struct Blake2Xs {
   root_hash : Blake2s,
   root : Vec<Secret<u8>>,

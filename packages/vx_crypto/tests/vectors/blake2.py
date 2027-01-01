@@ -7,16 +7,12 @@ that tests/frontend/pass/packages/vx_crypto_blake2.vx and
 tests/frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx read.
 
 Usage:
-  blake2.py <blake2-ref folder> <go-crypto folder> > blake2.txt
+  blake2.py <blake2-ref folder> > blake2.txt
   blake2.py --limits > blake2_limits.txt
 
-- The blake2-ref folder is BLAKE2/BLAKE2 at commit ed1974ea83433eba7b2d95c5dcd9ac33cb847913
-  (CC0-1.0 / OpenSSL / Apache-2.0). The script reads blake2b-kat.txt, blake2s-kat.txt, and
-  blake2-kat.json (blake2b, blake2s, blake2xb, and blake2xs entries).
-- The go-crypto folder is golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright
-  The Go Authors). The script reads blake2b/blake2b_test.go (hashes, hashes2X, unknown-length
-  expected digest) and blake2s/blake2s_test.go (hashes, hashes128, hashes2X, unknown-length
-  expected digest).
+The blake2-ref folder is BLAKE2/BLAKE2 at commit ed1974ea83433eba7b2d95c5dcd9ac33cb847913
+(CC0-1.0, OpenSSL or Apache-2.0). The script reads blake2b-kat.txt, blake2s-kat.txt and
+blake2-kat.json in it.
 
 Each record in blake2.txt is one line. Bytes are lowercase hex, and "-" is no bytes:
 
@@ -24,23 +20,25 @@ Each record in blake2.txt is one line. Bytes are lowercase hex, and "-" is no by
 
 Sources in blake2.txt:
   R  RFC 7693 Appendices A and B ("abc" for BLAKE2b-512 and BLAKE2s-256).
-  B  BLAKE2/BLAKE2 blake2b-kat.txt (keyed) and blake2-kat.json (unkeyed blake2b). The 256
-     keyed vectors are checked to match both blake2-kat.json and Go's blake2b/hashes.
-  S  BLAKE2/BLAKE2 blake2s-kat.txt (keyed) and blake2-kat.json (unkeyed blake2s). The 256
-     keyed vectors are checked to match both blake2-kat.json and Go's blake2s/hashes.
-  M  Go's blake2s/hashes128 (256 keyed BLAKE2s-128 vectors).
-  X  BLAKE2/BLAKE2 blake2-kat.json blake2xb (unkeyed and keyed). The 256 keyed vectors are
-     checked to match Go's blake2b/hashes2X.
-  Y  BLAKE2/BLAKE2 blake2-kat.json blake2xs (unkeyed and keyed). The 256 keyed vectors are
-     checked to match Go's blake2s/hashes2X.
-  U  Go's TestHashes2X unknown-length vectors (BLAKE2Xb and BLAKE2Xs, 64 bytes read).
-  P  Seeded random cases from Python's hashlib.blake2b and hashlib.blake2s: every digest size
-     (1..64 for BLAKE2b, 1..32 for BLAKE2s), key lengths 0, 1, and max, and message lengths
-     around block boundaries (0, 1, block - 1, block, block + 1, 2 * block).
-  L  Long BLAKE2Xb and BLAKE2Xs outputs past 256 pieces, produced by the pure Python port of
-     RFC 7693 Appendices C and D in this script after checking it against hashlib for every
-     BLAKE2b and BLAKE2s KAT vector and against blake2-kat.json for every BLAKE2Xb and
-     BLAKE2Xs entry (and Go's unknown-length XOF vectors). No outside vector exists for them.
+  B  BLAKE2/BLAKE2 blake2-kat.json (256 unkeyed) and blake2b-kat.txt (256 keyed).
+  S  BLAKE2/BLAKE2 blake2-kat.json (256 unkeyed) and blake2s-kat.txt (256 keyed).
+  M  BLAKE2s-128 MAC vectors of this project (45 cases). SHAKE-256 gives each key and message.
+  X  BLAKE2/BLAKE2 blake2-kat.json blake2xb (256 unkeyed and 256 keyed).
+  Y  BLAKE2/BLAKE2 blake2-kat.json blake2xs (256 unkeyed and 256 keyed).
+  U  Unknown-length BLAKE2Xb and BLAKE2Xs vectors of this project (20 cases). SHAKE-256 gives
+     each key and message.
+  P  BLAKE2b and BLAKE2s edge cases of this project (132 cases). SHAKE-256 gives each key and
+     message. They cover every digest size, key lengths 0, 1 and max, and block boundaries.
+  L  Long BLAKE2Xb and BLAKE2Xs outputs past 256 pieces (4 cases). SHAKE-256 gives each key
+     and message.
+
+Oracles:
+  The script checks every BLAKE2b, BLAKE2s, and BLAKE2s-128 record with Python hashlib and with
+  the plain Python implementation below. It also checks every keyed record with OpenSSL
+  (`openssl mac BLAKE2BMAC` or `BLAKE2SMAC`), and every full-size unkeyed record with OpenSSL
+  through Python `cryptography`. For BLAKE2Xb and BLAKE2Xs, no library exists. The script checks
+  the plain Python port against every blake2xb and blake2xs entry in blake2-kat.json, then uses
+  that port to compute sources U and L.
 
 Algorithms:
   b   BLAKE2b (size = digest length, 1..64)
@@ -62,32 +60,29 @@ import hashlib
 import json
 import os
 import platform
-import random
-import re
 import struct
+import subprocess
 import sys
 
 HEADER = """# Test vectors for BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs.
 # packages/vx_crypto/tests/vectors/blake2.py made this file.
-# Licenses: BLAKE2/BLAKE2 at ed1974ea8343 is CC0-1.0, OpenSSL or Apache-2.0, at your choice.
-#   golang.org/x/crypto at 9fdfd382df7f: Copyright 2016 The Go Authors (BSD-3-Clause).
+# License: BLAKE2/BLAKE2 at ed1974ea8343 is CC0-1.0, OpenSSL or Apache-2.0, at your choice.
 # Source R: RFC 7693 Appendices A and B ("abc" for BLAKE2b-512 and BLAKE2s-256).
-# Source B: BLAKE2/BLAKE2 blake2b-kat.txt (256 keyed) and blake2-kat.json (256 unkeyed);
-#   keyed entries match golang.org/x/crypto blake2b/blake2b_test.go hashes.
-# Source S: BLAKE2/BLAKE2 blake2s-kat.txt (256 keyed) and blake2-kat.json (256 unkeyed);
-#   keyed entries match golang.org/x/crypto blake2s/blake2s_test.go hashes.
-# Source M: golang.org/x/crypto blake2s/blake2s_test.go hashes128 (256 keyed BLAKE2s-128).
-# Source X: BLAKE2/BLAKE2 blake2-kat.json blake2xb (256 unkeyed + 256 keyed);
-#   keyed entries match golang.org/x/crypto blake2b/blake2b_test.go hashes2X.
-# Source Y: BLAKE2/BLAKE2 blake2-kat.json blake2xs (256 unkeyed + 256 keyed);
-#   keyed entries match golang.org/x/crypto blake2s/blake2s_test.go hashes2X.
-# Source U: golang.org/x/crypto TestHashes2X unknown-length vectors (BLAKE2Xb and BLAKE2Xs).
-# Source P: seeded random cases from Python hashlib.blake2b and hashlib.blake2s (every digest
-#   size, key lengths 0, 1 and max, and message lengths around block boundaries).
-# Source L: long BLAKE2Xb and BLAKE2Xs outputs past 256 pieces, computed by the pure Python
-#   port of RFC 7693 Appendices C and D in blake2.py after checking it against hashlib on every
-#   BLAKE2b and BLAKE2s KAT vector and against blake2-kat.json on every BLAKE2Xb and BLAKE2Xs
-#   entry. No outside test vector exists for these long outputs.
+# Source B: BLAKE2/BLAKE2 blake2-kat.json (256 unkeyed) and blake2b-kat.txt (256 keyed).
+# Source S: BLAKE2/BLAKE2 blake2-kat.json (256 unkeyed) and blake2s-kat.txt (256 keyed).
+# Source M: 45 BLAKE2s-128 MAC vectors of this project. SHAKE-256 gave each key and message.
+# Source X: BLAKE2/BLAKE2 blake2-kat.json blake2xb (256 unkeyed and 256 keyed).
+# Source Y: BLAKE2/BLAKE2 blake2-kat.json blake2xs (256 unkeyed and 256 keyed).
+# Source U: 20 unknown-length BLAKE2Xb and BLAKE2Xs vectors of this project. SHAKE-256 gave
+#   each key and message.
+# Source P: 132 BLAKE2b and BLAKE2s edge cases of this project (every digest size, key lengths
+#   0, 1 and max, and block-boundary messages). SHAKE-256 gave each key and message.
+# Source L: 4 long BLAKE2Xb and BLAKE2Xs outputs past 256 pieces. SHAKE-256 gave each key and
+#   message.
+# Oracles: Python hashlib and the plain Python port in blake2.py checked every R, B, S, M, and
+#   P record. OpenSSL checked every keyed record (`openssl mac`) and every full-size unkeyed
+#   record (via Python `cryptography`). The plain Python port matched every blake2xb and
+#   blake2xs entry in blake2-kat.json and computed sources U and L.
 # Format: V <source> <number> <algo> <size> <key> <msg> <expected>. Bytes are hex, "-" is empty."""
 
 # RFC 7693 Appendix A and Appendix B reference digests of "abc".
@@ -317,98 +312,185 @@ def parse_kat_txt(path):
     return out
 
 
-def parse_go_table(path, varname):
-    """Parses `var <varname> = []string{ ... }` from a Go test file."""
-    txt = open(path, encoding="utf-8").read()
-    m = re.search(r"var\s+" + re.escape(varname) + r"\s*=\s*\[\]string\{(.*?)\n\}", txt, re.S)
-    assert m, (path, varname)
-    vals = re.findall(r'"([0-9a-f]+)"', m.group(1))
-    assert len(vals) == 256, (path, varname, len(vals))
-    return [bytes.fromhex(v) for v in vals]
+def shake(label, n):
+    return hashlib.shake_256(("vx_crypto blake2 " + label).encode()).digest(n)
 
 
-def parse_go_unknown_xof(path):
-    """Parses the unknown-length expected hex constant in testHashes2X."""
-    txt = open(path, encoding="utf-8").read()
-    m = re.search(r'const\s+expected\s*=\s*"([0-9a-f]{128})"', txt)
-    assert m, path
-    return bytes.fromhex(m.group(1))
+def openssl_hash_b(msg):
+    from cryptography.hazmat.primitives import hashes
+
+    h = hashes.Hash(hashes.BLAKE2b(64))
+    h.update(msg)
+    return h.finalize()
 
 
-def check_hashlib_b(key, msg, size, expected):
-    got = hashlib.blake2b(msg, digest_size=size, key=key).digest()
-    assert got == expected, (len(key), len(msg), size, got.hex(), expected.hex())
+def openssl_hash_s(msg):
+    from cryptography.hazmat.primitives import hashes
+
+    h = hashes.Hash(hashes.BLAKE2s(32))
+    h.update(msg)
+    return h.finalize()
 
 
-def check_hashlib_s(key, msg, size, expected):
-    got = hashlib.blake2s(msg, digest_size=size, key=key).digest()
-    assert got == expected, (len(key), len(msg), size, got.hex(), expected.hex())
+def openssl_mac(algo, key, msg, size):
+    proc = subprocess.run(
+        [
+            "openssl",
+            "mac",
+            "-macopt",
+            "hexkey:" + key.hex(),
+            "-macopt",
+            "size:%d" % size,
+            algo,
+        ],
+        input=msg,
+        capture_output=True,
+        check=True,
+    )
+    return bytes.fromhex(proc.stdout.decode("ascii").strip())
 
 
-def build_python_extra():
-    """Builds seeded random cases verified by Python's hashlib."""
-    rng = random.Random(0x424C414B4532)
+def check_blake2b(key, msg, size, expected):
+    got_hl = hashlib.blake2b(msg, digest_size=size, key=key).digest()
+    assert got_hl == expected, ("hashlib blake2b", len(key), len(msg), size, got_hl.hex(), expected.hex())
+    got_py = py_blake2b(msg, size, key)
+    assert got_py == expected, ("py_blake2b", len(key), len(msg), size, got_py.hex(), expected.hex())
+    if key:
+        got_ossl = openssl_mac("BLAKE2BMAC", key, msg, size)
+        assert got_ossl == expected, ("openssl BLAKE2BMAC", len(key), len(msg), size, got_ossl.hex(), expected.hex())
+    elif size == 64:
+        got_ossl = openssl_hash_b(msg)
+        assert got_ossl == expected, ("openssl BLAKE2b(64)", len(msg), got_ossl.hex(), expected.hex())
+
+
+def check_blake2s(key, msg, size, expected):
+    got_hl = hashlib.blake2s(msg, digest_size=size, key=key).digest()
+    assert got_hl == expected, ("hashlib blake2s", len(key), len(msg), size, got_hl.hex(), expected.hex())
+    got_py = py_blake2s(msg, size, key)
+    assert got_py == expected, ("py_blake2s", len(key), len(msg), size, got_py.hex(), expected.hex())
+    if key:
+        got_ossl = openssl_mac("BLAKE2SMAC", key, msg, size)
+        assert got_ossl == expected, ("openssl BLAKE2SMAC", len(key), len(msg), size, got_ossl.hex(), expected.hex())
+    elif size == 32:
+        got_ossl = openssl_hash_s(msg)
+        assert got_ossl == expected, ("openssl BLAKE2s(32)", len(msg), got_ossl.hex(), expected.hex())
+
+
+def build_blake2s_128():
+    """Builds BLAKE2s-128 MAC vectors of this project."""
+    out = []
+    num = 0
+    for klen in (1, 2, 16, 31, 32):
+        for mlen in (0, 1, 63, 64, 65, 127, 128, 129, 255):
+            num += 1
+            label = f"blake2s-128 {num}"
+            key = shake(label + " key", klen)
+            msg = shake(label + " message", mlen)
+            digest = hashlib.blake2s(msg, digest_size=16, key=key).digest()
+            check_blake2s(key, msg, 16, digest)
+            out.append(("M", num, "m", 16, key, msg, digest))
+    return out
+
+
+def build_unknown_xof():
+    """Builds unknown-length BLAKE2Xb and BLAKE2Xs vectors of this project."""
+    out = []
+    num = 0
+    xb_cases = [(1, 0), (63, 1), (64, 127), (65, 128), (200, 256)]
+    for klen in (0, 64):
+        for read_len, mlen in xb_cases:
+            num += 1
+            label = f"unknown xb {num}"
+            key = shake(label + " key", klen)
+            msg = shake(label + " message", mlen)
+            expected = py_blake2xb(msg, key, 0, read_len)
+            out.append(("U", num, "xb", 0, key, msg, expected))
+    xs_cases = [(1, 0), (31, 1), (32, 63), (33, 64), (100, 128)]
+    for klen in (0, 32):
+        for read_len, mlen in xs_cases:
+            num += 1
+            label = f"unknown xs {num}"
+            key = shake(label + " key", klen)
+            msg = shake(label + " message", mlen)
+            expected = py_blake2xs(msg, key, 0, read_len)
+            out.append(("U", num, "xs", 0, key, msg, expected))
+    return out
+
+
+def build_extra():
+    """Builds BLAKE2b and BLAKE2s edge cases of this project."""
     out = []
     num = 0
 
-    # BLAKE2b: every digest size 1..64 with varied key lengths (0, 1, 64) and block-boundary msgs.
+    # BLAKE2b: every digest size 1..64 with key lengths 0, 1, 64 and block-edge messages.
     b_msg_lens = [0, 1, 127, 128, 129, 255, 256, 257]
     b_key_lens = [0, 1, 64]
     for size in range(1, 65):
         klen = b_key_lens[(size - 1) % len(b_key_lens)]
         mlen = b_msg_lens[(size - 1) % len(b_msg_lens)]
-        key = bytes(rng.getrandbits(8) for _ in range(klen))
-        msg = bytes(rng.getrandbits(8) for _ in range(mlen))
-        digest = hashlib.blake2b(msg, digest_size=size, key=key).digest()
         num += 1
+        label = f"extra {num}"
+        key = shake(label + " key", klen)
+        msg = shake(label + " message", mlen)
+        digest = hashlib.blake2b(msg, digest_size=size, key=key).digest()
+        check_blake2b(key, msg, size, digest)
         out.append(("P", num, "b", size, key, msg, digest))
 
-    # BLAKE2b: full grid of key lengths (0, 1, 64) x boundary msg lengths (0, 1, 127, 128, 129, 256).
+    # BLAKE2b: full grid of key lengths (0, 1, 64) and block-edge message lengths.
     for klen in (0, 1, 64):
         for mlen in (0, 1, 127, 128, 129, 256):
-            key = bytes(rng.getrandbits(8) for _ in range(klen))
-            msg = bytes(rng.getrandbits(8) for _ in range(mlen))
             size = 64 if klen == 0 else (32 if klen == 1 else 48)
-            digest = hashlib.blake2b(msg, digest_size=size, key=key).digest()
             num += 1
+            label = f"extra {num}"
+            key = shake(label + " key", klen)
+            msg = shake(label + " message", mlen)
+            digest = hashlib.blake2b(msg, digest_size=size, key=key).digest()
+            check_blake2b(key, msg, size, digest)
             out.append(("P", num, "b", size, key, msg, digest))
 
-    # BLAKE2s: every digest size 1..32 with varied key lengths (0, 1, 32) and block-boundary msgs.
+    # BLAKE2s: every digest size 1..32 with key lengths 0, 1, 32 and block-edge messages.
     s_msg_lens = [0, 1, 63, 64, 65, 127, 128, 129]
     s_key_lens = [0, 1, 32]
     for size in range(1, 33):
         klen = s_key_lens[(size - 1) % len(s_key_lens)]
         mlen = s_msg_lens[(size - 1) % len(s_msg_lens)]
-        key = bytes(rng.getrandbits(8) for _ in range(klen))
-        msg = bytes(rng.getrandbits(8) for _ in range(mlen))
-        digest = hashlib.blake2s(msg, digest_size=size, key=key).digest()
         num += 1
+        label = f"extra {num}"
+        key = shake(label + " key", klen)
+        msg = shake(label + " message", mlen)
+        digest = hashlib.blake2s(msg, digest_size=size, key=key).digest()
+        check_blake2s(key, msg, size, digest)
         out.append(("P", num, "s", size, key, msg, digest))
 
-    # BLAKE2s: full grid of key lengths (0, 1, 32) x boundary msg lengths (0, 1, 63, 64, 65, 128).
+    # BLAKE2s: full grid of key lengths (0, 1, 32) and block-edge message lengths.
     for klen in (0, 1, 32):
         for mlen in (0, 1, 63, 64, 65, 128):
-            key = bytes(rng.getrandbits(8) for _ in range(klen))
-            msg = bytes(rng.getrandbits(8) for _ in range(mlen))
             size = 32 if klen == 0 else (16 if klen == 1 else 28)
-            digest = hashlib.blake2s(msg, digest_size=size, key=key).digest()
             num += 1
+            label = f"extra {num}"
+            key = shake(label + " key", klen)
+            msg = shake(label + " message", mlen)
+            digest = hashlib.blake2s(msg, digest_size=size, key=key).digest()
+            check_blake2s(key, msg, size, digest)
             out.append(("P", num, "s", size, key, msg, digest))
 
     return out
 
 
 def build_long_xof():
-    """Builds long BLAKE2Xb and BLAKE2Xs vectors past 256 pieces using the verified Python port."""
+    """Builds long BLAKE2Xb and BLAKE2Xs vectors past 256 pieces."""
     cases = [
-        # (number, algo, xof_len, read_len, key, msg)
-        (1, "xb", 20000, 20000, bytes(range(32)), b"blake2xb-known-20000"),
-        (2, "xs", 65534, 65534, b"", b"blake2xs-known-65534"),
-        (3, "xb", 0, 17000, b"", b"blake2xb-unknown-17000"),
-        (4, "xs", 0, 9000, bytes(range(16)), b"blake2xs-unknown-9000"),
+        # (number, algo, xof_len, read_len, klen, mlen)
+        (1, "xb", 20000, 20000, 32, 32),
+        (2, "xs", 65534, 65534, 0, 32),
+        (3, "xb", 0, 17000, 0, 32),
+        (4, "xs", 0, 9000, 16, 32),
     ]
     out = []
-    for num, algo, xof_len, read_len, key, msg in cases:
+    for num, algo, xof_len, read_len, klen, mlen in cases:
+        label = f"long {algo} {num}"
+        key = shake(label + " key", klen)
+        msg = shake(label + " message", mlen)
         if algo == "xb":
             expected = py_blake2xb(msg, key, xof_len, read_len)
         else:
@@ -451,24 +533,13 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--limits":
         emit_limits()
         return
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 2:
         sys.exit(__doc__)
     ref_dir = sys.argv[1]
-    go_dir = sys.argv[2]
 
     kat_b_txt = parse_kat_txt(os.path.join(ref_dir, "blake2b-kat.txt"))
     kat_s_txt = parse_kat_txt(os.path.join(ref_dir, "blake2s-kat.txt"))
     kat_json = json.load(open(os.path.join(ref_dir, "blake2-kat.json"), encoding="ascii"))
-
-    go_b_test = os.path.join(go_dir, "blake2b", "blake2b_test.go")
-    go_s_test = os.path.join(go_dir, "blake2s", "blake2s_test.go")
-    go_b_hashes = parse_go_table(go_b_test, "hashes")
-    go_b_2x = parse_go_table(go_b_test, "hashes2X")
-    go_b_unknown = parse_go_unknown_xof(go_b_test)
-    go_s_hashes = parse_go_table(go_s_test, "hashes")
-    go_s_128 = parse_go_table(go_s_test, "hashes128")
-    go_s_2x = parse_go_table(go_s_test, "hashes2X")
-    go_s_unknown = parse_go_unknown_xof(go_s_test)
 
     def json_entries(name, keyed):
         out = []
@@ -491,35 +562,22 @@ def main():
     kat_xs_unkeyed = json_entries("blake2xs", False)
     kat_xs_keyed = json_entries("blake2xs", True)
 
-    # Cross-check blake2*-kat.txt, blake2-kat.json, and Go's test tables.
+    # Check that blake2*-kat.txt matches the keyed entries in blake2-kat.json.
     assert kat_b_txt == kat_b_keyed
     assert kat_s_txt == kat_s_keyed
-    assert [h for (_, _, h) in kat_b_txt] == go_b_hashes
-    assert [h for (_, _, h) in kat_s_txt] == go_s_hashes
-    assert [h for (_, _, h) in kat_xb_keyed] == go_b_2x
-    assert [h for (_, _, h) in kat_xs_keyed] == go_s_2x
 
-    # Verify RFC 7693 Appendices A and B with hashlib and with the pure Python port.
+    # Check RFC 7693 Appendices A and B against hashlib, plain Python, and OpenSSL.
     rfc_b = bytes.fromhex(RFC7693_BLAKE2B_ABC)
     rfc_s = bytes.fromhex(RFC7693_BLAKE2S_ABC)
-    check_hashlib_b(b"", b"abc", 64, rfc_b)
-    check_hashlib_s(b"", b"abc", 32, rfc_s)
-    assert py_blake2b(b"abc", 64, b"") == rfc_b
-    assert py_blake2s(b"abc", 32, b"") == rfc_s
+    check_blake2b(b"", b"abc", 64, rfc_b)
+    check_blake2s(b"", b"abc", 32, rfc_s)
 
-    # Verify the pure Python port against hashlib on every KAT vector and against blake2-kat.json
-    # on every BLAKE2Xb and BLAKE2Xs entry (plus Go's unknown-length XOF vectors) before using it.
+    # Check every KAT vector against all applicable oracles before emitting records.
     for msg, key, expected in kat_b_unkeyed + kat_b_txt:
-        check_hashlib_b(key, msg, 64, expected)
-        got = py_blake2b(msg, 64, key)
-        if got != expected:
-            sys.exit("pure Python BLAKE2b disagreed with KAT/hashlib: len=%d key=%d" % (len(msg), len(key)))
+        check_blake2b(key, msg, 64, expected)
 
     for msg, key, expected in kat_s_unkeyed + kat_s_txt:
-        check_hashlib_s(key, msg, 32, expected)
-        got = py_blake2s(msg, 32, key)
-        if got != expected:
-            sys.exit("pure Python BLAKE2s disagreed with KAT/hashlib: len=%d key=%d" % (len(msg), len(key)))
+        check_blake2s(key, msg, 32, expected)
 
     for msg, key, expected in kat_xb_unkeyed + kat_xb_keyed:
         got = py_blake2xb(msg, key, len(expected), len(expected))
@@ -530,14 +588,6 @@ def main():
         got = py_blake2xs(msg, key, len(expected), len(expected))
         if got != expected:
             sys.exit("pure Python BLAKE2Xs disagreed with blake2-kat.json: len=%d key=%d" % (len(msg), len(key)))
-
-    b_key = bytes(range(64))
-    s_key = bytes(range(32))
-    full_256 = bytes(range(256))
-    if py_blake2xb(full_256, b_key, 0, len(go_b_unknown)) != go_b_unknown:
-        sys.exit("pure Python BLAKE2Xb disagreed with Go unknown-length vector")
-    if py_blake2xs(full_256, s_key, 0, len(go_s_unknown)) != go_s_unknown:
-        sys.exit("pure Python BLAKE2Xs disagreed with Go unknown-length vector")
 
     print(HEADER)
 
@@ -557,11 +607,9 @@ def main():
         num += 1
         print(rec("S", num, "s", 32, key, msg, expected))
 
-    # Source M: Go blake2s hashes128 (256 keyed BLAKE2s-128).
-    for idx, expected in enumerate(go_s_128):
-        msg = bytes(range(idx))
-        check_hashlib_s(s_key, msg, 16, expected)
-        print(rec("M", idx + 1, "m", 16, s_key, msg, expected))
+    # Source M: BLAKE2s-128 MAC vectors of this project.
+    for source, n, algo, size, key, msg, expected in build_blake2s_128():
+        print(rec(source, n, algo, size, key, msg, expected))
 
     # Source X: BLAKE2Xb KAT (256 unkeyed + 256 keyed).
     num = 0
@@ -575,12 +623,12 @@ def main():
         num += 1
         print(rec("Y", num, "xs", len(expected), key, msg, expected))
 
-    # Source U: Go TestHashes2X unknown-length vectors.
-    print(rec("U", 1, "xb", 0, b_key, full_256, go_b_unknown))
-    print(rec("U", 2, "xs", 0, s_key, full_256, go_s_unknown))
+    # Source U: unknown-length BLAKE2Xb and BLAKE2Xs vectors of this project.
+    for source, n, algo, size, key, msg, expected in build_unknown_xof():
+        print(rec(source, n, algo, size, key, msg, expected))
 
-    # Source P: Python hashlib extra vectors.
-    for source, n, algo, size, key, msg, expected in build_python_extra():
+    # Source P: BLAKE2b and BLAKE2s edge cases of this project.
+    for source, n, algo, size, key, msg, expected in build_extra():
         print(rec(source, n, algo, size, key, msg, expected))
 
     # Source L: long BLAKE2Xb and BLAKE2Xs vectors past 256 pieces.

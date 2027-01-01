@@ -1,59 +1,28 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/blake2.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
-// Tests `vx_crypto::blake2b` and `vx_crypto::blake2s` (BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs)
-// against outside test vectors and error checks.
+// Tests `vx_crypto::blake2b` and `vx_crypto::blake2s` (BLAKE2b, BLAKE2s, BLAKE2Xb and BLAKE2Xs)
+// against RFC 7693, the KAT files of the BLAKE2 authors, and vectors of this project. The program
+// reads `blake2.txt` from standard input. `blake2.py` made that file: SHAKE-256 gives the key and
+// the message of each vector of this project, and hashlib, OpenSSL and the plain Python code of
+// the script agree on each output.
+//
+// Each vector runs in one call, in pieces of 1, 7 and 64 bytes, in 7 bytes and then the rest, and
+// through `update_secret`. The program also runs the self-tests of RFC 7693 Appendix E and checks
+// the errors.
 //
 // Sources:
-// - RFC 7693 Appendices A, B, and E (test vectors and self-tests).
-// - BLAKE2/BLAKE2 at commit ed1974ea83433eba7b2d95c5dcd9ac33cb847913 (CC0-1.0 / OpenSSL /
-//   Apache-2.0): blake2b-kat.txt, blake2s-kat.txt, and blake2-kat.json.
-// - golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go Authors):
-//   blake2b/blake2b_test.go and blake2s/blake2s_test.go.
-// - Python standard library `hashlib.blake2b` and `hashlib.blake2s` (reference C code) for
-//   seeded random cases covering every digest size, key lengths 0, 1 and max, and block
-//   boundaries.
-//
-// `packages/vx_crypto/tests/vectors/blake2.py` built `blake2.txt` from those sources and
-// cross-checked the BLAKE2b and BLAKE2s vectors against Python `hashlib`.
-//
-// Go's `TestMarshal` in both `blake2b_test.go` and `blake2s_test.go` tests Go's
-// `encoding.BinaryMarshaler`, which Vx does not have, so it is not in the parity list.
-//
-// parity: rfc7693:appendix-a
-// Source R vector 1: BLAKE2b-512("abc").
-// parity: rfc7693:appendix-b
-// Source R vector 2: BLAKE2s-256("abc").
-// parity: rfc7693:appendix-e
-// Both the BLAKE2b and BLAKE2s self-tests of RFC 7693 Appendix E run in `check_self_tests`.
-// parity: go:blake2b/TestSelfTest
-// The BLAKE2b self-test in `check_self_tests` runs the exact sequence of Go's `TestSelfTest`.
-// parity: blake2-kat:blake2b
-// parity: go:blake2b/TestHashes
-// Source B has all 256 unkeyed vectors of `blake2-kat.json` and all 256 keyed vectors of
-// `blake2b-kat.txt` (equal to Go's `blake2b/hashes`), tested in one call, in pieces of 1, 7,
-// and 64 bytes, in 7 bytes followed by the rest, and through `update_secret`.
-// parity: blake2-kat:blake2s
-// parity: go:blake2s/TestHashes
-// Source S has all 256 unkeyed vectors of `blake2-kat.json` and all 256 keyed vectors of
-// `blake2s-kat.txt` (equal to Go's `blake2s/hashes`). Source M has all 256 keyed BLAKE2s-128
-// vectors of Go's `testHashes128`.
-// parity: blake2-kat:blake2xb
-// parity: go:blake2b/TestHashes2X
-// Source X has all 256 unkeyed and 256 keyed `blake2xb` vectors of `blake2-kat.json` (keyed
-// entries equal Go's `blake2b/hashes2X`), and Source U vector 1 has Go's unknown-length vector.
-// parity: blake2-kat:blake2xs
-// parity: go:blake2s/TestHashes2X
-// Source Y has all 256 unkeyed and 256 keyed `blake2xs` vectors of `blake2-kat.json` (keyed
-// entries equal Go's `blake2s/hashes2X`), and Source U vector 2 has Go's unknown-length vector.
+// - RFC 7693, Appendices A, B and E.
+// - BLAKE2/BLAKE2 at commit ed1974ea83433eba7b2d95c5dcd9ac33cb847913 (CC0-1.0, OpenSSL or
+//   Apache-2.0): blake2b-kat.txt, blake2s-kat.txt and blake2-kat.json.
 //
 // CHECK: RFC 7693 A/B: 2 vectors, 2 right and 0 wrong.
-// CHECK: BLAKE2b KAT + Go: 512 vectors, 512 right and 0 wrong.
-// CHECK: BLAKE2s KAT + Go: 512 vectors, 512 right and 0 wrong.
-// CHECK: Go BLAKE2s-128: 256 vectors, 256 right and 0 wrong.
-// CHECK: BLAKE2Xb KAT + Go: 512 vectors, 512 right and 0 wrong.
-// CHECK: BLAKE2Xs KAT + Go: 512 vectors, 512 right and 0 wrong.
-// CHECK: Go unknown-length XOF: 2 vectors, 2 right and 0 wrong.
-// CHECK: Python hashlib extra: 132 vectors, 132 right and 0 wrong.
-// CHECK: Long BLAKE2X (>256 pieces): 4 vectors, 4 right and 0 wrong.
+// CHECK: BLAKE2b KAT: 512 vectors, 512 right and 0 wrong.
+// CHECK: BLAKE2s KAT: 512 vectors, 512 right and 0 wrong.
+// CHECK: BLAKE2s-128 (this project): 45 vectors, 45 right and 0 wrong.
+// CHECK: BLAKE2Xb KAT: 512 vectors, 512 right and 0 wrong.
+// CHECK: BLAKE2Xs KAT: 512 vectors, 512 right and 0 wrong.
+// CHECK: unknown-length XOF (this project): 20 vectors, 20 right and 0 wrong.
+// CHECK: BLAKE2b and BLAKE2s (this project): 132 vectors, 132 right and 0 wrong.
+// CHECK: long BLAKE2X (this project): 4 vectors, 4 right and 0 wrong.
 // CHECK: PASS: RFC 7693 Appendix E self-tests (BLAKE2b and BLAKE2s)
 // CHECK: PASS: BLAKE2b and BLAKE2s constants and error checks
 // CHECK: PASS: BLAKE2Xb and BLAKE2Xs error checks and unknown-length streaming
@@ -449,7 +418,7 @@ fn selftest_seq(n : i32, seed : u32) -> Vec<u8> {
   return out;
 }
 
-// RFC 7693 Appendix E self-tests for BLAKE2b (Go's TestSelfTest) and BLAKE2s.
+// RFC 7693 Appendix E self-tests for BLAKE2b and BLAKE2s.
 fn check_self_tests() -> Result<bool, Blake2Error> {
   let empty = Vec<Secret<u8>>::new();
   let mut acc_b = Blake2b::new(32, &empty.slice(0, 0))?;
@@ -768,14 +737,14 @@ fn main(root : Root) -> i32 {
   }
 
   println!("RFC 7693 A/B: {} vectors, {} right and {} wrong.", total[0], right[0], total[0] - right[0]);
-  println!("BLAKE2b KAT + Go: {} vectors, {} right and {} wrong.", total[1], right[1], total[1] - right[1]);
-  println!("BLAKE2s KAT + Go: {} vectors, {} right and {} wrong.", total[2], right[2], total[2] - right[2]);
-  println!("Go BLAKE2s-128: {} vectors, {} right and {} wrong.", total[3], right[3], total[3] - right[3]);
-  println!("BLAKE2Xb KAT + Go: {} vectors, {} right and {} wrong.", total[4], right[4], total[4] - right[4]);
-  println!("BLAKE2Xs KAT + Go: {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
-  println!("Go unknown-length XOF: {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
-  println!("Python hashlib extra: {} vectors, {} right and {} wrong.", total[7], right[7], total[7] - right[7]);
-  println!("Long BLAKE2X (>256 pieces): {} vectors, {} right and {} wrong.", total[8], right[8], total[8] - right[8]);
+  println!("BLAKE2b KAT: {} vectors, {} right and {} wrong.", total[1], right[1], total[1] - right[1]);
+  println!("BLAKE2s KAT: {} vectors, {} right and {} wrong.", total[2], right[2], total[2] - right[2]);
+  println!("BLAKE2s-128 (this project): {} vectors, {} right and {} wrong.", total[3], right[3], total[3] - right[3]);
+  println!("BLAKE2Xb KAT: {} vectors, {} right and {} wrong.", total[4], right[4], total[4] - right[4]);
+  println!("BLAKE2Xs KAT: {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
+  println!("unknown-length XOF (this project): {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
+  println!("BLAKE2b and BLAKE2s (this project): {} vectors, {} right and {} wrong.", total[7], right[7], total[7] - right[7]);
+  println!("long BLAKE2X (this project): {} vectors, {} right and {} wrong.", total[8], right[8], total[8] - right[8]);
 
   report_check!(check_self_tests(), "RFC 7693 Appendix E self-tests (BLAKE2b and BLAKE2s)", failed);
   report_check!(check_constants_and_hash_errors(z), "BLAKE2b and BLAKE2s constants and error checks", failed);
