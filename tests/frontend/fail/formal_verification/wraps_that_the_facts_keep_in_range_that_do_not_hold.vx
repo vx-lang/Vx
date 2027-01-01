@@ -1,0 +1,41 @@
+//===- wraps_that_the_facts_keep_in_range_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Claims that need an operation to stay in range, where the facts do not keep it there. The
+// prover must refuse each one. `wraps_that_the_facts_keep_in_range.vx` has an operation that the
+// facts keep in range.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'no_upper_bound' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_bound_under_or' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'a_negative_index' cannot prove postcondition
+
+// `x + 1` wraps to the smallest `i32` when `x` is the largest.
+fn no_upper_bound(x : i32) -> i32
+requires 0i32 <= x
+ensures return > x {
+  return x + 1i32;
+}
+
+// `x` can be above 100, up to the largest `i32`: a fact under `||` bounds nothing.
+fn a_bound_under_or(x : i32) -> i32
+requires x < 10i32 || x > 100i32
+requires 0i32 <= x
+ensures return > x {
+  return x + 1i32;
+}
+
+// A cast of a negative number to `usize` stops the program, so it has no value.
+fn a_negative_index(x : i64) -> usize
+requires x < 10i64
+ensures return as i64 == x {
+  return x as usize;
+}
+
+fn main() -> i32 {
+  return 0;
+}

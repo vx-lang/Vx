@@ -27,7 +27,7 @@
 // CHECK: {{^}}named sum: 3 3, function: 6, region: 6{{$}}
 // CHECK: {{^}}comptime: 50{{$}}
 //
-// FLAT-LABEL: llvm.func hidden @row_of_sum(
+// FLAT-LABEL: llvm.func internal @row_of_sum(
 // FLAT-NOT: @malloc
 // FLAT: %[[SUM:[0-9]+]] = llvm.alloca %{{[0-9]+}} x f32
 // FLAT-NOT: @malloc
@@ -35,7 +35,7 @@
 // FLAT-NOT: @malloc
 // FLAT: llvm.return
 //
-// AST-LABEL: llvm.func hidden @row_of_sum(
+// AST-LABEL: llvm.func internal @row_of_sum(
 // AST: %[[SUM:[0-9]+]] = llvm.call @malloc(
 // AST-NOT: @malloc
 // AST: llvm.call @free(%[[SUM]])

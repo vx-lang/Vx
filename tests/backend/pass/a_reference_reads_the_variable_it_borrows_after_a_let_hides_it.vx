@@ -1,0 +1,40 @@
+//===- a_reference_reads_the_variable_it_borrows_after_a_let_hides_it.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A reference keeps the variable that it borrows when a later `let` hides that variable.
+// `*r` reads and writes the borrowed variable, not the new one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: a read: 21
+// CHECK-NEXT: a write: 75
+
+struct P {
+  f : i64,
+}
+
+fn a_read() -> i64 {
+  let x : i64 = 1;
+  let r = &x;
+  let x : i64 = 2;
+  return *r + x * 10;
+}
+
+fn a_write(p : &mut P) -> i64 {
+  let r = &mut p.f;
+  let p = P { f: 7 };
+  *r = *r + 4;
+  return *r + p.f * 10;
+}
+
+fn main() -> i32 {
+  println!("a read: {}", a_read());
+  let mut p = P { f: 1 };
+  println!("a write: {}", a_write(&mut p));
+  return 0;
+}

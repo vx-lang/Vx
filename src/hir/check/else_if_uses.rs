@@ -26,7 +26,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-type Names = HashSet<String>;
+/// The names that a link uses, each with the variable that it names.
+type Names = HashSet<crate::hir::env::Use>;
 
 /// One link of a chain: the address of its condition, which stays in place when the link moves,
 /// and the place of the link in the source.

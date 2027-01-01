@@ -98,9 +98,7 @@ fn a_match_on_a_call_with_a_dereference() -> i64 {
 // `p.n` is a number.
 fn a_match_on_a_call_with_a_field_read() -> i64 {
   let zero = 0i64;
-  let mut a = Number {
-    n : 1i64
-  };
+  let mut a = Number { n : 1i64 };
   let mut total = 0i64;
   let p = &a;
   match first(&zero, p.n) {
@@ -113,12 +111,8 @@ fn a_match_on_a_call_with_a_field_read() -> i64 {
 }
 
 fn a_match_on_a_field_behind_a_reference_variable() -> i64 {
-  let n1 = Number {
-    n : 1i64
-  };
-  let n2 = Number {
-    n : 2i64
-  };
+  let n1 = Number { n : 1i64 };
+  let n2 = Number { n : 2i64 };
   let mut total = 0i64;
   let mut p = &n1;
   match &p.n {

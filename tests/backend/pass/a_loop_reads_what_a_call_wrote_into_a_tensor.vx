@@ -1,0 +1,83 @@
+//===- a_loop_reads_what_a_call_wrote_into_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `append` makes a tensor of zeros, lets `fill` write it, and pushes each byte. At -O2, loop
+// fusion joined the push loop with the loop that writes the zeros, above the call. The program
+// then pushed zeros. `fill` is too large to inline, so the call stays a call.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s -O2 2>&1 | FileCheck %s
+// CHECK: 160 35 36
+
+import core::convert;
+import std::vec;
+
+// A function too large for the inliner. It writes each of the 160 bytes of `r`.
+fn fill(a : &Tensor<i16, [256]>, r : &mut Tensor<u8, [160]>) -> void {
+  for g in 0..32 {
+    let x = i32::from(a[g]);
+    r[5 * g + 0] = ((x * 3 + 0) % 251) as u8;
+    r[5 * g + 1] = ((x * 4 + 1) % 251) as u8;
+    r[5 * g + 2] = ((x * 5 + 2) % 251) as u8;
+    r[5 * g + 3] = ((x * 6 + 3) % 251) as u8;
+    r[5 * g + 4] = ((x * 7 + 4) % 251) as u8;
+    r[5 * g + 0] = ((x * 8 + 5) % 251) as u8;
+    r[5 * g + 1] = ((x * 9 + 6) % 251) as u8;
+    r[5 * g + 2] = ((x * 10 + 7) % 251) as u8;
+    r[5 * g + 3] = ((x * 11 + 8) % 251) as u8;
+    r[5 * g + 4] = ((x * 12 + 9) % 251) as u8;
+    r[5 * g + 0] = ((x * 13 + 10) % 251) as u8;
+    r[5 * g + 1] = ((x * 14 + 11) % 251) as u8;
+    r[5 * g + 2] = ((x * 15 + 12) % 251) as u8;
+    r[5 * g + 3] = ((x * 16 + 13) % 251) as u8;
+    r[5 * g + 4] = ((x * 17 + 14) % 251) as u8;
+    r[5 * g + 0] = ((x * 18 + 15) % 251) as u8;
+    r[5 * g + 1] = ((x * 19 + 16) % 251) as u8;
+    r[5 * g + 2] = ((x * 20 + 17) % 251) as u8;
+    r[5 * g + 3] = ((x * 21 + 18) % 251) as u8;
+    r[5 * g + 4] = ((x * 22 + 19) % 251) as u8;
+    r[5 * g + 0] = ((x * 23 + 20) % 251) as u8;
+    r[5 * g + 1] = ((x * 24 + 21) % 251) as u8;
+    r[5 * g + 2] = ((x * 25 + 22) % 251) as u8;
+    r[5 * g + 3] = ((x * 26 + 23) % 251) as u8;
+    r[5 * g + 4] = ((x * 27 + 24) % 251) as u8;
+    r[5 * g + 0] = ((x * 28 + 25) % 251) as u8;
+    r[5 * g + 1] = ((x * 29 + 26) % 251) as u8;
+    r[5 * g + 2] = ((x * 30 + 27) % 251) as u8;
+    r[5 * g + 3] = ((x * 31 + 28) % 251) as u8;
+    r[5 * g + 4] = ((x * 32 + 29) % 251) as u8;
+    r[5 * g + 0] = ((x * 33 + 30) % 251) as u8;
+    r[5 * g + 1] = ((x * 34 + 31) % 251) as u8;
+    r[5 * g + 2] = ((x * 35 + 32) % 251) as u8;
+    r[5 * g + 3] = ((x * 36 + 33) % 251) as u8;
+    r[5 * g + 4] = ((x * 37 + 34) % 251) as u8;
+    r[5 * g + 0] = ((x * 38 + 35) % 251) as u8;
+    r[5 * g + 1] = ((x * 39 + 36) % 251) as u8;
+    r[5 * g + 2] = ((x * 40 + 37) % 251) as u8;
+    r[5 * g + 3] = ((x * 41 + 38) % 251) as u8;
+    r[5 * g + 4] = ((x * 42 + 39) % 251) as u8;
+  }
+}
+
+fn append(out : &mut Vec<u8>, f : &Tensor<i16, [256]>) -> void {
+  let mut b : Tensor<u8, [160]> = Tensor<u8, [160]>::new();
+  fill(f, &mut b);
+  for i in 0..160 {
+    out.push(b[i]);
+  }
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  for i in 0..256 {
+    f[i] = (i * 37) as i16;
+  }
+  let mut out = Vec<u8>::new();
+  append(&mut out, &f);
+  println!("{} {} {}", out.len(), out[0], out[1]);
+  return 0;
+}

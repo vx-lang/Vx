@@ -1,4 +1,5 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run < packages/vx_pqc/tests/acvp/slh_dsa.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// RUN: vxc --audit --package vx_pqc=packages/vx_pqc %s 2>&1 | FileCheck %s --check-prefix=AUDIT
 //
 // `vx_pqc::slh_dsa` makes the key pairs and the signatures of NIST's ACVP test vectors for
 // SLH-DSA with SHAKE, and gives their results for the signatures to check. The vectors use the
@@ -8,6 +9,14 @@
 // the records, and which vectors slh_dsa.txt keeps. packages/vx_pqc/tests/acvp/run_all_slh_dsa.sh
 // runs every vector. `--no-trusted-code vx_pqc` stops the compile if the package has trusted
 // code, such as an `unsafe` block, an `mlir!` block or a C function.
+//
+// `vxc --audit` lists one call of `declassify` in the package, in slh_dsa.vx. SHAKE256 takes plain
+// bytes, so key generation and signing turn the secret key into plain bytes there.
+//
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: packages/vx_pqc/slh_dsa.vx:{{[0-9]+}}:{{[0-9]+}}: a call of `declassify` makes a secret value public
+// AUDIT-NOT: packages/vx_pqc/
+// AUDIT: core and std:
 //
 // The program also checks each signature that it makes. The signature must be valid, and it must
 // not be valid after a change to its first byte (in R), to a byte of the FORS signature, to its
@@ -23,8 +32,10 @@
 // CHECK: every vector passed
 
 import core::convert;
+import core::ct;
 import core::result;
 import core::slice;
+import std::ct_bytes;
 import std::io;
 import std::root;
 import std::vec;
@@ -159,6 +170,28 @@ fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
 
 fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
+}
+
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
+  return v.slice(0, v.len());
+}
+
+// Each byte as a secret, for the inputs of the functions that take secrets.
+fn secrets(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+// The values of secret bytes, to compare them with the vectors.
+fn values(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
 }
 
 // Bytes `from` to `to` of `v`.
@@ -299,11 +332,12 @@ fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Records {
-    text : text, at : 0
-  };
+  let mut r = Records { text : text, at : 0 };
   let mut counts = Counts {
-    passed : Tensor<i64, [18]>::new(), failed : Tensor<i64, [18]>::new(), own_passed : 0, own_failed : 0
+    passed : Tensor<i64, [18]>::new(),
+    failed : Tensor<i64, [18]>::new(),
+    own_passed : 0,
+    own_failed : 0
   };
   while !r.at_end() {
     let kind = r.kind();
@@ -316,15 +350,13 @@ fn main(root : Root) -> i32 {
       let pk_seed = r.bytes();
       let want_sk = r.bytes();
       let want_pk = r.bytes();
-      let (sk, pk) = params(set).keygen_internal(&all(&sk_seed), &all(&sk_prf), &all(&pk_seed));
-      counts.add(set, KEY_PAIR, test, same(&sk, &want_sk) && same(&pk, &want_pk));
+      let (sk, pk) = params(set).keygen_internal(&all_secret(&secrets(&sk_seed)), &all_secret(&secrets(&sk_prf)), &all(&pk_seed));
+      counts.add(set, KEY_PAIR, test, same(&values(&sk), &want_sk) && same(&pk, &want_pk));
     } else if kind == 83u8 {
       // S: a signature, and the hash of the one that NIST gives.
       let set = r.number();
       let test = r.number();
-      let how = Interface {
-        kind : r.number(), hash : r.number()
-      };
+      let how = Interface { kind : r.number(), hash : r.number() };
       let message = r.bytes();
       let ctx = r.bytes();
       let mut addrnd = r.bytes();
@@ -337,13 +369,14 @@ fn main(root : Root) -> i32 {
         // The deterministic variant uses the public seed.
         addrnd = part(&sk, 2 * n, 3 * n);
       }
+      let key = secrets(&sk);
       let mut sig = Vec<u8>::new();
       if how.kind == INTERNAL {
-        sig = p.sign_internal(&all(&message), &all(&sk), &all(&addrnd));
+        sig = p.sign_internal(&all(&message), &all_secret(&key), &all(&addrnd));
       } else if how.kind == PURE {
-        sig = p.sign(&all(&message), &all(&ctx), &all(&sk), &all(&addrnd));
+        sig = p.sign(&all(&message), &all(&ctx), &all_secret(&key), &all(&addrnd));
       } else {
-        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all(&sk), &all(&addrnd));
+        sig = p.hash_sign(&all(&message), &all(&ctx), &pre_hash_of(how.hash), &all_secret(&key), &all(&addrnd));
       }
       let got = shake256(&all(&sig), 32);
       counts.add(set, SIGNATURE, test, sig.len() == p.signature_bytes() && same(&got, &want));
@@ -353,9 +386,7 @@ fn main(root : Root) -> i32 {
       // V: a signature to check, and whether it is valid.
       let set = r.number();
       let test = r.number();
-      let how = Interface {
-        kind : r.number(), hash : r.number()
-      };
+      let how = Interface { kind : r.number(), hash : r.number() };
       let message = r.bytes();
       let ctx = r.bytes();
       let pk = r.bytes();

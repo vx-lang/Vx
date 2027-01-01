@@ -1,0 +1,43 @@
+//===- range_facts_about_chunks_of_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 9 9
+//
+// Chunk g of `f` is the 4 elements from 4 * g on. A range in a range can bound each element of
+// some chunks: `range(0, n).all(| g | range(0, 4).all(| l | f[4 * (g as usize) + (l as usize)] < 10))`.
+// The prover finds the chunk of a read from the form of its index, and the chunk of a number
+// from the number:
+// - `a_chunk_at_any_index`: the read `f[4 * (k as usize) + 2]` is in chunk `k`.
+// - `a_number_in_a_chunk`: the read `f[6]` is in chunk 1.
+
+import core::iter;
+
+fn a_chunk_at_any_index(f : &Tensor<i16, [16]>, n : i64, k : i64) -> i16
+requires 0i64 <= k && k < n && n <= 4i64
+requires range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | 0i16 <= f[4 * (g as usize) + (l as usize)] && f[4 * (g as usize) + (l as usize)] < 10i16))
+ensures 0i16 <= return && return < 10i16 {
+  return f[4 * (k as usize) + 2];
+}
+
+fn a_number_in_a_chunk(f : &Tensor<i16, [16]>, n : i64) -> i16
+requires 2i64 <= n && n <= 4i64
+requires range(0, n).all(| g : i64 | range(0, 4).all(| l : i64 | 0i16 <= f[4 * (g as usize) + (l as usize)] && f[4 * (g as usize) + (l as usize)] < 10i16))
+ensures 0i16 <= return && return < 10i16 {
+  return f[6];
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [16]> = Tensor<i16, [16]>::new();
+  for i in 0..16
+  invariant range(0, i as i64).all(| x : i64 | 0i16 <= f[x as usize] && f[x as usize] < 10i16) {
+    f[i] = 9i16;
+  }
+  println!("{} {}", a_chunk_at_any_index(&f, 4i64, 3i64), a_number_in_a_chunk(&f, 4i64));
+  return 0;
+}

@@ -62,12 +62,8 @@ fn one() -> Vec<i64> {
 // `Counter::take` keeps no reference, but `Holder::take` does.
 fn a_local_reference_that_hides_a_struct_with_the_same_method(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut hr = Counter {
-    n : 5i64
-  };
+  let mut h = Holder { r : &zero };
+  let mut hr = Counter { n : 5i64 };
   hr.take(1i64);
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -83,9 +79,7 @@ fn a_local_reference_that_hides_a_struct_with_the_same_method(v : &mut Vec<i64>)
 // The `hr` of the loop body is a reference to `h`, not the number named `hr` before the loop.
 fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   let hr = 5i64;
   println!("{}", hr);
   for i in 0..3 {
@@ -103,11 +97,7 @@ fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
 // second `p` is a number. The second `p` does not hide the store through the first `p`.
 fn two_locals_with_one_name(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
-  let mut pair = Pair {
-    first : Holder {
-      r : &zero
-    }
-  };
+  let mut pair = Pair { first : Holder { r : &zero } };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable

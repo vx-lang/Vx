@@ -1,0 +1,57 @@
+//===- program_graph_follows_a_call_in_a_region_that_changes_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `spawn` region calls a function through a reference to it, and gives it `&mut x`. The call
+// may write `x`, so the region is a producer of `x`. The region may write only some elements,
+// so both edges into the transfer after the region have `"may": true`.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK: "function": "pointer_in_a_region",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 1, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true},
+// CHECK-NEXT: {"from": 1, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}
+// CHECK-NEXT: ],
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn add_one(_t : &mut Tensor<f32, [4], Memory::HBM>) -> void {
+  return;
+}
+
+fn pointer_in_a_region() -> i32 {
+  let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  spawn on(Topology::Device) {
+    let f = add_one;
+    let call = &f;
+    call(&mut x);
+  }
+  let _home = transfer(x, Memory::CPU_DRAM);
+  return 0;
+}
+
+fn main() -> i32 {
+  let _a = pointer_in_a_region();
+  return 0;
+}

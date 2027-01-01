@@ -62,7 +62,7 @@ pub(crate) struct AcrossMap<'c> {
     /// In a lane loop from 0 over all the lanes of its level: the index `t` of the loop, and the
     /// level. Only lane `t` writes `tile[t]` in the code of a block, or element `t` of the row of
     /// the subgroup.
-    pub lane_element: Option<(String, Level)>,
+    pub lane_element: Option<(syntax::LocalId, Level)>,
     /// With `lane_element`: the lanes of the lane loop, and whether the subgroup loop around it
     /// gives each subgroup one pass at most.
     pub lane_loop: Option<(u64, bool)>,
@@ -85,8 +85,8 @@ pub(crate) struct Tail<'c> {
     pub counted: usize,
     /// The body of the outer loop of a group, which lowers only its inner loop, by its address.
     pub outer_body: Option<usize>,
-    /// The variable of the outer loop of a group, and its range.
-    pub group: Option<(crate::symbol::Symbol, syntax::RangeExpr)>,
+    /// A use of the variable of the outer loop of a group, and its range.
+    pub group: Option<(syntax::IdentifierExpr, syntax::RangeExpr)>,
     /// The range of the loop whose passes count.
     pub range: syntax::RangeExpr,
     pub count: Value<'c, 'c>,
@@ -97,7 +97,7 @@ pub(crate) struct Tail<'c> {
 #[derive(Clone)]
 pub(crate) enum SubgroupRow {
     /// `tile[w]`, with `w` the index of the subgroup loop.
-    Index(String),
+    Index(syntax::LocalId),
     /// The whole tile, when the subgroup loop has one subgroup.
     Whole,
 }
@@ -117,7 +117,7 @@ impl AcrossMap<'_> {
             (Some(SubgroupRow::Whole), Expr::Identifier(_)) => true,
             (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
                 matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w)
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w))
             }
             _ => false,
         };
@@ -153,7 +153,7 @@ pub(crate) fn lane_element_attrs<'c>(
     let Some((lane, level)) = &map.lane_element else {
         return Vec::new();
     };
-    if !matches!(&*ix.index, Expr::Identifier(id) if id.name.as_ref() == lane) {
+    if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(*lane)) {
         return Vec::new();
     }
     let string = |s: &str| melior::ir::attribute::StringAttribute::new(gen.context, s).into();
@@ -209,7 +209,7 @@ pub(crate) fn lane_own_attrs<'c>(
         (Level::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
             Expr::IndexAccess(r)
                 if tensor(&r.base)
-                    && matches!(&*r.index, Expr::Identifier(id) if id.name.as_ref() == w) =>
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w)) =>
             {
                 Some(LaneOwn::Subgroup)
             }
@@ -217,7 +217,7 @@ pub(crate) fn lane_own_attrs<'c>(
         },
         _ => None,
     };
-    let Some(form) = lane_own_access(ix, lane, own) else {
+    let Some(form) = lane_own_access(ix, *lane, own) else {
         return Vec::new();
     };
     vec![
@@ -657,15 +657,14 @@ pub(crate) fn lower_across_for<'c>(
         &mut map.inner,
         inner_lane_loop(for_loop).map(|g| g as *const ForLoopStmt as usize),
     );
-    let index = for_loop.iter.to_string();
-    let rebound = crate::hir::flatten::binds_name(&for_loop.body, &index.as_str().into());
+    let index = for_loop.local.expect("a `for` variable has an ID");
     let outer_row = (kind == LevelKind::Subgroups).then(|| {
         let row = if width == 1 {
-            Some(SubgroupRow::Whole)
+            SubgroupRow::Whole
         } else {
-            (!rebound).then(|| SubgroupRow::Index(index.clone()))
+            SubgroupRow::Index(index)
         };
-        std::mem::replace(&mut map.subgroup_row, row)
+        map.subgroup_row.replace(row)
     });
     let outer_element = map.lane_element.take();
     let outer_lane_loop = map.lane_loop.take();
@@ -681,7 +680,7 @@ pub(crate) fn lower_across_for<'c>(
         None => false,
     };
     let shared = for_loop.across.as_ref().is_some_and(|a| a.share.is_some());
-    if kind == LevelKind::Lanes && inner == 1 && !rebound && from_zero && all_lanes && !shared {
+    if kind == LevelKind::Lanes && inner == 1 && from_zero && all_lanes && !shared {
         map.lane_element = root.map(|level| (index, level));
         map.lane_loop = Some((width, outer_once));
     }
@@ -939,7 +938,8 @@ fn lower_stretch_on_lane0<'c>(
     if let Some(end) = end {
         for stmt in stmts {
             if let Statement::LetDecl(l) = stmt {
-                keep_in_a_slot(gen, l.name.as_ref(), block, (then_b, end))?;
+                let local = l.local.expect("a `let` has an ID");
+                keep_in_a_slot(gen, (&l.name, local), block, (then_b, end))?;
             }
         }
     }
@@ -999,22 +999,22 @@ fn hoist_allocas<'c>(guard: Block<'c>, before: Block<'c>) -> Result<(), LowerErr
     Ok(())
 }
 
-/// Gives `name`, a value that `end` computes, a slot that `before` makes, so the code after the
-/// guard can read it. A name whose value or slot is already outside the guard keeps it.
+/// Gives `local`, a value that `end` computes, a slot that `before` makes, so the code after the
+/// guard can read it. A local whose value or slot is already outside the guard keeps it.
 fn keep_in_a_slot<'c>(
     gen: &mut MeliorGenerator<'c>,
-    name: &str,
+    (name, local): (&crate::symbol::Symbol, syntax::LocalId),
     before: Block<'c>,
     (guard, end): (Block<'c>, Block<'c>),
 ) -> Result<(), LowerError> {
-    let key: crate::symbol::Symbol = name.into();
-    let Some((value, _)) = gen.env.get(&key).copied() else {
+    let Some((value, _)) = gen.env.get(&local).copied() else {
         return Ok(());
     };
     if !defined_in(value, guard) && !defined_in(value, end) && !is_argument_of(value, end) {
         return Ok(());
     }
-    if gen.allocs.contains(name) || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
+    if gen.allocs.contains(&local)
+        || melior::ir::r#type::MemRefType::try_from(value.r#type()).is_ok()
     {
         return Err(LowerError::from(format!(
             "`{name}`, which lane 0 sets, has a buffer or a slot that is not a fixed `memref.alloca`"
@@ -1038,8 +1038,8 @@ fn keep_in_a_slot<'c>(
             .add_operands(&[value, slot])
             .build()?,
     );
-    gen.env.insert(key, (slot, slot_ty));
-    gen.allocs.insert(name.to_string());
+    gen.env.insert(local, (slot, slot_ty));
+    gen.allocs.insert(local);
     Ok(())
 }
 
@@ -1077,7 +1077,7 @@ pub(crate) fn lower_count<'c>(
             let (start, _, b) = gen.generate_expr(&r.start, b)?;
             block = b;
             let groups = binary(gen, block, "arith.subi", end, start)?;
-            (groups, Some((o.iter.as_str().into(), r)))
+            (groups, Some((o.index_use(), r)))
         }
         None => (constant(gen, block, 1)?, None),
     };
@@ -1106,15 +1106,14 @@ pub(crate) fn lower_count<'c>(
         .result(0)?
         .into();
     super::expr::emit_zero_fill(gen, &block, host, gen.i32_ty)?;
-    // The count moves to the memory of the region as a tensor that a program moves there. The
-    // name has a space, so no name of the program is the same.
-    let name: crate::symbol::Symbol = "vx count".into();
-    let outer = gen.env.insert(name.clone(), (host, ty));
+    // The count moves to the memory of the region as a tensor that a program moves there.
+    let depth = gen.open_block();
+    let vx_count = gen.declare_new("vx count");
+    gen.env.insert(vx_count, (host, ty));
+    let mut count_use = syntax::IdentifierExpr::new("vx count".into(), s.span);
+    count_use.local = Some(vx_count);
     let transfer = Expr::Transfer(syntax::TransferExpr {
-        expr: Box::new(Expr::Identifier(syntax::IdentifierExpr::new(
-            name.clone(),
-            s.span,
-        ))),
+        expr: Box::new(Expr::Identifier(count_use)),
         space: space.clone(),
         device: None,
         cost: None,
@@ -1123,13 +1122,11 @@ pub(crate) fn lower_count<'c>(
         shared: false,
         read_only_source: false,
         source_borrowed_for_call: false,
+        route_index: None,
         span: s.span,
     });
     let lowered = gen.generate_expr(&transfer, block);
-    match outer {
-        Some(entry) => gen.env.insert(name, entry),
-        None => gen.env.remove(&name),
-    };
+    gen.close_blocks_to(depth);
     let (count, _, b) = lowered?;
     block = b;
     let op = melior::ir::operation::OperationResult::try_from(count)
@@ -1281,8 +1278,8 @@ fn arrive<'c>(
         .flag
         .ok_or_else(|| LowerError::from("an arrival with no flag".to_string()))?;
     let group = match group_of {
-        Some((name, r)) => {
-            let id = Expr::Identifier(syntax::IdentifierExpr::new(name, r.span));
+        Some((index, r)) => {
+            let id = Expr::Identifier(index);
             let (outer, _, b) = gen.generate_expr(&id, block)?;
             let (start, _, b) = gen.generate_expr(&r.start, b)?;
             block = b;

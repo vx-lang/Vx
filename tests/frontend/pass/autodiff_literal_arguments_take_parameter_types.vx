@@ -41,13 +41,13 @@ fn main() -> i32 {
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     return %c0_i32 : i32
 // CHECK:   }
-// CHECK:   func.func @scaled(%arg0: f64, %arg1: f64, %arg2: i32) -> f64 {
+// CHECK:   func.func @scaled(%arg0: f64, %arg1: f64, %arg2: i32) -> f64 attributes {vx.private} {
 // CHECK:     %0 = arith.mulf %arg0, %arg1 : f64
 // CHECK:     %1 = arith.sitofp %arg2 : i32 to f64
 // CHECK:     %2 = arith.mulf %0, %1 : f64
 // CHECK:     return %2 : f64
 // CHECK:   }
-// CHECK:   func.func @half_square(%arg0: f64) -> f64 {
+// CHECK:   func.func @half_square(%arg0: f64) -> f64 attributes {vx.private} {
 // CHECK:     %cst = arith.constant 5.000000e-01 : f64
 // CHECK:     %0 = arith.mulf %cst, %arg0 : f64
 // CHECK:     %1 = arith.mulf %0, %arg0 : f64

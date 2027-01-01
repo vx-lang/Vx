@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
   int64_t rank;
@@ -53,16 +54,9 @@ void printMemrefF16(int64_t rank, void *descriptor) {
   _mlir_ciface_printMemrefF16(&packed);
 }
 
-/* The integer tensor printers MLIR does not supply in the form codegen calls,
- * or prints wrongly. MLIR has no unsigned integer type: a `u32` tensor is a
- * memref of `i32`, and MLIR's printMemrefI32 reads 4000000000 as -294967296.
- * printMemrefU8/U16/U32/U64 read the elements unsigned. printMemrefI8 cannot
- * use MLIR's printer at all -- it prints each element as a character (`100`
- * prints as `d`) -- so it is ours, reading the bytes signed like a scalar
- * `i8`. All of them print the header line and the brackets, spaces and commas
- * of MemRefDataPrinter in MemRefUtils.h, so the text does not depend on which
- * printer a type chose.
- */
+/* MLIR prints i8 as a character and reads unsigned values as signed.
+ * It has no printers for 128-bit or 256-bit integers. Vx prints these
+ * values as decimal numbers in the layout of MLIR's MemRefDataPrinter. */
 
 typedef struct {
   void *allocated;
@@ -86,10 +80,61 @@ _Noreturn static void vx_no_element_printer(int bytes, int is_signed) {
   abort();
 }
 
-/* `bytes` is the element size. The signed branch is only for `i8`: MLIR prints
- * `i16` itself, and the wide signed types keep MLIR's own printers. */
+static void vx_print_wide_integer(const void *element, int bytes,
+                                  int is_signed) {
+  uint32_t words[8];
+  int count = bytes / (int)sizeof(words[0]);
+  memcpy(words, element, (size_t)bytes);
+
+  /* Put the least significant word first on both byte orders. */
+  const uint32_t one = 1;
+  if (*(const unsigned char *)&one == 0) {
+    for (int i = 0; i < count / 2; ++i) {
+      uint32_t tmp = words[i];
+      words[i] = words[count - 1 - i];
+      words[count - 1 - i] = tmp;
+    }
+  }
+
+  /* Negate in unsigned words so the smallest signed value also fits. */
+  if (is_signed && (words[count - 1] >> 31)) {
+    putchar('-');
+    uint64_t carry = 1;
+    for (int i = 0; i < count; ++i) {
+      uint64_t value = (uint32_t)~words[i] + carry;
+      words[i] = (uint32_t)value;
+      carry = value >> 32;
+    }
+  }
+
+  /* Each division gives nine decimal digits. A u256 has at most 78 digits. */
+  const uint32_t base = 1000000000;
+  uint32_t groups[9];
+  int n = 0;
+  do {
+    uint64_t remainder = 0;
+    for (int i = count - 1; i >= 0; --i) {
+      uint64_t value = (remainder << 32) | words[i];
+      words[i] = (uint32_t)(value / base);
+      remainder = value % base;
+    }
+    groups[n++] = (uint32_t)remainder;
+    while (count > 0 && words[count - 1] == 0)
+      --count;
+  } while (count > 0);
+
+  printf("%" PRIu32, groups[--n]);
+  while (n > 0)
+    printf("%09" PRIu32, groups[--n]);
+}
+
 static void vx_print_element(const void *base, int64_t at, int bytes,
                              int is_signed) {
+  if (bytes == 16 || bytes == 32) {
+    vx_print_wide_integer((const unsigned char *)base + at * bytes, bytes,
+                          is_signed);
+    return;
+  }
   if (is_signed) {
     if (bytes != 1)
       vx_no_element_printer(bytes, is_signed);
@@ -191,4 +236,20 @@ void printMemrefU32(int64_t rank, void *descriptor) {
 
 void printMemrefU64(int64_t rank, void *descriptor) {
   vx_print_memref(rank, descriptor, 8, 0);
+}
+
+void printMemrefI128(int64_t rank, void *descriptor) {
+  vx_print_memref(rank, descriptor, 16, 1);
+}
+
+void printMemrefU128(int64_t rank, void *descriptor) {
+  vx_print_memref(rank, descriptor, 16, 0);
+}
+
+void printMemrefI256(int64_t rank, void *descriptor) {
+  vx_print_memref(rank, descriptor, 32, 1);
+}
+
+void printMemrefU256(int64_t rank, void *descriptor) {
+  vx_print_memref(rank, descriptor, 32, 0);
 }

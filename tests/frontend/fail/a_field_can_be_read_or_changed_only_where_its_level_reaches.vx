@@ -84,11 +84,7 @@ impl Counter {
 
 impl Holder {
   pub fn new() -> Holder {
-    return Holder {
-      counter : Counter {
-        n : 0
-      }
-    };
+    return Holder { counter : Counter { n : 0 } };
   }
 
   pub fn bump(self : &mut Holder) -> void {
@@ -100,9 +96,7 @@ impl Bag {
   pub fn new() -> Bag {
     let mut items = Vec<u64>::new();
     items.push(5u64);
-    return Bag {
-      items : items
-    };
+    return Bag { items : items };
   }
 }
 

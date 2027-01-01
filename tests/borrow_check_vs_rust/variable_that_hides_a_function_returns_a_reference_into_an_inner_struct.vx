@@ -1,0 +1,32 @@
+// The variable `get_p` hides the function `get_p`, and holds `get_n`, which returns `&q.n`. So
+// `r4 = get_p(&q10)` gives `r4` a reference into `q10`, a struct of the loop body. `r4` is read
+// after the loop, when `q10` is gone.
+//
+// RUST: E0597
+// VX: E4005
+struct R {
+  p : &i64,
+  n : i64,
+}
+
+fn get_p(q : &R) -> &i64 {
+  return q.p;
+}
+
+fn get_n(q : &R) -> &i64 {
+  return &q.n;
+}
+
+fn main() -> i32 {
+  let mut x2 = 1i64;
+  let mut r4 = &x2;
+  let get_p : fn(&R) -> &i64 = get_n;
+  let mut i9 = 0i64;
+  while i9 < 2i64 {
+    let mut q10 = R { p : &x2, n : 3i64 };
+    r4 = get_p(&q10);
+    i9 = i9 + 1i64;
+  }
+  println!("{}", *r4);
+  return 0;
+}

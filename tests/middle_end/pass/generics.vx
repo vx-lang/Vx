@@ -30,10 +30,10 @@ fn main() -> i32 {
 // CHECK: call @process$Tensor$f32(%{{.*}}, %{{.*}}) : (memref<f32>, memref<f32>) -> ()
 // CHECK: call @process$Tensor$i32(%{{.*}}, %{{.*}}) : (memref<i32>, memref<i32>) -> ()
 // CHECK-LABEL: func.func @process$Tensor$i32
-// CHECK-SAME: (%[[RETI:.*]]: memref<i32>, %arg1: memref<i32> {vx.owned}) {
+// CHECK-SAME: (%[[RETI:.*]]: memref<i32>, %arg1: memref<i32> {vx.owned}) attributes {vx.private} {
 // CHECK: memref.copy %{{.*}}, %[[RETI]] : memref<i32> to memref<i32>
 // CHECK-LABEL: func.func @process$Tensor$f32
-// CHECK-SAME: (%[[RET:.*]]: memref<f32>, %[[VAL:.*]]: memref<f32> {vx.owned}) {
+// CHECK-SAME: (%[[RET:.*]]: memref<f32>, %[[VAL:.*]]: memref<f32> {vx.owned}) attributes {vx.private} {
 // CHECK-NEXT: memref.copy %[[VAL]], %[[RET]] : memref<f32> to memref<f32>
 // CHECK-NEXT: vx.drop %[[VAL]] {owned_only} : memref<f32>
 // CHECK-NEXT: return

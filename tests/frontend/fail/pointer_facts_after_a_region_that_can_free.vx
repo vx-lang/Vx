@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // A `spawn on` region that uses a vector from outside it can free memory that `p` points into.
-// So the facts about `p` end when the region starts.
+// So the facts about `p` end when the region starts. A region that declares its own `v` keeps
+// them.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -51,6 +52,16 @@ requires valid(p, 1i64)
   let _n = spawn on(Topology::CpuAvx512) {
     v.len()
   };
+  return need_valid(p);
+}
+
+fn a_region_with_its_own_v(p : *const i64, v : &mut Vec<i64>) -> i64
+requires valid(p, 1i64)
+{
+  spawn on(Topology::CpuAvx512) {
+    let v = 5i64;
+    let _w = v + 1i64;
+  }
   return need_valid(p);
 }
 

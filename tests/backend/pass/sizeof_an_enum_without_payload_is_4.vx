@@ -1,0 +1,101 @@
+//===- sizeof_an_enum_without_payload_is_4.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An enum without a payload holds only an `i32`, so `sizeof` gives 4. The alignment is 4 too.
+// A generic enum without a payload also has size 4. An enum with an `i64` payload takes 16 bytes.
+//
+// `Token` is also the name of a built-in type. A struct with that name keeps its own size. This
+// `Token` holds one pointer, so its size is the size of a pointer.
+//
+// `core::ptr` multiplies a count by `sizeof` to get bytes. So `offset` by 1 must give the address
+// of the element at index 1. A copy of 2 elements must not change the elements after them.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}size 4, from a generic function 4, alignment 4{{$}}
+// CHECK-NEXT: {{^}}generic enum without a payload 4{{$}}
+// CHECK-NEXT: {{^}}size with an i64 payload 16{{$}}
+// CHECK-NEXT: {{^}}struct named Token 8, pointer 8{{$}}
+// CHECK-NEXT: {{^}}element 1 by offset 1, by index 1{{$}}
+// CHECK-NEXT: {{^}}after a copy of 2 elements: 0 1 2 2{{$}}
+
+import core::mem;
+import core::ptr;
+import std::vec;
+
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+impl Copy for Color {}
+
+enum Shape {
+  Empty,
+  Square(i64),
+}
+
+enum Tag<T> {
+  First,
+  Second,
+}
+
+struct Token<T> {
+  data : *const T,
+}
+
+/// One byte, then a `Color`. The `Color` starts at its alignment.
+struct ByteThenColor {
+  byte : u8,
+  color : Color,
+}
+
+fn number(c : Color) -> i32 {
+  match c {
+    Color::Red() => {
+      return 0;
+    },
+    Color::Green() => {
+      return 1;
+    },
+    Color::Blue() => {
+      return 2;
+    }
+  }
+}
+
+fn main() -> i32 {
+  println!(
+    "size {}, from a generic function {}, alignment {}", sizeof<Color>(), size_of<Color>(),
+    sizeof<ByteThenColor>() - sizeof<Color>()
+  );
+  println!("generic enum without a payload {}", sizeof<Tag<u8>>());
+  println!("size with an i64 payload {}", sizeof<Shape>());
+  println!("struct named Token {}, pointer {}", sizeof<Token<u8>>(), sizeof<*const u8>());
+
+  let mut source = Vec<Color>::new();
+  source.push(Color::Red);
+  source.push(Color::Green);
+  source.push(Color::Red);
+  source.push(Color::Red);
+  let from = source.as_ptr();
+  let by_offset = unsafe { *offset(from, 1) };
+  let by_index = unsafe { from[1] };
+  println!("element 1 by offset {}, by index {}", number(by_offset), number(by_index));
+
+  let mut target = Vec<Color>::new();
+  for _i in 0..4 {
+    target.push(Color::Blue);
+  }
+  unsafe { copy(from, target.as_mut_ptr(), 2); }
+  println!(
+    "after a copy of 2 elements: {} {} {} {}", number(target.get(0)), number(target.get(1)),
+    number(target.get(2)), number(target.get(3))
+  );
+  return 0;
+}

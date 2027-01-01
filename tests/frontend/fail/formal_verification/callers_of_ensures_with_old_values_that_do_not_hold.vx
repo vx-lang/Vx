@@ -1,0 +1,80 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_two_calls' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_result_of_take' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_argument_that_reads_the_changed_value' cannot prove postcondition
+// CHECK: Error[E8006] {{.*}} this call to '_needs_six' may not meet its precondition
+//
+// At a call, `old(c).n` in the `ensures` of the callee is the value of the argument before that
+// call. So the prover refuses each `ensures` below.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+}
+
+fn _bump(c : &mut Counter) -> void
+requires c.n < 100i32
+ensures c.n == old(c).n + 1i32 {
+  c.n = c.n + 1i32;
+}
+
+fn _take(c : &mut Counter) -> i32
+ensures return == old(c).n
+ensures c.n == 0i32 {
+  let n = c.n;
+  c.n = 0i32;
+  return n;
+}
+
+fn _add_to(c : &mut Counter, k : i32) -> void
+requires 0i32 <= k && k < 10i32 && c.n < 100i32
+ensures c.n == old(c).n + old(k) {
+  c.n = c.n + k;
+}
+
+// The second call adds 1 to the value after the first call.
+fn _two_calls(c : &mut Counter) -> void
+requires c.n == 5i32
+ensures c.n == 6i32 {
+  _bump(c);
+  _bump(c);
+}
+
+// `_take` gives the value before the call, 9, and leaves 0.
+fn _the_result_of_take(c : &mut Counter) -> i32
+requires c.n == 9i32
+ensures return == 0i32 {
+  let n = _take(c);
+  return n;
+}
+
+// The prover cannot read `old(k)` as `c.n`: the argument read `c.n` before the call changed it.
+// With the new `c.n`, the fact would be false, and the prover could prove anything.
+fn _an_argument_that_reads_the_changed_value(c : &mut Counter) -> void
+requires c.n == 2i32
+ensures c.n == 0i32 {
+  _add_to(c, c.n);
+}
+
+fn _bump_and_give_zero(c : &mut Counter) -> i32
+requires c.n < 100i32
+ensures c.n == old(c).n + 1i32 {
+  c.n = c.n + 1i32;
+  return 0i32;
+}
+
+fn _needs_six(k : i32, z : i32) -> void
+requires k == 6i32 {
+}
+
+// The first argument reads `c.n`, 5, before the call in the second argument changes it to 6. So
+// `k` is 5.
+fn _a_call_in_a_later_argument(c : &mut Counter) -> void
+requires c.n == 5i32 {
+  _needs_six(c.n, _bump_and_give_zero(c));
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -1,0 +1,30 @@
+//===- a_body_that_frees_a_parameter_before_a_let_hides_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The function says `!frees(p)`, but it frees the parameter `p` before a `let p` hides it. That
+// breaks the `!frees(p)`, and the error is at that `dealloc`. The second `dealloc` frees the
+// memory of the new `p`, so it gives no error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import core::ptr;
+import std::alloc;
+
+fn frees_then_hides(p : *mut i8) -> i64
+ensures !frees(p)
+{
+  // CHECK: Error[E8012] at {{.*}}.vx:[[@LINE+1]]:20: `frees_then_hides` says `!frees(p)`, but its body can free memory through `p`: it gives `p` to 'dealloc', which has no `!frees` for that parameter
+  unsafe { dealloc(p, 8i64) };
+  let p = alloc(8i64, 8i64);
+  unsafe { dealloc(p, 8i64) };
+  return 0i64;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 1 error(s) emitted

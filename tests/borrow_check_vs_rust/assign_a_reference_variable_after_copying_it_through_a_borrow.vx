@@ -1,0 +1,14 @@
+// `r = *&a` copies `a`, so `r` points at `x` and does not borrow `a`. The program then gives `a`
+// a new value while `r` is in use.
+//
+// RUST: accepts
+// VX: accepts
+fn main() -> i32 {
+  let mut x = 5i64;
+  let mut y = 6i64;
+  let mut a = &x;
+  let r = *&a;
+  a = &y;
+  println!("{} {}", *r, *a);
+  return 0;
+}

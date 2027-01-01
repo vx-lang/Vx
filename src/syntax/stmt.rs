@@ -16,6 +16,8 @@ use crate::symbol::Symbol;
 #[derive(Debug, PartialEq, Clone)]
 pub struct LetDeclStmt {
     pub name: Symbol,
+    /// The local that this `let` declares.
+    pub local: Option<LocalId>,
     pub is_mut: bool,
     pub ty_ann: Option<Type>,
     pub expr: Expr,
@@ -25,6 +27,7 @@ impl LetDeclStmt {
     pub fn new(name: String, is_mut: bool, ty_ann: Option<Type>, expr: Expr, span: Span) -> Self {
         Self {
             name: name.into(),
+            local: None,
             is_mut,
             ty_ann,
             expr,
@@ -66,6 +69,8 @@ impl ExprStmtStmt {
 #[derive(Debug, PartialEq, Clone)]
 pub struct ForLoopStmt {
     pub iter: String,
+    /// The local that the loop variable declares.
+    pub local: Option<LocalId>,
     pub iterable: Box<Expr>,
     pub invariants: Vec<Expr>,
     pub body: Vec<Statement>,
@@ -107,6 +112,7 @@ impl ForLoopStmt {
     ) -> Self {
         Self {
             iter,
+            local: None,
             iterable,
             invariants,
             body,
@@ -114,6 +120,15 @@ impl ForLoopStmt {
             next_fn: None,
             unroll: None,
             across: None,
+        }
+    }
+
+    /// A use of the variable of the loop, with its local.
+    pub fn index_use(&self) -> super::expr::IdentifierExpr {
+        super::expr::IdentifierExpr {
+            local: self.local,
+            name: self.iter.as_str().into(),
+            span: self.span,
         }
     }
 }
@@ -284,6 +299,9 @@ pub const ASSUME: &str = "vx::assume";
 #[derive(Debug, PartialEq, Clone)]
 pub struct DropStmt {
     pub name: Symbol,
+    /// The local that `name` is. A later `let` of the same name can hide it here. `None` until
+    /// the checker gives IDs to the locals that it added.
+    pub local: Option<super::LocalId>,
     /// The fields to follow from `name` to the tensor freed: `["inner", "t"]` for
     /// `name.inner.t`. Empty when `name` is the tensor.
     pub path: Vec<Symbol>,
@@ -295,6 +313,8 @@ pub struct DropStmt {
     pub expr: Option<Box<super::Expr>>,
     /// A `bool` local that is true once the tensor was moved: then nothing is freed.
     pub flag: Option<Symbol>,
+    /// The local that `flag` is. `None` until the checker gives IDs to the locals that it added.
+    pub flag_local: Option<super::LocalId>,
     /// Freed only once the next statement has computed its value: a `return`'s, a block's last
     /// expression, or an assignment's right-hand side, which may still read the tensor.
     pub after_value: bool,
@@ -310,6 +330,23 @@ pub struct DropStmt {
 }
 
 impl DropStmt {
+    /// A use of the flag, with its local.
+    pub fn flag_use(&self) -> Option<super::expr::IdentifierExpr> {
+        Some(super::expr::IdentifierExpr {
+            local: self.flag_local,
+            name: self.flag.clone()?,
+            span: Span::default(),
+        })
+    }
+
+    /// Whether this drop frees the local that `l` declares.
+    pub fn frees_the_local_of(&self, l: &LetDeclStmt) -> bool {
+        match self.local {
+            Some(local) => l.local == Some(local),
+            None => l.name == self.name,
+        }
+    }
+
     /// For a drop that calls a `Drop` impl, or drops an enum's payload: the statements that do
     /// it, inside `if !moved { .. }` when the value may have been moved.
     ///
@@ -345,15 +382,12 @@ impl DropStmt {
             body.insert(0, runtime(CANCEL_OFF, vec![limit]));
             body.push(runtime(CANCEL_ON, Vec::new()));
         }
-        let Some(flag) = &self.flag else {
+        let Some(flag) = self.flag_use() else {
             return Some(body);
         };
         let not_moved = Expr::UnaryOp(UnaryOpExpr::new(
             UnaryOp::Not,
-            Box::new(Expr::Identifier(IdentifierExpr::new(
-                flag.clone(),
-                Span::default(),
-            ))),
+            Box::new(Expr::Identifier(flag)),
             Span::default(),
         ));
         Some(vec![Statement::ExprStmt(ExprStmtStmt::new(
@@ -416,6 +450,7 @@ impl Statement {
     ) -> Statement {
         match self {
             Statement::LetDecl(e) => Statement::LetDecl(LetDeclStmt {
+                local: e.local,
                 name: e.name.clone(),
                 is_mut: e.is_mut,
                 ty_ann: e.ty_ann.as_ref().map(|t| t.substitute(mapping)),
@@ -432,6 +467,7 @@ impl Statement {
                 span: e.span,
             }),
             Statement::ForLoop(e) => Statement::ForLoop(ForLoopStmt {
+                local: e.local,
                 iter: e.iter.clone(),
                 iterable: Box::new(e.iterable.substitute(mapping)),
                 invariants: e

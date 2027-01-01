@@ -19,46 +19,62 @@ fn init() -> i32 {
 }
 
 // CHECK: module attributes {vx.drops} {
-// CHECK:   func.func @init() -> i32 {
+// CHECK:   func.func @init() -> i32 attributes {vx.private} {
 // CHECK:     %alloc = memref.alloc() : memref<2x2xf32>
 // CHECK:     %cst = arith.constant 1.000000e+00 : f32
 // CHECK:     %c0_i32 = arith.constant 0 : i32
 // CHECK:     %0 = arith.index_cast %c0_i32 : i32 to index
+// CHECK:     %c0 = arith.constant 0 : index
+// CHECK:     %dim = memref.dim %alloc, %c0 : memref<2x2xf32>
+// CHECK:     %1 = arith.cmpi ult, %0, %dim : index
+// CHECK:     cf.assert %1, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
 // CHECK:     %c2 = arith.constant 2 : index
-// CHECK:     %1 = arith.muli %0, %c2 : index
-// CHECK:     %reinterpret_cast = memref.reinterpret_cast %alloc to offset: [%1], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %2 = arith.muli %0, %c2 : index
+// CHECK:     %reinterpret_cast = memref.reinterpret_cast %alloc to offset: [%2], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
 // CHECK:     %c0_i32_0 = arith.constant 0 : i32
-// CHECK:     %2 = arith.index_cast %c0_i32_0 : i32 to index
-// CHECK:     memref.store %cst, %reinterpret_cast[%2] : memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %3 = arith.index_cast %c0_i32_0 : i32 to index
+// CHECK:     memref.store %cst, %reinterpret_cast[%3] : memref<2xf32, strided<[1], offset: ?>>
 // CHECK:     %cst_1 = arith.constant 2.000000e+00 : f32
 // CHECK:     %c0_i32_2 = arith.constant 0 : i32
-// CHECK:     %3 = arith.index_cast %c0_i32_2 : i32 to index
-// CHECK:     %c2_3 = arith.constant 2 : index
-// CHECK:     %4 = arith.muli %3, %c2_3 : index
-// CHECK:     %reinterpret_cast_4 = memref.reinterpret_cast %alloc to offset: [%4], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %4 = arith.index_cast %c0_i32_2 : i32 to index
+// CHECK:     %c0_3 = arith.constant 0 : index
+// CHECK:     %dim_4 = memref.dim %alloc, %c0_3 : memref<2x2xf32>
+// CHECK:     %5 = arith.cmpi ult, %4, %dim_4 : index
+// CHECK:     cf.assert %5, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
+// CHECK:     %c2_5 = arith.constant 2 : index
+// CHECK:     %6 = arith.muli %4, %c2_5 : index
+// CHECK:     %reinterpret_cast_6 = memref.reinterpret_cast %alloc to offset: [%6], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
 // CHECK:     %c1_i32 = arith.constant 1 : i32
-// CHECK:     %5 = arith.index_cast %c1_i32 : i32 to index
-// CHECK:     memref.store %cst_1, %reinterpret_cast_4[%5] : memref<2xf32, strided<[1], offset: ?>>
-// CHECK:     %cst_5 = arith.constant 3.000000e+00 : f32
-// CHECK:     %c1_i32_6 = arith.constant 1 : i32
-// CHECK:     %6 = arith.index_cast %c1_i32_6 : i32 to index
-// CHECK:     %c2_7 = arith.constant 2 : index
-// CHECK:     %7 = arith.muli %6, %c2_7 : index
-// CHECK:     %reinterpret_cast_8 = memref.reinterpret_cast %alloc to offset: [%7], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
-// CHECK:     %c0_i32_9 = arith.constant 0 : i32
-// CHECK:     %8 = arith.index_cast %c0_i32_9 : i32 to index
-// CHECK:     memref.store %cst_5, %reinterpret_cast_8[%8] : memref<2xf32, strided<[1], offset: ?>>
-// CHECK:     %cst_10 = arith.constant 4.000000e+00 : f32
-// CHECK:     %c1_i32_11 = arith.constant 1 : i32
-// CHECK:     %9 = arith.index_cast %c1_i32_11 : i32 to index
-// CHECK:     %c2_12 = arith.constant 2 : index
-// CHECK:     %10 = arith.muli %9, %c2_12 : index
-// CHECK:     %reinterpret_cast_13 = memref.reinterpret_cast %alloc to offset: [%10], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
-// CHECK:     %c1_i32_14 = arith.constant 1 : i32
-// CHECK:     %11 = arith.index_cast %c1_i32_14 : i32 to index
-// CHECK:     memref.store %cst_10, %reinterpret_cast_13[%11] : memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %7 = arith.index_cast %c1_i32 : i32 to index
+// CHECK:     memref.store %cst_1, %reinterpret_cast_6[%7] : memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %cst_7 = arith.constant 3.000000e+00 : f32
+// CHECK:     %c1_i32_8 = arith.constant 1 : i32
+// CHECK:     %8 = arith.index_cast %c1_i32_8 : i32 to index
+// CHECK:     %c0_9 = arith.constant 0 : index
+// CHECK:     %dim_10 = memref.dim %alloc, %c0_9 : memref<2x2xf32>
+// CHECK:     %9 = arith.cmpi ult, %8, %dim_10 : index
+// CHECK:     cf.assert %9, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
+// CHECK:     %c2_11 = arith.constant 2 : index
+// CHECK:     %10 = arith.muli %8, %c2_11 : index
+// CHECK:     %reinterpret_cast_12 = memref.reinterpret_cast %alloc to offset: [%10], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %c0_i32_13 = arith.constant 0 : i32
+// CHECK:     %11 = arith.index_cast %c0_i32_13 : i32 to index
+// CHECK:     memref.store %cst_7, %reinterpret_cast_12[%11] : memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %cst_14 = arith.constant 4.000000e+00 : f32
+// CHECK:     %c1_i32_15 = arith.constant 1 : i32
+// CHECK:     %12 = arith.index_cast %c1_i32_15 : i32 to index
+// CHECK:     %c0_16 = arith.constant 0 : index
+// CHECK:     %dim_17 = memref.dim %alloc, %c0_16 : memref<2x2xf32>
+// CHECK:     %13 = arith.cmpi ult, %12, %dim_17 : index
+// CHECK:     cf.assert %13, "index out of bounds: an index is outside the shape of the tensor" {vx.bounds_check}
+// CHECK:     %c2_18 = arith.constant 2 : index
+// CHECK:     %14 = arith.muli %12, %c2_18 : index
+// CHECK:     %reinterpret_cast_19 = memref.reinterpret_cast %alloc to offset: [%14], sizes: [2], strides: [1] : memref<2x2xf32> to memref<2xf32, strided<[1], offset: ?>>
+// CHECK:     %c1_i32_20 = arith.constant 1 : i32
+// CHECK:     %15 = arith.index_cast %c1_i32_20 : i32 to index
+// CHECK:     memref.store %cst_14, %reinterpret_cast_19[%15] : memref<2xf32, strided<[1], offset: ?>>
 // CHECK:     vx.drop %alloc : memref<2x2xf32>
-// CHECK:     %c0_i32_15 = arith.constant 0 : i32
-// CHECK:     return %c0_i32_15 : i32
+// CHECK:     %c0_i32_21 = arith.constant 0 : i32
+// CHECK:     return %c0_i32_21 : i32
 // CHECK:   }
 // CHECK: }

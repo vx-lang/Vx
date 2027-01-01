@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use super::file_name;
 use crate::gid::Visibility;
 use crate::symbol::Symbol;
 use crate::syntax::{Dim, GenericParam, Pattern, Span, TraitBound};
@@ -120,7 +121,7 @@ impl Names {
         match pattern {
             Pattern::Wildcard => {}
             Pattern::Literal(e) => self.expr(e),
-            Pattern::Identifier(name) => {
+            Pattern::Identifier(name, _) => {
                 self.locals.insert(name.clone());
             }
             Pattern::EnumVariant {
@@ -352,6 +353,31 @@ struct Item<'e> {
     linked: bool,
 }
 
+/// E5005 for the name `name` of a `kind` that is not `pub` in `file`, of a library that the
+/// program links through its `.vxlib`.
+pub(crate) fn linked_item_message(
+    name: &str,
+    kind: &str,
+    level: Visibility,
+    file: Option<&Symbol>,
+) -> String {
+    let file = match file {
+        Some(file) => format!("`{file}`"),
+        None => "its file".to_string(),
+    };
+    match level {
+        Visibility::Package => format!(
+            "`{name}` is `pkg` in {file} of a library that this program links, so only that \
+             library can name it. Write `pub {kind} {name}` there, so that other packages can name \
+             it"
+        ),
+        _ => format!(
+            "`{name}` is private to {file}. Write `pub {kind} {name}` there, so that other files \
+             can name it"
+        ),
+    }
+}
+
 /// The struct, enum or trait `name`. A struct or an enum that no file of this compile declares
 /// can come from a `.vxlib`, whose types `registry` holds.
 fn type_item<'e>(
@@ -397,18 +423,15 @@ fn type_item<'e>(
             linked: false,
         });
     }
+    if let Some(t) = registry.traits.get(name) {
+        return Some(linked("trait", &t.level));
+    }
     let mi: &dyn crate::registry::ModuleInterface = registry;
     let gid = mi.resolve_unique_nominal(name)?;
     registry
         .structs
         .get(&gid)
         .map(|s| linked("struct", &s.level))
-}
-
-/// The name of `file`, for a message.
-fn file_name(file: &str) -> String {
-    let name = std::path::Path::new(file).file_name();
-    name.map_or(file.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// The level as the program writes it.
@@ -518,22 +541,7 @@ impl Reach<'_, '_> {
     /// Records the error for the name `w` of `item`, a type that is not `pub` in a library that
     /// the program links. The library is another compile, so no file of this one can name it.
     fn refuse_linked(&mut self, w: &Written, item: &Item) {
-        let (name, kind) = (&w.name, item.kind);
-        let file = match item.file {
-            Some(file) => format!("`{file}`"),
-            None => "its file".to_string(),
-        };
-        let message = match item.level {
-            Visibility::Package => format!(
-                "`{name}` is `pkg` in {file} of a library that this program links, so only that \
-                 library can name it. Write `pub {kind} {name}` there, so that other packages can \
-                 name it"
-            ),
-            _ => format!(
-                "`{name}` is private to {file}. Write `pub {kind} {name}` there, so that other \
-                 files can name it"
-            ),
-        };
+        let message = linked_item_message(&w.name, item.kind, item.level, item.file);
         self.found.push((w.at, message));
     }
 

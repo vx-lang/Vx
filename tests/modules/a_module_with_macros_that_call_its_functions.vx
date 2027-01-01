@@ -30,9 +30,7 @@ impl Counter {
 }
 
 pub fn new_counter() -> Counter {
-  return Counter {
-    n : 40
-  };
+  return Counter { n : 40 };
 }
 
 // Each of these macros starts with a token of its argument, before the names of its body.

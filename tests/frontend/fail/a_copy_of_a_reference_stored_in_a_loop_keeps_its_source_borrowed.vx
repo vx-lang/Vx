@@ -36,12 +36,8 @@ fn one() -> Vec<i64> {
 fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut g = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -49,9 +45,7 @@ fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
     total = total + *h.r;
     g.r = v.get_ref(0);
     h.r = g.r;
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
   }
   return total;
 }
@@ -60,12 +54,8 @@ fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
 fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut g = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -73,9 +63,7 @@ fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
     total = total + *h.r;
     keep(&mut g, v.get_ref(0));
     keep(&mut h, g.r);
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
   }
   return total;
 }
@@ -84,12 +72,8 @@ fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
 fn a_reference_copied_out_in_the_same_if() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut g = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -99,9 +83,7 @@ fn a_reference_copied_out_in_the_same_if() -> i64 {
       g.r = v.get_ref(0);
       h.r = g.r;
     }
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
   }
   return total;
 }
@@ -110,12 +92,8 @@ fn a_reference_copied_out_in_the_same_if() -> i64 {
 fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut g = Holder { r : &zero };
   let mut total = 0i64;
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
@@ -125,9 +103,7 @@ fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
       keep(&mut g, v.get_ref(0));
       keep(&mut h, g.r);
     }
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
   }
   return total;
 }
@@ -136,17 +112,13 @@ fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
 fn a_reference_copied_into_a_local_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     keep(&mut h, v.get_ref(0));
     let t = h.r;
-    h = Holder {
-      r : t
-    };
+    h = Holder { r : t };
   }
   return *h.r;
 }
@@ -155,22 +127,14 @@ fn a_reference_copied_into_a_local_before_the_holder_gets_a_new_value() -> i64 {
 fn a_local_holder_read_before_and_after_it_gets_a_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
-    let mut g = Holder {
-      r : &zero
-    };
+    let mut g = Holder { r : &zero };
     let t = g.r;
     g.r = v.get_ref(0);
-    h.r = if i == 0 {
-      t
-    } else {
-      g.r
-    };
+    h.r = if i == 0 { t } else { g.r };
   }
   return *h.r;
 }
@@ -179,15 +143,11 @@ fn a_local_holder_read_before_and_after_it_gets_a_reference() -> i64 {
 fn a_local_copy_used_after_the_holder_is_reset() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut g = Holder {
-    r : &zero
-  };
+  let mut g = Holder { r : &zero };
   let mut s = 0i64;
   for i in 0..3 {
     let t = g.r;
-    g = Holder {
-      r : &zero
-    };
+    g = Holder { r : &zero };
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     s = s + use_ref(t);

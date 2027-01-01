@@ -1,0 +1,121 @@
+//===- tasks_that_share_a_tensor_of_atomic_counters.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Tasks can change one tensor at the same time when each of them uses it only in atomic
+// operations. A function with `ensures atomic(t)` can also ask for the size of `t`. After the
+// join, the code can read and write the tensor again.
+
+import core::sync::atomic;
+
+fn add_many(t : &Tensor<i32, [?]>) -> void
+ensures atomic(t)
+{
+  for _ in 0..1000 {
+    let _old = atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
+  }
+}
+
+fn add_to_each(t : &Tensor<i32, [?]>) -> void
+ensures atomic(t)
+{
+  for i in 0..t.len() {
+    let _old = atomic_fetch_add_i32(t, i, 1, AtomicOrdering::Relaxed);
+  }
+}
+
+// CHECK: two tasks: 2000{{$}}
+fn two_tasks() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      add_many(&t);
+    };
+    spawn {
+      add_many(&t);
+    };
+  };
+  println!("two tasks: {}", t[0]);
+}
+
+// CHECK: two tasks through a reference: 2000{{$}}
+fn two_tasks_through_a_reference() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  let r = &t;
+  tasks {
+    spawn {
+      add_many(r);
+    };
+    spawn {
+      add_many(r);
+    };
+  };
+  println!("two tasks through a reference: {}", t[0]);
+}
+
+// CHECK: tasks in a loop: 4000{{$}}
+fn tasks_in_a_loop() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    for _ in 0..4 {
+      spawn {
+        add_many(&t);
+      };
+    }
+  };
+  println!("tasks in a loop: {}", t[0]);
+}
+
+// CHECK: a task and the code after the spawn: 2000{{$}}
+fn a_task_and_the_code_after_the_spawn() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      add_many(&t);
+    };
+    add_many(&t);
+  };
+  println!("a task and the code after the spawn: {}", t[0]);
+}
+
+// CHECK: a write after the join: 1000 5{{$}}
+fn a_write_after_the_join() -> void {
+  let mut t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    let a = spawn {
+      add_many(&t);
+    };
+    a.join();
+  };
+  t[1] = 5;
+  println!("a write after the join: {} {}", t[0], t[1]);
+}
+
+// CHECK: the size of the tensor: 2 2 2 2{{$}}
+fn the_size_of_the_tensor() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      add_to_each(&t);
+    };
+    spawn {
+      add_to_each(&t);
+    };
+  };
+  println!("the size of the tensor: {} {} {} {}", t[0], t[1], t[2], t[3]);
+}
+
+fn main() -> i32 {
+  two_tasks();
+  two_tasks_through_a_reference();
+  tasks_in_a_loop();
+  a_task_and_the_code_after_the_spawn();
+  a_write_after_the_join();
+  the_size_of_the_tensor();
+  return 0;
+}

@@ -74,21 +74,11 @@ fn main() -> i32 {
   // Slots 0 and 1 are copied to slots 2 and 3. Slot 4 is next to them and must stay as it was.
   let t : *mut Triple = alloc(80, 16);
   unsafe {
-    write(t, Triple {
-      a : 1, b : 10, c : 100
-    });
-    write(add_mut(t, 1usize), Triple {
-      a : 2, b : 20, c : 200
-    });
-    write(add_mut(t, 2usize), Triple {
-      a : 9, b : 9, c : 9
-    });
-    write(add_mut(t, 3usize), Triple {
-      a : 9, b : 9, c : 9
-    });
-    write(add_mut(t, 4usize), Triple {
-      a : 7, b : 7, c : 7
-    });
+    write(t, Triple { a : 1, b : 10, c : 100 });
+    write(add_mut(t, 1usize), Triple { a : 2, b : 20, c : 200 });
+    write(add_mut(t, 2usize), Triple { a : 9, b : 9, c : 9 });
+    write(add_mut(t, 3usize), Triple { a : 9, b : 9, c : 9 });
+    write(add_mut(t, 4usize), Triple { a : 7, b : 7, c : 7 });
     copy_nonoverlapping(t as *const Triple, add_mut(t, 2usize), 2usize);
     println!("copy_nonoverlapping: {} {} {} | {} {} {} | {} {} {}", t[2].a, t[2].b, t[2].c, t[3].a, t[3].b, t[3].c, t[4].a, t[4].b, t[4].c);
   }

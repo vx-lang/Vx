@@ -136,36 +136,36 @@ fn main() -> i32 {
 // CHECK:     %15 = arith.subi %14, %c1_i32_8 : i32
 // CHECK:     return %15 : i32
 // CHECK:   }
-// CHECK:   func.func @remainder_constant() -> i32 {
+// CHECK:   func.func @remainder_constant() -> i32 attributes {vx.private} {
 // CHECK:     %c5_i32 = arith.constant 5 : i32
 // CHECK:     %c2_i32 = arith.constant 2 : i32
 // CHECK:     %0 = arith.remsi %c5_i32, %c2_i32 : i32
 // CHECK:     return %0 : i32
 // CHECK:   }
-// CHECK:   func.func @consume(%arg0: i64) -> i32 {
+// CHECK:   func.func @consume(%arg0: i64) -> i32 attributes {vx.private} {
 // CHECK:     %0 = arith.trunci %arg0 : i64 to i32
 // CHECK:     return %0 : i32
 // CHECK:   }
-// CHECK:   func.func @cast_constant() -> i8 {
+// CHECK:   func.func @cast_constant() -> i8 attributes {vx.private} {
 // CHECK:     %c255_i32 = arith.constant 255 : i32
 // CHECK:     %0 = arith.trunci %c255_i32 : i32 to i8
 // CHECK:     return %0 : i8
 // CHECK:   }
-// CHECK:   func.func @caller_residue(%arg0: i32) -> i32 {
+// CHECK:   func.func @caller_residue(%arg0: i32) -> i32 attributes {vx.private} {
 // CHECK:     %0 = call @residue(%arg0) : (i32) -> i32
 // CHECK:     return %0 : i32
 // CHECK:   }
-// CHECK:   func.func @residue(%arg0: i32) -> i32 {
+// CHECK:   func.func @residue(%arg0: i32) -> i32 attributes {vx.private} {
 // CHECK:     return %arg0 : i32
 // CHECK:   }
-// CHECK:   func.func @caller(%arg0: i32) -> i32 {
+// CHECK:   func.func @caller(%arg0: i32) -> i32 attributes {vx.private} {
 // CHECK:     %0 = call @identity(%arg0) : (i32) -> i32
 // CHECK:     return %0 : i32
 // CHECK:   }
-// CHECK:   func.func @identity(%arg0: i32) -> i32 {
+// CHECK:   func.func @identity(%arg0: i32) -> i32 attributes {vx.private} {
 // CHECK:     return %arg0 : i32
 // CHECK:   }
-// CHECK:   func.func @_field_caller(%arg0: !llvm.struct<(i32)>) -> i32 {
+// CHECK:   func.func @_field_caller(%arg0: !llvm.struct<(i32)>) -> i32 attributes {vx.private} {
 // CHECK:     %0 = llvm.mlir.constant(1 : i32) : i32
 // CHECK:     %1 = llvm.alloca %0 x !llvm.struct<(i32)> : (i32) -> !llvm.ptr
 // CHECK:     llvm.store %arg0, %1 : !llvm.struct<(i32)>, !llvm.ptr
@@ -173,7 +173,7 @@ fn main() -> i32 {
 // CHECK:     %3 = call @_field_identity(%2) : (!llvm.struct<(i32)>) -> i32
 // CHECK:     return %3 : i32
 // CHECK:   }
-// CHECK:   func.func @_field_identity(%arg0: !llvm.struct<(i32)>) -> i32 {
+// CHECK:   func.func @_field_identity(%arg0: !llvm.struct<(i32)>) -> i32 attributes {vx.private} {
 // CHECK:     %0 = llvm.mlir.constant(1 : i32) : i32
 // CHECK:     %1 = llvm.alloca %0 x !llvm.struct<(i32)> : (i32) -> !llvm.ptr
 // CHECK:     llvm.store %arg0, %1 : !llvm.struct<(i32)>, !llvm.ptr
@@ -181,7 +181,7 @@ fn main() -> i32 {
 // CHECK:     %3 = llvm.load %2 : !llvm.ptr -> i32
 // CHECK:     return %3 : i32
 // CHECK:   }
-// CHECK:   func.func @_wide_literal_cast() -> i64 {
+// CHECK:   func.func @_wide_literal_cast() -> i64 attributes {vx.private} {
 // CHECK:     %c3000000000_i64 = arith.constant 3000000000 : i64
 // CHECK:     return %c3000000000_i64 : i64
 // CHECK:   }

@@ -1,0 +1,23 @@
+// The body of a `while` loop gives `r` a new reference to `x`, and then changes `x`. The
+// condition of the loop reads `r` again before the next pass.
+//
+// RUST: E0502
+// VX: E4003
+fn bump(m : &mut i64) -> void {
+  *m = *m - 1i64;
+}
+
+fn f() -> i64 {
+  let mut x = 3i64;
+  let mut r = &x;
+  while *r > 0i64 {
+    r = &x;
+    bump(&mut x);
+  }
+  return x;
+}
+
+fn main() -> i32 {
+  println!("{}", f());
+  return 0;
+}

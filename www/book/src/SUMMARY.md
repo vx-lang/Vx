@@ -43,11 +43,20 @@
 
 - [Loop optimizations](loop-optimizations.md)
 
+# Targeting Vx
+
+- [Why generate Vx](targeting-vx.md)
+- [Printing valid Vx](generating-valid-vx.md)
+- [Lowering language features](lowering-language-features.md)
+- [Targeting GPUs, contracts, and autodiff](generating-dsl-features.md)
+- [Walkthrough: a small compiler to Vx](walkthrough-mini-compiler.md)
+
 # Reference
 
 - [Vx in one page](quick-reference.md)
 - [Standard library](stdlib-reference.md)
 - [Diagnostic index](error-index.md)
+- [Prior art](prior-art.md)
 
 # Tooling
 

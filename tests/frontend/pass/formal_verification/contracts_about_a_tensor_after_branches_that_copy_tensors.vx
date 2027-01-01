@@ -1,0 +1,123 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// After `if k { r = c; }`, the prover knows `(r == c) || (r == a)`. So each element `r[i]` is
+// `c[i]` or `a[i]`, and a fact that holds for both holds for `r[i]`. A write to `r[0]` after the
+// branches keeps this for the other elements.
+// `contracts_about_a_tensor_after_branches_that_copy_tensors_that_do_not_hold.vx` has the proofs
+// that the prover must refuse.
+
+import core::iter;
+
+fn _an_assignment_in_one_branch(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1 && c[0] == 1
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  return r[0];
+}
+
+fn _an_assignment_in_each_branch(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, d : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1 && c[0] == 1
+ensures return == 1 {
+  let mut r = d;
+  if k {
+    r = a;
+  } else {
+    r = c;
+  }
+  return r[0];
+}
+
+// The prover knows the condition of each branch too.
+fn _a_condition(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, x : i64) -> i64
+requires a[0] == 1 && c[0] == 1
+ensures return == 1 {
+  let mut r = a;
+  if x > 3 {
+    r = c;
+  }
+  return r[0];
+}
+
+fn _an_else_if_chain(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, e : Tensor<i64, [4]>, x : i64) -> i64
+requires a[0] == 1 && c[0] == 1 && e[0] == 1
+ensures return == 1 {
+  let mut r = a;
+  if x > 3 {
+    r = c;
+  } else if x > 1 {
+    r = e;
+  }
+  return r[0];
+}
+
+fn _a_match(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, e : Tensor<i64, [4]>, x : i64) -> i64
+requires a[2] == 3 && c[2] == 3 && e[2] == 3
+ensures return == 3 {
+  let mut r = a;
+  match x {
+    0 => {
+      r = c;
+    }
+    1 => {
+      r = e;
+    }
+    _ => {}
+  }
+  return r[2];
+}
+
+fn _any_index(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool, i : usize) -> i64
+requires i < 4
+requires range(0, 4).all(| j : i64 | a[j as usize] == 0 && c[j as usize] == 0)
+ensures return == 0 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  return r[i];
+}
+
+fn _two_dimensions(a : Tensor<i64, [4, 4]>, c : Tensor<i64, [4, 4]>, k : bool) -> i64
+requires a[1][2] == 9 && c[1][2] == 9
+ensures return == 9 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  return r[1][2];
+}
+
+// The write changes only `r[0]`.
+fn _a_write_after_the_branches(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[1] == 1 && c[1] == 1
+ensures return == 1 {
+  let mut r = a;
+  if k {
+    r = c;
+  }
+  r[0] = 5;
+  return r[1];
+}
+
+// The write keeps what the prover knows about `x` from the conditions: `x > 3 || x > 1`.
+fn _a_write_keeps_the_conditions(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, e : Tensor<i64, [4]>, x : i64) -> i64
+ensures return >= 2 {
+  let mut r = a;
+  if x > 3 {
+    r = c;
+  } else if x > 1 {
+    r = e;
+  } else {
+    return 2;
+  }
+  r[0] = 5;
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}

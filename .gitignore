@@ -74,3 +74,6 @@ dist/
 
 # The LLVM build from scripts/provision/build_llvm.sh: its source, build directories and install.
 /toolchain/
+
+# Findings of the program generator (vx-gen run). A confirmed finding becomes a fixture under tests/.
+vx-gen-findings/

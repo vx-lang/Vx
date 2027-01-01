@@ -1,0 +1,73 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// At a call, the prover puts each argument in place of its parameter in the contract of the
+// callee, also in `w.len()`. The parameter of each callee below is `w`, and the argument has
+// another name. The argument can be `v`, `&v` or `&*v`. The prover proves each `requires` of a
+// call and each `ensures` below. `contracts_about_a_vec_given_to_a_call_that_do_not_hold.vx`
+// has the proofs that it must refuse.
+
+import std::vec;
+
+fn _needs_eight(w : &Vec<i64>) -> i32
+requires w.len() == 8i32 {
+  return 0i32;
+}
+
+fn _needs_three_first(w : &Vec<i64>) -> i32
+requires 0i32 < w.len() && w[0i32] == 3i64 {
+  return 0i32;
+}
+
+fn _length(w : &Vec<i64>) -> i32
+ensures return == w.len() {
+  return w.len();
+}
+
+fn _set_first(w : &mut Vec<i64>) -> void
+requires 0i32 < w.len()
+ensures w[0i32] == 5i64 {
+  w[0i32] = 5i64;
+}
+
+fn _a_reference(v : &Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return _needs_eight(v);
+}
+
+fn _a_reborrow(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return _needs_eight(&*v);
+}
+
+fn _a_local_vec() -> i32 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(3i64);
+  if 0i32 < v.len() && v[0i32] == 3i64 {
+    return _needs_three_first(&v);
+  }
+  return 0i32;
+}
+
+fn _an_ensures_about_the_length(v : &Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  return _length(v);
+}
+
+fn _an_ensures_through_a_reborrow(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  return _length(&*v);
+}
+
+fn _a_write_through_a_reborrow(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len()
+ensures return == 5i64 {
+  _set_first(&mut *v);
+  return v[0i32];
+}
+
+fn main() -> i32 {
+  return 0;
+}

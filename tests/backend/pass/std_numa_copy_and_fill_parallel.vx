@@ -115,11 +115,7 @@ fn main() -> i32 {
   if node_of(fresh as *const i8).is_some() {
     nodes_ok = false;
   }
-  let nodes : *const i8 = if nodes_ok {
-    "ok"
-  } else {
-    "wrong"
-  };
+  let nodes : *const i8 = if nodes_ok { "ok" } else { "wrong" };
   println!("copies: {} wrong | fills: {} wrong | f64 copy: {} wrong | nodes: {}", wrong_copies, wrong_fills, wrong_values, nodes);
   return 0;
 }

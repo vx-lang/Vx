@@ -1,0 +1,84 @@
+//===- core_num_checked_add_signed.vx - Vx Compiler ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The checked_add_signed method adds a signed integer to an unsigned one of the
+// same width. It returns None when the sum goes above the largest value or
+// below zero.
+//
+// Each width checks a sum that lands exactly on the largest value and on zero,
+// and the sum one step past each. It also checks a zero rhs and the smallest
+// signed rhs, which has no positive value of its own type.
+//
+// EXPECT: done
+
+import core::num;
+import std::googletest;
+
+fn check_u8() -> void {
+  // A positive rhs.
+  expect_eq((200 as u8).checked_add_signed(10 as i8).unwrap(), 210 as u8);
+  expect_eq((128 as u8).checked_add_signed(127 as i8).unwrap(), 255 as u8);
+  assert((129 as u8).checked_add_signed(127 as i8).is_none(), "u8: 129 + 127 is above 255");
+  // A negative rhs.
+  expect_eq((100 as u8).checked_add_signed(-30 as i8).unwrap(), 70 as u8);
+  expect_eq((30 as u8).checked_add_signed(-30 as i8).unwrap(), 0 as u8);
+  assert((29 as u8).checked_add_signed(-30 as i8).is_none(), "u8: 29 - 30 is below 0");
+  // A zero rhs.
+  expect_eq((42 as u8).checked_add_signed(0 as i8).unwrap(), 42 as u8);
+  // The smallest signed rhs.
+  expect_eq((200 as u8).checked_add_signed(-128 as i8).unwrap(), 72 as u8);
+  expect_eq((128 as u8).checked_add_signed(-128 as i8).unwrap(), 0 as u8);
+  assert((127 as u8).checked_add_signed(-128 as i8).is_none(), "u8: 127 - 128 is below 0");
+}
+
+fn check_u16() -> void {
+  expect_eq((60000 as u16).checked_add_signed(1000 as i16).unwrap(), 61000 as u16);
+  expect_eq((32768 as u16).checked_add_signed(32767 as i16).unwrap(), 65535 as u16);
+  assert((32769 as u16).checked_add_signed(32767 as i16).is_none(), "u16: sum is above 65535");
+  expect_eq((1000 as u16).checked_add_signed(-500 as i16).unwrap(), 500 as u16);
+  expect_eq((500 as u16).checked_add_signed(-500 as i16).unwrap(), 0 as u16);
+  assert((499 as u16).checked_add_signed(-500 as i16).is_none(), "u16: 499 - 500 is below 0");
+  expect_eq((42 as u16).checked_add_signed(0 as i16).unwrap(), 42 as u16);
+  expect_eq((40000 as u16).checked_add_signed(-32768 as i16).unwrap(), 7232 as u16);
+  expect_eq((32768 as u16).checked_add_signed(-32768 as i16).unwrap(), 0 as u16);
+  assert((32767 as u16).checked_add_signed(-32768 as i16).is_none(), "u16: sum is below 0");
+}
+
+fn check_u32() -> void {
+  expect_eq((1000000 as u32).checked_add_signed(500000 as i32).unwrap(), 1500000 as u32);
+  expect_eq((2147483648 as u32).checked_add_signed(2147483647 as i32).unwrap(), 4294967295 as u32);
+  assert((2147483649 as u32).checked_add_signed(2147483647 as i32).is_none(), "u32: sum is above the largest value");
+  expect_eq((1000000 as u32).checked_add_signed(-500000 as i32).unwrap(), 500000 as u32);
+  expect_eq((500000 as u32).checked_add_signed(-500000 as i32).unwrap(), 0 as u32);
+  assert((499999 as u32).checked_add_signed(-500000 as i32).is_none(), "u32: sum is below 0");
+  expect_eq((42 as u32).checked_add_signed(0 as i32).unwrap(), 42 as u32);
+  expect_eq((3000000000 as u32).checked_add_signed(-2147483648 as i32).unwrap(), 852516352 as u32);
+  expect_eq((2147483648 as u32).checked_add_signed(-2147483648 as i32).unwrap(), 0 as u32);
+  assert((2147483647 as u32).checked_add_signed(-2147483648 as i32).is_none(), "u32: sum is below 0");
+}
+
+fn check_u64() -> void {
+  expect_eq((1000000 as u64).checked_add_signed(500000 as i64).unwrap(), 1500000 as u64);
+  expect_eq((9223372036854775808u64).checked_add_signed(9223372036854775807 as i64).unwrap(), 18446744073709551615u64);
+  assert((9223372036854775809u64).checked_add_signed(9223372036854775807 as i64).is_none(), "u64: sum is above the largest value");
+  expect_eq((1000000 as u64).checked_add_signed(-500000 as i64).unwrap(), 500000 as u64);
+  expect_eq((500000 as u64).checked_add_signed(-500000 as i64).unwrap(), 0 as u64);
+  assert((499999 as u64).checked_add_signed(-500000 as i64).is_none(), "u64: sum is below 0");
+  expect_eq((42 as u64).checked_add_signed(0 as i64).unwrap(), 42 as u64);
+  expect_eq((10000000000000000000u64).checked_add_signed(-9223372036854775808 as i64).unwrap(), 776627963145224192 as u64);
+  expect_eq((9223372036854775808u64).checked_add_signed(-9223372036854775808 as i64).unwrap(), 0 as u64);
+  assert((9223372036854775807 as u64).checked_add_signed(-9223372036854775808 as i64).is_none(), "u64: sum is below 0");
+}
+
+fn main() -> i32 {
+  check_u8();
+  check_u16();
+  check_u32();
+  check_u64();
+  print("done");
+  return 0;
+}

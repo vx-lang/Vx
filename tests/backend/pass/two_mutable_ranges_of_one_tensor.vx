@@ -1,0 +1,96 @@
+//===- two_mutable_ranges_of_one_tensor.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each pair of views writes to separate parts of the same tensor.
+// Read the tensor after the writes to check which elements changed.
+//
+// REQUIRES: flat-codegen
+// EXPECT: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+
+fn two_ranges() -> void {
+  let mut q = Tensor<i32, [6, 2]>::new();
+  q[5][0] = 5;
+  let mut a = q[0..2];
+  let mut b = q[2..4];
+  let untouched = q[5][0];
+  for i in 0..2 {
+    a[i][0] = 1 + i;
+    b[i][0] = 3 + i;
+  }
+  print!("{} {} {} {} {}", q[0][0], q[1][0], q[2][0], q[3][0], untouched);
+  return;
+}
+
+fn ranges_of_a_range() -> void {
+  let mut q = Tensor<i32, [4, 2]>::new();
+  let mut a = q[0..4][0..2];
+  let mut b = q[0..4][2..4];
+  a[1][0] = 6;
+  b[0][0] = 7;
+  print!(" {} {}", q[1][0], q[2][0]);
+  return;
+}
+
+// Row 1 of `q[1..3]` is row 2 of `q`.
+fn row_of_a_range() -> void {
+  let mut q = Tensor<i32, [4, 2]>::new();
+  let mut a = q[1..3][1];
+  let mut b = q[1];
+  a[0] = 8;
+  b[0] = 9;
+  print!(" {} {}", q[2][0], q[1][0]);
+  return;
+}
+
+fn column_ranges() -> void {
+  let mut q = Tensor<i32, [2, 4]>::new();
+  let mut a = q[0][0..2];
+  let mut b = q[0][2..4];
+  a[1] = 10;
+  b[0] = 11;
+  print!(" {} {}", q[0][1], q[0][2]);
+  return;
+}
+
+fn set(a : &mut Tensor<i32, [2]>, b : &Tensor<i32, [2]>) -> void {
+  a[0] = b[0] + 1;
+  return;
+}
+
+fn rows_in_one_call(i : i32, j : i32) -> void {
+  let mut q = Tensor<i32, [4, 2]>::new();
+  q[3][0] = 11;
+  let mut a = q[0..2];
+  let b = q[2..4];
+  set(&mut a[i], &b[j]);
+  set(&mut a[1], &a[0]);
+  print!(" {} {}", q[0][0], q[1][0]);
+  return;
+}
+
+// The ranges keep the rows separate even when the program chooses the indices.
+fn rows_with_unknown_indices(i : i32, j : i32) -> void {
+  let mut q = Tensor<i32, [4, 2]>::new();
+  let mut a = q[0..2][i];
+  let mut b = q[2..4][j];
+  a[0] = 14;
+  b[0] = 16;
+  let mut first_two = q[0..2];
+  set(&mut first_two[1], &q[0]);
+  print!(" {} {} {}", q[0][0], q[1][0], q[3][0]);
+  return;
+}
+
+fn main() -> i32 {
+  two_ranges();
+  ranges_of_a_range();
+  row_of_a_range();
+  column_ranges();
+  rows_in_one_call(0, 1);
+  rows_with_unknown_indices(0, 1);
+  return 0;
+}

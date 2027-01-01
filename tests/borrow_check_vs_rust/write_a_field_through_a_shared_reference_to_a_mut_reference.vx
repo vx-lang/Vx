@@ -9,9 +9,7 @@ struct FancyNum {
 }
 
 fn main() -> i32 {
-  let mut fancy = FancyNum {
-    num : 5i64
-  };
+  let mut fancy = FancyNum { num : 5i64 };
   let fancy_ref = &(&mut fancy);
   (**fancy_ref).num = 6i64;
   println!("{}", (**fancy_ref).num);

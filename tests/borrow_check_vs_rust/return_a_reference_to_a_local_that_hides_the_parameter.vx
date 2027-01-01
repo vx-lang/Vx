@@ -3,9 +3,7 @@
 // From rust-lang/rust 1.95.0 tests/ui/nll/issue-52534-1.rs.
 //
 // RUST: E0515
-// VX: accepts
-// DIFFERS: bug #5174: Vx takes the returned `&x` for the parameter `x`, but the local `x` hides
-//   the parameter.
+// VX: E4005
 fn foo(x : &i64) -> &i64 {
   let x = 22i64;
   return &x;

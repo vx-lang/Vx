@@ -46,7 +46,7 @@ fn not_negative(x : i64) -> Option<i64> {
 }
 
 fn sum_no_check(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + no_check(unsafe { q[i] });
@@ -55,7 +55,7 @@ fn sum_no_check(a : &Vec<i64>, n : i32) -> i64 {
 }
 
 fn sum_one_check(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + one_check(unsafe { q[i] });
@@ -64,7 +64,7 @@ fn sum_one_check(a : &Vec<i64>, n : i32) -> i64 {
 }
 
 fn sum_two_checks(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + two_checks(unsafe { q[i] });
@@ -73,7 +73,7 @@ fn sum_two_checks(a : &Vec<i64>, n : i32) -> i64 {
 }
 
 fn sum_unwrap(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + not_negative(unsafe { q[i] }).unwrap() * 3 + 1;
@@ -82,7 +82,7 @@ fn sum_unwrap(a : &Vec<i64>, n : i32) -> i64 {
 }
 
 fn sum_expect(a : &Vec<i64>, n : i32) -> i64 {
-  let q : *mut i64 = a.as_mut_ptr();
+  let q : *const i64 = a.as_ptr();
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + not_negative(unsafe { q[i] }).expect("a value is negative") * 3 + 1;

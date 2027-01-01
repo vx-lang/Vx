@@ -17,7 +17,7 @@ import std::io;
 import std::vec;
 
 fn main() -> i32 {
-  let buffer = unsafe { Vec<u8>::zeroed(8) };
+  let mut buffer = unsafe { Vec<u8>::zeroed(8) };
   let mut lines = 0;
   let mut bytes = 0u64;
   let mut count = unsafe { stdin_read(buffer.as_mut_ptr(), 8) };

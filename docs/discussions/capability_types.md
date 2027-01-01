@@ -48,6 +48,11 @@ pub fn delete_everything(cap : AdminCap) -> i32 {
 
 `invariant true` states no fact. It makes `AdminCap` a type that only `auth.vx` can build.
 
+A private field now does the same with no invariant: `private : PhantomData<AdminCap>`. Code that
+cannot set the field cannot make an `AdminCap` with a struct literal or an `mlir!` block, or get
+one from a `safe` extern function (`docs/lang/visibility.md`, section 7). The capability types of
+`std` work this way.
+
 **A capability for one request is lent.** The three rules stop copying, not keeping. A caller that
 gets an `AdminCap` by value from `login` can keep it in the state of a server, and use it for each
 later request. So `auth.vx` lends a right that must last for one request:

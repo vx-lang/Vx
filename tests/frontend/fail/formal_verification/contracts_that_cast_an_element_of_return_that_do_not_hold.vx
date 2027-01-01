@@ -1,0 +1,37 @@
+//===- contracts_that_cast_an_element_of_return_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Claims that cast an element of the returned value and are false, so the prover must refuse
+// each one. `contracts_that_cast_an_element_of_return.vx` has the ones that it proves.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function 'a_lane_wraps' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function 'an_element_wraps' cannot prove postcondition
+
+import core::iter;
+import core::simd;
+
+// Lane 0 is 32767 + 1, which wraps to -32768.
+fn a_lane_wraps(a : <4 x i16>) -> <4 x i16>
+requires a[0] == 32767i16
+ensures (return[0] as i32) == 32768i32 {
+  return a + splat(1i16);
+}
+
+// Element 0 is 32767 + 1, which wraps to -32768.
+fn an_element_wraps(a : &Tensor<i16, [2]>) -> Tensor<i16, [2]>
+requires a[0] == 32767i16
+ensures (return[0] as i32) == 32768i32 {
+  let mut r : Tensor<i16, [2]> = Tensor<i16, [2]>::new();
+  r[0] = a[0] + 1i16;
+  return r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

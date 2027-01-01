@@ -8,9 +8,8 @@
 // The output of `all_gather_f32` holds the input of every rank. In a job of one rank, an
 // output shorter than the input stops the program, before the copy can write past its end.
 //
-// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="copied"
 // CHECK: all_gather needs an output of the input's length times the number of ranks
-// CHECK-NOT: copied
 
 import std::collective;
 

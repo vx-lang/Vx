@@ -1,0 +1,124 @@
+// A mutable view, such as `let mut part = q[0..2];`, holds elements of `q`. A write through the
+// view changes `q`, so the facts about `q` end at the `let` of the view, as at `&mut q`. The prover
+// must refuse each proof below. `contracts_about_a_tensor_with_a_view.vx` has the proofs that it
+// makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_a_range_of_the_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_row' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_field' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_view_of_a_view' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_through_a_reference' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_view_chosen_by_an_if' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_copy' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_copy_after_a_write' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_in_a_branch' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_in_a_loop' cannot prove postcondition
+
+import core::iter;
+
+// `part[0]` is `q[0]`, so the function returns 7.
+fn _a_range_of_the_tensor() -> i64
+ensures return == 3 {
+  let mut q = Tensor<i64, [4]>::fill(0);
+  q[0] = 3;
+  let mut part = q[0..2];
+  part[0] = 7;
+  return q[0];
+}
+
+fn _a_row() -> i64
+ensures return == 3 {
+  let mut m = Tensor<i64, [2, 4]>::fill(0);
+  m[1][0] = 3;
+  let mut row = m[1];
+  row[0] = 7;
+  return m[1][0];
+}
+
+struct Holder {
+  t : Tensor<i64, [4]>,
+}
+
+fn _a_field(h : Holder) -> i64
+requires h.t[0] == 3
+ensures return == 3 {
+  let mut g = h;
+  let mut part = g.t;
+  part[0] = 7;
+  return g.t[0];
+}
+
+fn _a_view_of_a_view() -> i64
+ensures return == 3 {
+  let mut q = Tensor<i64, [4]>::fill(0);
+  q[0] = 3;
+  let part = q[0..3];
+  let mut inner = part[0..2];
+  inner[0] = 7;
+  return q[0];
+}
+
+fn _through_a_reference(q : &mut Tensor<i64, [4]>) -> i64
+requires q[0] == 3
+ensures return == 3 {
+  let mut part = q[0..2];
+  part[0] = 7;
+  return q[0];
+}
+
+fn _a_view_chosen_by_an_if(k : bool) -> i64
+ensures return == 3 {
+  let mut q = Tensor<i64, [4]>::fill(0);
+  let mut s = Tensor<i64, [4]>::fill(0);
+  q[0] = 3;
+  let mut part = if k { q[0..2] } else { s[0..2] };
+  part[0] = 7;
+  return q[0];
+}
+
+// `r` has the elements of `t`, until a write to `r`.
+fn _a_copy(t : Tensor<i64, [4]>) -> i64
+requires t[1] == 3
+ensures return == 3 {
+  let mut r = t;
+  let mut part = r[0..2];
+  part[1] = 7;
+  return r[1];
+}
+
+fn _a_copy_after_a_write(t : Tensor<i64, [4]>) -> i64
+requires t[1] == 3
+ensures return == 3 {
+  let mut r = t;
+  r[3] = 0;
+  let mut part = r[0..2];
+  part[1] = 7;
+  return r[1];
+}
+
+fn _in_a_branch(k : bool) -> i64
+ensures return == 3 {
+  let mut q = Tensor<i64, [4]>::fill(0);
+  q[0] = 3;
+  if k {
+    let mut part = q[0..2];
+    part[0] = 7;
+  }
+  return q[0];
+}
+
+fn _in_a_loop(n : i64) -> i64
+ensures return == 3 {
+  let mut q = Tensor<i64, [4]>::fill(0);
+  q[0] = 3;
+  for i in range(0, n) {
+    let mut part = q[0..2];
+    part[0] = i;
+  }
+  return q[0];
+}
+
+fn main() -> i32 {
+  return 0;
+}

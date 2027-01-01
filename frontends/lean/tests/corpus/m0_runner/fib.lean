@@ -6,8 +6,9 @@
 --
 --===----------------------------------------------------------------------===--
 -- vxlc-fixture: fib
--- An iterative Fibonacci on UInt64. vxlc does not translate loops yet, so the Vx side is the
--- syntax tree `fib` of Vxlc/Fixtures.lean, written by hand. `fib 100` does not fit in a UInt64,
+-- An iterative Fibonacci on UInt64. vxlc cannot translate it yet: it loops over a range of Nat,
+-- prints a String and returns an exit code. So the Vx side is the syntax tree `fib` of
+-- Vxlc/Fixtures.lean, written by hand. `fib 100` does not fit in a UInt64,
 -- so it checks that both programs wrap in the same way.
 
 def fib (n : UInt64) : UInt64 := Id.run do

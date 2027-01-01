@@ -1,0 +1,73 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// A loop that changes a `Vec` only by writes `v[i] = x` does not change `v.len()`. The prover
+// knows `v.len()` in each pass of the loop and after it. A loop that passes the value of an
+// element to a call does not change `v`. The prover proves each `ensures` and each `requires`
+// of a call below. `contracts_about_loops_that_write_a_vec_that_do_not_hold.vx` has the proofs
+// that it must refuse.
+
+import core::iter;
+import std::vec;
+
+fn _the_length_after_a_loop(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  for k in 0..4i32 {
+    v[k] = 0i64;
+  }
+  return v.len();
+}
+
+fn _the_length_after_a_loop_of_set(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  for k in 0..4i32 {
+    v.set(k, 1i64);
+  }
+  return v.len();
+}
+
+// The loop ends `v[0] == 1i64`, and the other part of the `requires` stays.
+fn _the_length_part_of_a_fact(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 && v[0] == 1i64
+ensures return == 8i32 {
+  for k in 0..4i32 {
+    v[k] = 2i64;
+  }
+  return v.len();
+}
+
+fn _needs_one(x : i64) -> i32
+requires x == 1i64 {
+  return 0i32;
+}
+
+// The loop passes the value of an element to a call, which cannot change `v`.
+fn _an_element_read_in_a_loop(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 && v[0] == 1i64 {
+  for k in 0..4i32 {
+    _needs_one(v[0]);
+  }
+  return 0i32;
+}
+
+fn _needs_a_length_of_eight(v : &Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return 0i32;
+}
+
+fn _the_length_in_each_pass(v : &mut Vec<i64>) -> i32 {
+  if v.len() != 8i32 {
+    return 0i32;
+  }
+  for k in 0..4i32 {
+    v[k] = 0i64;
+    _needs_a_length_of_eight(&*v);
+  }
+  return 1i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

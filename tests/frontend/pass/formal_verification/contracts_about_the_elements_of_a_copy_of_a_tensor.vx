@@ -1,0 +1,105 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `let b = a;`, `b = a;` and `return a;` make two tensors equal, and equal tensors have equal
+// elements. So the facts about `a[i]` are facts about `b[i]`.
+// `contracts_about_the_elements_of_a_copy_of_a_tensor_that_do_not_hold.vx` has the proofs that
+// the prover must refuse.
+
+import core::iter;
+
+fn _a_copy(a : Tensor<i64, [4]>) -> i64
+requires a[1] == 3
+ensures return == 3 {
+  let b = a;
+  return b[1];
+}
+
+fn _a_copy_at_any_index(a : Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4 && a[i] == 3
+ensures return == 3 {
+  let b = a;
+  return b[i];
+}
+
+// `j == i`, so `b[j]` is the element `a[i]`.
+fn _a_copy_at_an_equal_index(a : Tensor<i64, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j == i && a[i] == 3
+ensures return == 3 {
+  let b = a;
+  return b[j];
+}
+
+fn _a_copy_of_a_copy(a : Tensor<i64, [4]>) -> i64
+requires a[2] == 5
+ensures return == 5 {
+  let b = a;
+  let c = b;
+  return c[2];
+}
+
+fn _a_copy_with_two_dimensions(a : Tensor<i64, [4, 4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4 && a[i][j] == 3
+ensures return == 3 {
+  let b = a;
+  return b[i][j];
+}
+
+fn _a_copy_of_a_tensor_of_bools(a : Tensor<bool, [4]>) -> i64
+requires a[0]
+ensures return == 1 {
+  let b = a;
+  if b[0] {
+    return 1;
+  }
+  return 0;
+}
+
+fn _an_assignment(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>) -> i64
+requires a[1] == 2
+ensures return == 2 {
+  let mut b = c;
+  b = a;
+  return b[1];
+}
+
+// The function returns its parameter, so the elements of the result are those of `a`.
+fn _the_same_tensor(a : Tensor<i64, [4]>) -> Tensor<i64, [4]>
+requires a[1] == 2
+ensures return[1] == 2 {
+  return a;
+}
+
+// The range has constant ends, so the prover has a fact about each element of `a`.
+fn _a_range_with_constant_ends(a : Tensor<i64, [4]>) -> i64
+requires range(0, 4).all(| k : i64 | a[k as usize] == 0)
+ensures return == 0 {
+  let b = a;
+  return b[2];
+}
+
+// The end `n` is not a constant, so the read `b[i]` asks for the fact about `a[i]`.
+fn _a_range_with_an_unknown_end(a : Tensor<i64, [4]>, n : usize, i : usize) -> i64
+requires n <= 4 && i < n
+requires range(0, n as i64).all(| k : i64 | a[k as usize] == 0)
+ensures return == 0 {
+  let b = a;
+  return b[i];
+}
+
+fn _a_sum_over_the_copy(a : Tensor<i64, [4]>, n : usize) -> i64
+requires n <= 4
+requires range(0, n as i64).all(| k : i64 | a[k as usize] == 0)
+ensures return == 0 {
+  let b = a;
+  let mut sum : i64 = 0;
+  for k in 0..n
+  invariant sum == 0 {
+    sum = sum + b[k];
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  return 0;
+}

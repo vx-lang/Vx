@@ -1,0 +1,45 @@
+//===- a_tensor_extent_that_names_a_changing_variable_is_not_its_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A tensor type can name a variable as an extent. The value of the variable is the extent only
+// when the variable keeps it. A `mut` variable can change later. After a later `let`, the name `k`
+// gives another variable. So the checker refuses `[k]` there, also when the hidden `k` was 4.
+
+// CHECK: Error[E3001] at {{.*}}.vx:[[@LINE+3]]:3: 'a' is declared Tensor<i32, [k]> but its initializer is Tensor<i32, [4]>
+fn a_mut_variable() -> i32 {
+  let mut k = 4;
+  let a : Tensor<i32, [k]> = Tensor<i32, [4]>::fill(7);
+  k = 5;
+  return a[3] + k;
+}
+
+// CHECK: Error[E3001] at {{.*}}.vx:[[@LINE+5]]:3: 'b' is declared Tensor<i32, [4]> but its initializer is Tensor<i32, [k]>
+fn a_hidden_variable() -> i32 {
+  let k = 4;
+  let t = Tensor<i32, [k]>::fill(7);
+  let k = 5;
+  let b : Tensor<i32, [4]> = t;
+  return b[3] + k;
+}
+
+// `t` has 5 elements here.
+// CHECK: Error[E3001] at {{.*}}.vx:[[@LINE+5]]:3: 'c' is declared Tensor<i32, [4]> but its initializer is Tensor<i32, [k]>
+fn a_hidden_variable_with_another_value() -> i32 {
+  let k = 5;
+  let t = Tensor<i32, [k]>::fill(7);
+  let k = 4;
+  let c : Tensor<i32, [4]> = t;
+  return c[3] + k;
+}
+
+// CHECK: 3 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

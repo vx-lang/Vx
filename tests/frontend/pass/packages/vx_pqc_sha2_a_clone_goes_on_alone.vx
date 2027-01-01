@@ -1,0 +1,164 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// RUN: vxc --legacy-codegen --no-trusted-code vx_pqc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// A clone of a `Sha256` or a `Sha512` hashes the rest of a message on its own. For each of the six
+// functions, the program hashes the first `cut` bytes of a message of 300 bytes and clones the
+// hash. The clone takes the rest of the message, and then the original takes other bytes. Both
+// results must equal a hash of the whole input in one call. The cuts are before, at and after the
+// end of each block, so the clone copies a partly full block and the count of bytes before it.
+//
+// CHECK: SHA-224: 14 cuts, clone 14, original 14
+// CHECK-NEXT: SHA-256: 14 cuts, clone 14, original 14
+// CHECK-NEXT: SHA-384: 14 cuts, clone 14, original 14
+// CHECK-NEXT: SHA-512: 14 cuts, clone 14, original 14
+// CHECK-NEXT: SHA-512/224: 14 cuts, clone 14, original 14
+// CHECK-NEXT: SHA-512/256: 14 cuts, clone 14, original 14
+import core::clone;
+import core::slice;
+import std::vec;
+import vx_pqc::sha2;
+
+const MESSAGE_BYTES : i32 = 300;
+
+// The hash of `data` in one call. The kinds are SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224
+// and SHA-512/256, in that order.
+fn one_call(kind : i32, data : &Slice<u8>) -> Vec<u8> {
+  if kind == 0 {
+    return sha224(data);
+  }
+  if kind == 1 {
+    return sha256(data);
+  }
+  if kind == 2 {
+    return sha384(data);
+  }
+  if kind == 3 {
+    return sha512(data);
+  }
+  if kind == 4 {
+    return sha512_224(data);
+  }
+  return sha512_256(data);
+}
+
+fn name(kind : i32) -> *const i8 {
+  if kind == 0 {
+    return "SHA-224";
+  }
+  if kind == 1 {
+    return "SHA-256";
+  }
+  if kind == 2 {
+    return "SHA-384";
+  }
+  if kind == 3 {
+    return "SHA-512";
+  }
+  if kind == 4 {
+    return "SHA-512/224";
+  }
+  return "SHA-512/256";
+}
+
+fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The hashes from the clone and from the original, for a hash of kind 0 or 1.
+fn small_pair(kind : i32, message : &Vec<u8>, other : &Vec<u8>, cut : i32) -> (Vec<u8>, Vec<u8>) {
+  let mut original = Sha256::sha256();
+  if kind == 0 {
+    original = Sha256::sha224();
+  }
+  original.absorb(&message.slice(0, cut));
+  let mut copy = original.clone();
+  copy.absorb(&message.slice(cut, MESSAGE_BYTES));
+  let from_clone = copy.finish();
+  original.absorb(&other.slice(cut, MESSAGE_BYTES));
+  return (from_clone, original.finish());
+}
+
+// The same for a hash of kind 2 to 5.
+fn large_pair(kind : i32, message : &Vec<u8>, other : &Vec<u8>, cut : i32) -> (Vec<u8>, Vec<u8>) {
+  let mut original = Sha512::sha512_256();
+  if kind == 2 {
+    original = Sha512::sha384();
+  } else if kind == 3 {
+    original = Sha512::sha512();
+  } else if kind == 4 {
+    original = Sha512::sha512_224();
+  }
+  original.absorb(&message.slice(0, cut));
+  let mut copy = original.clone();
+  copy.absorb(&message.slice(cut, MESSAGE_BYTES));
+  let from_clone = copy.finish();
+  original.absorb(&other.slice(cut, MESSAGE_BYTES));
+  return (from_clone, original.finish());
+}
+
+fn main() -> i32 {
+  let mut message = Vec<u8>::with_capacity(MESSAGE_BYTES);
+  let mut other = Vec<u8>::with_capacity(MESSAGE_BYTES);
+  for i in 0..MESSAGE_BYTES {
+    message.push(((i * 131 + 7) & 255) as u8);
+    other.push(((i * 29 + 200) & 255) as u8);
+  }
+  let mut cuts = Vec<i32>::new();
+  cuts.push(0);
+  cuts.push(1);
+  cuts.push(55);
+  cuts.push(56);
+  cuts.push(63);
+  cuts.push(64);
+  cuts.push(65);
+  cuts.push(111);
+  cuts.push(112);
+  cuts.push(127);
+  cuts.push(128);
+  cuts.push(129);
+  cuts.push(200);
+  cuts.push(MESSAGE_BYTES);
+  for kind in 0..6 {
+    let mut clone_ok = 0;
+    let mut original_ok = 0;
+    for c in 0..cuts.len() {
+      let cut = cuts[c];
+      let mut joined = Vec<u8>::with_capacity(MESSAGE_BYTES);
+      for i in 0..MESSAGE_BYTES {
+        if i < cut {
+          joined.push(message[i]);
+        } else {
+          joined.push(other[i]);
+        }
+      }
+      let whole = one_call(kind, &message.slice(0, MESSAGE_BYTES));
+      let mixed = one_call(kind, &joined.slice(0, MESSAGE_BYTES));
+      let mut pair = (Vec<u8>::new(), Vec<u8>::new());
+      if kind < 2 {
+        pair = small_pair(kind, &message, &other, cut);
+      } else {
+        pair = large_pair(kind, &message, &other, cut);
+      }
+      if same(&pair.0, &whole) {
+        clone_ok = clone_ok + 1;
+      } else {
+        println!("FAIL {} cut {}: the clone", name(kind), cut);
+      }
+      if same(&pair.1, &mixed) {
+        original_ok = original_ok + 1;
+      } else {
+        println!("FAIL {} cut {}: the original", name(kind), cut);
+      }
+    }
+    println!("{}: {} cuts, clone {}, original {}", name(kind), cuts.len(), clone_ok, original_ok);
+  }
+  return 0;
+}

@@ -3,9 +3,10 @@
 // From rust-lang/rust 1.95.0 tests/ui/borrowck/borrowck-move-mut-base-ptr.rs.
 //
 // RUST: E0505
-// VX: accepts
-// DIFFERS: bug #5180: Vx refuses a write through `t0` while `p` is in use, but it allows the
-//   same write through `t1`, which `let t1 = t0` made.
+// VX: E4003
+// DIFFERS: both refuse, with another code. Rust moves `t0` into `t1`, and the move ends the
+//   borrow `p` uses (E0505). Vx makes `t1` a reborrow of `t0`, which cannot be a `&mut` while
+//   `p` reads `*t0` (E4003).
 fn foo(t0 : &mut i64) -> void {
   let p : &i64 = &*t0;
   let t1 = t0;

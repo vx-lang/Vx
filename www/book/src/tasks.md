@@ -84,6 +84,62 @@ its type 'Receiver<i64>' must be `Sync`: field 'words' of 'Receiver<i64>' has ty
 The rule depends only on the types, never on the body of a function. So the compiler can check each
 function on its own, and in parallel.
 
+### One field of a struct
+
+A task holds the whole variable that it uses, also when it uses only one field. So until the join
+of a task that uses `s.v`:
+
+- If the task writes `s.v`, the code after the `spawn` cannot read, write or move any field of `s`
+  (E4002, E4004).
+- If the task reads or moves `s.v`, the code after the `spawn` cannot write or move any field of
+  `s` (E4003, E4007). After a move, `s.v` has no value outside the task (E4001).
+- If the code moved `s.v` before the `spawn`, `s.v` has no value in the task (E4001).
+
+To give a task only one field, borrow the field before the `tasks` block, and use the reference in
+the task. Then the other fields stay free:
+
+<!-- vx-doctest: run -->
+
+```rust
+import std::vec;
+
+struct Numbers {
+  evens : Vec<i64>,
+  odds : Vec<i64>,
+}
+
+fn main() -> i32 {
+  let mut n = Numbers {
+    evens : Vec<i64>::new(), odds : Vec<i64>::new()
+  };
+  n.odds.push(1);
+  n.odds.push(3);
+  let evens = &mut n.evens;
+  tasks {
+    let h = spawn {
+      evens.push(2);
+      evens.push(4);
+      evens.push(6);
+    };
+    let odds = n.odds;
+    println!("odds {}", odds.len());
+    h.join();
+  };
+  println!("evens {}", n.evens.len());
+  return 0;
+}
+```
+
+It prints:
+
+```text
+odds 2
+evens 3
+```
+
+Rust captures only the fields that a closure uses. So in Rust, a thread of `std::thread::scope`
+that pushes to `n.evens` leaves `n.odds` free, with no reference first.
+
 ## Atomics that tasks share
 
 An atomic is a number that many tasks can change at the same time, from `core::sync::atomic`. Each
@@ -95,6 +151,16 @@ task here borrows the same counter and adds 1 to it 10000 times (`book_tasks_sha
 
 It prints `count 40000`. A plain `i64` in place of the atomic does not compile: a task cannot
 write a value that another task can read at the same time.
+
+The element atomics of `core::sync::atomic`, such as `atomic_fetch_add_i32(&t, i, 1, ordering)`,
+change one element of a tensor `t` through a `&`. A task that uses `t` only in such operations
+changes `t`. Until its join, other tasks and the code after the `spawn` may use `t` only in
+atomic operations too. A plain read of `t`, such as `t[0]` or a call that reads `t`, is an error
+(E4002, E4003 or E4004).
+
+A task sees only the signature of a function that it calls. So a function that changes a `&`
+tensor parameter with an atomic operation says so, with `ensures atomic(t)` (E8021). Such a
+function may use `t` only in atomic operations, and may ask for its size with `t.len()`.
 
 ### Memory orders
 
@@ -465,6 +531,7 @@ a TCP server and a client as two tasks.
 | --------------------------- | ----------------------------------- | ------------------------------------ | -------------------------------- |
 | Start a task | `spawn` in a `tasks` block | `thread::scope` and `spawn` | `go f()` |
 | A task borrows locals | Yes, the block outlives its tasks | Yes, in `thread::scope` | No borrows, a race is possible |
+| A task uses one field of a struct | It holds the whole struct | It holds only that field | No borrows, a race is possible |
 | What can move to a task | `Send`, from the types | `Send`, from the types | Anything |
 | A task that fails | Its `join` leaves the block | `join` gives a `Result` | Each program writes it |
 | Cancel the other tasks | When the block leaves or a task fails | Each program writes it | `context`, by hand |

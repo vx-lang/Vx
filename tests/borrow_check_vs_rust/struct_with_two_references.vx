@@ -11,9 +11,7 @@ struct Pair {
 }
 
 fn pick(a : &i64, b : &i64) -> Pair {
-  return Pair {
-    x : a, y : b
-  };
+  return Pair { x : a, y : b };
 }
 
 fn main() -> i32 {

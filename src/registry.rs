@@ -108,6 +108,21 @@ pub struct StructFields {
     pub level: TypeLevel,
     /// Each field's name and *declared* (possibly generic) AST type, in declaration order.
     pub fields: Vec<(crate::symbol::Symbol, crate::syntax::Type)>,
+    /// The level of each field, in the order of `fields`.
+    pub field_levels: Vec<crate::syntax::FieldLevel>,
+}
+
+impl StructFields {
+    /// The level of the field `name`, when the struct has that field.
+    pub fn field_level(&self, name: &str) -> Option<crate::syntax::FieldLevel> {
+        assert_eq!(
+            self.fields.len(),
+            self.field_levels.len(),
+            "a struct has a level for each field"
+        );
+        let i = self.fields.iter().position(|(f, _)| f.as_ref() == name)?;
+        Some(self.field_levels[i])
+    }
 }
 
 /// The level of a struct or an enum, and the name of its file with no folder. A program that
@@ -116,6 +131,39 @@ pub struct StructFields {
 pub struct TypeLevel {
     pub visibility: crate::gid::Visibility,
     pub file: Option<crate::symbol::Symbol>,
+}
+
+/// A trait, for the interface file: its level and what each impl of it must give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitSig {
+    pub level: TypeLevel,
+    /// `pub sealed trait`: only the package of the trait can implement it.
+    pub sealed: bool,
+    pub generics: Vec<crate::symbol::Symbol>,
+    /// `type Item;`: a type that each impl binds.
+    pub assoc_types: Vec<crate::symbol::Symbol>,
+    pub methods: Vec<TraitMethodSig>,
+}
+
+/// A method of a trait, for the interface file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodSig {
+    pub name: crate::symbol::Symbol,
+    pub params: Vec<crate::syntax::Type>,
+    pub ret_ty: crate::syntax::Type,
+    /// Whether the trait gives a default body, so that an impl can leave the method out.
+    pub has_default: bool,
+}
+
+/// A `const` with a number or `bool` type, for the interface file. A program that links the
+/// library uses the value in place of the name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstSig {
+    pub level: TypeLevel,
+    pub ty: crate::syntax::ElementType,
+    /// The value as a literal of `ty`, such as `4`, `-1`, `0.5` or `true`. `Err` says why the
+    /// interface cannot hold the value, for the report of `--emit-interface`.
+    pub value: Result<crate::symbol::Symbol, String>,
 }
 
 /// A data-carrying enum's declaration for the flat path: its generic parameter names and each
@@ -198,6 +246,11 @@ pub struct ImmutableGlobalRegistry {
     /// import-vs-import conflict (the name then resolves in *neither* artifact, whatever order
     /// they merged in). Merge-session state only — never serialized (#291).
     pub merge_state: MergeState,
+    /// Each trait by name, with its level and the signatures of its methods. A program that
+    /// links a library through its `.vxlib` cannot use the traits yet. The API diff compares them.
+    pub traits: FxHashMap<crate::symbol::Symbol, TraitSig>,
+    /// Each `const` with a number or `bool` type, by name, with its level and value.
+    pub consts: FxHashMap<crate::symbol::Symbol, ConstSig>,
     /// The program's `const` tables, sorted by name, so that an instruction reading one can name
     /// it by its position. Filled by `build_frozen_registry`; empty when deserialized from a
     /// `.vxlib`.
@@ -400,6 +453,10 @@ pub struct MergeState {
     pub poisoned_methods: FxHashSet<(TypeId, crate::symbol::Symbol)>,
     pub imported_enums: FxHashSet<crate::symbol::Symbol>,
     pub poisoned_enums: FxHashSet<crate::symbol::Symbol>,
+    pub imported_traits: FxHashSet<crate::symbol::Symbol>,
+    pub poisoned_traits: FxHashSet<crate::symbol::Symbol>,
+    pub imported_consts: FxHashSet<crate::symbol::Symbol>,
+    pub poisoned_consts: FxHashSet<crate::symbol::Symbol>,
 }
 
 /// Which table a poisoned name was tombstoned in — see [`ImmutableGlobalRegistry::poisoned_reason`].
@@ -558,6 +615,8 @@ impl ImmutableGlobalRegistry {
             structs_with_invariants: Default::default(),
             enum_data: FxHashMap::default(),
             merge_state: MergeState::default(),
+            traits: FxHashMap::default(),
+            consts: FxHashMap::default(),
             const_tables: Vec::new(),
             layout_by_base_name,
         })
@@ -724,6 +783,18 @@ impl ImmutableGlobalRegistry {
         for (gid, fields) in other.structs {
             self.structs.entry(gid).or_insert(fields);
         }
+        merge_imported_table(
+            &mut self.traits,
+            &mut self.merge_state.imported_traits,
+            &mut self.merge_state.poisoned_traits,
+            other.traits,
+        );
+        merge_imported_table(
+            &mut self.consts,
+            &mut self.merge_state.imported_consts,
+            &mut self.merge_state.poisoned_consts,
+            other.consts,
+        );
     }
 
     /// Whether `name` was tombstoned by `merge_from`'s conflict policy — defined in more than one
@@ -1147,6 +1218,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            field_levels: vec![crate::syntax::FieldLevel::PUBLIC; field_names.len()],
         }
     }
 
@@ -1182,6 +1254,7 @@ mod tests {
         let plain = named("Plain", 4);
         let mut reg = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut add = |w1: u64, generics: &[&str], fields: Vec<Type>| {
+            let field_levels = vec![crate::syntax::FieldLevel::PUBLIC; fields.len()];
             reg.structs.insert(
                 TypeId::new(1, w1, 0, 0),
                 StructFields {
@@ -1191,6 +1264,7 @@ mod tests {
                         file: None,
                     },
                     fields: fields.into_iter().map(|f| (Symbol::from("f"), f)).collect(),
+                    field_levels,
                 },
             );
         };

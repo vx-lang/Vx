@@ -1,0 +1,46 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_the_length_before_a_push' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_element_at_the_old_length' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_data_field_after_a_push' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_pop_of_an_empty_vec' cannot prove postcondition
+//
+// `v.push(x)` and `v.pop()` change `v.len()`, and `v.push(x)` writes the element at the old
+// length. Each `ensures` below asks for more than the calls give, so the prover refuses it.
+
+import std::vec;
+
+fn _the_length_before_a_push(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  v.push(5i64);
+  return v.len();
+}
+
+// `i` can be 8, the length before the push, and then the push changes `v[i]` to 5.
+fn _an_element_at_the_old_length(v : &mut Vec<i64>, i : i32) -> i64
+requires v.len() == 8i32 && 0i32 <= i && v[i] == 1i64
+ensures return == 1i64 {
+  v.push(5i64);
+  return v[i];
+}
+
+// A push can move the elements to a larger buffer, so the facts about `v.data` end.
+fn _the_data_field_after_a_push(v : &mut Vec<i64>) -> i32
+requires v.len() > 3i32 && v.data[3] == 5i64
+ensures v.data[3] == 5i64 {
+  v.push(7i64);
+  return 0i32;
+}
+
+// A pop of an empty `Vec` leaves the length at 0.
+fn _a_pop_of_an_empty_vec(v : &mut Vec<i64>) -> i32
+requires v.len() == 0i32
+ensures return == -1i32 {
+  let _last = v.pop();
+  return v.len();
+}
+
+fn main() -> i32 {
+  return 0;
+}

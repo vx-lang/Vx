@@ -13,9 +13,7 @@ struct RV {
 fn main() -> i32 {
   let mut v = Vec<i64>::new();
   v.push(1i64);
-  let mut q = RV {
-    p : v.get_ref(0), n : v.len()
-  };
+  let mut q = RV { p : v.get_ref(0), n : v.len() };
   v.clear();
   println!("{} {}", *q.p, q.n);
   return 0;

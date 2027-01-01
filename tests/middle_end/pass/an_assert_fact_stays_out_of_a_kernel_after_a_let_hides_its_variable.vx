@@ -1,0 +1,31 @@
+//===- an_assert_fact_stays_out_of_a_kernel_after_a_let_hides_its_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --action emit-mlir --emit-seam-certs --legacy-codegen 2>&1 | FileCheck %s
+// EMIT-SEAM-CERTS
+//
+// With `--emit-seam-certs`, the condition of an `assert` becomes an `llvm.intr.assume` in a
+// kernel that reads all of its variables. Here a `let` hides `kblk_start` after the `assert`.
+// The kernel reads the new `kblk_start`, which the condition says nothing about, so the kernel
+// gets no assume.
+//
+// CHECK: vx.spawn
+// CHECK-NOT: llvm.intr.assume
+// CHECK: vx.yield
+
+fn main() -> i32 {
+  let kblk_start = 9;
+  let qblk_end = 7;
+  assert(kblk_start > qblk_end);
+  let kblk_start = 3;
+
+  spawn on(Topology::GPU) {
+    let _masked = kblk_start > qblk_end;
+  };
+
+  return 0;
+}

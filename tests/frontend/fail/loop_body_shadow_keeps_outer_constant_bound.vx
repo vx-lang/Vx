@@ -1,0 +1,29 @@
+//===- loop_body_shadow_keeps_outer_constant_bound.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let` inside a run-time loop body that shadows an outer constant leaves that outer constant
+// known after the loop. Here `n` stays 2000 after `for k in 0..2`, so the second loop over a
+// `Memory::REG` tensor reports 2000 passes (above the 1024 unroll cap) rather than unknown bounds.
+//
+// RUN: not vxc %s --host default --machine fleet/a100-40.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn shadow_in_loop(acc : &mut Tensor<f32, [32], Memory::REG>) on Topology::Device -> void {
+  let n = 2000;
+  for k in 0..2 {
+    let n = 1;
+    let _u = k + n;
+  }
+  for i in 0..n {
+    // CHECK: Error[E6033] at {{.*}}loop_body_shadow_keeps_outer_constant_bound.vx:[[@LINE+1]]:{{[0-9]+}}: the register tensor 'acc' needs an index that is known when compiling: the loop of 'i' has 2000 passes, and the compiler unrolls at most 1024
+    acc[i % 32] = 1.0;
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -118,14 +118,14 @@ fn main() -> i32 {
 // CHECK:     %13 = arith.subi %12, %c99_i32 : i32
 // CHECK:     return %13 : i32
 // CHECK:   }
-// CHECK:   func.func @wide_unsigned_count(%arg0: i128) -> i64 {
+// CHECK:   func.func @wide_unsigned_count(%arg0: i128) -> i64 attributes {vx.private} {
 // CHECK:     %c9223372036854775807_i128 = arith.constant 9223372036854775807 : i128
 // CHECK:     %0 = arith.cmpi ule, %arg0, %c9223372036854775807_i128 : i128
 // CHECK:     cf.assert %0, "cast to usize is out of range"
 // CHECK:     %1 = arith.trunci %arg0 : i128 to i64
 // CHECK:     return %1 : i64
 // CHECK:   }
-// CHECK:   func.func @wide_signed_count(%arg0: i128) -> i64 {
+// CHECK:   func.func @wide_signed_count(%arg0: i128) -> i64 attributes {vx.private} {
 // CHECK:     %c0_i128 = arith.constant 0 : i128
 // CHECK:     %0 = arith.cmpi sge, %arg0, %c0_i128 : i128
 // CHECK:     cf.assert %0, "cast to usize is out of range"
@@ -135,13 +135,13 @@ fn main() -> i32 {
 // CHECK:     %2 = arith.trunci %arg0 : i128 to i64
 // CHECK:     return %2 : i64
 // CHECK:   }
-// CHECK:   func.func @unsigned_count(%arg0: i64) -> i64 {
+// CHECK:   func.func @unsigned_count(%arg0: i64) -> i64 attributes {vx.private} {
 // CHECK:     %c9223372036854775807_i64 = arith.constant 9223372036854775807 : i64
 // CHECK:     %0 = arith.cmpi ule, %arg0, %c9223372036854775807_i64 : i64
 // CHECK:     cf.assert %0, "cast to usize is out of range"
 // CHECK:     return %arg0 : i64
 // CHECK:   }
-// CHECK:   func.func @signed_count(%arg0: i64) -> i64 {
+// CHECK:   func.func @signed_count(%arg0: i64) -> i64 attributes {vx.private} {
 // CHECK:     %c0_i64 = arith.constant 0 : i64
 // CHECK:     %0 = arith.cmpi sge, %arg0, %c0_i64 : i64
 // CHECK:     cf.assert %0, "cast to usize is out of range"
@@ -150,11 +150,11 @@ fn main() -> i32 {
 // CHECK:     cf.assert %1, "cast to usize is out of range"
 // CHECK:     return %arg0 : i64
 // CHECK:   }
-// CHECK:   func.func @narrow_count(%arg0: i64) -> i32 {
+// CHECK:   func.func @narrow_count(%arg0: i64) -> i32 attributes {vx.private} {
 // CHECK:     %0 = arith.trunci %arg0 : i64 to i32
 // CHECK:     return %0 : i32
 // CHECK:   }
-// CHECK:   func.func @cast_argument(%arg0: i128) -> i64 {
+// CHECK:   func.func @cast_argument(%arg0: i128) -> i64 attributes {vx.private} {
 // CHECK:     %c0_i128 = arith.constant 0 : i128
 // CHECK:     %0 = arith.cmpi sge, %arg0, %c0_i128 : i128
 // CHECK:     cf.assert %0, "cast to usize is out of range"
@@ -165,7 +165,7 @@ fn main() -> i32 {
 // CHECK:     %3 = call @consume_count(%2) : (i64) -> i64
 // CHECK:     return %3 : i64
 // CHECK:   }
-// CHECK:   func.func @consume_count(%arg0: i64) -> i64 {
+// CHECK:   func.func @consume_count(%arg0: i64) -> i64 attributes {vx.private} {
 // CHECK:     return %arg0 : i64
 // CHECK:   }
 // CHECK: }

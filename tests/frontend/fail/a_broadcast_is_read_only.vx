@@ -67,6 +67,39 @@ fn in_a_region() -> f32 {
   return 0.0;
 }
 
+fn from_if_blocks(c : bool) -> f32 {
+  let mut col = column();
+  let mut wide = if c {
+    let w = col.broadcast([3, 4]);
+    w
+  } else {
+    let w = col.broadcast([3, 4]);
+    w
+  };
+  // CHECK: Error[E4019] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this writes to a broadcast
+  wide[0][0] = 5.0;
+  // CHECK: Error[E4019] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this compound assignment changes a broadcast
+  wide += 1.0;
+  return wide[2][3];
+}
+
+fn from_match_blocks(c : bool) -> f32 {
+  let mut col = column();
+  let mut matched = match c {
+    true => {
+      let w = col.broadcast([3, 4]);
+      w
+    },
+    false => {
+      let w = col.broadcast([3, 4]);
+      w
+    }
+  };
+  // CHECK: Error[E4019] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this writes to a broadcast
+  matched[0][0] = 5.0;
+  return matched[2][3];
+}
+
 fn fine() -> f32 {
   let mut col = column();
   let mut wide = col.broadcast([3, 4]);
@@ -78,7 +111,11 @@ fn fine() -> f32 {
 }
 
 fn main() -> i32 {
-  println!("{}", element() + row_of_it() + borrow_mut() + temporary() + in_a_region() + fine());
+  println!(
+    "{}",
+    element() + row_of_it() + borrow_mut() + temporary() + in_a_region() + from_if_blocks(true)
+      + from_match_blocks(true) + fine()
+  );
   return 0;
 }
-// CHECK: 7 error(s) emitted
+// CHECK: 10 error(s) emitted

@@ -121,14 +121,10 @@ impl Drop for Note {
 }
 
 fn noted() -> void {
-  let outer = Note {
-    text : 1
-  };
+  let outer = Note { text : 1 };
   let r = tasks {
     let h = spawn {
-      let inner = Note {
-        text : 2
-      };
+      let inner = Note { text : 2 };
       if inner.text == 2 {
         return 7;
       }

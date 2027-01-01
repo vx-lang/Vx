@@ -1,0 +1,45 @@
+//===- safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `AdminCap` has a private field, so only its file can make or change a value of `AdminCap`. So a
+// `safe` extern function in this file cannot return an `AdminCap`, or a value that holds one,
+// such as an `Option<AdminCap>`. It also cannot take a `&mut AdminCap` or a `*mut AdminCap`,
+// because C code could change the `AdminCap`. Without `safe`, each call needs an `unsafe` block.
+// A function type counts too. C code makes the result of a function that it returns, and the
+// argument of a function that it takes and calls. A `&AdminCap` parameter and a `*mut AdminCap`
+// result are not errors. Nor is a function that gets an `AdminCap` from the program, or a function
+// that the program passes and that returns one. The file of `AdminCap` declares a `safe` extern
+// function that returns one, and that is not an error either.
+import core::option;
+import tests::modules::a_capability_with_a_private_field;
+
+extern {
+  safe fn mint() -> AdminCap;
+  safe fn mint_option() -> Option<AdminCap>;
+  safe fn bump(c : &mut AdminCap) -> void;
+  safe fn bump_through_a_pointer(c : *mut AdminCap) -> void;
+  safe fn number(c : &AdminCap) -> i64;
+  safe fn place() -> *mut AdminCap;
+  safe fn mint_later() -> fn() -> AdminCap;
+  safe fn call_me(f : fn(AdminCap) -> i32) -> i32;
+  safe fn reader() -> fn(&AdminCap) -> i64;
+  safe fn call_maker(f : fn() -> AdminCap) -> i64;
+  fn mint_unchecked() -> AdminCap;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:23:3: the `safe` extern function `mint` returns a value of `AdminCap`, so C code sets the field `private` of `AdminCap`. The field is private in `a_capability_with_a_private_field.vx`, so only code in `a_capability_with_a_private_field.vx` can change it. Remove `safe`, so that each call is in an `unsafe` block
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:24:3: the `safe` extern function `mint_option` returns a value of `Option<AdminCap>`, so C code sets the field `private` of `AdminCap`.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:25:3: the `safe` extern function `bump` takes `c : &mut AdminCap`, so C code can set the field `private` of `AdminCap`.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:26:3: the `safe` extern function `bump_through_a_pointer` takes `c : *mut AdminCap`, so C code can set the field `private` of `AdminCap`.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:29:3: the `safe` extern function `mint_later` returns a value of `fn() -> AdminCap`, so C code sets the field `private` of `AdminCap`.
+// CHECK: Error[E8015] at {{.*}}safe_extern_functions_that_return_or_change_a_value_with_a_private_field.vx:30:3: the `safe` extern function `call_me` takes `f : fn(AdminCap) -> i32`, so C code can set the field `private` of `AdminCap`.

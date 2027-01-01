@@ -48,9 +48,15 @@ fn main() -> i32 {
   let g = first_and_last(&row);
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
   let c = last(&column().broadcast([3, 4]));
-  let reader = Reader {
-    scale: 2.0
-  };
+  // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
+  let h = last(if true {
+    let r = &v;
+    r
+  } else {
+    let r = &v;
+    r
+  });
+  let reader = Reader { scale: 2.0 };
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `last` needs
   let d = reader.last(&v);
   // CHECK: Error[E4018] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this is a broadcast, or a view made from one, and `reshape` needs
@@ -64,7 +70,7 @@ fn main() -> i32 {
       %x = memref.load %a[%c2, %c3] : memref<3x4xf32>
       macro.yield %x : f32
     } };
-  println!("{} {} {} {} {} {} {} {} {}", a, b, c, d, flat[11], turned[3][2], e, f, g);
+  println!("{} {} {} {} {} {} {} {} {} {}", a, b, c, d, flat[11], turned[3][2], e, f, g, h);
   return 0;
 }
-// CHECK: 8 error(s) emitted
+// CHECK: 9 error(s) emitted

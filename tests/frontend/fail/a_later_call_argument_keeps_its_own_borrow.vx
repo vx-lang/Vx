@@ -1,0 +1,54 @@
+//===- a_later_call_argument_keeps_its_own_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A call keeps the borrows of the variables that it uses after an argument: its later arguments,
+// and the closure that it calls. Here those hold `&mut x`, so `&x` is an error. A closure call
+// in a later argument keeps the borrow of each closure of its name.
+
+fn f(p : &i64, q : &mut i64) -> void {
+  *q = *q + *p;
+}
+
+fn k(p : &i64, q : i64) -> i64 {
+  return *p + q;
+}
+
+// CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+4]]:5: Cannot borrow 'x' because it is already borrowed as mutable.
+fn a_later_argument() -> i64 {
+  let mut x = 1i64;
+  let a = &mut x;
+  f(&x, a);
+  return x;
+}
+
+// CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+6]]:5: Cannot borrow 'x' because it is already borrowed as mutable. The closure 'g' changes it
+fn the_closure_that_the_call_calls() -> i64 {
+  let mut x = 1i64;
+  let g = |p : &i64| -> void {
+    x = x + *p;
+  };
+  g(&x);
+  return x;
+}
+
+// CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+7]]:12: Cannot borrow 'x' because it is already borrowed as mutable. The closure 'h' changes it
+fn a_closure_called_in_a_later_argument() -> i64 {
+  let mut x = 1i64;
+  let h = |p : i64| -> i64 {
+    x = x + p;
+    return x;
+  };
+  return k(&x, h(1i64));
+}
+
+// CHECK: 3 error(s) emitted
+
+fn main() -> i32 {
+  return 0;
+}

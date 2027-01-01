@@ -8,10 +8,9 @@
 // `NonNull::new_unchecked` of a null pointer stops the program with a message. The program
 // must not print anything after the call.
 //
-// RUN: not vxc %s 2>&1 | FileCheck %s
-// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="after the call"
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="after the call"
 // CHECK: new_unchecked: the pointer is null
-// CHECK-NOT: after the call
 import core::ptr;
 
 fn main() -> i32 {

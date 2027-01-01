@@ -1,0 +1,37 @@
+// After `let mut r = t;`, the write `r[i] = v` changes the element `r[i]`. A read of `r` at an
+// index that can be `i` can read the new value. The prover must refuse each proof below.
+// `contracts_about_a_copy_of_a_tensor_after_a_write.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_the_element_that_changed' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_index_that_can_be_the_write' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_element_of_the_row_that_can_be_the_write' cannot prove postcondition
+
+fn _the_element_that_changed(t : Tensor<i64, [4]>) -> i64
+requires t[0] == 2
+ensures return == 2 {
+  let mut r = t;
+  r[0] = 7;
+  return r[0];
+}
+
+fn _an_index_that_can_be_the_write(t : Tensor<i64, [4]>, i : usize, j : usize) -> i64
+requires i < 4 && j < 4 && t[j] == 2
+ensures return == 2 {
+  let mut r = t;
+  r[i] = 7;
+  return r[j];
+}
+
+// `k` can be `j`.
+fn _an_element_of_the_row_that_can_be_the_write(t : Tensor<i64, [4, 4]>, i : usize, j : usize, k : usize) -> i64
+requires i < 4 && j < 4 && k < 4 && t[i][k] == 3
+ensures return == 3 {
+  let mut r = t;
+  r[i][j] = 7;
+  return r[i][k];
+}
+
+fn main() -> i32 {
+  return 0;
+}

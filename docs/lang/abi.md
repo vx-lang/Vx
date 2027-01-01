@@ -485,7 +485,8 @@ message, `%`, `\` and each control character are `%` and two hex digits, so a ne
 ## 4. Symbol names
 
 - A function the program defines keeps its name, unless a C function has it (see
-  below). It is `hidden` and `dso_local`.
+  below). It is `hidden` and `dso_local`. A private function has internal linkage, so
+  no other object file can call it.
   The executable does not export it, so a program's `fn write` does not replace
   libc's `write` for the runtime library.
 - An `extern fn` keeps its name and is exported, so a shared library built from

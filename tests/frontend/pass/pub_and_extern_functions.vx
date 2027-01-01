@@ -32,13 +32,12 @@ pub extern fn twice(x : i32) -> i32 {
 }
 
 fn main() -> i32 {
-  let c = Counter {
-    n : 1
-  };
+  let c = Counter { n : 1 };
   return c.get() + first(0, 1) + add_one(0) + twice(1) + unsafe { abs(-1) } - 6;
 }
 // Only the two `extern fn` are exported. A `pub` method and a `pub` generic function are not.
-// CHECK-DAG: func.func @add_one(%arg0: i32) -> i32 attributes {vx.pub} {
-// CHECK-DAG: func.func @twice(%arg0: i32) -> i32 attributes {vx.pub} {
+// C can call an `extern fn`, so it also gets `vx.c_abi`.
+// CHECK-DAG: func.func @add_one(%arg0: i32) -> i32 attributes {vx.c_abi, vx.pub} {
+// CHECK-DAG: func.func @twice(%arg0: i32) -> i32 attributes {vx.c_abi, vx.pub} {
 // CHECK-DAG: func.func @first$i32({{.*}}) -> i32 {
 // CHECK-DAG: func.func @Counter$get({{.*}}) -> i32 {

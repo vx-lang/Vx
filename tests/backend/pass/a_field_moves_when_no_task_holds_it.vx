@@ -1,0 +1,61 @@
+//===- a_field_moves_when_no_task_holds_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field of a struct can move when no task holds the struct: after the join of the task that
+// wrote the field, or while a task writes another field through a reference made before the
+// `tasks` block.
+import std::vec;
+
+struct S {
+  v : Vec<i64>,
+  u : Vec<i64>,
+}
+
+fn move_a_field_after_the_join() -> i32 {
+  let mut s = S { v : Vec<i64>::new(), u : Vec<i64>::new() };
+  let n = tasks {
+    let h = spawn {
+      s.v.push(1);
+      s.v.push(2);
+      s.v.push(3);
+    };
+    h.join();
+    let w = s.v;
+    w.len()
+  };
+  return n;
+}
+
+fn move_another_field_while_a_task_writes_through_a_reference() -> i32 {
+  let mut s = S { v : Vec<i64>::new(), u : Vec<i64>::new() };
+  s.u.push(5);
+  s.u.push(6);
+  let r = &mut s.v;
+  let n = tasks {
+    let h = spawn {
+      r.push(1);
+    };
+    let w = s.u;
+    h.join();
+    w.len()
+  };
+  return n * 10 + s.v.len();
+}
+
+fn main() -> i32 {
+  // CHECK: after the join 3
+  println!("after the join {}", move_a_field_after_the_join());
+  // CHECK-NEXT: another field 21
+  println!(
+    "another field {}",
+    move_another_field_while_a_task_writes_through_a_reference()
+  );
+  return 0;
+}

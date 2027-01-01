@@ -122,7 +122,21 @@ ensures writes_only() {
   return (y * 3329u32 + 1024u32) >> 11u32;
 }
 
-// ML-DSA (FIPS 204) works modulo q = 8380417. Each function below takes a in [0, q).
+// ML-DSA (FIPS 204) works modulo q = 8380417.
+
+/// `a / 2^32 mod q`, in [-(q - 1), q - 1]. Montgomery reduction: two multiplies and a shift, with
+/// no division. `a` must be less than `2^31 * q` in size. The contract states only the range,
+/// because no solver proves the congruence in time. The tests of the ML-DSA NTT check the values.
+pub fn montgomery_reduce_dsa(a : i64) -> i32
+requires -17996808398848000i64 < a && a < 17996808398848000i64
+ensures -8380417i32 < return && return < 8380417i32
+ensures writes_only() {
+  // 58728449 is the inverse of q modulo 2^32, so `a - t * q` is a multiple of 2^32.
+  let t = (a as i32) * 58728449i32;
+  return ((a - i64::from(t) * 8380417i64) >> 32) as i32;
+}
+
+// Each function below takes a in [0, q).
 
 /// The high part of Power2Round of FIPS 204: (a - a0) / 2^13, where a0 = a mod+- 2^13.
 pub fn power2round_high(a : i32) -> i32

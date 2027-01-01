@@ -42,20 +42,16 @@ fn through_a_reference(s : &mut S) -> i32 {
 }
 
 fn main() -> i32 {
-  // `v` is a view of `s.t` with another shape. `v[0]` and `s.t[1]` do not overlap.
-  let mut s = S {
-    t : Tensor<i32, [2, 4]>::fill(1)
-  };
-  let mut v = s.t.reshape([4, 2]);
+  // `v` is a view of the row `s.t[0]` with another shape. `v[0]` and `s.t[1]` do not overlap.
+  let mut s = S { t : Tensor<i32, [2, 4]>::fill(1) };
+  let mut v = s.t[0].reshape([2, 2]);
   let r = write_then_read(&mut v[0], &s.t[1]);
   let written = s.t[0][0];
   set(&mut s.t[1]);
   let a = s.t[1][3];
   let b = through_a_reference(&mut s);
   let mut o = Outer {
-    s : S {
-      t : Tensor<i32, [2, 4]>::fill(2)
-    }
+    s : S { t : Tensor<i32, [2, 4]>::fill(2) }
   };
   set(&mut o.s.t[0]);
   let c = first(&o.s.t[1]) + o.s.t[0][3];

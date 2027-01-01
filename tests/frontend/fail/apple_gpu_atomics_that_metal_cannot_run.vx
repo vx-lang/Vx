@@ -35,7 +35,9 @@
 
 //--- cas_u64.vx
 import core::sync::atomic;
-pub fn swap_slot(t : &Tensor<u64, [?], Memory::HBM>) -> void {
+pub fn swap_slot(t : &Tensor<u64, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -51,7 +53,9 @@ fn main() -> i32 {
 
 //--- add_u64.vx
 import core::sync::atomic;
-pub fn count(t : &Tensor<u64, [?], Memory::HBM>) -> void {
+pub fn count(t : &Tensor<u64, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -67,7 +71,9 @@ fn main() -> i32 {
 
 //--- load_i64.vx
 import core::sync::atomic;
-pub fn read_one(t : &Tensor<i64, [?], Memory::HBM>, out : &mut Tensor<i64, [?], Memory::HBM>) -> void {
+pub fn read_one(t : &Tensor<i64, [?], Memory::HBM>, out : &mut Tensor<i64, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -83,7 +89,9 @@ fn main() -> i32 {
 
 //--- acquire.vx
 import core::sync::atomic;
-pub fn read_one(t : &Tensor<i32, [?], Memory::HBM>, out : &mut Tensor<i32, [?], Memory::HBM>) -> void {
+pub fn read_one(t : &Tensor<i32, [?], Memory::HBM>, out : &mut Tensor<i32, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -99,7 +107,9 @@ fn main() -> i32 {
 
 //--- release.vx
 import core::sync::atomic;
-pub fn write_one(t : &Tensor<i32, [?], Memory::HBM>) -> void {
+pub fn write_one(t : &Tensor<i32, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -115,7 +125,9 @@ fn main() -> i32 {
 
 //--- acq_rel.vx
 import core::sync::atomic;
-pub fn swap_slot(t : &Tensor<u32, [?], Memory::HBM>) -> void {
+pub fn swap_slot(t : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -131,7 +143,9 @@ fn main() -> i32 {
 
 //--- seq_cst.vx
 import core::sync::atomic;
-pub fn count(t : &Tensor<u32, [?], Memory::HBM>) -> void {
+pub fn count(t : &Tensor<u32, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {
@@ -147,7 +161,9 @@ fn main() -> i32 {
 
 //--- float.vx
 import core::sync::atomic;
-pub fn count(t : &Tensor<f32, [?], Memory::HBM>) -> void {
+pub fn count(t : &Tensor<f32, [?], Memory::HBM>) -> void
+ensures atomic(t)
+{
   spawn on(Topology::Device) {
     for b in 0..1 across blocks {
       for l in 0..32 across lanes {

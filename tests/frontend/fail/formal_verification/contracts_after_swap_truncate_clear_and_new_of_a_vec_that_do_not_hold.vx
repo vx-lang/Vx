@@ -1,0 +1,96 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8001] {{.*}} Function '_the_old_element_after_a_swap' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_old_element_at_i_after_a_swap' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_old_length_after_truncate' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_truncate_to_more_than_the_length' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_element_that_a_push_writes_again' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_length_after_clear' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_the_old_element_after_clear_and_push' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_new_vec_with_an_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_get_ref_of_another_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_get_ref_before_a_swap_gives_the_new_element' cannot prove postcondition
+//
+// `v.swap(i, j)`, `v.truncate(n)`, `v.clear()` and `Vec::new()` change or give the elements and
+// the length as `contracts_after_swap_truncate_clear_and_new_of_a_vec.vx` says. Each `ensures`
+// below asks for an old value, or a length that the call does not give, so the prover refuses
+// it.
+
+import std::vec;
+
+fn _the_old_element_after_a_swap(v : &mut Vec<i64>) -> i64
+requires 2i32 <= v.len() && v[0i32] == 3i64 && v[1i32] == 5i64
+ensures return == 3i64 {
+  v.swap(0i32, 1i32);
+  return v[0i32];
+}
+
+// `v[i]` is the old `v[j]`, and `j` can hold another value.
+fn _the_old_element_at_i_after_a_swap(v : &mut Vec<i64>, i : i32, j : i32) -> i64
+requires 0i32 <= i && i < v.len() && 0i32 <= j && j < v.len() && v[i] == 3i64
+ensures return == 3i64 {
+  v.swap(i, j);
+  return v[i];
+}
+
+fn _the_old_length_after_truncate(v : &mut Vec<i64>) -> i32
+requires v.len() == 4i32
+ensures return == 4i32 {
+  v.truncate(2i32);
+  return v.len();
+}
+
+fn _truncate_to_more_than_the_length(v : &mut Vec<i64>) -> i32
+requires v.len() == 2i32
+ensures return == 5i32 {
+  v.truncate(5i32);
+  return v.len();
+}
+
+// The two pushes write `v[2]` and `v[3]` again.
+fn _an_element_that_a_push_writes_again(v : &mut Vec<i64>) -> i64
+requires v.len() == 4i32 && v[3i32] == 3i64
+ensures return == 3i64 {
+  v.truncate(2i32);
+  v.push(9i64);
+  v.push(8i64);
+  return v[3i32];
+}
+
+fn _a_length_after_clear(v : &mut Vec<i64>) -> i32
+ensures return == 1i32 {
+  v.clear();
+  return v.len();
+}
+
+fn _the_old_element_after_clear_and_push(v : &mut Vec<i64>) -> i64
+requires 0i32 < v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  v.clear();
+  v.push(4i64);
+  return v[0i32];
+}
+
+fn _a_new_vec_with_an_element() -> i32
+ensures return == 1i32 {
+  let v : Vec<i64> = Vec<i64>::new();
+  return v.len();
+}
+
+fn _get_ref_of_another_element(v : &Vec<i64>) -> i64
+requires 2i32 <= v.len() && v[0i32] == 3i64
+ensures return == 3i64 {
+  return *v.get_ref(1i32);
+}
+
+fn _get_ref_before_a_swap_gives_the_new_element(v : &mut Vec<i64>) -> i64
+requires 2i32 <= v.len() && v[0i32] == 3i64 && v[1i32] == 5i64
+ensures return == 5i64 {
+  let x = *v.get_ref(0i32);
+  v.swap(0i32, 1i32);
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}

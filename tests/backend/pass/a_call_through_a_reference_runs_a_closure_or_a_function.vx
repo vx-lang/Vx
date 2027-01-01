@@ -62,9 +62,7 @@ fn say(x : i64) -> void {
 }
 
 fn pair_of(x : i64) -> Pair {
-  return Pair {
-    a: x, b: x * 10
-  };
+  return Pair { a: x, b: x * 10 };
 }
 
 fn twice(x : i64) -> i64 {
@@ -94,9 +92,7 @@ fn main() -> i32 {
   println!("pair {} {}", p.a, p.b);
   show(&twice);
   show(&half);
-  let s = Ops {
-    op: twice
-  };
+  let s = Ops { op: twice };
   println!("field {}", (s.op)(21));
   return 0;
 }

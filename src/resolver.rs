@@ -333,6 +333,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 .collect();
             block.copied_defaults.push(signature.name.clone());
             block.methods.push(crate::syntax::Function {
+                locals: Vec::new(),
                 name: signature.name.clone(),
                 generics,
                 params: signature
@@ -347,7 +348,9 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 ensures: signature.ensures.clone(),
                 where_transfers: Vec::new(),
                 is_unsafe: false,
-                visibility: crate::gid::Visibility::Private,
+                // `Public` keeps a method of a trait impl out of internal linkage. The checker
+                // gives it the level of its trait and its impl.
+                visibility: crate::gid::Visibility::Public,
                 exported: false,
                 without_invariant: false,
                 body,
@@ -368,7 +371,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
 /// be in scope. A generic parameter with the same name as a `const` keeps its meaning. The
 /// checker folds the types written inside function bodies, where it knows the local names.
 pub fn fold_const_extents(modules: &mut [VxModule]) {
-    let values = const_extent_values(modules);
+    let values = integer_const_values(modules);
     if values.is_empty() {
         return;
     }
@@ -441,7 +444,7 @@ pub fn fold_const_extents(modules: &mut [VxModule]) {
 
 /// Each integer module `const` by name, with its value. A name declared twice with different
 /// values is left out: which one is meant is for the checker to report.
-fn const_extent_values(modules: &[VxModule]) -> HashMap<Symbol, i128> {
+pub(crate) fn integer_const_values(modules: &[VxModule]) -> HashMap<Symbol, i128> {
     let mut decls: HashMap<Symbol, Option<&ConstDecl>> = HashMap::new();
     for c in modules.iter().flat_map(|m| m.consts.iter()) {
         decls

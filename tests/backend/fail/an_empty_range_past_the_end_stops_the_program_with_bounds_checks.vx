@@ -1,0 +1,33 @@
+//===- an_empty_range_past_the_end_stops_the_program_with_bounds_checks.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `rows(&q, a, b)` makes the view `q[a..b]` of a tensor with 6 rows, and gives its number of rows.
+// `q[6..6]` has no rows, and starts just after the last row. `q[9..9]` has no rows too, but it
+// starts past the end of `q`. As in Rust, a range must have `start <= end <= rows`, so
+// `-fbounds-checks` stops the program at `q[9..9]`, at -O0 and at -O2.
+//
+// Default code generator only: the legacy one refuses a range index with an error message.
+//
+// REQUIRES: flat-codegen
+// RUN: not vxc %s -fbounds-checks 2>&1 | FileCheck %s
+// RUN: not vxc %s -fbounds-checks -O2 2>&1 | FileCheck %s
+//
+// CHECK: {{^}}rows in q[6..6]: 0{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: rows in q[9..9]
+
+fn rows(q : &Tensor<i32, [6, 2]>, a : i64, b : i64) -> i32 {
+  let r = q[a..b];
+  return r.extent(0);
+}
+
+fn main() -> i32 {
+  let q = Tensor<i32, [6, 2]>::fill(5);
+  println!("rows in q[6..6]: {}", rows(&q, 6, 6));
+  println!("rows in q[9..9]: {}", rows(&q, 9, 9));
+  return 0;
+}

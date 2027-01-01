@@ -31,7 +31,12 @@ impl FnEmit<'_> {
                 .is_some_and(|(elem, _)| {
                     matches!(
                         elem,
-                        ElementType::U8 | ElementType::U16 | ElementType::U32 | ElementType::U64
+                        ElementType::U8
+                            | ElementType::U16
+                            | ElementType::U32
+                            | ElementType::U64
+                            | ElementType::U128
+                            | ElementType::U256
                     )
                 });
             let helper = match (et, unsigned) {
@@ -39,8 +44,12 @@ impl FnEmit<'_> {
                 (ScalarTy::F64, _) => "printMemrefF64",
                 (ScalarTy::Int(32), true) => "printMemrefU32",
                 (ScalarTy::Int(64), true) => "printMemrefU64",
+                (ScalarTy::Int(128), true) => "printMemrefU128",
+                (ScalarTy::Int(256), true) => "printMemrefU256",
                 (ScalarTy::Int(32), false) => "printMemrefI32",
                 (ScalarTy::Int(64), false) => "printMemrefI64",
+                (ScalarTy::Int(128), false) => "printMemrefI128",
+                (ScalarTy::Int(256), false) => "printMemrefI256",
                 (ScalarTy::BF16, _) => "printMemrefBF16",
                 (ScalarTy::Int(8), true) => "printMemrefU8",
                 (ScalarTy::Int(16), true) => "printMemrefU16",

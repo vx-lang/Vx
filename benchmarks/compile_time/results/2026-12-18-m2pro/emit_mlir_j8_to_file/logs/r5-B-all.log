@@ -1,0 +1,23 @@
+[parallel-frontend] emitted module with -j 8
+phase,parse,171.9284,1000.8
+phase,macro_expand,39.2779,1007.7
+phase,name_resolution,10.1811,1007.8
+phase,registry_freeze,24.4453,1032.0
+phase,sig_clone,6.1248,1035.6
+phase,env_build,27.0791,1059.9
+phase,return_prov,546.2610,1060.7
+phase,comptime_bodies,12.0987,1060.7
+phase,decl_check,77.8858,1060.9
+phase,type_check,826.7403,1071.3
+phase,dedup_barrier,6.2976,1071.3
+phase,stream_extract,0.3203,1071.3
+phase,simd_patch,0.3470,1071.3
+phase,codegen,253.1872,1246.3
+phase,  codegen:lower,49.4550,1072.1
+phase,  codegen:setup,27.1095,1098.4
+phase,  codegen:emit,110.3623,1196.5
+phase,teardown,36.4474,1248.8
+phase,mlir_parse,2289.0030,1778.0
+phase,mlir_verify,126.6348,1778.0
+phase,mlir_passes,0.0078,1778.0
+phase,mlir_print,1615.5404,1784.1

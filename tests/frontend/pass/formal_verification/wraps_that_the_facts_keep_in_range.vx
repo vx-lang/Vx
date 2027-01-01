@@ -1,0 +1,48 @@
+//===- wraps_that_the_facts_keep_in_range.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 2000
+// CHECK: 15
+//
+// An `i32` operation wraps, so the prover writes `16 * c + 5` with a `mod`, and the solver spends
+// most of its steps on such wraps. The `requires` of `fill` keeps `c` below 16, so no index of it
+// wraps. The prover replaces each wrap that the facts keep in range by its operand before it
+// asks the solver. The proof of `fill` then needs a few hundred steps. With each wrap, the
+// solver gave up on it.
+
+import core::iter;
+
+// Writes 0 to 15 into chunk `c` of `f`.
+fn fill(f : &mut Tensor<i16, [256]>, c : i32) -> void
+requires 0i32 <= c && c < 16i32
+ensures range(0, 16).all(| k : i64 | f[(16 * c + (k as i32)) as usize] == k as i16) {
+  f[16 * c + 0] = 0i16;
+  f[16 * c + 1] = 1i16;
+  f[16 * c + 2] = 2i16;
+  f[16 * c + 3] = 3i16;
+  f[16 * c + 4] = 4i16;
+  f[16 * c + 5] = 5i16;
+  f[16 * c + 6] = 6i16;
+  f[16 * c + 7] = 7i16;
+  f[16 * c + 8] = 8i16;
+  f[16 * c + 9] = 9i16;
+  f[16 * c + 10] = 10i16;
+  f[16 * c + 11] = 11i16;
+  f[16 * c + 12] = 12i16;
+  f[16 * c + 13] = 13i16;
+  f[16 * c + 14] = 14i16;
+  f[16 * c + 15] = 15i16;
+  return;
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  fill(&mut f, 3i32);
+  println!("{}", f[63]);
+  return 0;
+}

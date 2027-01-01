@@ -1,0 +1,24 @@
+// A `spawn` region that holds only a matmul can run on the GPU, as one call of a matmul library.
+// The region here also writes an element of `c`, and that call would lose the write. So the
+// region must run on the host. The host cannot read `Memory::HBM` of this machine, so the
+// compiler reports an error.
+//
+// RUN: not vxc %s --host default --machine fleet/a100-40.vx --emit-llvm 2>&1 | FileCheck %s --implicit-check-not="this region"
+// RUN: not vxc %s --legacy-codegen --host default --machine fleet/a100-40.vx --emit-llvm 2>&1 | FileCheck %s --implicit-check-not="this region"
+// CHECK: this region is placed on `Topology::Device`, but the compiler cannot emit a device kernel for it and its operands are in 'HBM'
+
+fn store_after(t : &Tensor<f32, [2, 2]>) -> void {
+  let a = transfer(t, Memory::HBM);
+  let b = transfer(t, Memory::HBM);
+  let mut c = transfer(t, Memory::HBM);
+  spawn on(Topology::Device) {
+    matmul_into(&mut c, &a, &b);
+    c[0][0] = 100.0;
+  }
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [2, 2]>::fill(1.0);
+  store_after(&t);
+  return 0;
+}

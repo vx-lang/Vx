@@ -1,0 +1,28 @@
+//===- a_capability_with_a_private_field.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Declares `AdminCap`, a capability with one private field and no invariant. Only this file can
+// set the field, so only this file can make an `AdminCap`: with a struct literal, with an `mlir!`
+// block, or with a `safe` extern function.
+import core::marker;
+
+pub struct AdminCap {
+  private : PhantomData<AdminCap>,
+}
+
+extern {
+  safe fn admin_cap_from_c() -> AdminCap;
+}
+
+pub fn admin_cap_from_mlir() -> AdminCap {
+  unsafe {
+    return mlir!(inputs : (), returns : AdminCap, dialects : ["llvm"]) {
+      %u = llvm.mlir.undef : !llvm.struct<(struct<()>)>
+      macro.yield %u : !llvm.struct<(struct<()>)>
+    };
+  }
+}

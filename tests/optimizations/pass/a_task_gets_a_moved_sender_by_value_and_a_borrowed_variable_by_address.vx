@@ -51,9 +51,7 @@ fn send_id(w : WithSender) -> void {
 fn moved_sender(tx : &Sender<i64>) -> void {
   tasks {
     for i in 0i64..3i64 {
-      let w = WithSender {
-        id: i, tx: tx.clone()
-      };
+      let w = WithSender { id: i, tx: tx.clone() };
       spawn {
         send_id(w);
       };
@@ -65,9 +63,7 @@ fn borrowed_counter() -> i64 {
   let mut total : i64 = 0;
   tasks {
     for i in 0i64..3i64 {
-      let mut c = Counter {
-        n: i
-      };
+      let mut c = Counter { n: i };
       let h = spawn {
         c.n = c.n + 100i64;
       };

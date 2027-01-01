@@ -185,7 +185,7 @@ impl<'a> TypeChecker<'a> {
     /// `transfer` yields, and what `Memory::` on a declaration writes), the older
     /// `Pinned` wrapper, or a `Ref` annotated with a space. Anything else is unplaced
     /// and contributes nothing.
-    fn placed_space(&self, ty: &Type) -> Option<MemorySpace> {
+    pub(crate) fn placed_space(&self, ty: &Type) -> Option<MemorySpace> {
         // The placement names the space outright, which is the case this stage wants:
         // it is carried by the type rather than guessed from a topology, so kernel-local
         // scratch -- which carries none -- still contributes nothing.
@@ -231,7 +231,7 @@ impl<'a> TypeChecker<'a> {
         let mut out = PlacedMap::new();
         // Outermost first, so an inner scope's binding overwrites (shadows) an outer one.
         for scope in self.scopes.iter() {
-            for (name, (ty, _)) in scope {
+            for (name, crate::hir::env::ScopeVar { ty: (ty, _), .. }) in scope.iter() {
                 let Some(space) = self.placed_space(ty) else {
                     // Shadowed by an UNPLACED binding of the same name: the outer placed
                     // entry must go, or an access here would be attributed to a space this
@@ -451,7 +451,7 @@ impl<'a> TypeChecker<'a> {
     /// A sibling of `static_trip_count` rather than a reuse of it: that one folds
     /// `raw::extent(src|dst)` against a lowering's two declared tile parameters, which do not
     /// exist here. An empty or reversed range runs zero times.
-    fn region_trip_count(&self, iterable: &Expr) -> Option<u64> {
+    pub(crate) fn region_trip_count(&self, iterable: &Expr) -> Option<u64> {
         let Expr::Range(r) = iterable else {
             return None;
         };
@@ -585,9 +585,16 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 });
                             }
+                            // The walk can read the region before its check, when the `let` is in
+                            // no scope yet, so the lookup does not assert.
+                            let this = IdentifierExpr {
+                                local: l.local,
+                                name: l.name.clone(),
+                                span: l.span,
+                            };
                             if top_level {
-                                match self.lookup(l.name.as_ref()) {
-                                    Some((ty, _)) => match self.placed_space(ty) {
+                                match self.type_of_local(&this) {
+                                    Some(ty) => match self.placed_space(ty) {
                                         Some(space) => {
                                             let ty = ty.clone();
                                             Some(match self.region_elem_bytes(&ty) {
@@ -751,8 +758,8 @@ impl<'a> TypeChecker<'a> {
                     Some(Ok((_, elem))) => Ok(elem),
                     // The source could not be sized, so neither can the destination.
                     Some(Err(why)) => Err(why),
-                    None => match self.lookup(id.name.as_ref()) {
-                        Some((ty, _)) => self.region_elem_bytes(ty),
+                    None => match self.type_of_local(id) {
+                        Some(ty) => self.region_elem_bytes(ty),
                         None => Err("a tile staged inside the region comes from a value whose \
                                      type this counter cannot see, so its bytes cannot be sized"
                             .to_string()),
@@ -1189,7 +1196,7 @@ impl<'a> TypeChecker<'a> {
                     return None;
                 }
                 let _ = outer; // placement of the ROOT is not the question; its type is
-                self.lookup(id.name.as_ref()).map(|(t, _)| t.clone())
+                self.type_of_local(id).cloned()
             }
             _ => None,
         }

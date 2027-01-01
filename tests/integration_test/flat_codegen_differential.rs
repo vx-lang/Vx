@@ -246,6 +246,7 @@ fn flat_llvm(src: &str) -> Option<String> {
         &[],
         vxc::config::Schedule::Parallel,
         false,
+        false,
     )
     .ok()?;
 
@@ -346,6 +347,7 @@ fn flat_module_mlir(src: &str) -> Option<String> {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .map_err(|e| eprintln!("flat path failed to emit: {e:?}"))
@@ -2111,14 +2113,14 @@ fn flat_matches_ast_reborrow_of_a_raw_pointer() {
 
 #[test]
 fn flat_prints_a_string_value() {
-    // A `String` value prints its C string through `vx_print_str`. Flat-only: the AST path types
-    // a print argument by its MLIR spelling and has no case for the struct.
+    // A `String` value prints the `data` and `len` fields of its `bytes` through
+    // `vx_print_bytes`. `len` is 3, so the `x` after `hi|` is not printed. Flat-only: this
+    // program declares its own small `String` and does not import `std::string`.
     let flat = flat_llvm(
-        "extern \"C\" { fn vx_string_from_c_str(c_str : *const i8) -> *mut i8; \
-           fn vx_string_as_c_str(ptr : *mut i8) -> *const i8; \
-           fn vx_string_free_c_str(ptr : *const i8) -> i32; }\n\
-         struct String { ptr : *mut i8 }\n\
-         fn main() -> i32 { let s = String { ptr : unsafe { vx_string_from_c_str(\"hi|\") } }; \
+        "extern \"C\" { fn vx_print_bytes(ptr : *const i8, len : i32) -> i32; }\n\
+         struct Bytes { data : *const i8, len : i32, capacity : i32 }\n\
+         struct String { bytes : Bytes }\n\
+         fn main() -> i32 { let s = String { bytes : Bytes { data : \"hi|x\", len : 3, capacity : 0 } }; \
            print!(s); println!(\"\"); return 0; }",
     )
     .expect("flat path lowers this printing program");
@@ -2783,6 +2785,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .expect("double's body came from the .vxlib artifact")
         .clone();
     let synth = Function {
+        locals: Vec::new(),
         is_unsafe: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,
@@ -2841,6 +2844,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         &[],
         &[],
         vxc::config::Schedule::Parallel,
+        false,
         false,
     )
     .expect("flat codegen emits the linked module");
@@ -3596,7 +3600,7 @@ fn driver_import_uses_a_struct_from_a_vxlib() {
     );
     std::fs::write(
         &lib,
-        "pub struct Point { x : i32, y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
+        "pub struct Point { pub x : i32, pub y : i32 }\npub fn origin() -> Point { return Point { x : 7, y : 9 }; }\n",
     )
     .unwrap();
     std::fs::write(
@@ -3651,7 +3655,7 @@ fn driver_import_constructs_a_struct_from_a_vxlib() {
         dir.join("ctorapp.vx"),
         dir.join("shapes.vxlib"),
     );
-    std::fs::write(&lib, "pub struct Point { x : i32, y : i32 }\n").unwrap();
+    std::fs::write(&lib, "pub struct Point { pub x : i32, pub y : i32 }\n").unwrap();
     std::fs::write(
         &app,
         "import shapes;\nfn main() -> i32 { let p = Point { x : 5, y : 9 }; return p.x; }\n",

@@ -1,0 +1,39 @@
+//===- a_view_of_a_pointer_from_question_mark_has_the_pointer_element_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `address(v)?` gives a `*const u8`, so `tensor_view_1d(p, 4)` is a view of `u8`. The type of
+// `p` comes only from the `Ok` type of the `Result`. Nothing in `first` indexes the view.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 7
+
+import core::result;
+import std::vec;
+
+fn address(v : &Vec<u8>) -> Result<*const u8, i32> {
+  return Result<*const u8, i32>::Ok(v.as_ptr());
+}
+
+fn head(t : &Tensor<u8, [?]>) -> u8 {
+  return t[0];
+}
+
+fn first(v : &Vec<u8>) -> Result<u8, i32> {
+  let p = address(v)?;
+  let t = unsafe { tensor_view_1d(p, 4) };
+  return Result<u8, i32>::Ok(head(&t));
+}
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::new();
+  let _a = v.push(7u8);
+  let _b = v.push(8u8);
+  let _c = v.push(9u8);
+  let _d = v.push(10u8);
+  println!("{}", first(&v).unwrap());
+  return 0;
+}

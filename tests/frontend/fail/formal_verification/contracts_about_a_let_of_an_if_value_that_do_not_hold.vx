@@ -1,0 +1,57 @@
+// After `let v = if c { x } else { y };`, the prover knows that `v` is the value of one of the
+// branches. Each `ensures` below does not hold, and the prover must refuse it.
+// `contracts_about_a_let_of_an_if_value.vx` has the proofs that hold.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Warning[W1005] {{.*}} `v` is already a parameter of this function
+// CHECK: Error[E8001] {{.*}} Function '_the_value_of_the_other_branch' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_condition_with_a_bool' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_branch_with_a_let' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_value_that_names_the_new_variable' cannot prove postcondition
+
+// When `x < 3`, `v` is 1.
+fn _the_value_of_the_other_branch(x : i64) -> i64
+ensures x >= 3 || return == 2 {
+  let v = if x < 3 { 1i64 } else { 2i64 };
+  return v;
+}
+
+// Only `a[0]` is 1. When `k` is false, `r` is `c`.
+fn _a_tensor(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>, k : bool) -> i64
+requires a[0] == 1
+ensures return == 1 {
+  let r = if k { a } else { c };
+  return r[0];
+}
+
+// When `k` is false and `x < 3`, the `else` branch runs and `v` is 2. The prover cannot read the
+// `bool` `k`, so it must not use `x < 3` alone as the condition of the first branch.
+fn _a_condition_with_a_bool(x : i64, k : bool) -> i64
+ensures x >= 3 || return == 1 {
+  let v = if k && x < 3 { 1i64 } else { 2i64 };
+  return v;
+}
+
+// In the first branch, `v` is 5, the value of the new `x`.
+fn _a_branch_with_a_let(x : i64, k : bool) -> i64
+ensures return == x {
+  let v = if k {
+    let x = 5i64;
+    x
+  } else {
+    x
+  };
+  return v;
+}
+
+// The `v` in the first branch is the parameter `v`, so the new `v` is not always 2.
+fn _a_value_that_names_the_new_variable(v : i64, k : bool) -> i64
+ensures return == 2 {
+  let v = if k { v + 1 } else { 2i64 };
+  return v;
+}
+
+fn main() -> i32 {
+  return 0;
+}

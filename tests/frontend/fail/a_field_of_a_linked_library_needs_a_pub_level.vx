@@ -1,0 +1,49 @@
+//===- a_field_of_a_linked_library_needs_a_pub_level.vx -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program that links a library through its `.vxlib` is another package. So it can read a field
+// of the library only when the level to read is `pub`, and change it only when the level to
+// change is `pub`. This holds for `--link-interface` and for an `import` of the `.vxlib`. A
+// program that uses the fields only that way runs: 10 + 2 + 3.
+//
+// RUN: mkdir -p %t.d/src
+// RUN: printf 'pub struct Stream {\n  pub open : i32,\n  pub get len : i32,\n  pub get pkg set cursor : i32,\n  pkg buf : i32,\n  secret : i32,\n}\n\npub fn make() -> Stream {\n  return Stream { open : 1, len : 2, cursor : 3, buf : 4, secret : 5 };\n}\n' > %t.d/src/lib.vx
+// RUN: vxc %t.d/src/lib.vx --action emit-interface -o %t.d/lib.vxlib
+// RUN: not vxc --link-interface %t.d/lib.vxlib %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: printf 'import lib;\n\nfn main() -> i32 {\n  let s = make();\n  return s.buf;\n}\n' > %t.d/app_import.vx
+// RUN: not vxc %t.d/app_import.vx --std-path %t.d 2>&1 | FileCheck %s --check-prefix=IMPORT --implicit-check-not=Error
+// RUN: printf 'fn main() -> i32 {\n  let mut s = make();\n  s.open = 10;\n  return s.open + s.len + s.cursor;\n}\n' > %t.d/app_open.vx
+// RUN: not vxc --link-interface %t.d/lib.vxlib %t.d/app_open.vx --run 2>&1 | FileCheck %s --check-prefix=OPEN --implicit-check-not=Error
+
+fn main() -> i32 {
+  let mut s = make();
+  s.open = 7;
+  let a = s.len;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:5: this assignment changes the field `len` of `Stream`. The field is `pub get` in `lib.vx` of a library that this program links, so only that library can change it
+  s.len = 9;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:19: this `&mut` can change the field `len` of `Stream`
+  let _r = &mut s.len;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:5: this assignment changes the field `cursor` of `Stream`. The field is `pub get pkg set` in `lib.vx`
+  s.cursor = 4;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:13: the field `buf` of `Stream` is `pkg` in `lib.vx` of a library that this program links, so only that library can use it. Write `pub get pkg set buf` there, so that other packages can read it
+  let b = s.buf;
+  // A field that the program cannot read gets only that error, and none for the change.
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:5: the field `secret` of `Stream` is private in `lib.vx`
+  s.secret = 1;
+  // CHECK: Error[E5007] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal sets the field `len` of `Stream`
+  let t = Stream {
+    open : 1,
+    len : 2,
+    cursor : 3,
+    buf : 4,
+    secret : 5
+  };
+  return a + b + s.open + t.open;
+}
+
+// IMPORT: Error[E5007] at {{.*}}app_import.vx:5:12: the field `buf` of `Stream` is `pkg` in `lib.vx`
+// OPEN: Program exited with non-zero code: 15

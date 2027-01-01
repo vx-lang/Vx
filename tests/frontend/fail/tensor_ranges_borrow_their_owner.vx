@@ -7,28 +7,26 @@
 //===----------------------------------------------------------------------===//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
-// `q[0..2]` is rows 0 and 1 of `q`. Like a single row `q[1]`, it is a view of `q`, not a
-// copy, so it borrows `q`. Each function below breaks one rule of that borrow.
+// The view `q[0..2]` borrows rows 0 and 1 of `q`.
 
-// The tensor is written while its range is still used. Row 3 is not in the range, but it is
-// refused too: the checker does not compare the two ends.
+// A write to row 1 conflicts with the shared view.
 fn owner_written() -> f32 {
   let mut q = Tensor<f32, [4, 2]>::new();
   let r = q[0..2];
-  q[3][0] = 5.0;
+  q[1][0] = 5.0;
   return r[0][0];
 }
 
-// The tensor is read while a range that can write it is still used.
+// A read of row 1 conflicts with the mutable view.
 fn owner_read() -> f32 {
   let mut q = Tensor<f32, [4, 2]>::new();
   let mut r = q[0..2];
-  let x = q[3][0];
+  let x = q[1][0];
   r[0][0] = 5.0;
   return x + r[0][0];
 }
 
-// A range that can write is taken from a tensor that is not `mut`.
+// A mutable view needs a mutable tensor.
 fn range_of_read_only() -> f32 {
   let q = Tensor<f32, [4, 2]>::new();
   let mut r = q[0..2];
@@ -36,7 +34,7 @@ fn range_of_read_only() -> f32 {
   return r[0][0];
 }
 
-// A row of a range is a view of `q` too: it is any row of `q`, here row 2.
+// Row 1 of `q[1..3]` borrows row 2 of `q`.
 fn row_of_a_range() -> f32 {
   let mut q = Tensor<f32, [4, 3]>::new();
   let r = q[1..3];
@@ -49,7 +47,7 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E4009] at {{.*}}tensor_ranges_borrow_their_owner.vx:18:7: `q[3][0]` is assigned while it is borrowed
-// CHECK: Error[E4002] at {{.*}}tensor_ranges_borrow_their_owner.vx:26:11: Cannot access 'q' because it is mutably borrowed.
-// CHECK: Error[E4010] at {{.*}}tensor_ranges_borrow_their_owner.vx:34:3: `q` is not declared `mut`, so a view of it cannot be declared `mut`
-// CHECK: Error[E4009] at {{.*}}tensor_ranges_borrow_their_owner.vx:44:7: `q[2][2]` is assigned while it is borrowed
+// CHECK: Error[E4009] at {{.*}}tensor_ranges_borrow_their_owner.vx:16:7: `q[1][0]` is assigned while it is borrowed
+// CHECK: Error[E4002] at {{.*}}tensor_ranges_borrow_their_owner.vx:24:11: Cannot access 'q' because it is mutably borrowed.
+// CHECK: Error[E4010] at {{.*}}tensor_ranges_borrow_their_owner.vx:32:3: `q` is not declared `mut`, so a view of it cannot be declared `mut`
+// CHECK: Error[E4009] at {{.*}}tensor_ranges_borrow_their_owner.vx:42:7: `q[2][2]` is assigned while it is borrowed

@@ -1,0 +1,43 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E4006] {{.*}}:15:{{.*}}`as_mut_ptr` takes `&mut self`, and this calls it through a shared reference (`&`)
+// CHECK: Error[E4006] {{.*}}:21:{{.*}}assigns to memory through `p`, a `*const` pointer
+// CHECK: Error[E4010] {{.*}}:26:{{.*}}`v` is not declared `mut`, so `as_mut_ptr`, which takes `&mut self`, cannot change it
+//
+// `as_ptr` takes `&self` and gives a `*const T` to the elements of a `Vec`. `as_mut_ptr` takes
+// `&mut self` and gives a `*mut T`. So a function with only a `&Vec` can read the elements through
+// a raw pointer, and it cannot write to them. The first three functions are errors, and the last
+// two are correct.
+
+import std::vec;
+
+fn _a_write_through_a_shared_borrow(v : &Vec<i64>) -> void {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+}
+
+fn _a_write_through_as_ptr(v : &Vec<i64>) -> void {
+  let p = v.as_ptr();
+  unsafe { *p = 7i64; }
+}
+
+fn _a_vec_that_is_not_mut() -> void {
+  let v = Vec<i64>::new();
+  let _p = v.as_mut_ptr();
+}
+
+fn _a_read_through_a_shared_borrow(v : &Vec<i64>) -> i64
+requires 0i32 < v.len() {
+  let p = v.as_ptr();
+  return unsafe { *p };
+}
+
+fn _a_write_through_a_mut_borrow(v : &mut Vec<i64>) -> void
+requires 0i32 < v.len() {
+  let p = v.as_mut_ptr();
+  unsafe { *p = 7i64; }
+}
+
+fn main() -> i32 {
+  return 0;
+}

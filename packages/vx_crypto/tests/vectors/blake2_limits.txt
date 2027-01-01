@@ -1,0 +1,10 @@
+# Counter-limit test vectors for BLAKE2s past 2^32 bytes (4 GiB).
+# packages/vx_crypto/tests/vectors/blake2.py --limits made this file.
+# Oracle: Python 3.14.4 hashlib.blake2s (reference C implementation).
+# Piece rule: byte k of each 1 MiB piece (0 <= k < 1048576) is (k * 131 + 7) & 255;
+# the tail is the first <tail> bytes of the same piece.
+# Format: C <number> <size> <key> <pieces> <tail> <expected>. Bytes are hex, "-" is empty.
+# unkeyed 2^32 bytes (4096 x 1 MiB): counter wraps in finish.
+C 1 32 - 4096 0 71553da36d482bb95db615ea2cf1389bc706af2de0557c936adbb95455aa6d49
+# keyed 2^32 + 65 bytes (4096 x 1 MiB + 65): counter wraps in update / update_secret.
+C 2 32 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 4096 65 4063a60b476bc9f4133dad23fd3f2e3dea61f7e25e0883d338a2d5f6ab96473d

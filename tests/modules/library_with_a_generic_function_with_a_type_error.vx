@@ -14,8 +14,6 @@ pub struct Point {
 
 // `Point` has no field `y`.
 pub fn first<T>(v : T) -> i64 {
-  let p = Point {
-    x : 1i64
-  };
+  let p = Point { x : 1i64 };
   return p.y;
 }

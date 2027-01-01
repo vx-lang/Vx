@@ -48,6 +48,14 @@ models, or a pointer clause: `valid`, `initialized` or `!overlaps`. It calls no 
 names no constant. `self` is an error in an invariant. The parser reads each field `len` as
 `self.len`, so the checker sees the value of the type as `self`.
 
+An invariant can also name an integer const parameter of the struct. Each value gets the parameter
+from its type. In `struct Coeff<const B : i32> { v : i32, invariant -B < v && v < B }`, a
+`Coeff<3329>` holds a number between -3329 and 3329. A generic function is checked once for each
+`B` that a call uses, so a `Coeff<B + 3329>` result is proved for each of these values. The
+prover uses a type argument only when it computes to a number. A name in an argument, such as `N`
+in `Coeff<N + 1>`, can mean a different value in each function. So such a type gets its own
+unknown `B`, named after the type, as `B of Coeff<N + 1>`.
+
 The rules of the syntax:
 
 - A field after an invariant is an error.

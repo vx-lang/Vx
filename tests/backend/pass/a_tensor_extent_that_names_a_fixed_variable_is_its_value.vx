@@ -1,0 +1,48 @@
+//===- a_tensor_extent_that_names_a_fixed_variable_is_its_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor type can name a variable as an extent: `Tensor<i32, [k]>`. When `k` is not `mut`, no
+// later `let` hides it, and its value is known, the extent is that value. So after `let k = 4`,
+// a value of type `[k]` fits where `[4]` is declared, and the other way.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}7 7 7 7{{$}}
+
+fn same<const N : i32>(t : Tensor<i32, [N]>) -> Tensor<i32, [N]> {
+  return t;
+}
+
+fn through_a_generic_call() -> i32 {
+  let k = 4;
+  let v = Tensor<i32, [k]>::fill(7);
+  let w : Tensor<i32, [k]> = same(v);
+  return w[3];
+}
+
+fn a_number_where_the_variable_is_declared() -> i32 {
+  let k = 4;
+  let a : Tensor<i32, [k]> = Tensor<i32, [4]>::fill(7);
+  return a[3];
+}
+
+fn the_variable_where_a_number_is_declared() -> i32 {
+  let k = 4;
+  let b : Tensor<i32, [4]> = Tensor<i32, [k]>::fill(7);
+  return b[3];
+}
+
+fn arithmetic_on_the_variable() -> i32 {
+  let k = 4;
+  let c : Tensor<i32, [k * 2]> = Tensor<i32, [8]>::fill(7);
+  return c[7];
+}
+
+fn main() -> i32 {
+  println!("{} {} {} {}", through_a_generic_call(), a_number_where_the_variable_is_declared(), the_variable_where_a_number_is_declared(), arithmetic_on_the_variable());
+  return 0;
+}

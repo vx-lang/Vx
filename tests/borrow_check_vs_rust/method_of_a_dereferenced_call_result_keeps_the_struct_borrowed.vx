@@ -1,0 +1,27 @@
+// `(*id(&s)).get_a()` calls `get_a` on the struct that `id(&s)` points at, so `r` points into `s`.
+// The program then assigns `s.a` while `r` is in use.
+//
+// RUST: E0506
+// VX: E4009
+struct S {
+  a : i64,
+  b : i64,
+}
+
+impl S {
+  fn get_a(self : &S) -> &i64 {
+    return &self.a;
+  }
+}
+
+fn id(s : &S) -> &S {
+  return s;
+}
+
+fn main() -> i32 {
+  let mut s = S { a : 1i64, b : 2i64 };
+  let r = (*id(&s)).get_a();
+  s.a = 5i64;
+  println!("{}", *r);
+  return 0;
+}

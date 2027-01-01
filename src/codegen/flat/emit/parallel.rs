@@ -367,6 +367,7 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             if let Some(m) = self.mem_of.get(r).cloned().flatten() {
                 self.mem_of[idx] = Some(m);
+                self.off_grid[idx] = self.off_grid[r];
             } else if gid.is_none() && self.ptr_of.get(r).copied().unwrap_or(false) {
                 self.ptr_of[idx] = true;
                 self.etypes[idx] = self.elem_at(ins.operand1.0);

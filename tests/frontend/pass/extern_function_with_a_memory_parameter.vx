@@ -13,7 +13,7 @@
 // to it then waits for the GPU first.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
-// CHECK-COUNT-1: func.func private @vendor_copy(!llvm.ptr, !llvm.ptr, i64) attributes {vx.gets_device_pointer}{{$}}
+// CHECK-COUNT-1: func.func private @vendor_copy(!llvm.ptr, !llvm.ptr, i64) attributes {vx.c_abi, vx.gets_device_pointer}{{$}}
 // CHECK-NOT: func.func private @vendor_copy
 // CHECK-COUNT-2: call @vendor_copy({{.*}}) : (!llvm.ptr, !llvm.ptr, i64) -> ()
 

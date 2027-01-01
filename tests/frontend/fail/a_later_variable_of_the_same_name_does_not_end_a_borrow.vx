@@ -1,0 +1,60 @@
+//===- a_later_variable_of_the_same_name_does_not_end_a_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A later loop variable, `match` pattern name or closure parameter with the name of a reference
+// is another variable. The reference keeps its borrow while the code after them reads it, so
+// `v.push` is an error.
+
+import std::vec;
+
+// CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+5]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+fn a_loop_variable() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  v.push(2i64);
+  let mut s = 0i64;
+  for r in 0i64..3i64 {
+    s = s + r;
+  }
+  return *r + s;
+}
+
+// CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+5]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+fn a_match_pattern_name(o : Option<i64>) -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  v.push(2i64);
+  let b = match o {
+    Option::Some(r) => {
+      r
+    },
+    Option::None => {
+      0i64
+    },
+  };
+  return *r + b;
+}
+
+// CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+5]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+fn a_closure_parameter() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let r = v.get_ref(0);
+  v.push(2i64);
+  let add = |r : i64| r + 1i64;
+  return *r + add(1i64);
+}
+
+// CHECK: 3 error(s)
+
+fn main() -> i32 {
+  return 0;
+}

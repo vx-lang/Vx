@@ -1,14 +1,13 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: Error[E8001] {{.*}} Function '_reads_at_two_indices' cannot prove postcondition
-// CHECK: Error[E8001] {{.*}} Function '_a_read_before_and_after_a_push' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_read_before_and_after_a_write' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_a_byte_can_be_255' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_an_index_past_the_range' cannot prove postcondition
 //
 // The prover knows no more about the elements of a `Vec` than about the elements of a tensor. A
-// change of the `Vec` ends what it knew about each element. Each `ensures` below asks for more, so
-// the prover refuses it.
+// write of an element changes what it knew about that element. Each `ensures` below asks for
+// more, so the prover refuses it.
 
 import core::convert;
 import core::iter;
@@ -18,17 +17,6 @@ fn _reads_at_two_indices(v : &Vec<i64>, i : i32, j : i32) -> i32
 requires 0i32 <= i && i < v.len() && 0i32 <= j && j < v.len()
 ensures return == 1i32 {
   if v[i] == v[j] {
-    return 1i32;
-  }
-  return 0i32;
-}
-
-fn _a_read_before_and_after_a_push(v : &mut Vec<i64>) -> i32
-requires 0i32 < v.len()
-ensures return == 1i32 {
-  let a = v[0];
-  v.push(1i64);
-  if a == v[0] {
     return 1i32;
   }
   return 0i32;

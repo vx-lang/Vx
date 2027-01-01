@@ -1,0 +1,31 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// In an `unsafe` block, a cast from a `*const` pointer to a `*mut` pointer compiles, and the
+// write through it reaches the memory. Such a block needs `unsafe`, so it gets no warning that
+// the block can go. A cast to a `*const` pointer, or from a `*mut` pointer, needs no `unsafe`.
+
+fn main() -> i32 {
+  let mut x = 5i64;
+  let m : *mut i64 = &mut x;
+  let c = m as *const i64;
+  let back = unsafe { c as *mut i64 };
+  unsafe { *back = 7; }
+  // CHECK: 7
+  println!("{}", unsafe { *c });
+
+  let same = m as *mut i64;
+  unsafe { *same = 8; }
+  // CHECK-NEXT: 8
+  println!("{}", unsafe { *c });
+
+  let mut b = 1u8;
+  let bytes : *mut u8 = &mut b;
+  let signed = bytes as *const i8;
+  let unsigned = signed as *const u8;
+  let writable = unsafe { signed as *mut u8 };
+  unsafe { *writable = 6u8; }
+  // CHECK-NEXT: 6
+  println!("{}", unsafe { *unsigned });
+  return 0;
+}

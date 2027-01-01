@@ -9,7 +9,7 @@
 
 // An outer mutable-reference alias still reaches outer storage. An unknown index must therefore
 // retain the possible write rather than allowing the final constant to fold.
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   let mut values : Tensor<i32, [2]> = [ 1i32, 2i32 ];
   let p = &mut values;
   // CHECK: Error[E3033]{{.*}}writes to 'p'
@@ -18,4 +18,9 @@ fn main(n : i32) -> i32 {
     1i32
   };
   return value;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

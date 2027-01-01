@@ -183,60 +183,46 @@ fn contradiction(clauses: &[Clause]) -> Option<(Clause, Clause)> {
 }
 
 /// `e` with each parameter name in `names` replaced: a trait's clause written with an impl's
-/// names. A clause uses names, `!`, `*`, calls, fields and operators.
+/// names. A closure parameter, as in `range(0, n).all(| i : i64 | t[i] > 0)`, hides a name of
+/// its own spelling.
 pub(crate) fn rename_params(
     e: &Expr,
     names: &std::collections::HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
 ) -> Expr {
-    let sub = |x: &Expr| Box::new(rename_params(x, names));
-    match e {
-        Expr::Identifier(id) => match names.get(&id.name) {
-            Some(to) => Expr::Identifier(crate::syntax::IdentifierExpr {
-                name: to.clone(),
-                span: id.span,
-            }),
-            None => e.clone(),
-        },
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
+    let mut e = e.clone();
+    rename_in(&mut e, names);
+    e
+}
+
+fn rename_in(
+    e: &mut Expr,
+    names: &std::collections::HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
+) {
+    crate::syntax::visit_expr_mut_pruned(e, &mut |e| match e {
+        Expr::Identifier(id) => {
+            if let Some(to) = names.get(&id.name) {
+                id.name = to.clone();
+                id.local = None;
+            }
+            false
         }
-        Expr::Dereference(d) => {
-            let mut d = d.clone();
-            d.expr = sub(&d.expr);
-            Expr::Dereference(d)
+        Expr::Closure(c) => {
+            let mut inner = names.clone();
+            for (p, _) in &mut c.params {
+                inner.remove(p);
+                // A parameter with the spelling of a new name would hide that name, so it gets
+                // a name that no variable can have.
+                if names.values().any(|to| to == p) {
+                    let fresh: crate::symbol::Symbol = format!("{p}$").into();
+                    inner.insert(p.clone(), fresh.clone());
+                    *p = fresh;
+                }
+            }
+            rename_in(&mut c.body, &inner);
+            false
         }
-        Expr::FunctionCall(fc) => {
-            let mut fc = fc.clone();
-            fc.args = fc.args.iter().map(|a| rename_params(a, names)).collect();
-            Expr::FunctionCall(fc)
-        }
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::MemberAccess(m) => {
-            let mut m = m.clone();
-            m.base = sub(&m.base);
-            Expr::MemberAccess(m)
-        }
-        _ => e.clone(),
-    }
+        _ => true,
+    });
 }
 
 /// The parameters that `f` says `!keeps` for, as bits. A call stores no argument for them.
@@ -597,5 +583,71 @@ impl<'a> TypeChecker<'a> {
             message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol::Symbol;
+    use std::collections::HashMap;
+
+    /// The `ensures` of `fn f(t : &Tensor<i32, [4]>, i : usize, n : i64) -> i64 ensures clause`.
+    fn clause(clause: &str) -> Expr {
+        let src = format!(
+            "fn f(t : &Tensor<i32, [4]>, i : usize, n : i64) -> i64 ensures {clause} {{ return 0; }}"
+        );
+        let tokens = crate::lexer::Lexer::new(&src).tokenize();
+        let program = crate::parser::Parser::new(&tokens, &src)
+            .parse()
+            .expect("parses");
+        program.functions[0].ensures[0].clone()
+    }
+
+    /// The names in `e` in the order they are written. A closure gives `|p|` for each parameter.
+    fn names(e: &Expr) -> Vec<String> {
+        let mut out = Vec::new();
+        crate::syntax::visit_expr(e, &mut |e| match e {
+            Expr::Identifier(id) => out.push(id.name.to_string()),
+            Expr::Closure(c) => out.extend(c.params.iter().map(|(p, _)| format!("|{p}|"))),
+            _ => {}
+        });
+        out
+    }
+
+    fn renames(pairs: &[(&str, &str)]) -> HashMap<Symbol, Symbol> {
+        pairs
+            .iter()
+            .map(|(a, b)| (Symbol::from(*a), Symbol::from(*b)))
+            .collect()
+    }
+
+    #[test]
+    fn a_trait_clause_gets_the_names_of_the_impl_everywhere() {
+        let names_of_impl = renames(&[("t", "u"), ("i", "j"), ("n", "m")]);
+        for (written, expected) in [
+            ("return == t[i] as i64", &["return", "u", "j"][..]),
+            ("return == -n + t.len()", &["return", "m", "u"][..]),
+            ("return == t[0..i].len()", &["return", "u", "j"][..]),
+        ] {
+            let renamed = rename_params(&clause(written), &names_of_impl);
+            assert_eq!(names(&renamed), expected, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_closure_parameter_keeps_its_own_name() {
+        // The closure's `i` hides the parameter `i`.
+        let renamed = rename_params(
+            &clause("range(0, n).all(| i : i64 | t[i as usize] > n)"),
+            &renames(&[("t", "u"), ("i", "j"), ("n", "m")]),
+        );
+        assert_eq!(names(&renamed), ["m", "|i|", "u", "i", "m"]);
+        // The closure's `j` would hide the new name of `n`, so it gets another name.
+        let renamed = rename_params(
+            &clause("range(0, 4).all(| j : i64 | t[j as usize] == n)"),
+            &renames(&[("t", "u"), ("n", "j")]),
+        );
+        assert_eq!(names(&renamed), ["|j$|", "u", "j$", "j"]);
     }
 }

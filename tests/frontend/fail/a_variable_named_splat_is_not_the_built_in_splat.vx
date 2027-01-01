@@ -1,0 +1,46 @@
+//===- a_variable_named_splat_is_not_the_built_in_splat.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The compiler knows that each lane of the built-in `splat(x)` is `x`. A parameter or a variable
+// named `splat` is not the built-in, so `v[0]` can be any number, and `need_five(v[0])` gets
+// E8006. With the built-in `splat`, there is no error.
+
+fn need_five(x : u32) -> u32
+requires x == 5u32
+{
+  return x;
+}
+
+fn ten(x : u32) -> <4 x u32> {
+  let v : <4 x u32> = splat(x + 5u32);
+  return v;
+}
+
+fn the_built_in() -> u32 {
+  let v : <4 x u32> = splat(5u32);
+  return need_five(v[0]);
+}
+
+fn a_parameter(splat : fn(u32) -> <4 x u32>) -> u32 {
+  let v = splat(5u32);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_five' may not meet its precondition `x == 5`
+  return need_five(v[0]);
+}
+
+fn a_variable() -> u32 {
+  let splat : fn(u32) -> <4 x u32> = ten;
+  let v = splat(5u32);
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'need_five' may not meet its precondition `x == 5`
+  return need_five(v[0]);
+}
+
+fn main() -> i32 {
+  println!("{} {} {}", the_built_in(), a_parameter(ten), a_variable());
+  return 0;
+}

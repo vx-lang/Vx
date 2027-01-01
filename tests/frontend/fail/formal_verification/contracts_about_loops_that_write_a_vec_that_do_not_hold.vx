@@ -1,0 +1,71 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each pass of a loop starts with the facts that hold at the start of every pass. A pass that
+// writes `v[0]` ends the facts about `v[0]` for the next pass. A pass that changes a `Vec` in
+// another way ends the facts about its length too. So the prover refuses each call below: in
+// the second pass, its `requires` can be false.
+
+import core::iter;
+import std::vec;
+
+fn _needs_a_length_of_eight(v : &Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return 0i32;
+}
+
+fn _needs_one(x : i64) -> i32
+requires x == 1i64 {
+  return 0i32;
+}
+
+fn _an_element_that_an_earlier_pass_writes(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 && v[0] == 1i64 {
+  for k in 0..4i32 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:5: this call to '_needs_one' may not meet its precondition
+    _needs_one(v[0]);
+    v[k] = 2i64;
+  }
+  return 0i32;
+}
+
+fn _a_push_in_the_loop(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  for k in 0..4i32 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:5: this call to '_needs_a_length_of_eight' may not meet its precondition
+    _needs_a_length_of_eight(&*v);
+    v[k] = 0i64;
+    v.push(1i64);
+  }
+  return 0i32;
+}
+
+fn _shrink(v : &mut Vec<i64>) -> void {
+  v.truncate(1i32);
+}
+
+fn _a_call_that_takes_the_vec(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  for k in 0..4i32 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:5: this call to '_needs_a_length_of_eight' may not meet its precondition
+    _needs_a_length_of_eight(&*v);
+    v[k] = 0i64;
+    _shrink(v);
+  }
+  return 0i32;
+}
+
+fn _a_new_vec_in_the_loop(v : &mut Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  for k in 0..4i32 {
+    // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:5: this call to '_needs_a_length_of_eight' may not meet its precondition
+    _needs_a_length_of_eight(&*v);
+    v[k] = 0i64;
+    *v = Vec<i64>::new();
+  }
+  return 0i32;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -10,8 +10,6 @@
 import tests::modules::clash_middle;
 
 pub fn middle_w() -> i64 {
-  let p = Point {
-    w : 30i64
-  };
+  let p = Point { w : 30i64 };
   return p.w;
 }

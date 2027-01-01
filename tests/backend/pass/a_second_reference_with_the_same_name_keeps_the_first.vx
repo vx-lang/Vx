@@ -1,0 +1,34 @@
+//===- a_second_reference_with_the_same_name_keeps_the_first.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two references with one name: `r` borrows `x` mutably, and a later `let r` borrows a field.
+// The write `*r = 5` goes to `x`, and the second `r` does not change how the first one works.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// CHECK: x and the field: 12
+
+struct P {
+  f : i64,
+}
+
+fn two_references(c : bool) -> i64 {
+  let mut x : i64 = 1;
+  let r = &mut x;
+  if c {
+    *r = 5;
+  }
+  let p = P { f: 7 };
+  let r = &p.f;
+  return x + *r;
+}
+
+fn main() -> i32 {
+  println!("x and the field: {}", two_references(true));
+  return 0;
+}

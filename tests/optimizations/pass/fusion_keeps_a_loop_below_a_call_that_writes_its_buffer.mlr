@@ -1,0 +1,49 @@
+// Loop fusion must not move a loop that reads a buffer above a call that writes the buffer.
+// Otherwise the loop reads what was there before the call.
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(func.func(vx-fuse-and-tile-loops))" 2>&1 | FileCheck %s
+
+func.func private @fill(memref<16xi8>)
+
+// The first loop fills `%b` with 0, `@fill` writes `%b`, and the last loop copies `%b` to `%out`.
+// Joined with the first loop, the copy would read the zeros.
+// CHECK-LABEL: func.func @read_after_a_call
+// CHECK: %[[B:.*]] = memref.alloc() : memref<16xi8>
+// CHECK-NOT: affine.load %[[B]]
+// CHECK: call @fill(%[[B]])
+// CHECK: affine.load %[[B]]
+func.func @read_after_a_call(%out: memref<16xi8> {llvm.noalias}) {
+  %zero = arith.constant 0 : i8
+  %b = memref.alloc() : memref<16xi8>
+  affine.for %i = 0 to 16 {
+    affine.store %zero, %b[%i] : memref<16xi8>
+  }
+  func.call @fill(%b) : (memref<16xi8>) -> ()
+  affine.for %i = 0 to 16 {
+    %v = affine.load %b[%i] : memref<16xi8>
+    affine.store %v, %out[%i] : memref<16xi8>
+  }
+  memref.dealloc %b : memref<16xi8>
+  return
+}
+
+// Fusion puts a joined loop where one of the loops was. A call below all the loops of its block
+// stays below them, so the fill and the copy still join into one loop.
+// CHECK-LABEL: func.func @call_below_the_loops
+// CHECK: %[[B:.*]] = memref.alloc() : memref<16xi8>
+// CHECK: affine.store %{{.*}}, %[[B]]
+// CHECK-NEXT: affine.load %[[B]]
+// CHECK: call @fill(%[[B]])
+func.func @call_below_the_loops(%out: memref<16xi8> {llvm.noalias}) {
+  %zero = arith.constant 0 : i8
+  %b = memref.alloc() : memref<16xi8>
+  affine.for %i = 0 to 16 {
+    affine.store %zero, %b[%i] : memref<16xi8>
+  }
+  affine.for %i = 0 to 16 {
+    %v = affine.load %b[%i] : memref<16xi8>
+    affine.store %v, %out[%i] : memref<16xi8>
+  }
+  func.call @fill(%b) : (memref<16xi8>) -> ()
+  memref.dealloc %b : memref<16xi8>
+  return
+}

@@ -1,0 +1,40 @@
+//===- an_index_outside_a_tensor_stops_the_program_by_default.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `write` sets `a[i]`, and `i` is a parameter, so the compiler cannot check it. The first call
+// writes the last element of `a`. The second call writes `a[4]`, one past the end.
+//
+// With no flag, the second write stops the program with an error, on both code generators and
+// at -O2. So it cannot change `b`, which can lie right after `a`. `-fno-bounds-checks` takes the
+// check out of the code.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s -O2 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-llvm -o - | FileCheck %s --check-prefix=ON
+// RUN: vxc %s -fno-bounds-checks --action emit-llvm -o - | FileCheck %s --check-prefix=OFF
+//
+// CHECK: {{^}}a[3] is 99{{$}}
+// CHECK-NEXT: {{^}}index out of bounds: an index is outside the shape of the tensor{{$}}
+// CHECK-NOT: b[0] is
+//
+// ON: index out of bounds: an index is outside the shape of the tensor
+// OFF-NOT: index out of bounds
+
+fn write(a: &mut Tensor<i64, [4]>, i: i64, v: i64) -> void {
+  a[i] = v;
+}
+
+fn main() -> i32 {
+  let mut a = Tensor<i64, [4]>::fill(1);
+  let b = Tensor<i64, [4]>::fill(10);
+  write(&mut a, 3, 99);
+  println!("a[3] is {}", a[3]);
+  write(&mut a, 4, 99);
+  println!("b[0] is {}", b[0]);
+  return 0;
+}

@@ -59,11 +59,16 @@ proptest = "1.4"
 rayon = "1.10"
 rstest = "0.19"
 
+[build-dependencies]
+# Takes job tokens from Cargo, so build.rs and rustc share the `-j` limit.
+jobserver = "0.1.36"
+
 [workspace]
 members = ["stdlib/rust_core"
 , "vx-analyzer"
 , "vx-build-commit"
-, "vx-config"]
+, "vx-config"
+, "vx-gen"]
 
 # A bare `cargo build` has to cover stdlib/rust_core as well. Depending on it only asks for an
 # rlib to link against; the cdylib the JIT loads at run time is built when the package is
@@ -76,7 +81,7 @@ exclude = ["scripts/release/crates-io"]
 # The product version in one place. Members that ship as the product inherit it; internal
 # crates keep their own version, which is not a release number.
 [workspace.package]
-version = "0.0.7"
+version = "0.0.8"
 
 [lints.clippy]
 if_same_then_else = "allow"

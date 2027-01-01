@@ -1,0 +1,84 @@
+//===- a_write_method_on_an_element_of_a_vector.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `&mut self` method on `v[i]` changes the element in `v`: through a `mut` variable, through
+// a `&mut` parameter, on a field of an element, and after a loop over `v` ends. A `&self`
+// method only reads, so `v` needs no `mut` for it.
+import std::vec;
+
+struct Text {
+  len : i64,
+}
+
+impl Text {
+  fn grow(self : &mut Self, k : i64) -> void {
+    self.len = self.len + k;
+  }
+
+  fn size(self : &Self) -> i64 {
+    return self.len;
+  }
+}
+
+struct Doc {
+  t : Text,
+}
+
+fn make() -> Vec<Text> {
+  let mut v = Vec<Text>::new();
+  v.push(Text { len : 7 });
+  v.push(Text { len : 8 });
+  return v;
+}
+
+fn grow_first(v : &mut Vec<Text>) -> void {
+  v[0].grow(1);
+}
+
+// CHECK: {{^}}grow: 8 12{{$}}
+fn grow() -> void {
+  let mut v = make();
+  v[1].grow(4);
+  grow_first(&mut v);
+  println!("grow: {} {}", v[0].len, v[1].len);
+}
+
+// CHECK: {{^}}after a loop: 23{{$}}
+fn after_a_loop() -> void {
+  let mut v = make();
+  let mut s = 0i64;
+  for x in v.iter() {
+    s = s + x.len;
+  }
+  v[1].grow(s);
+  println!("after a loop: {}", v[1].len);
+}
+
+// CHECK: {{^}}a field of an element: 3{{$}}
+fn a_field_of_an_element() -> void {
+  let mut d = Vec<Doc>::new();
+  d.push(Doc { t : Text { len : 1 } });
+  d[0].t.grow(2);
+  println!("a field of an element: {}", d[0].t.len);
+}
+
+// CHECK: {{^}}a read method: 8{{$}}
+fn a_read_method() -> void {
+  let v = make();
+  println!("a read method: {}", v[1].size());
+}
+
+fn main() -> i32 {
+  grow();
+  after_a_loop();
+  a_field_of_an_element();
+  a_read_method();
+  return 0;
+}

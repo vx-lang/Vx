@@ -1,0 +1,79 @@
+//===- a_write_method_on_an_element_changes_the_vector.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `v[1].grow(4)`, where `grow` takes `&mut self`, changes an element of `v`, so it changes `v`.
+// It needs `v` to be `mut`, and no borrow of `v` may be in use, as for `&mut v[1]`.
+import std::vec;
+
+struct Text {
+  len : i64,
+}
+
+impl Text {
+  fn grow(self : &mut Self, k : i64) -> void {
+    self.len = self.len + k;
+  }
+}
+
+struct Doc {
+  t : Text,
+}
+
+fn make() -> Vec<Text> {
+  let mut v = Vec<Text>::new();
+  v.push(Text { len : 7 });
+  v.push(Text { len : 8 });
+  return v;
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:6: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+fn in_a_loop_over_the_vector() -> void {
+  let mut v = make();
+  for x in v.iter() {
+    v[1].grow(x.len);
+  }
+}
+
+// CHECK: Error[E4010] {{.*}}:[[@LINE+3]]:4: `v` is not declared `mut`, so `index_mut`, which takes `&mut self`, cannot change it; declare it `let mut v`
+fn a_vector_without_mut() -> void {
+  let v = make();
+  v[1].grow(4);
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+4]]:4: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+fn while_a_reference_into_it_is_used() -> void {
+  let mut v = make();
+  let r = v.get_ref(0);
+  v[1].grow(1);
+  println!("{}", r.len);
+}
+
+// CHECK: Error[E4006] {{.*}}:[[@LINE+2]]:4: `index_mut` takes `&mut self`, and this calls it through a shared reference (`&`), which only allows reading
+fn through_a_shared_reference(v : &Vec<Text>) -> void {
+  v[0].grow(1);
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+5]]:4: Cannot borrow 'd' as mutable because it is also borrowed as immutable.
+fn a_field_of_an_element() -> void {
+  let mut d = Vec<Doc>::new();
+  d.push(Doc { t : Text { len : 1 } });
+  let r = d.get_ref(0);
+  d[0].t.grow(2);
+  println!("{}", r.t.len);
+}
+
+fn main() -> i32 {
+  in_a_loop_over_the_vector();
+  a_vector_without_mut();
+  while_a_reference_into_it_is_used();
+  let v = make();
+  through_a_shared_reference(&v);
+  a_field_of_an_element();
+  return 0;
+}

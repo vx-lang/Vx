@@ -1,0 +1,64 @@
+//===- ensures_about_the_lanes_of_the_result_in_a_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: 3 4
+//
+// A loop calls a function whose `ensures` is about each lane of the vector or each element of the
+// tensor that it returns, such as `(return[k] as i32) < 10i32`. The prover uses that fact to prove
+// the loop invariant for the next pass:
+// - `from_a_vector`: the function returns a vector.
+// - `from_a_tensor`: the function returns a tensor.
+
+import core::iter;
+import core::simd;
+
+fn small_lanes() -> <4 x i16>
+ensures range(0, 4).all(| k : i64 | (return[k as usize] as i32) < 10i32) {
+  let v : <4 x i16> = splat(3i16);
+  return v;
+}
+
+fn small_elements() -> Tensor<i16, [4]>
+ensures range(0, 4).all(| k : i64 | (return[k as usize] as i32) < 10i32) {
+  let mut t : Tensor<i16, [4]> = Tensor<i16, [4]>::new();
+  t[0] = 4i16;
+  t[1] = 4i16;
+  t[2] = 4i16;
+  t[3] = 4i16;
+  return t;
+}
+
+fn from_a_vector(f : &mut Tensor<i16, [8]>) -> void
+ensures range(0, 8).all(| i : i64 | (f[i as usize] as i32) < 10i32) {
+  for i in 0..8
+  invariant range(0, i as i64).all(| x : i64 | (f[x as usize] as i32) < 10i32) {
+    let v = small_lanes();
+    f[i] = v[0];
+  }
+  return;
+}
+
+fn from_a_tensor(f : &mut Tensor<i16, [8]>) -> void
+ensures range(0, 8).all(| i : i64 | (f[i as usize] as i32) < 10i32) {
+  for i in 0..8
+  invariant range(0, i as i64).all(| x : i64 | (f[x as usize] as i32) < 10i32) {
+    let t = small_elements();
+    f[i] = t[2];
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut f : Tensor<i16, [8]> = Tensor<i16, [8]>::new();
+  let mut g : Tensor<i16, [8]> = Tensor<i16, [8]>::new();
+  from_a_vector(&mut f);
+  from_a_tensor(&mut g);
+  println!("{} {}", f[7], g[7]);
+  return 0;
+}

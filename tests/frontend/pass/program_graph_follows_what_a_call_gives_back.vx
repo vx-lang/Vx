@@ -1,0 +1,81 @@
+//===- program_graph_follows_what_a_call_gives_back.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The program graph reads the return type of each function that a call names.
+//
+// `make` returns a placed tensor, so each call to it is a `call` node with an edge to the step
+// that uses the tensor: `consume`, a transfer, or the `return`. The result that goes directly
+// into `consume` has no variable, so its edge has an empty `buffer`. `count` reads `x` and
+// returns an `i64`, so a call to it can go into another call or end an `if` arm, and the graph
+// still has its edges.
+//
+// RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
+// CHECK: "program_graph": [
+// CHECK: "function": "uses_made_tensors",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "make"},
+// CHECK-NEXT: {"id": 1, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "consume"},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 3, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "count"},
+// CHECK-NEXT: {"id": 4, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "count"},
+// CHECK-NEXT: {"id": 5, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "make"},
+// CHECK-NEXT: {"id": 6, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 7, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "make"},
+// CHECK-NEXT: {"id": 8, "kind": "return", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 1, "buffer": "", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 2, "to": 3, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 2, "to": 4, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 5, "to": 6, "buffer": "_back", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 7, "to": 8, "buffer": "return", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": null
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn make() -> Tensor<f32, [4], Memory::HBM> {
+  return transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+}
+
+fn consume(_x : Tensor<f32, [4], Memory::HBM>) -> void {
+  return;
+}
+
+fn count(_x : &Tensor<f32, [4], Memory::HBM>) -> i64 {
+  return 4;
+}
+
+fn keep(n : i64) -> i64 {
+  return n;
+}
+
+fn uses_made_tensors(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
+  consume(make());
+  let x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let _k = keep(count(&x));
+  let _c = if flag { count(&x) } else { 0 };
+  let _back = transfer(make(), Memory::CPU_DRAM);
+  return make();
+}
+
+fn main() -> i32 {
+  let _r = uses_made_tensors(true);
+  return 0;
+}

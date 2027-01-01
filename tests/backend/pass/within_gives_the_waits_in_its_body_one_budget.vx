@@ -138,9 +138,7 @@ fn main() -> i32 {
   println!("the body gave back an error with ?: {}, and after it, cancelled {}", gave_back_an_error, cancelled());
 
   let (tx2, rx2) = channel<i64>(1);
-  let w = Waiter {
-    rx: rx2
-  };
+  let w = Waiter { rx: rx2 };
   let drop_start = Instant::now();
   drop(w);
   println!("the drop took less than 5 seconds: {}", drop_start.elapsed() < Duration::from_secs(5));

@@ -48,9 +48,7 @@ fn count_bad(m : &HashMap<Same, i64>, from : i64, to : i64, step : i64) -> Tenso
   let mut missing = 0;
   let mut id = from;
   while id < to {
-    let key = Same {
-      id : id
-    };
+    let key = Same { id : id };
     match m.get(&key) {
       Option<&i64>::Some(v) => {
         if *v != 3i64 * (id + 1i64) {
@@ -70,18 +68,14 @@ fn main() -> i32 {
   let mut m = HashMap<Same, i64>::new();
   for _round in 0..3 {
     for id in 0i64..100i64 {
-      let v = m.get_or_insert(Same {
-        id : id
-      }, 0i64);
+      let v = m.get_or_insert(Same { id : id }, 0i64);
       *v = *v + id + 1i64;
     }
   }
   let all = count_bad(&m, 0i64, 100i64, 1i64);
   print!("counts {} {} | ", m.len(), all[0] + all[1]);
   for id in 0i64..50i64 {
-    let key = Same {
-      id : 2i64 * id
-    };
+    let key = Same { id : 2i64 * id };
     let _gone = m.remove(&key);
   }
   let odd = count_bad(&m, 1i64, 100i64, 2i64);

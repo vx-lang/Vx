@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 // At -O3, a loop that calls `Vec::get` adds 4 values at a time on an x86-64-v3 CPU.
 // The RUN line gives `opt` that CPU. `opt` can make it only when LLVM has its X86 target.
+// `sum_get` is `pub`, so that LLVM keeps it as a function of its own for the checks to read.
 //
 // REQUIRES: x86_64
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -mtriple=x86_64-unknown-linux-gnu -mcpu=x86-64-v3 -passes='default<O3>' -S | FileCheck %s
@@ -17,7 +18,7 @@
 import core::convert;
 import std::vec;
 
-fn sum_get(a : &Vec<i64>, n : i32) -> i64 {
+pub fn sum_get(a : &Vec<i64>, n : i32) -> i64 {
   let mut s : i64 = 0;
   for i in 0..n {
     s = s + a.get(i);

@@ -19,12 +19,8 @@ struct Holder {
 // Even when `first` already borrows `v`, assigning a branch-local reference to `dest.r` must
 // also record the borrow on `second`, which `dest` may point to.
 fn _a_branch_copies_a_reference_the_first_holder_already_has(v : &mut Vec<i64>, fallback : &i64, switch : bool, take_ref : bool) -> void {
-  let mut first = Holder {
-    r : v.get_ref(0)
-  };
-  let mut second = Holder {
-    r : fallback
-  };
+  let mut first = Holder { r : v.get_ref(0) };
+  let mut second = Holder { r : fallback };
   let mut dest = &mut first;
   if switch {
     dest = &mut second;
@@ -43,9 +39,7 @@ fn _a_branch_copies_a_reference_the_first_holder_already_has(v : &mut Vec<i64>, 
 // Storing a match-arm reference through `dest.r` can land in caller parameter `out`, so `v`
 // stays borrowed until the function returns.
 fn _a_match_can_store_the_borrow_in_the_caller(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64, switch : bool, take_ref : bool) -> void {
-  let mut first = Holder {
-    r : v.get_ref(0)
-  };
+  let mut first = Holder { r : v.get_ref(0) };
   let mut dest = &mut first;
   if switch {
     dest = &mut *out;
@@ -65,22 +59,14 @@ fn _a_match_can_store_the_borrow_in_the_caller(v : &mut Vec<i64>, out : &mut Hol
 // A second write to `dest.r` after `dest` may have switched to `second` must transfer the new
 // borrow onto `second` even though `dest` already borrowed `v` earlier.
 fn _a_branch_can_repeat_an_earlier_field_write(v : &mut Vec<i64>, fallback : &i64, switch : bool, take_ref : bool) -> void {
-  let mut first = Holder {
-    r : fallback
-  };
-  let mut second = Holder {
-    r : fallback
-  };
+  let mut first = Holder { r : fallback };
+  let mut second = Holder { r : fallback };
   let mut dest = &mut first;
   dest.r = v.get_ref(0);
   if switch {
     dest = &mut second;
   }
-  dest.r = if take_ref {
-    v.get_ref(0)
-  } else {
-    fallback
-  };
+  dest.r = if take_ref { v.get_ref(0) } else { fallback };
   // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
   v.push(6i64);
   let _saved = second.r;
@@ -89,9 +75,7 @@ fn _a_branch_can_repeat_an_earlier_field_write(v : &mut Vec<i64>, fallback : &i6
 // Writing `dest.r` while an inner scalar shadows `h` still stores into the outer `h`, so `v`
 // stays borrowed both inside the block and after it while outer `h.r` is read.
 fn _an_alias_can_write_a_holder_while_its_name_is_hidden(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
-  let mut h = Holder {
-    r : fallback
-  };
+  let mut h = Holder { r : fallback };
   let dest = &mut h;
   if enter {
     let mut h = 0i64;
@@ -109,9 +93,7 @@ fn _an_alias_can_write_a_holder_while_its_name_is_hidden(v : &mut Vec<i64>, fall
 // Writing outer `h.r` before shadowing `h` in the same block must keep `v` borrowed for outer
 // `h` after the block ends.
 fn _a_write_before_the_name_is_hidden(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
-  let mut h = Holder {
-    r : fallback
-  };
+  let mut h = Holder { r : fallback };
   if enter {
     h.r = v.get_ref(0);
     let h = 0i64;
@@ -125,12 +107,8 @@ fn _a_write_before_the_name_is_hidden(v : &mut Vec<i64>, fallback : &i64, enter 
 // Retargeting `dest` to `&mut *other` on pass 0 means pass 1 writes `second.r`, so `v` stays
 // borrowed while `second.r` is read after the loop.
 fn _the_next_pass_can_write_a_reborrowed_local(v : &mut Vec<i64>, fallback : &i64) -> void {
-  let mut first = Holder {
-    r : fallback
-  };
-  let mut second = Holder {
-    r : fallback
-  };
+  let mut first = Holder { r : fallback };
+  let mut second = Holder { r : fallback };
   let other = &mut second;
   let mut dest = &mut first;
   for i in 0..2 {
@@ -147,9 +125,7 @@ fn _the_next_pass_can_write_a_reborrowed_local(v : &mut Vec<i64>, fallback : &i6
 // Retargeting `dest` to `&mut *out` on pass 0 means pass 1 stores into caller parameter `out`,
 // so `v` cannot grow after the loop.
 fn _the_next_pass_can_write_the_callers_holder(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64) -> void {
-  let mut first = Holder {
-    r : fallback
-  };
+  let mut first = Holder { r : fallback };
   let mut dest = &mut first;
   for i in 0..2 {
     dest.r = v.get_ref(0);

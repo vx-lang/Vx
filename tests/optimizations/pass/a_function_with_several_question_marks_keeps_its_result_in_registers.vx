@@ -44,7 +44,11 @@ impl Reader {
   fn byte(self : &mut Reader) -> Result<u8, BigError> {
     if self.pos >= self.len {
       return Result<u8, BigError>::Err(BigError {
-        kind: 2, offset: self.pos, column: Option<i32>::None(), page: Option<i32>::None(), reason: "the input ends"
+        kind: 2,
+        offset: self.pos,
+        column: Option<i32>::None(),
+        page: Option<i32>::None(),
+        reason: "the input ends"
       });
     }
     let b = unsafe { *add(self.data, self.pos as usize) };
@@ -62,7 +66,11 @@ impl Reader {
     let b = self.byte()?;
     if a == 48u8 {
       return Result<u32, BigError>::Err(BigError {
-        kind: 3, offset: at, column: Option<i32>::None(), page: Option<i32>::None(), reason: "a header starts with the digit 0"
+        kind: 3,
+        offset: at,
+        column: Option<i32>::None(),
+        page: Option<i32>::None(),
+        reason: "a header starts with the digit 0"
       });
     }
     return Result<u32, BigError>::Ok(u32::from(a) * 256u32 + u32::from(b));
@@ -82,15 +90,21 @@ fn kind_or_value(r : Result<u32, BigError>) -> u32 {
 
 fn main() -> i32 {
   let mut good = Reader {
-    data: "!AB" as *const u8, len: 3u64, pos: 0u64
+    data: "!AB" as *const u8,
+    len: 3u64,
+    pos: 0u64
   };
   println!("{}", kind_or_value(good.header()));
   let mut zero = Reader {
-    data: "0A" as *const u8, len: 2u64, pos: 0u64
+    data: "0A" as *const u8,
+    len: 2u64,
+    pos: 0u64
   };
   println!("{}", kind_or_value(zero.header()));
   let mut short = Reader {
-    data: "C" as *const u8, len: 1u64, pos: 0u64
+    data: "C" as *const u8,
+    len: 1u64,
+    pos: 0u64
   };
   println!("{}", kind_or_value(short.header()));
   return 0;

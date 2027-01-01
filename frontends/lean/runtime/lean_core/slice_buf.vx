@@ -20,7 +20,7 @@ import lean_trusted::shared;
 import std::vec;
 
 pub struct SliceBuf<T> {
-  buf : Shared<Vec<T>>,
+  pub get buf : Shared<Vec<T>>,
 }
 
 impl<T>

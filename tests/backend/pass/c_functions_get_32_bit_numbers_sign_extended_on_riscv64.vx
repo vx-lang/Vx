@@ -1,0 +1,44 @@
+//===- c_functions_get_32_bit_numbers_sign_extended_on_riscv64.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s
+// RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm --legacy-codegen 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s
+//
+// On riscv64, the C ABI sign-extends each 32-bit integer, signed or unsigned, to 64 bits. A C
+// function reads all 64 bits. So `take` must get `n` sign-extended, and `give_back` must give
+// its result to C sign-extended. Each line below is the declaration that clang writes for the
+// same C function. `add_one` is a function that only Vx calls, so it gets no mark.
+// No C code defines `take`, `take_u` and `take_wide`, so the program does not link: NO_EXEC.
+//
+// NO_EXEC
+
+// CHECK-DAG: declare signext i32 @take(i32 signext)
+// CHECK-DAG: declare signext i32 @take_u(i32 signext)
+// CHECK-DAG: declare i64 @take_wide(i64)
+// CHECK-DAG: define signext i32 @give_back(i32 signext %0)
+// CHECK-DAG: define internal i32 @add_one(i32 %0)
+
+extern "C" {
+  fn take(n : i32) -> i32;
+  fn take_u(n : u32) -> u32;
+  fn take_wide(n : i64) -> i64;
+}
+
+extern fn give_back(n : i32) -> i32 {
+  return n;
+}
+
+fn add_one(n : i32) -> i32 {
+  return n + 1;
+}
+
+fn main() -> i32 {
+  let a = unsafe { take(1) };
+  let b = unsafe { take_u(2u32) };
+  let c = unsafe { take_wide(3i64) };
+  return add_one(a) + (b as i32) + (c as i32) + give_back(4);
+}

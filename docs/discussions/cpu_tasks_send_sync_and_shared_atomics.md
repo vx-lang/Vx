@@ -54,6 +54,11 @@ fork to the join (C3). So:
   the join: `t` after `let r = &mut t;`.
 - the value of a task can hold a reference, as in `spawn { view(&t) }`. Then the value of
   `join()`, and of a `tasks` block that ends with it, borrows `t`, as the value of a call does.
+- an element atomic on a tensor, such as `atomic_fetch_add_i32(&t, ..)`, is a write that does not
+  conflict with another atomic. A task that uses `t` only in atomic operations, directly or
+  through a function with `ensures atomic(t)`, excludes every plain access to `t` until the join.
+  A function that changes a `&` tensor with an atomic says `ensures atomic(t)`, because a task
+  sees only the signature of a call.
 - a task copies a `Copy` value that it only reads, at the fork (T4). Then the copy needs `Send`,
   and the variable may end before the task does. So this is valid:
   `for i in 0..n { spawn { work(i) }; }`. A copied reference keeps what it points at borrowed

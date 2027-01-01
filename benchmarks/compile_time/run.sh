@@ -1,8 +1,11 @@
 #!/bin/bash
-# Times `vxc <file> --action emit-llvm` with two builds of vxc, <rounds> times for each file in
+# Times `vxc <file> --action <ACTION>` with two builds of vxc, <rounds> times for each file in
 # <list>. Each round takes the builds in the other order. Before each run it waits until the
 # 1-minute load average is below LOAD_MAX (default 2). Writes env.txt, runs.csv and one log for
 # each run into <output folder>.
+#
+# ACTION (default emit-llvm) sets the --action. FLAGS (default none) adds flags, for example
+# FLAGS="-j 8". STDOUT (default /dev/null) is the file that gets the stdout of each run.
 #
 # Usage: run.sh <vxc A> <vxc B> <list of .vx files> <rounds> <output folder>
 # Run it from the root of a Vx checkout, after `source config.local`. Give A and B the same build
@@ -18,6 +21,9 @@ list=$3
 rounds=$4
 out=$5
 load_max=${LOAD_MAX:-2}
+action=${ACTION:-emit-llvm}
+flags=${FLAGS:-}
+stdout=${STDOUT:-/dev/null}
 mkdir -p "$out/logs"
 
 load() {
@@ -36,6 +42,7 @@ now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
   echo "A: $a ($("$a" --version 2>&1 | head -1))"
   echo "B: $b ($("$b" --version 2>&1 | head -1))"
   echo "load_max: $load_max"
+  echo "command: <vxc> <file> --action $action $flags -o /dev/null > $stdout"
 } > "$out/env.txt"
 
 echo "round,build,file,seconds,exit,load_1min" > "$out/runs.csv"
@@ -49,7 +56,9 @@ for r in $(seq 1 "$rounds"); do
       log="$out/logs/r$r-$name-$(basename "$f" .vx).log"
       start=$(now)
       set +e
-      "$vxc" "$f" --action emit-llvm -o /dev/null > /dev/null 2> "$log"
+      # FLAGS holds several words, so it is not quoted.
+      # shellcheck disable=SC2086
+      "$vxc" "$f" --action "$action" $flags -o /dev/null > "$stdout" 2> "$log"
       code=$?
       set -e
       end=$(now)

@@ -1,0 +1,29 @@
+// A range in a range states a fact about the elements of a tensor with two dimensions, and only
+// about those. Each `ensures` below does not hold, and the prover must refuse it.
+// `contracts_about_a_range_in_a_range.vx` has the proofs that hold.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_a_row_outside_the_range' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_column_outside_the_range' cannot prove postcondition
+
+import core::iter;
+
+// The range says nothing about row 3 when `n` is 3.
+fn _a_row_outside_the_range(a : Tensor<i64, [4, 4]>, n : usize, i : usize, j : usize) -> i64
+requires n <= 4 && i < 4 && j < n
+requires range(0, n as i64).all(| k : i64 | range(0, n as i64).all(| l : i64 | a[k as usize][l as usize] == 0))
+ensures return == 0 {
+  return a[i][j];
+}
+
+// The inner range covers only columns 0 and 1.
+fn _a_column_outside_the_range(a : Tensor<i64, [4, 4]>, n : usize, i : usize, j : usize) -> i64
+requires n <= 4 && i < n && j < n
+requires range(0, n as i64).all(| k : i64 | range(0, 2).all(| l : i64 | a[k as usize][l as usize] == 0))
+ensures return == 0 {
+  return a[i][j];
+}
+
+fn main() -> i32 {
+  return 0;
+}

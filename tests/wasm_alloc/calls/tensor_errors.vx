@@ -1,0 +1,18 @@
+extern "C" {
+  fn write(fd : i32, p : *const i8, n : u64) -> i64;
+}
+
+extern fn take_write(p : *const i8, n : u64) -> i64 {
+  return unsafe { write(1, p, n) };
+}
+
+// Allocating the tensor must account for all four bytes in each i32 element.
+extern fn tensor_sum(n : i64, m : i64) -> i32 {
+  let mut t = Tensor<i32>([n, m]);
+  for i in 0..n {
+    for j in 0..m {
+      t[i][j] = (i + j) as i32;
+    }
+  }
+  return t[n - 1][m - 1];
+}

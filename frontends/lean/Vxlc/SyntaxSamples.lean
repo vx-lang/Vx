@@ -92,7 +92,8 @@ def module : Except String Module := do
     .variant shape [] circle [.lit (.f64 0)],
     .variant option [.named point []] some_ [pointLit],
     .ref false (.var x), .ref true (.var p), .deref (.var p),
-    .ifElse (.lit (.bool true)) (lit one) (lit i64Min)] ++ tuples ++
+    .ifElse (.lit (.bool true)) (lit one) (lit i64Min),
+    .assocCall (.named vec [.int .u64]) (← ident "new") [lit one]] ++ tuples ++
     ([.add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge, .and, .or,
       .bitAnd, .bitOr, .bitXor, .shl, .shr].map fun op => .binary op (.var x) (lit one))
   let letAll := exprs.map fun e => Stmt.letDecl false v (.int .i64) e
@@ -142,7 +143,10 @@ def module : Except String Module := do
             body := letAll ++ [.ret (some (lit i32Zero))] },
       .fn { name := ← ident "every_statement", params := [], ret := .void, body := stmts },
       .fn { name := ← ident "never_returns", params := [], ret := .never, body := [.loop []] },
-      .implCopy point]
+      .implCopy point,
+      .fn { name := ← ident "clone_shape", params := [{ name := s, ty := .ref false (.named shape []) }],
+            ret := .value (.named shape []), body := [.ret (some (.variant shape [] empty []))] },
+      .implClone shape (← ident "clone_shape")]
   }
 
 /-! Which constructors the module uses. Each walk lists every constructor without `_`, so a new
@@ -193,6 +197,7 @@ private partial def walkExpr (e : Expr) : Walk Unit := do
   | .ref _ a => walkExpr a
   | .deref a => walkExpr a
   | .ifElse c a b => do walkExpr c; walkExpr a; walkExpr b
+  | .assocCall ty _ args => do walkTy ty; args.forM walkExpr
 
 private partial def walkPlace (pl : Place) : Walk Unit := do
   note "Place" pl.ctorIdx
@@ -250,6 +255,7 @@ private def walkItem (item : Item) : Walk Unit := do
     | .int l => note "IntTy" l.ty.ctorIdx
     | .bool _ => pure ()
   | .implCopy _ => pure ()
+  | .implClone _ _ => pure ()
 
 /-- The types of the tree, with their constructors. -/
 private def treeTypes : List (String × List Lean.Name) := [

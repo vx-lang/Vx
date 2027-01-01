@@ -10,6 +10,8 @@ name: Lean frontend
 # vxc or to the standard library is checked after it merges, by the run on main. The run on main
 # also fills the cache of Lean for the pull requests. The weekly run catches a break that no path
 # filter saw.
+# The `test` job of ci.yml also runs the tests of the runtime packages on every pull request,
+# without Lean.
 on:
   pull_request:
     branches: [ main ]

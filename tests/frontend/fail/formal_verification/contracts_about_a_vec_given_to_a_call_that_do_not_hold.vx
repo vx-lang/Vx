@@ -1,0 +1,35 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Error[E8006] {{.*}} this call to '_needs_eight' may not meet its precondition
+// CHECK: Error[E8001] {{.*}} Function '_the_length_of_another_vec' cannot prove postcondition
+//
+// The parameter of each callee below is `v`, and the caller has a `v` of its own. The caller
+// gives the callee another `Vec`, `u`, and knows nothing about `u`. So the prover refuses the
+// `requires` of the call and the `ensures` of the caller.
+
+import std::vec;
+
+fn _needs_eight(v : &Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return 0i32;
+}
+
+fn _length(v : &Vec<i64>) -> i32
+ensures return == v.len() {
+  return v.len();
+}
+
+fn _gives_another_vec(v : &Vec<i64>, u : &Vec<i64>) -> i32
+requires v.len() == 8i32 {
+  return _needs_eight(u);
+}
+
+fn _the_length_of_another_vec(v : &Vec<i64>, u : &Vec<i64>) -> i32
+requires v.len() == 8i32
+ensures return == 8i32 {
+  return _length(u);
+}
+
+fn main() -> i32 {
+  return 0;
+}

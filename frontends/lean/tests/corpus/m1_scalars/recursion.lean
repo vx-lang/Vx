@@ -5,8 +5,9 @@
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
 --===----------------------------------------------------------------------===--
--- Functions that call themselves or each other. They are not tail calls, so each call keeps a
--- frame on the stack.
+-- Functions that call themselves or each other. In sumTo and fib, the call is not the last
+-- thing the function does, so each call keeps a frame on the stack. isEven and isOdd call each
+-- other as the last thing they do: m1_loops tests that form.
 
 @[noinline] partial def sumTo (n : UInt32) : UInt32 := if n == 0 then 0 else n + sumTo (n - 1)
 

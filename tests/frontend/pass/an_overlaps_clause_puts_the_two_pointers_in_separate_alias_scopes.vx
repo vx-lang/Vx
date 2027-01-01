@@ -10,14 +10,24 @@
 // those elements. So it gets an alias scope of its pointer, and does not alias the other pointer's
 // scope. The clause says nothing about an access that the compiler cannot place in the first `n`
 // elements: in a `while` loop, in a loop to another length, or through an `i` that the body binds
-// again. Nor does it say anything once the body changes `dst`, `src` or `n`. A safe function gets
-// the scopes too, because each call in safe code proves the clause.
+// again. Nor does it say anything once the body changes `dst`, `src` or `n`. A `let` that hides
+// `i` or `n` makes a new variable, so the accesses before it keep their scopes. A safe function
+// gets the scopes too, because each call in safe code proves the clause.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=EXEC --implicit-check-not=Error
 //
 // MLIR-LABEL: func.func @copy_while(
 // MLIR-NOT: alias_scopes
+// MLIR-LABEL: func.func @copy_then_hide(
+// MLIR: llvm.load %{{.*}} {alias_scopes = [#[[SRC3:.*]]], noalias_scopes = [#[[DST3:.*]]]} : !llvm.ptr -> i64
+// MLIR: llvm.store %{{.*}}, %{{.*}} {alias_scopes = [#[[DST3]]], noalias_scopes = [#[[SRC3]]]} : i64, !llvm.ptr
+// MLIR-NOT: alias_scopes
+// MLIR: llvm.load %{{[0-9]+}} : !llvm.ptr -> i64
+// MLIR: llvm.store %{{[0-9]+}}, %{{[0-9]+}} : i64, !llvm.ptr
+// MLIR-NOT: alias_scopes
+// MLIR: llvm.load %{{[0-9]+}} : !llvm.ptr -> i64
+// MLIR: llvm.store %{{[0-9]+}}, %{{[0-9]+}} : i64, !llvm.ptr
 // MLIR-LABEL: func.func @copy_shadowed(
 // MLIR-NOT: alias_scopes
 // MLIR-LABEL: func.func @copy_other_length(
@@ -102,6 +112,22 @@ requires !overlaps(dst, src, n)
   }
 }
 
+// The first access is through the `i` of the loop. The second is through a new `i`, and the
+// third is in a loop to a new `n`.
+unsafe fn copy_then_hide(dst : *mut i64, src : *mut i64, n : i64) -> void
+requires !overlaps(dst, src, n)
+{
+  for i in 0i64..n {
+    unsafe { dst[i] = src[i]; }
+    let i = 0i64;
+    unsafe { dst[i] = src[i]; }
+  }
+  let n = n - 1i64;
+  for i in 0i64..n {
+    unsafe { dst[i] = src[i]; }
+  }
+}
+
 fn main() -> i32 {
   let mut a = Vec<i64>::new();
   a.push(1i64);
@@ -116,6 +142,7 @@ fn main() -> i32 {
     copy_shadowed(b.as_mut_ptr(), a.as_mut_ptr(), 2i64);
     copy_from_one(b.as_mut_ptr(), a.as_mut_ptr(), 2i64);
     copy_moved(b.as_mut_ptr(), a.as_mut_ptr(), 2i64);
+    copy_then_hide(b.as_mut_ptr(), a.as_mut_ptr(), 2i64);
   }
   println!("b={};", *b.get_ref(1));
   return 0;

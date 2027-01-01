@@ -1,0 +1,75 @@
+//===- structs_named_send_sync_owned_and_clone_keep_the_thread_safety_errors.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The program declares `Send`, `Sync`, `Owned` and `Clone`, and the library has traits with
+// these names. The compiler still checks which values can cross tasks, and its errors name the
+// library's traits as `Send`, `Sync` and `Owned`. Writing `unsafe impl Send` in this file gets
+// E3054 because `Send` here is this file's struct. The imported module writes `impl Send` with
+// no `unsafe`, and gets E3053.
+
+import core::cell;
+import std::sync::arc;
+import std::sync::channel;
+import tests::modules::a_module_with_an_impl_send_that_is_not_unsafe;
+
+// CHECK: Error[E3054] at {{.*}}structs_named_send_sync_owned_and_clone_keep_the_thread_safety_errors.vx:{{[0-9]+}}:{{[0-9]+}}: `unsafe impl Send for LocalHandle`: `Send` here is not `core::marker::Send`, because another declaration has that name. Only `core::marker`'s `Send`, `Sync` and `Owned` take `unsafe impl`
+// CHECK: Error[E3053] at {{.*}}a_module_with_an_impl_send_that_is_not_unsafe.vx:{{[0-9]+}}:{{[0-9]+}}: `impl Send for Handle` must be `unsafe impl`: the compiler derives `Send` from the fields, and cannot check this claim
+
+struct Send {
+  a : i64,
+}
+
+struct Sync {
+  b : i64,
+}
+
+struct Owned {
+  c : i64,
+}
+
+struct Clone {
+  d : i64,
+}
+
+struct LocalHandle {
+  p : *mut i64,
+}
+
+unsafe impl Send for LocalHandle {}
+
+fn hold(_a : Arc<SharedCell<i64>>) -> void {
+}
+
+// CHECK: Error[E3055] at {{.*}}structs_named_send_sync_owned_and_clone_keep_the_thread_safety_errors.vx:[[@LINE+5]]:5: the task moves 'c' into itself, so its type 'Arc<SharedCell<i64>>' must be `Send`: `unsafe impl Send for Arc<T>` needs `T : Sync`, and 'SharedCell<i64>' is never `Sync`
+fn move_an_arc_of_a_cell_into_a_task() -> void {
+  let a = Arc<SharedCell<i64>>::new(SharedCell<i64>::new(1));
+  tasks {
+    let c = a.clone();
+    spawn {
+      hold(c);
+    };
+  };
+}
+
+fn make_a_channel_of_arcs_of_references() -> void {
+  // CHECK: Error at {{.*}}structs_named_send_sync_owned_and_clone_keep_the_thread_safety_errors.vx:[[@LINE+1]]:{{[0-9]+}}: Type 'Arc<&i64>' does not implement trait 'Owned' required by parameter 'T': `unsafe impl Owned for Arc<T>` needs `T : Owned`, and '&i64' is a reference, which is not `Owned`
+  let _pair = channel<Arc<&i64>>(1);
+}
+
+fn main() -> i32 {
+  let send = Send { a : 1 };
+  let sync = Sync { b : 2 };
+  let owned = Owned { c : 3 };
+  let clone = Clone { d : 4 };
+  let handle = Handle { id : send.a + sync.b + owned.c + clone.d };
+  print(handle.id);
+  move_an_arc_of_a_cell_into_a_task();
+  make_a_channel_of_arcs_of_references();
+  return 0;
+}

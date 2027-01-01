@@ -1,0 +1,44 @@
+//===- sizeof_and_indexing_agree_on_an_enum_named_token.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Token` is also the name of a built-in type. This test declares a generic enum with that name.
+//
+// `offset` multiplies a count by `sizeof` to get bytes. So `offset` by 1 must give the address of
+// the element at index 1.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}Token<i64>: same address true{{$}}
+// CHECK-NEXT: {{^}}Token<u8>: same address true{{$}}
+
+import core::ptr;
+import std::alloc;
+
+enum Token<T> {
+  A,
+  B,
+}
+
+fn main() -> i32 {
+  let raw = alloc(16i64, 16i64);
+  unsafe { write_bytes(raw, 0u8, 16usize); }
+
+  let wide_storage : *mut Token<i64> = raw;
+  let wide = wide_storage as *const Token<i64>;
+  let wide_by_index = unsafe { &wide[1] as *const Token<i64> };
+  let wide_by_offset = offset(wide, 1i64);
+  println!("Token<i64>: same address {}", wide_by_index == wide_by_offset);
+
+  let narrow_storage : *mut Token<u8> = raw;
+  let narrow = narrow_storage as *const Token<u8>;
+  let narrow_by_index = unsafe { &narrow[1] as *const Token<u8> };
+  let narrow_by_offset = offset(narrow, 1i64);
+  println!("Token<u8>: same address {}", narrow_by_index == narrow_by_offset);
+
+  unsafe { dealloc(raw, 16i64); }
+  return 0;
+}

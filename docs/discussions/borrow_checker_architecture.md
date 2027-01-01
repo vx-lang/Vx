@@ -343,7 +343,7 @@ A borrow ends at the view's last use, as for `&`.
   either name is used. Before this, `let r2 = r; let s = q;` with `r = &q` was accepted.
 - **The borrower is the view variable,** so the existing liveness sweep ends the borrow at its last
   use.
-- **A constant index is part of a borrow's path** (`places::index_element`), so `q[0]` and `q[1]`
+- **A constant index is part of a borrow's path** (`places::push_index`), so `q[0]` and `q[1]`
   are different places. Any other index may name any element, so `q[i]` overlaps every row,
   `q[j]` included.
 

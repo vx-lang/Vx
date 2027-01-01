@@ -30,7 +30,7 @@ impl Write for Counter {
 // CHECK-DAG: Error[E8006] at {{.*}}.vx:[[@LINE+3]]:12: this call to 'write_buffer' may not meet its precondition `initialized(p, n)`
 fn past_the_end_of_a_vec(c : &mut Counter) -> i32 {
   let v = Vec<u8>::new();
-  let _r = write_buffer(c, v.as_mut_ptr() as *const u8, 6);
+  let _r = write_buffer(c, v.as_ptr(), 6);
   return c.bytes;
 }
 
@@ -48,13 +48,11 @@ fn all_of_the_bytes(c : &mut Counter) -> i32 {
   let _r = write_buffer(c, "hi" as *const u8, 2);
   let mut v = Vec<u8>::new();
   v.push(1u8);
-  let _s = write_buffer(c, v.as_mut_ptr() as *const u8, v.len());
+  let _s = write_buffer(c, v.as_ptr(), v.len());
   return c.bytes;
 }
 
 fn main() -> i32 {
-  let mut c = Counter {
-    bytes : 0
-  };
+  let mut c = Counter { bytes : 0 };
   return past_the_end_of_a_vec(&mut c) + the_nul_of_a_literal(&mut c) + all_of_the_bytes(&mut c);
 }

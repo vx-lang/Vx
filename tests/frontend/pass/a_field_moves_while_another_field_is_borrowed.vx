@@ -1,0 +1,59 @@
+//===- a_field_moves_while_another_field_is_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A field can move while a borrow of another field is used, or after the last use of a borrow
+// of the struct.
+import std::vec;
+
+struct S {
+  x : Vec<i64>,
+  y : Vec<i64>,
+}
+
+fn make() -> S {
+  let mut x = Vec<i64>::new();
+  x.push(1);
+  let mut y = Vec<i64>::new();
+  y.push(2);
+  y.push(3);
+  return S { x : x, y : y };
+}
+
+// CHECK: {{^}}another field: 1 2{{$}}
+fn another_field() -> void {
+  let a = make();
+  let p = &a.y;
+  let ax = a.x;
+  println!("another field: {} {}", ax.len(), p.len());
+}
+
+// CHECK: {{^}}after the last use: 2 1{{$}}
+fn after_the_last_use() -> void {
+  let a = make();
+  let pb = &a;
+  let n = pb.y.len();
+  let ax = a.x;
+  println!("after the last use: {} {}", n, ax.len());
+}
+
+// CHECK: {{^}}a borrow after the move: 1 2{{$}}
+fn a_borrow_after_the_move() -> void {
+  let a = make();
+  let ax = a.x;
+  let p = &a.y;
+  println!("a borrow after the move: {} {}", ax.len(), p.len());
+}
+
+fn main() -> i32 {
+  another_field();
+  after_the_last_use();
+  a_borrow_after_the_move();
+  return 0;
+}

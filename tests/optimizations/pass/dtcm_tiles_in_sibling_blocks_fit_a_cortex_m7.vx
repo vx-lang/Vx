@@ -18,7 +18,7 @@
 //
 // RUN: vxc %s --machine fleet/cortex-m7.vx --host default --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 
-fn main(argc: i32) -> i32 {
+fn run(argc: i32) -> i32 {
   let raw = unsafe { Tensor<f32, [128, 96]>::uninit() };
   let filtered = unsafe { Tensor<f32, [128, 96]>::uninit() };
   let output = unsafe { Tensor<f32, [128, 96]>::uninit() };
@@ -47,3 +47,8 @@ fn main(argc: i32) -> i32 {
 // CHECK-SAME: "total_bytes": 98304
 // CHECK-SAME: "capacity_bytes": 131072
 // CHECK-SAME: "utilization": 0.75
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
+}

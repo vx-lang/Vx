@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The hash of a `u64` key, as `HashMap` makes it, is one multiply with a 128-bit product.
-// `seed1` goes into the multiply unchanged because the byte count wraps its top byte to 0 for an
-// 8-byte key.
+// The hash of a `u64` key, as `HashMap` makes it, is one multiply with a 128-bit product. `seed1`
+// goes into the multiply unchanged because the byte count wraps its top byte to 0 for an 8-byte
+// key. `hash_of` is `pub`, so that LLVM keeps it as a function of its own for the checks to read.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // CHECK-LABEL: define {{.*}} @hash_of(
@@ -21,7 +21,7 @@
 import core::hash;
 import core::hash::traits;
 
-fn hash_of(key : u64, seed0 : u64, seed1 : u64) -> u64 {
+pub fn hash_of(key : u64, seed0 : u64, seed1 : u64) -> u64 {
   let mut h = FoldHasher::with_seeds(seed0, seed1);
   let _w = h.write_u64(key);
   return h.finish();

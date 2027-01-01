@@ -11,7 +11,7 @@
 //
 // RUN: vxc %s --emit-mlir 2>&1 | FileCheck %s
 // EXPECT: 0 5 12 12
-// CHECK: func.func @add_to(%arg0: !llvm.ptr, %arg1: i32) {
+// CHECK: func.func @add_to(%arg0: !llvm.ptr, %arg1: i32) attributes {vx.private} {
 
 import core::sync::atomic;
 

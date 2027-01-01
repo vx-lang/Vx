@@ -1,0 +1,107 @@
+// `let b = a;` gives `b[i]` the value of `a[i]` until a write to `a` or `b`. The prover must
+// refuse each proof below.
+// `contracts_about_the_elements_of_a_copy_of_a_tensor.vx` has the proofs that it makes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: Error[E8001] {{.*}} Function '_another_element' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_index_that_can_differ' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_copy_of_another_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_swapped_indexes_of_a_copy' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_a_write_to_the_copy' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_assignment_after_the_copy' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_assignment_whose_value_reads_the_tensor' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_an_index_past_the_end_of_the_range' cannot prove postcondition
+// CHECK: Error[E8001] {{.*}} Function '_three_tensors_of_bits' cannot prove postcondition
+
+import core::iter;
+
+fn _another_element(a : Tensor<i64, [4]>) -> i64
+requires a[1] == 2
+ensures return == 2 {
+  let b = a;
+  return b[2];
+}
+
+// `i` can differ from 1.
+fn _an_index_that_can_differ(a : Tensor<i64, [4]>, i : usize) -> i64
+requires i < 4 && a[1] == 2
+ensures return == 2 {
+  let b = a;
+  return b[i];
+}
+
+fn _a_copy_of_another_tensor(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>) -> i64
+requires a[1] == 2
+ensures return == 2 {
+  let b = c;
+  return b[1];
+}
+
+// `a[1][2]` and `b[2][1]` are two elements.
+fn _swapped_indexes_of_a_copy(a : Tensor<i64, [4, 4]>) -> i64
+requires a[1][2] == 3
+ensures return == 3 {
+  let b = a;
+  return b[2][1];
+}
+
+fn _a_write_to_the_copy(a : Tensor<i64, [4]>) -> i64
+requires a[1] == 2
+ensures return == 2 {
+  let mut b = a;
+  b[1] = 5;
+  return b[1];
+}
+
+fn _an_assignment_after_the_copy(a : Tensor<i64, [4]>, c : Tensor<i64, [4]>) -> i64
+requires a[0] == 3
+ensures return == 3 {
+  let mut b = a;
+  b = c;
+  return b[0];
+}
+
+fn _another_first_element(t : Tensor<i64, [4]>) -> Tensor<i64, [4]>
+requires t[0] != 7
+ensures return[0] != t[0] {
+  let mut r = t;
+  r[0] = 7;
+  return r;
+}
+
+// The call reads `b` before the assignment, so `b == _another_first_element(b)` does not hold
+// after it.
+fn _an_assignment_whose_value_reads_the_tensor(c : Tensor<i64, [4]>) -> i64
+requires c[0] == 1
+ensures return == 1 {
+  let mut b = c;
+  b = _another_first_element(b);
+  return 0;
+}
+
+// `i` can be `n` or more.
+fn _an_index_past_the_end_of_the_range(a : Tensor<i64, [4]>, n : usize, i : usize) -> i64
+requires n <= 4 && i < 4
+requires range(0, n as i64).all(| k : i64 | a[k as usize] == 0)
+ensures return == 0 {
+  let b = a;
+  return b[i];
+}
+
+// The prover gives each tensor an integer, so `z`, `w` and `u` are 0 or 1 after `& 1`. Then
+// `z != u` and `w != u` give `z == w`, but the tensors are not equal. With a = [0, 0, 0, 0],
+// b = [0, 0, 1, 0] and c = [1, 1, 1, 1], the function returns -1.
+fn _three_tensors_of_bits(a : &Tensor<i64, [4]>, b : &Tensor<i64, [4]>, c : &Tensor<i64, [4]>) -> i64
+ensures return == 0 {
+  let z = a & 1i64;
+  let w = b & 1i64;
+  let u = c & 1i64;
+  if z[0] != u[0] && w[1] != u[1] {
+    return z[2] - w[2];
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

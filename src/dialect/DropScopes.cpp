@@ -36,11 +36,10 @@ bool isScopeCall(StringRef name) {
 }
 
 // The functions with no body in the module that only allocate or free memory:
-// the C functions that `convert-vx-to-standard` calls for a heap block, and the
-// runtime's `vx_string_drop`, which frees the memory of a `String`.
+// the C functions that `convert-vx-to-standard` calls for a heap block.
 bool isMemoryFunction(StringRef name) {
   return name == "malloc" || name == "calloc" || name == "realloc" ||
-         name == "aligned_alloc" || name == "free" || name == "vx_string_drop";
+         name == "aligned_alloc" || name == "free";
 }
 
 // The dialects whose ops, other than calls and inline assembly, compute in the

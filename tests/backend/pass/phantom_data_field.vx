@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // A `PhantomData` field takes no space and holds nothing, whatever its type argument, a
 // reference included. `Span` is a struct over a raw pointer that marks what it borrows with
-// one, as Rust's slice iterators do.
+// one, as Rust's slice iterators do. A `PhantomData` is `Copy`, so `ReadRight`, whose only field
+// is one, can be `Copy` too. A right with a private field can then copy when its file says so.
 import core::marker;
 
 struct Counted {
@@ -21,9 +22,21 @@ struct Span<T> {
   borrows : PhantomData<&T>,
 }
 
+struct ReadRight {
+  private : PhantomData<ReadRight>,
+}
+
+impl Copy for ReadRight {}
+
+fn read_with(_r : ReadRight) -> i32 {
+  return 1i32;
+}
+
 fn span_of(x : &i32) -> Span<i32> {
   return Span<i32> {
-    ptr : x, len : 1i32, borrows : PhantomData<&i32> { }
+    ptr : x,
+    len : 1i32,
+    borrows : PhantomData<&i32> { }
   };
 }
 
@@ -33,7 +46,8 @@ fn first(s : &Span<i32>) -> i32 {
 
 fn main() -> i32 {
   let c = Counted {
-    n : 3i32, kind : PhantomData<f64> { }
+    n : 3i32,
+    kind : PhantomData<f64> { }
   };
   let x = 42i32;
   let s = span_of(&x);
@@ -42,7 +56,12 @@ fn main() -> i32 {
   print(s.len);
   print!(" ");
   print(first(&s));
+  print!(" ");
+  let r = ReadRight {
+    private : PhantomData<ReadRight> { }
+  };
+  print(read_with(r) + read_with(r));
   return 0;
 }
 
-// EXPECT: 3 1 42
+// EXPECT: 3 1 42 2

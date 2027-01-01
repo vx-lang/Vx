@@ -1,0 +1,76 @@
+//===- moves_of_a_field_that_a_task_uses.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task holds each variable that it uses until its `join()`, or until the end of its `tasks`
+// block. So the code after the `spawn` cannot move a field that the task writes, and cannot write
+// a field that the task moved. A field moved before the `spawn` has no value in the task.
+import std::vec;
+
+struct S {
+  v : Vec<i64>,
+}
+
+fn keep(v : Vec<i64>) -> i32 {
+  return v.len();
+}
+
+// The move breaks the borrow that the task holds, so it is also E4007.
+// CHECK: Error[E4002] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+8]]:16: Cannot access 's' because it is mutably borrowed. The task from the `spawn` at line [[@LINE+5]] uses it at line [[@LINE+6]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block. Call `h.join()` before this line.
+// CHECK: Error[E4007] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+7]]:16: `s.v` is moved while it is borrowed, and the borrow is used after the move
+fn move_a_field_while_a_task_writes_it() -> void {
+  let mut s = S { v : Vec<i64>::new() };
+  tasks {
+    let h = spawn {
+      s.v.push(1);
+    };
+    let _w = s.v;
+    h.join();
+  };
+}
+
+// CHECK: Error[E4001] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+8]]:7: `s.v` was moved out of `s` and has no value
+// CHECK: Error[E4003] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+7]]:9: Cannot borrow 's' as mutable because it is also borrowed as immutable. The task from the `spawn` at line [[@LINE+4]] uses it at line [[@LINE+5]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block. Call `h.join()` before this line.
+fn write_a_field_while_a_task_moves_it() -> void {
+  let mut s = S { v : Vec<i64>::new() };
+  tasks {
+    let h = spawn {
+      keep(s.v)
+    };
+    s.v.push(1);
+    h.join();
+  };
+}
+
+// CHECK: Error[E4001] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+9]]:9: `s.v` was moved out of `s` and has no value
+// CHECK: Error[E4003] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+8]]:11: Cannot borrow 's' as mutable because it is also borrowed as immutable. The task from the `spawn` at line [[@LINE+4]] uses it at line [[@LINE+5]], and it is not joined yet. A task holds what it uses until its `join()`, or until the end of its `tasks` block. Call `a.join()` before this line.
+fn two_tasks_move_and_write_one_field() -> void {
+  let mut s = S { v : Vec<i64>::new() };
+  tasks {
+    let a = spawn {
+      keep(s.v)
+    };
+    let b = spawn {
+      s.v.push(1);
+    };
+    a.join();
+    b.join();
+  };
+}
+
+// CHECK: Error[E4001] at {{.*}}moves_of_a_field_that_a_task_uses.vx:[[@LINE+6]]:9: `s.v` was moved out of `s` and has no value
+fn write_a_field_in_a_task_after_a_move() -> void {
+  let mut s = S { v : Vec<i64>::new() };
+  let _w = s.v;
+  tasks {
+    let h = spawn {
+      s.v.push(1);
+    };
+    h.join();
+  };
+}

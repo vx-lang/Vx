@@ -45,31 +45,23 @@ struct Raw {
 }
 
 fn by_value(mut w : W) -> void {
-  *w.a = S {
-    t : Tensor<i32, [2048]>::fill(4)
-  };
+  *w.a = S { t : Tensor<i32, [2048]>::fill(4) };
   return;
 }
 
 fn through_a_reference(w : &mut W) -> void {
-  *w.a = S {
-    t : Tensor<i32, [2048]>::fill(1)
-  };
+  *w.a = S { t : Tensor<i32, [2048]>::fill(1) };
   return;
 }
 
 // Only the field `s` of the `Pair` gets a new value.
 fn one_field(mut w : PairRef) -> void {
-  (*w.p).s = S {
-    t : Tensor<i32, [2048]>::fill(2)
-  };
+  (*w.p).s = S { t : Tensor<i32, [2048]>::fill(2) };
   return;
 }
 
 fn nested(mut o : Outer) -> void {
-  *o.w.a = S {
-    t : Tensor<i32, [2048]>::fill(3)
-  };
+  *o.w.a = S { t : Tensor<i32, [2048]>::fill(3) };
   return;
 }
 
@@ -79,36 +71,21 @@ fn raw(r : Raw) -> void {
 }
 
 fn main() -> i32 {
-  let mut s = S {
-    t : Tensor<i32, [2048]>::fill(5)
-  };
-  by_value(W {
-    a : &mut s
-  });
+  let mut s = S { t : Tensor<i32, [2048]>::fill(5) };
+  by_value(W { a : &mut s });
   let first = s.t[0];
-  let mut w = W {
-    a : &mut s
-  };
+  let mut w = W { a : &mut s };
   through_a_reference(&mut w);
   let second = s.t[0];
   let mut p = Pair {
-    s : S {
-      t : Tensor<i32, [2048]>::fill(5)
-    }, n : 7
+    s : S { t : Tensor<i32, [2048]>::fill(5) },
+    n : 7
   };
-  one_field(PairRef {
-    p : &mut p
-  });
+  one_field(PairRef { p : &mut p });
   let third = p.s.t[0];
-  nested(Outer {
-    w : W {
-      a : &mut s
-    }
-  });
+  nested(Outer { w : W { a : &mut s } });
   let fourth = s.t[0];
-  raw(Raw {
-    p : &mut s as *mut S
-  });
+  raw(Raw { p : &mut s as *mut S });
   println!("{} {} {} {} {} {}", first, second, third, fourth, p.n, s.t[0]);
   return 0;
 }

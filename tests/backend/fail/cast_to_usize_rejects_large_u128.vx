@@ -1,7 +1,6 @@
-// RUN: not vxc %s --run 2>&1 | FileCheck %s
-// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s --run 2>&1 | FileCheck %s --implicit-check-not="cast returned"
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not="cast returned"
 // CHECK: cast to usize is out of range
-// CHECK-NOT: cast returned
 
 fn convert(value : u128) -> usize {
   return value as usize;

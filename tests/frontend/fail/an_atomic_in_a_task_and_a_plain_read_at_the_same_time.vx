@@ -1,0 +1,145 @@
+//===- an_atomic_in_a_task_and_a_plain_read_at_the_same_time.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A task that changes a tensor with atomic operations, here through `add_many`, writes it. Until
+// the join, other code may use the tensor only in atomic operations. A plain read races with the
+// atomic writes, in either order.
+
+import core::sync::atomic;
+
+fn add_many(t : &Tensor<i32, [?]>) -> void
+ensures atomic(t)
+{
+  for _ in 0..1000 {
+    let _old = atomic_fetch_add_i32(t, 0, 1, AtomicOrdering::Relaxed);
+  }
+}
+
+fn read_many(t : &Tensor<i32, [?]>) -> i64 {
+  let mut s : i64 = 0;
+  for _ in 0..1000 {
+    s += t[0] as i64;
+  }
+  return s;
+}
+
+// CHECK: Error[E4004] {{.*}} Cannot borrow 't' because it is already borrowed as mutable. The task from the `spawn` at line [[@LINE+4]] changes it with atomic operations at line [[@LINE+5]], and it is not joined yet. Until then, other code may use it only in atomic operations.
+fn a_task_that_reads() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      add_many(&t);
+    };
+    spawn {
+      println!("{}", read_many(&t));
+    };
+  };
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+8]]:{{[0-9]+}}: Cannot change 't' with an atomic operation because it is also borrowed as immutable.
+fn the_task_that_reads_first() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      println!("{}", read_many(&t));
+    };
+    spawn {
+      add_many(&t);
+    };
+  };
+}
+
+// CHECK: Error[E4002] {{.*}}:[[@LINE+7]]:{{[0-9]+}}: Cannot access 't' because it is mutably borrowed.
+fn a_read_after_the_spawn() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      atomic_store_i32(&t, 0, 7, AtomicOrdering::Relaxed);
+    };
+    println!("{}", t[0]);
+  };
+}
+
+// CHECK: Error[E4004] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: Cannot borrow 'r' because it is already borrowed as mutable.
+fn two_tasks_that_share_a_reference() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  let r = &t;
+  tasks {
+    spawn {
+      add_many(r);
+    };
+    spawn {
+      println!("{}", read_many(r));
+    };
+  };
+}
+
+// CHECK: Error[E4003] {{.*}}:[[@LINE+8]]:{{[0-9]+}}: Cannot change 't' through 'r' with an atomic operation, because it is also borrowed as immutable.
+fn an_atomic_after_the_spawn_through_a_reference() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  let r = &t;
+  tasks {
+    spawn {
+      println!("{}", read_many(&t));
+    };
+    add_many(r);
+  };
+}
+
+// CHECK: Error[E4002] {{.*}}:[[@LINE+8]]:{{[0-9]+}}: Cannot access 't' because it is mutably borrowed.
+fn a_read_while_a_task_changes_it_through_a_reference() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  let r = &t;
+  tasks {
+    spawn {
+      add_many(r);
+    };
+    println!("{}", t[0]);
+  };
+}
+
+// A task that also reads `t` with a plain read writes it, so even another atomic conflicts.
+// CHECK: Error[E4004] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: Cannot borrow 't' because it is already borrowed as mutable.
+fn a_task_that_reads_and_adds() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    spawn {
+      add_many(&t);
+      println!("{}", read_many(&t));
+    };
+    spawn {
+      add_many(&t);
+    };
+  };
+}
+
+// CHECK: Error[E4004] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: Cannot borrow 't' because it is already borrowed as mutable.
+fn tasks_in_a_loop_and_a_read() -> void {
+  let t = Tensor<i32, [?]>::fill([4], 0);
+  tasks {
+    for _ in 0..4 {
+      spawn {
+        add_many(&t);
+      };
+    }
+    println!("{}", read_many(&t));
+  };
+}
+
+fn main() -> i32 {
+  a_task_that_reads();
+  the_task_that_reads_first();
+  a_read_after_the_spawn();
+  two_tasks_that_share_a_reference();
+  an_atomic_after_the_spawn_through_a_reference();
+  a_read_while_a_task_changes_it_through_a_reference();
+  a_task_that_reads_and_adds();
+  tasks_in_a_loop_and_a_read();
+  return 0;
+}

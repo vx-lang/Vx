@@ -1,0 +1,22 @@
+//===- a_tensor_type_names_the_nearest_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor type that names a variable as an extent names the nearest variable of that name.
+// After the second `let rows`, `[rows]` names the new variable. So `a`, which has the extent of
+// the first `rows`, does not fit it, although both types print as `[rows]`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: :19:3: 'b' is declared Tensor<i32, [rows]> but its initializer is Tensor<i32, [rows]>
+
+fn main() -> i32 {
+  let rows = 2;
+  let a = Tensor<i32, [rows]>::new();
+  let rows = 3;
+  let b : Tensor<i32, [rows]> = a;
+  println!("{}", b[2]);
+  return 0;
+}
