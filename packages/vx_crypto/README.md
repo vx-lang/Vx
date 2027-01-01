@@ -395,6 +395,7 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | `golang.org/x/crypto` (`blake2b`, `blake2s`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `blake2b` and `blake2s` |
 | `BLAKE2/BLAKE2` | `ed1974ea8343` | CC0-1.0, OpenSSL, or Apache-2.0 | Test vectors in `blake2b-kat.txt`, `blake2s-kat.txt`, and `blake2-kat.json` |
 | RFC 8032, *Edwards-Curve Digital Signature Algorithm (EdDSA)* | January 2017 | IETF Trust | Ed25519, Ed25519ctx, and Ed25519ph (section 5.1), the Python code of section 6 (for test vectors), and test vectors (sections 7.1 to 7.3) |
+| H. Hisil, K. K.-H. Wong, G. Carter and E. Dawson, *Twisted Edwards Curves Revisited* | ASIACRYPT 2008 | Formulas only, no code copied | Extended coordinates, addition and doubling in `edwards25519.vx` |
 | `mit-plv/fiat-crypto` (`fiat-c/src/curve25519_32.c`) | `88d4884b1206` | MIT, Apache-2.0, or BSD-1-Clause | Field arithmetic of `field25519.vx`, ported function by function |
 | `golang/go` (`crypto/internal/fips140/edwards25519`, `crypto/internal/fips140/ed25519`, `crypto/ed25519`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design of the point, scalar, and signature code, and parity tests including `testdata/sign.input.gz` |
 | `golang.org/x/crypto` (`ed25519/internal/edwards25519`) | `c4a91bd4f524` | BSD-3-Clause (Copyright The Go Authors) | `ScReduce` and `ScMulAdd`, Go ports of ref10 (SUPERCOP, public domain) |
@@ -541,6 +542,7 @@ python3 -I packages/vx_crypto/tests/vectors/blake2.py --limits > packages/vx_cry
 python3 -I packages/vx_crypto/tests/vectors/field25519.py > packages/vx_crypto/tests/vectors/field25519.txt
 python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/tests/vectors/scalar25519.txt
 python3 -I packages/vx_crypto/tests/vectors/edwards25519.py > packages/vx_crypto/tests/vectors/edwards25519.txt
+python3 -I packages/vx_crypto/tests/vectors/edwards25519_tables.py  # prints the basepoint tables of edwards25519.vx
 python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
 ```
 
