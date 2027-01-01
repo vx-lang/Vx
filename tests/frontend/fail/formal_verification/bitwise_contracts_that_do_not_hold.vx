@@ -53,6 +53,29 @@ ensures return == 0u32 {
   return x << n;
 }
 
+fn _check_sum(x : u64, y : u64, z : u64) -> u64
+requires z == x + y {
+  return z;
+}
+
+fn _bits_can_overlap(x : u64, y : u64) -> u64 {
+  if x % 32 == 0 && y <= 32 {
+    // The first call meets its precondition. The second must use its own arguments.
+    _check_sum(x, 0u64, x | 0u64);
+    // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to '_check_sum'
+    return _check_sum(x, y, x | y);
+  }
+  return 0;
+}
+
+fn _remainder_by_three(x : u64, y : u64) -> u64 {
+  if x % 3 == 0 && y < 2 {
+    // CHECK: Error[E8006]{{.*}}:[[@LINE+1]]:{{.*}}this call to '_check_sum'
+    return _check_sum(x, y, x | y);
+  }
+  return 0;
+}
+
 fn main() -> i32 {
   return 0;
 }

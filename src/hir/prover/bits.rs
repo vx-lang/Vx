@@ -9,16 +9,16 @@
 // The facts of a proof as bit-vector terms, for a goal that linear integer terms cannot express:
 // one with `|`, `^`, a `&` that does not keep only the low bits, or a shift by a value that is not
 // a constant. Such a goal gets a query with the logic QF_BV, and each fact that has a bit-vector
-// form. A fact with no such form, such as one with `/`, is left out of that query.
+// form. A fact with no such form is left out of that query.
 //
 //===----------------------------------------------------------------------===//
 
 use super::{
-    arithmetic_context_type, cast_int_types, int_type, is_bool_literal, is_division, kind_name,
-    rename, renumbering, static_sort, IntTypeOf, Sort,
+    arithmetic_context_type, cast_int_types, int_type, integer_literal, is_bool_literal,
+    is_division, kind_name, rename, renumbering, static_sort, IntTypeOf, Sort,
 };
 use crate::syntax::*;
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use std::collections::BTreeMap;
 
 /// The sort of a term: a condition, or an integer of a type.
@@ -216,8 +216,23 @@ impl Lower<'_> {
                     .filter(is_integer)
                     .ok_or("an operation whose integer type is not known")?;
                 let lhs = self.int(&b.lhs, &ty)?;
-                let rhs = self.int(&b.rhs, &ty)?;
                 let usize = ty == ElementType::USize;
+                if b.op == BinaryOp::Rem && ty.is_unsigned_int() {
+                    // The remainder by a positive power of two keeps the low bits.
+                    let divisor = integer_literal(&b.rhs)
+                        .and_then(|n| BigUint::parse_bytes(n.as_bytes(), 10))
+                        .filter(|n| {
+                            n.count_ones() == 1
+                                && n.bits() <= u64::from(width(&ty) - u32::from(usize))
+                        })
+                        .ok_or("a remainder without a power of two as divisor")?;
+                    if int_type(&b.rhs, type_of).is_some_and(|rhs_ty| rhs_ty != ty) {
+                        return Err("a remainder with two operand types".to_string());
+                    }
+                    let mask = constant(&(BigInt::from(divisor) - 1u32), &ty);
+                    return Ok((format!("(bvand {lhs} {mask})"), Kind::Int(ty)));
+                }
+                let rhs = self.int(&b.rhs, &ty)?;
                 let text = match b.op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if !usize => {
                         let op = match b.op {
@@ -230,9 +245,11 @@ impl Lower<'_> {
                     // A usize holds 0 to i64::MAX, and the program stops when a sum leaves that
                     // range. Then the sum has no value.
                     BinaryOp::Add => {
-                        let sum = format!("(bvadd {lhs} {rhs})");
                         let undefined = self.undefined(&ty)?;
-                        format!("(ite (= ((_ extract 63 63) {sum}) #b1) {undefined} {sum})")
+                        format!(
+                            "(let ((sum (bvadd {lhs} {rhs}))) \
+                             (ite (= ((_ extract 63 63) sum) #b1) {undefined} sum))"
+                        )
                     }
                     BinaryOp::Sub => {
                         let undefined = self.undefined(&ty)?;
@@ -400,5 +417,34 @@ mod tests {
         assert_eq!(cast_fact(U8, I32), "(= ((_ zero_extend 24) |x|) |y|)");
         assert_eq!(cast_fact(I32, U8), "(= ((_ extract 7 0) |x|) |y|)");
         assert_eq!(cast_fact(I32, U32), "(= |x| |y|)");
+    }
+
+    #[test]
+    fn a_query_writes_each_checked_sum_once() {
+        let span = Span::default();
+        let x = Expr::Identifier(IdentifierExpr::new("x".into(), span));
+        let mut sum = x.clone();
+        let additions = 12;
+        for _ in 0..additions {
+            sum = Expr::BinaryOp(BinaryOpExpr {
+                lhs: Box::new(sum),
+                op: BinaryOp::Add,
+                rhs: Box::new(x.clone()),
+                span,
+                operand_ty: Some(ElementType::USize),
+            });
+        }
+        let condition = Expr::RelationalOp(RelationalOpExpr {
+            lhs: Box::new(sum),
+            op: RelationalOp::Eq,
+            rhs: Box::new(x),
+            span,
+            operand_ty: Some(ElementType::USize),
+        });
+        let mut facts = BitFacts::default();
+        facts
+            .add(&condition, &|_| Some((ElementType::USize, true)))
+            .unwrap();
+        assert_eq!(facts.body().matches("(bvadd ").count(), additions);
     }
 }
