@@ -1625,6 +1625,20 @@ impl<'r> Lowerer<'r> {
         self.ast_types.get(&self.local_of(id)?)
     }
 
+    /// The type of a function that the program uses as a value, as in `let f = twice;` or an arm
+    /// of a `match` that gives `twice`. `None` when `id` is a variable or not a function.
+    fn fn_value_type(&self, id: &IdentifierExpr) -> Option<Type> {
+        if id.local.is_some() {
+            return None;
+        }
+        let sig = self.registry.fn_sigs.get(id.name.as_ref())?;
+        Some(Type::Function(
+            sig.params.clone(),
+            Box::new(sig.ret_ty.clone()),
+            sig.is_unsafe,
+        ))
+    }
+
     /// The type of the local that a call of a local calls.
     fn ast_type_of_call(&self, fc: &crate::syntax::FunctionCallExpr) -> Option<&Type> {
         self.ast_types.get(&fc.local?)
@@ -2831,11 +2845,13 @@ impl<'r> Lowerer<'r> {
                 if let Some(ty) = locals.lookup_lowered(&id.name, id.local) {
                     return ty.cloned();
                 }
-                match self.binding_of(id)? {
-                    Binding::Reg(v) => Some(v.ty.clone()),
-                    Binding::Slot { ty, .. } => Some(ty.clone()),
+                match self.binding_of(id) {
+                    Some(Binding::Reg(v)) => Some(v.ty.clone()),
+                    Some(Binding::Slot { ty, .. }) => Some(ty.clone()),
                     // A place read as a value has no value type here — decline the inference. (#275)
-                    Binding::Place { .. } => None,
+                    Some(Binding::Place { .. }) => None,
+                    // A function used as a value is a pointer to it, as `lower_func_const` gives it.
+                    None => self.fn_value_type(id).map(|_| LoweredTy::Ptr),
                 }
             }
             // A bare array literal is a rank-1 tensor of scalar elements, and a nested
@@ -3191,7 +3207,9 @@ impl<'r> Lowerer<'r> {
                 if let Some(ty) = locals.lookup_ast(&id.name, id.local) {
                     return ty.cloned();
                 }
-                self.ast_type_of(id).cloned()
+                self.ast_type_of(id)
+                    .cloned()
+                    .or_else(|| self.fn_value_type(id))
             }
             Expr::StringLiteral(_) => Some(Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I8)),
@@ -8575,25 +8593,8 @@ impl<'r> Lowerer<'r> {
                         what: "a let whose value never finishes",
                     });
                 }
-                let fn_value_ty = match &l.expr {
-                    // `let f = probe;`: a function used as a value has the function's type.
-                    Expr::Identifier(id) if self.binding_of(id).is_none() => {
-                        self.registry.fn_sigs.get(id.name.as_ref()).map(|sig| {
-                            Type::Function(
-                                sig.params.clone(),
-                                Box::new(sig.ret_ty.clone()),
-                                sig.is_unsafe,
-                            )
-                        })
-                    }
-                    _ => None,
-                };
                 // Update `self.ast_types` after lowering `l.expr` so the initializer sees any outer binding.
-                let let_ast_ty = l
-                    .ty_ann
-                    .clone()
-                    .or_else(|| self.infer_ast_type(&l.expr))
-                    .or(fn_value_ty);
+                let let_ast_ty = l.ty_ann.clone().or_else(|| self.infer_ast_type(&l.expr));
                 // `let r = &<lvalue>` the escape analysis realized as a place (§5): bind `r` to the
                 // borrowed *place expression* itself, so `*r` re-lowers it (a bare local reads directly
                 // — Example A; a field access `FieldLoad`s — Example B/C) and no address is
