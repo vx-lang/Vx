@@ -294,6 +294,9 @@ mod arch {
     // stack, so the switch jumps to it and does not return to it.
     const SAVED_WORDS: usize = 9;
 
+    // Never inlined: rustc 1.93 inlined this function into a caller in another codegen unit.
+    // That unit had no symbol for the private naked `start`, so the link failed.
+    #[inline(never)]
     pub unsafe fn first_frame(
         top: *mut usize,
         entry: StackEntry,
@@ -388,6 +391,9 @@ mod arch {
     // stack, so the switch branches to it and does not return to it.
     const SAVED_WORDS: usize = 22;
 
+    // Never inlined: rustc 1.93 inlined this function into a caller in another codegen unit.
+    // That unit had no symbol for the private naked `start`, so the link failed.
+    #[inline(never)]
     pub unsafe fn first_frame(
         top: *mut usize,
         entry: StackEntry,
@@ -477,6 +483,9 @@ mod arch {
     // (Zicfiss) is not implemented yet; until then, the word only carries the bit.
     const SAVED_WORDS: usize = 28;
 
+    // Never inlined: rustc 1.93 inlined this function into a caller in another codegen unit.
+    // That unit had no symbol for the private naked `start`, so the link failed.
+    #[inline(never)]
     pub unsafe fn first_frame(
         top: *mut usize,
         entry: StackEntry,
