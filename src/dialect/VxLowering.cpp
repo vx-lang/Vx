@@ -87,10 +87,12 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
@@ -1159,6 +1161,24 @@ static std::string sourceLineOf(Operation *op) {
   return file.empty() ? std::to_string(line) : (file + ":" + Twine(line)).str();
 }
 
+/// The start of the name of each kernel in `module`. The runtime finds the host
+/// copy of a kernel by its name, so the name must be unique in the library or
+/// program that the object goes into. A module with `main` is a program, and a
+/// link has only one program, so its kernels are `vx_npu_kernel_N`. The kernels
+/// of any other object add a hash of the path of its file. A kernel that
+/// `--emit-ptx` or `--emit-msl` writes keeps the short name.
+static std::string kernelNamePrefix(ModuleOp module) {
+  std::string prefix = "vx_npu_kernel_";
+  auto source = module->getAttrOfType<StringAttr>("vx.source");
+  if (!source || module.lookupSymbol("main") ||
+      module->hasAttr("vx.export_kernels"))
+    return prefix;
+  uint32_t hash = static_cast<uint32_t>(llvm::xxh3_64bits(source.getValue()));
+  llvm::raw_string_ostream(prefix)
+      << llvm::format_hex_no_prefix(hash, 8) << '_';
+  return prefix;
+}
+
 struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
   using OpRewritePattern<SpawnOp>::OpRewritePattern;
 
@@ -1397,7 +1417,7 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     auto funcType = rewriter.getFunctionType(argTypes, resultTypes);
     static std::atomic<int> kernelIdx{0};
     std::string funcName =
-        "vx_npu_kernel_" + std::to_string(kernelIdx.fetch_add(1));
+        kernelNamePrefix(module) + std::to_string(kernelIdx.fetch_add(1));
     auto kernelOp = rewriter.create<vx::KernelOp>(op.getLoc(), funcName,
                                                   funcType, topology);
     // What the kernel may assume about each buffer it takes: a parameter of
