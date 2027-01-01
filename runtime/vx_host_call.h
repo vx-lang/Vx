@@ -25,6 +25,7 @@
 #include "../include/vx_hardware_runtime.h"
 #include "vx_kernel_launch.h" /* vx_host_worker_count_for: vx_launch_shape */
 
+#include <errno.h> /* vx_host_order_from_env: strtoull */
 #include <stdio.h>
 #include <stdlib.h> /* vx_host_refuse_coop: abort */
 #include <string.h> /* vx_host_worker_count_for: strcmp */
@@ -157,7 +158,10 @@ extern "C" int64_t vx_host_worker_id(void) { return vx_host_worker_index; }
 
 extern "C" int64_t vx_host_worker_count(void) { return vx_host_worker_total; }
 
-/// How many workers a dispatch should use, from what its payload claims.
+/// How many slices the CPU copy of a kernel has, from what its payload claims:
+/// the passes of a split loop, or the blocks of axis x. Worker w of W runs a
+/// share of the slices. With W equal to the number of slices, worker w runs
+/// slice w only.
 ///
 /// Returns 1 -- run it serially, exactly as before -- unless the payload says
 /// the kernel was split, and the split is the shape this path knows how to
@@ -180,11 +184,10 @@ extern "C" int64_t vx_host_worker_count(void) { return vx_host_worker_total; }
 /// in order. The race checker proved that no two blocks write the same place,
 /// which a launch on a GPU needs too. There are at most as many workers as
 /// blocks on axis x.
-static inline int vx_host_worker_count_for(const void *payload,
-                                           size_t payload_size,
-                                           void *const *device_args,
-                                           const int32_t *arg_tags,
-                                           int64_t num_args) {
+static inline long vx_host_slices_for(const void *payload, size_t payload_size,
+                                      void *const *device_args,
+                                      const int32_t *arg_tags,
+                                      int64_t num_args) {
   long trip;
   const char *host_split =
       vx_payload_field(payload, payload_size, "host_split=");
@@ -207,6 +210,17 @@ static inline int vx_host_worker_count_for(const void *payload,
   } else {
     return 1;
   }
+  return trip > 1 ? trip : 1;
+}
+
+/// How many workers a dispatch should use: at most one for each slice.
+static inline int vx_host_worker_count_for(const void *payload,
+                                           size_t payload_size,
+                                           void *const *device_args,
+                                           const int32_t *arg_tags,
+                                           int64_t num_args) {
+  long trip = vx_host_slices_for(payload, payload_size, device_args, arg_tags,
+                                 num_args);
   if (trip <= 1) {
     return 1;
   }
@@ -279,6 +293,105 @@ static inline void vx_host_ffi_call(ffi_cif *cif, void *kernel, void **args,
 #endif
 }
 
+/// The order in which the CPU copy of a kernel runs its slices, from
+/// `VX_HOST_ORDER`. When it is not set, the workers run at the same time, and
+/// each one runs its slices in ascending order. When it is set, one thread runs
+/// the slices one at a time, in this order:
+///
+/// - `ascending`: slice 0 first.
+/// - `descending`: the last slice first.
+/// - `seeded:N`: an order that the number N selects. The same N and the same
+///   number of slices give the same order on each machine.
+///
+/// A GPU runs the blocks of a kernel in an order that the program cannot know.
+/// The race checker proves that plain writes do not depend on it, but atomics
+/// can: a sum of floats through atomic adds changes with the order. A test can
+/// run a program in several orders and compare the outputs. A kernel of one
+/// slice runs as before, and the lanes of a block still run in order.
+struct vx_host_order {
+  enum Kind { UNSET, ASCENDING, DESCENDING, SEEDED } kind;
+  uint64_t seed;
+};
+
+static inline vx_host_order vx_host_order_from_env(void) {
+  vx_host_order order = {vx_host_order::UNSET, 0};
+  const char *env = getenv("VX_HOST_ORDER");
+  if (!env || !*env) {
+    return order;
+  }
+  if (strcmp(env, "ascending") == 0) {
+    order.kind = vx_host_order::ASCENDING;
+    return order;
+  }
+  if (strcmp(env, "descending") == 0) {
+    order.kind = vx_host_order::DESCENDING;
+    return order;
+  }
+  if (strncmp(env, "seeded:", 7) == 0 && env[7] >= '0' && env[7] <= '9') {
+    char *end = nullptr;
+    errno = 0;
+    unsigned long long seed = strtoull(env + 7, &end, 10);
+    if (errno == 0 && *end == '\0') {
+      order.kind = vx_host_order::SEEDED;
+      order.seed = seed;
+      return order;
+    }
+  }
+  fprintf(stderr,
+          "[Vx] FATAL: VX_HOST_ORDER is \"%s\". Use ascending, descending or "
+          "seeded:N, with N a number from 0 to 18446744073709551615.\n",
+          env);
+  abort();
+}
+
+/// The SplitMix64 finalizer of Steele, Lea and Flood (2014). Each bit of the
+/// result depends on each bit of `z`.
+static inline uint64_t vx_host_order_mix(uint64_t z) {
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+/// The slice that runs at position `i` of the `n` slices, for an order that is
+/// set.
+///
+/// For `seeded:N`, a Feistel network of 4 rounds mixes the 2h bits of `i`.
+/// Each such network is a permutation of the numbers below 2^(2h), whatever
+/// its round function. When the result is n or more, the network runs again on
+/// it ("cycle walking"). That gives a permutation of 0 to n - 1 with no table,
+/// so a loop of many passes needs no memory for its order.
+static inline long vx_host_order_slice(const vx_host_order &order, long i,
+                                       long n) {
+  if (order.kind == vx_host_order::ASCENDING) {
+    return i;
+  }
+  if (order.kind == vx_host_order::DESCENDING) {
+    return n - 1 - i;
+  }
+  if (order.kind != vx_host_order::SEEDED || i < 0 || i >= n) {
+    fprintf(stderr, "[Vx] FATAL: no slice %ld of %ld in this order\n", i, n);
+    abort();
+  }
+  int h = 1;
+  while (h < 32 && (1ULL << (2 * h)) < (uint64_t)n) {
+    ++h;
+  }
+  const uint64_t mask = (1ULL << h) - 1;
+  uint64_t x = (uint64_t)i;
+  do {
+    uint64_t left = x >> h, right = x & mask;
+    for (uint64_t round = 1; round <= 4; ++round) {
+      uint64_t key =
+          vx_host_order_mix(order.seed + round * 0x9e3779b97f4a7c15ULL);
+      uint64_t next = left ^ (vx_host_order_mix(key ^ right) & mask);
+      left = right;
+      right = next;
+    }
+    x = (left << h) | right;
+  } while (x >= (uint64_t)n);
+  return (long)x;
+}
+
 /// One worker's call.
 struct vx_host_worker_job {
   ffi_cif *cif;
@@ -311,10 +424,11 @@ static void vx_host_worker_apply(void *jobs, size_t w) {
 /// the tags. The C-interface returns void; results flow through the memref
 /// captures. Returns false only if libffi rejects the signature.
 ///
-/// `workers` is how many disjoint slices to run at once, from
-/// `vx_host_worker_count_for`. At 1 this is one `ffi_call` on the calling
-/// thread, which is what this function has always been. `flush_subnormals`
-/// comes from `vx_host_flushes_subnormals`, and each worker applies it.
+/// The payload gives how many disjoint slices to run at once
+/// (`vx_host_worker_count_for`). At 1 this is one `ffi_call` on the calling
+/// thread, which is what this function has always been. With `VX_HOST_ORDER`,
+/// the calling thread runs each slice alone, in that order. The payload also
+/// says whether each call flushes subnormals (`vx_host_flushes_subnormals`).
 ///
 /// Threads are created per dispatch rather than kept in a standing pool. That
 /// costs roughly 20us per worker, which is nothing against a kernel that reads
@@ -326,10 +440,10 @@ static void vx_host_worker_apply(void *jobs, size_t w) {
 /// On macOS the pool of Grand Central Dispatch runs the workers. On an M4, a
 /// launch of a kernel of 16 rows took 16us on one thread, 52us with 8 new
 /// threads, and 17us with 8 workers from the pool.
-static inline bool vx_host_call_kernel(void *kernel, void **device_args,
+static inline bool vx_host_call_kernel(void *kernel, const void *payload,
+                                       size_t payload_size, void **device_args,
                                        const int32_t *arg_tags,
-                                       int64_t num_args, int workers,
-                                       bool flush_subnormals) {
+                                       int64_t num_args) {
   std::vector<ffi_type *> types(num_args > 0 ? (size_t)num_args : 1);
   for (int64_t i = 0; i < num_args; ++i) {
     types[i] = vx_abi_ffi_type(arg_tags[i]);
@@ -344,6 +458,26 @@ static inline bool vx_host_call_kernel(void *kernel, void **device_args,
     return false;
   }
 
+  const bool flush_subnormals =
+      vx_host_flushes_subnormals(payload, payload_size);
+  const vx_host_order order = vx_host_order_from_env();
+  if (order.kind != vx_host_order::UNSET) {
+    const long slices = vx_host_slices_for(payload, payload_size, device_args,
+                                           arg_tags, num_args);
+    if (slices > 1) {
+      vx_host_worker_total = slices;
+      for (long i = 0; i < slices; ++i) {
+        vx_host_worker_index = vx_host_order_slice(order, i, slices);
+        vx_host_ffi_call(&cif, kernel, device_args, flush_subnormals);
+      }
+      vx_host_worker_index = 0;
+      vx_host_worker_total = 1;
+      return true;
+    }
+  }
+
+  const int workers = vx_host_worker_count_for(payload, payload_size,
+                                               device_args, arg_tags, num_args);
   if (workers <= 1) {
     vx_host_ffi_call(&cif, kernel, device_args, flush_subnormals);
     return true;

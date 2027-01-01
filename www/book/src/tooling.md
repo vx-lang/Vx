@@ -244,6 +244,7 @@ status 1, so a build script or a CI job sees the failure.
 | `VX_DROP_WAIT_SECONDS` | Makes the time limit of each `drop` shorter, never longer. The value is a number of seconds. See [Tasks and channels](tasks.md) |
 | `VX_REMOTE_LINK_TIMEOUT` | The seconds that a host waits for an answer from the machine of a remote worker. The default is 30 |
 | `VX_HOST_THREADS` | The number of CPU threads that run the CPU copy of a GPU kernel. The default is each CPU that the thread can run on |
+| `VX_HOST_ORDER` | Runs the blocks of the CPU copy of a GPU kernel one at a time, in this order: `ascending`, `descending`, or `seeded:N` for an order that the number N gives. Any other value stops the program. See [GPU kernels](gpu.md) |
 | `VX_NUMA_NO_AFFINITY` | When set, a dispatch does not pin its thread to the NUMA node of its data. See [NUMA](numa.md) |
 | `VX_METAL` | `0` runs the CPU copy of each kernel and not the Apple GPU. The default uses the GPU |
 | `VX_CUDA_SYNC` | When set, the program waits after each CUDA kernel launch, so an error names the kernel that failed |

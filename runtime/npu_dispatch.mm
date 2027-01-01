@@ -814,9 +814,8 @@ extern "C" uint64_t vx_plugin_dispatch_async(const void *binary_payload,
     abort();
   }
 
-  if (!vx_host_call_kernel(
-          kernel, device_args, arg_tags, num_args, workers,
-          vx_host_flushes_subnormals(binary_payload, payload_size))) {
+  if (!vx_host_call_kernel(kernel, binary_payload, payload_size, device_args,
+                           arg_tags, num_args)) {
     fprintf(stderr, "[Vx Dispatcher] FATAL: could not build a call for %s\n",
             kernel_name);
     abort();

@@ -408,4 +408,7 @@ instructions. [Exact and fast math](exact-and-fast-math.md) explains when to use
   routines. Each kernel asks for subgroups of 32 lanes. It does not run `lanes::copy_async` and
   `lanes::copy_rows_async` yet. A region with one of them gets no image, and the compiler says why.
 - Each kernel also has a copy for the CPU, which runs when there is no GPU. The threads of the host
-  share the blocks. `VX_HOST_THREADS=n` sets their number.
+  share the blocks. `VX_HOST_THREADS=n` sets their number. `VX_HOST_ORDER` runs the blocks one at a
+  time, in the order `ascending`, `descending` or `seeded:N`. A GPU runs the blocks in any order,
+  and a sum of floats through atomic adds can change with the order. So a test can run the program
+  in several orders and compare the outputs.
