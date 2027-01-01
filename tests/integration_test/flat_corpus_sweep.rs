@@ -177,6 +177,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/for_loop_range_bound_shadowed_by_loop_variable_unrolls.vx", // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
+        "optimizations/pass/a_tile_of_shared_memory_gets_a_new_value.vx",     // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine
         "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
         "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine

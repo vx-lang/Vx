@@ -8083,6 +8083,10 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Heap;
   if (isa<memref::AllocaOp, memref::GetGlobalOp>(def))
     return BufferOrigin::NotFreed;
+  // The same buffer seen from another memory space, as a tensor of shared
+  // memory is in the cell of a `let mut` in a device region.
+  if (auto cast = dyn_cast<memref::MemorySpaceCastOp>(def))
+    return originOf(cast.getSource(), seen, topology);
   // A view, also one built over memory from elsewhere (`tensor_view_2d`) or
   // read out of a struct field, both of which reach a memref through a cast.
   if (isa<ViewLikeOpInterface, UnrealizedConversionCastOp>(def))
