@@ -1,96 +1,171 @@
 // RUN: vxc --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir -o %t.ll
-// RUN: FileCheck %s --check-prefix=DROP_SEED < %t.ll
-// RUN: FileCheck %s --check-prefix=DROP_PREFIX < %t.ll
+// RUN: FileCheck %s --check-prefix=KEY_DROP < %t.ll
+// RUN: FileCheck %s --check-prefix=SCALAR_DROP < %t.ll
 // RUN: FileCheck %s --check-prefix=ABSORB < %t.ll
 // RUN: FileCheck %s --check-prefix=FINISH < %t.ll
-// RUN: FileCheck %s --check-prefix=SIGN_R < %t.ll
-// RUN: FileCheck %s --check-prefix=SIGN_S < %t.ll
-// RUN: FileCheck %s --check-prefix=SIGN_SIG < %t.ll
-// RUN: FileCheck %s --check-prefix=USE < %t.ll
+// RUN: FileCheck %s --check-prefix=FROM_SEED < %t.ll
+// RUN: FileCheck %s --check-prefix=FROM_BYTES < %t.ll
+// RUN: FileCheck %s --check-prefix=SIGN < %t.ll
+// RUN: FileCheck %s --check-prefix=CALLER < %t.ll
 //
-// Sources: packages/vx_crypto/ed25519.vx.
+// Sources: packages/vx_crypto/ed25519.vx, packages/vx_crypto/scalar25519.vx.
 //
-// Ed25519 keeps the seed and nonce prefix in `Ed25519PrivateKey`, copies secret inputs and
-// digests through plain buffers around `vx_pqc::sha2::Sha512`, and holds `encoded_r_sec`,
-// `encoded_s_sec` and `sig_sec` in `sign_with_dom`. The checks read the LLVM IR with no `-O`
-// option, where each function stays whole. They check that `Ed25519PrivateKey::drop` wipes
-// `seed` and `prefix`, `sha512_absorb_secret` and `sha512_finish_secret` wipe their plain
-// buffers, `sign_with_dom` wipes `encoded_r_sec`, `encoded_s_sec` and `sig_sec`, and
-// `sign_once` drops `Ed25519PrivateKey`.
+// `Ed25519PrivateKey` stores the seed, the secret scalar and the nonce prefix.
+// The checks read unoptimized LLVM IR so each function stays whole. They check:
+// - `Ed25519PrivateKey::drop` wipes the seed and the nonce prefix.
+// - `Scalar::drop` wipes the secret scalar bytes.
+// - `absorb_secret_bytes` and `finish_secret_digest` wipe their plain copies.
+// - `Ed25519PrivateKey::from_seed` wipes the SHA-512 digest and drops `Sha512`.
+// - `Ed25519PrivateKey::from_bytes` drops the derived key on mismatch.
+// - `sign_with_domain` wipes every temporary secret buffer and drops its
+//   `Scalar` and `Sha512` values.
+// - `sign_once` drops each `Ed25519PrivateKey` and its `Scalar` field.
 //
-// DROP_SEED-LABEL: define hidden void @"Ed25519PrivateKey$drop"(
-// DROP_SEED-SAME: ptr noalias [[KEY:%[0-9]+]])
-// DROP_SEED-NOT: {{^define }}
-// DROP_SEED: [[SEED:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 0
-// DROP_SEED-NEXT: call void @"SecretBytes$wipe"(ptr [[SEED]])
-// DROP_SEED-NOT: {{^define }}
-// DROP_SEED: ret void
+// KEY_DROP-LABEL: define hidden void @"Ed25519PrivateKey$drop"(
+// KEY_DROP-SAME: ptr noalias [[KEY:%[0-9]+]])
+// KEY_DROP-NOT: {{^define }}
+// KEY_DROP: [[SEED:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 0
+// KEY_DROP-NEXT: call void @"SecretBytes$wipe"(ptr [[SEED]])
+// KEY_DROP-NEXT: [[PREFIX:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 2
+// KEY_DROP-NEXT: call void @"SecretBytes$wipe"(ptr [[PREFIX]])
+// KEY_DROP-NEXT: ret void
 //
-// DROP_PREFIX-LABEL: define hidden void @"Ed25519PrivateKey$drop"(
-// DROP_PREFIX-SAME: ptr noalias [[KEY:%[0-9]+]])
-// DROP_PREFIX-NOT: {{^define }}
-// DROP_PREFIX: [[PREFIX:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 3
-// DROP_PREFIX-NEXT: call void @"SecretBytes$wipe"(ptr [[PREFIX]])
-// DROP_PREFIX-NOT: {{^define }}
-// DROP_PREFIX: ret void
+// SCALAR_DROP-LABEL: define hidden void @"Scalar$drop"(
+// SCALAR_DROP-SAME: ptr noalias [[SC:%[0-9]+]])
+// SCALAR_DROP-NOT: {{^define }}
+// SCALAR_DROP: [[BYTES:%[0-9]+]] = getelementptr {{.*}}, ptr [[SC]], i32 0, i32 0
+// SCALAR_DROP-NEXT: call void @"SecretBytes$wipe"(ptr [[BYTES]])
+// SCALAR_DROP-NEXT: ret void
 //
-// ABSORB-LABEL: define internal void @sha512_absorb_secret(
+// ABSORB-LABEL: define internal void @absorb_secret_bytes(
 // ABSORB-NOT: {{^define }}
 // ABSORB: [[PLAIN_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$u8"(
 // ABSORB-NOT: {{^define }}
 // ABSORB: store { ptr, i32, i32 } [[PLAIN_VAL]], ptr [[PLAIN:%[0-9]+]], align 8
 // ABSORB-NOT: {{^define }}
 // ABSORB: call void @"ref$mut$Sha512$absorb"(
-// ABSORB-NOT: {{^define }}
-// ABSORB: call void @"Vec$u8$wipe$u8"(ptr [[PLAIN]])
+// ABSORB-NEXT: call void @"Vec$u8$wipe$u8"(ptr [[PLAIN]])
 // ABSORB-NOT: {{^define }}
 // ABSORB: ret void
 //
-// FINISH-LABEL: define internal { { ptr, i32, i32 } } @sha512_finish_secret(
+// FINISH-LABEL: define internal { ptr, i32, i32 } @finish_secret_digest(
 // FINISH-NOT: {{^define }}
-// FINISH: [[DIGEST_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"ref$mut$Sha512$finish"(
+// FINISH: [[PLAIN_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"ref$mut$Sha512$finish"(
 // FINISH-NOT: {{^define }}
-// FINISH: store { ptr, i32, i32 } [[DIGEST_VAL]], ptr [[PLAIN:%[0-9]+]], align 8
+// FINISH: store { ptr, i32, i32 } [[PLAIN_VAL]], ptr [[PLAIN:%[0-9]+]], align 8
 // FINISH-NOT: {{^define }}
 // FINISH: call void @"Vec$u8$wipe$u8"(ptr [[PLAIN]])
 // FINISH-NOT: {{^define }}
-// FINISH: ret { { ptr, i32, i32 } }
+// FINISH: ret { ptr, i32, i32 }
 //
-// SIGN_R-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
-// SIGN_R-NOT: {{^define }}
-// SIGN_R: [[R_VAL:%[0-9]+]] = call { ptr, i32, i32 } @point_to_bytes(
-// SIGN_R-NOT: {{^define }}
-// SIGN_R: store { ptr, i32, i32 } [[R_VAL]], ptr [[R_SEC:%[0-9]+]], align 8
-// SIGN_R-NOT: {{^define }}
-// SIGN_R: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[R_SEC]])
-// SIGN_R-NOT: {{^define }}
-// SIGN_R: ret { ptr, i32, i32 }
+// FROM_SEED-LABEL: define hidden {{.*}}@"Ed25519PrivateKey::from_seed"(
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: [[HASH_VAL:%[0-9]+]] = call {{.*}} @"Sha512::sha512"()
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: store {{.*}} [[HASH_VAL]], ptr [[HASH:%[0-9]+]], align 8
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: [[DIG_VAL:%[0-9]+]] = call { ptr, i32, i32 } @finish_secret_digest(ptr [[HASH]])
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: store { ptr, i32, i32 } [[DIG_VAL]], ptr [[DIG:%[0-9]+]], align 8
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[DIG]])
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: call void @"Sha512$drop"(ptr [[HASH]])
+// FROM_SEED-NOT: {{^define }}
+// FROM_SEED: ret { i32, { i64, [7 x i64] } }
 //
-// SIGN_S-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
-// SIGN_S-NOT: {{^define }}
-// SIGN_S: [[S_VAL:%[0-9]+]] = call { ptr, i32, i32 } @scalar_to_bytes(
-// SIGN_S-NOT: {{^define }}
-// SIGN_S: store { ptr, i32, i32 } [[S_VAL]], ptr [[S_SEC:%[0-9]+]], align 8
-// SIGN_S-NOT: {{^define }}
-// SIGN_S: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[S_SEC]])
-// SIGN_S-NOT: {{^define }}
-// SIGN_S: ret { ptr, i32, i32 }
+// FROM_BYTES-LABEL: define hidden {{.*}}@"Ed25519PrivateKey::from_bytes"(
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: [[KEY_VAL:%[0-9]+]] = call {{.*}} @"Result$Ed25519PrivateKey$Ed25519Error$unwrap$Ed25519PrivateKey$Ed25519Error"(
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: store {{.*}} [[KEY_VAL]], ptr [[DERIVED:%[0-9]+]], align 8
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: call i1 @"Choice$declassify"(
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: call void @"Ed25519PrivateKey$drop"(ptr [[DERIVED]])
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: call i64 @"Scalar$wait_limit_nanos"(
+// FROM_BYTES-NEXT: call void @vx_cancel_off(
+// FROM_BYTES-NEXT: [[SC_FIELD:%[0-9]+]] = getelementptr {{.*}}, ptr [[DERIVED]], i32 0, i32 1
+// FROM_BYTES-NEXT: call void @"Scalar$drop"(ptr [[SC_FIELD]])
+// FROM_BYTES-NOT: {{^define }}
+// FROM_BYTES: ret { i32, { i64, [7 x i64] } }
 //
-// SIGN_SIG-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
-// SIGN_SIG-NOT: {{^define }}
-// SIGN_SIG: [[SIG_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u8"(i32 64)
-// SIGN_SIG-NOT: {{^define }}
-// SIGN_SIG: store { ptr, i32, i32 } [[SIG_VAL]], ptr [[SIG_SEC:%[0-9]+]], align 8
-// SIGN_SIG-NOT: {{^define }}
-// SIGN_SIG: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[SIG_SEC]])
-// SIGN_SIG-NOT: {{^define }}
-// SIGN_SIG: ret { ptr, i32, i32 }
+// SIGN-LABEL: define internal { ptr, i32, i32 } @sign_with_domain(
+// SIGN-NOT: {{^define }}
+// SIGN: [[NH_VAL:%[0-9]+]] = call {{.*}} @"Sha512::sha512"()
+// SIGN-NOT: {{^define }}
+// SIGN: store {{.*}} [[NH_VAL]], ptr [[NONCE_H:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: [[RD_VAL:%[0-9]+]] = call { ptr, i32, i32 } @finish_secret_digest(ptr [[NONCE_H]])
+// SIGN-NOT: {{^define }}
+// SIGN: store { ptr, i32, i32 } [[RD_VAL]], ptr [[R_DIGEST:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: [[NR_VAL:%[0-9]+]] = call { { { ptr, i32, i32 } } } @"Result$Scalar$ScalarError$unwrap$Scalar$ScalarError"(
+// SIGN-NOT: {{^define }}
+// SIGN: store { { { ptr, i32, i32 } } } [[NR_VAL]], ptr [[NONCE_R:%[0-9]+]], align 8
+// SIGN-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[R_DIGEST]])
+// SIGN-NOT: {{^define }}
+// SIGN: [[RS_VAL:%[0-9]+]] = call { ptr, i32, i32 } @point_to_bytes(
+// SIGN-NOT: {{^define }}
+// SIGN: store { ptr, i32, i32 } [[RS_VAL]], ptr [[R_SEC:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[R_SEC]])
+// SIGN-NOT: {{^define }}
+// SIGN: [[CH_VAL:%[0-9]+]] = call {{.*}} @"Sha512::sha512"()
+// SIGN-NOT: {{^define }}
+// SIGN: store {{.*}} [[CH_VAL]], ptr [[CHAL_H:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: [[KD_VAL:%[0-9]+]] = call { ptr, i32, i32 } @finish_secret_digest(ptr [[CHAL_H]])
+// SIGN-NOT: {{^define }}
+// SIGN: store { ptr, i32, i32 } [[KD_VAL]], ptr [[K_DIGEST:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: [[CK_VAL:%[0-9]+]] = call { { { ptr, i32, i32 } } } @"Result$Scalar$ScalarError$unwrap$Scalar$ScalarError"(
+// SIGN-NOT: {{^define }}
+// SIGN: store { { { ptr, i32, i32 } } } [[CK_VAL]], ptr [[CHAL_K:%[0-9]+]], align 8
+// SIGN-NEXT: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[K_DIGEST]])
+// SIGN-NOT: {{^define }}
+// SIGN: [[SS_VAL:%[0-9]+]] = call { { { ptr, i32, i32 } } } @scalar_mul_add(
+// SIGN-NOT: {{^define }}
+// SIGN: store { { { ptr, i32, i32 } } } [[SS_VAL]], ptr [[SIG_S:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: [[SB_VAL:%[0-9]+]] = call { ptr, i32, i32 } @scalar_to_bytes(ptr [[SIG_S]])
+// SIGN-NOT: {{^define }}
+// SIGN: store { ptr, i32, i32 } [[SB_VAL]], ptr [[S_SEC:%[0-9]+]], align 8
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[S_SEC]])
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Scalar$drop"(ptr [[SIG_S]])
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Scalar$drop"(ptr [[CHAL_K]])
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Sha512$drop"(ptr [[CHAL_H]])
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Scalar$drop"(ptr [[NONCE_R]])
+// SIGN-NOT: {{^define }}
+// SIGN: call void @"Sha512$drop"(ptr [[NONCE_H]])
+// SIGN-NOT: {{^define }}
+// SIGN: ret { ptr, i32, i32 }
 //
-// USE-LABEL: define {{.*}}@sign_once(
-// USE-NOT: {{^define }}
-// USE: call void @"Ed25519PrivateKey$drop"(
-// USE-NOT: {{^define }}
-// USE: ret { ptr, i32, i32 }
+// CALLER-LABEL: define internal { ptr, i32, i32 } @sign_once(
+// CALLER-NOT: {{^define }}
+// CALLER: call void @"Ed25519PrivateKey$drop"(ptr [[K2:%[0-9]+]])
+// CALLER-NOT: {{^define }}
+// CALLER: call i64 @"Scalar$wait_limit_nanos"(
+// CALLER-NEXT: call void @vx_cancel_off(
+// CALLER-NEXT: [[K2_SC:%[0-9]+]] = getelementptr {{.*}}, ptr [[K2]], i32 0, i32 1
+// CALLER-NEXT: call void @"Scalar$drop"(ptr [[K2_SC]])
+// CALLER-NOT: {{^define }}
+// CALLER: call void @"SecretBytes$drop"(
+// CALLER-NOT: {{^define }}
+// CALLER: call void @"Ed25519PrivateKey$drop"(ptr [[K1:%[0-9]+]])
+// CALLER-NOT: {{^define }}
+// CALLER: call i64 @"Scalar$wait_limit_nanos"(
+// CALLER-NEXT: call void @vx_cancel_off(
+// CALLER-NEXT: [[K1_SC:%[0-9]+]] = getelementptr {{.*}}, ptr [[K1]], i32 0, i32 1
+// CALLER-NEXT: call void @"Scalar$drop"(ptr [[K1_SC]])
+// CALLER-NOT: {{^define }}
+// CALLER: ret { ptr, i32, i32 }
 
 import core::ct;
 import core::result;
@@ -101,15 +176,26 @@ import std::root;
 import std::vec;
 import vx_crypto::ed25519;
 
-fn sign_once(seed : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Vec<u8> {
+fn sign_once(seed : &Slice<Secret<u8>>, msg : &Slice<u8>, ctx : &Slice<u8>, hash : &Slice<u8>) -> Vec<u8> {
   let key = Ed25519PrivateKey::from_seed(seed).unwrap();
+  let full = key.to_bytes();
+  let key2 = Ed25519PrivateKey::from_bytes(&full.slice(0, ED25519_PRIVATE_KEY_BYTES)).unwrap();
+  let _ctx_sig = ed25519ctx_sign(&key2, msg, ctx).unwrap();
+  let _ph_sig = ed25519ph_sign(&key2, hash, ctx).unwrap();
   return ed25519_sign(&key, msg);
 }
 
 fn main(root : Root) -> i32 {
   let seed = SecretBytes::random(&root.entropy, ED25519_SEED_BYTES);
   let msg = root.entropy.bytes(32);
-  let sig = sign_once(&seed.slice(0, seed.len()), &msg.slice(0, msg.len()));
-  println!("signed {} bytes", sig.len());
+  let ctx = root.entropy.bytes(8);
+  let hash = root.entropy.bytes(ED25519PH_HASH_BYTES);
+  let sig = sign_once(
+    &seed.slice(0, seed.len()),
+    &msg.slice(0, msg.len()),
+    &ctx.slice(0, ctx.len()),
+    &hash.slice(0, hash.len())
+  );
+  println!("signature {} bytes", sig.len());
   return 0;
 }
