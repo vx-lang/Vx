@@ -355,6 +355,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
         // needs --machine
+        "optimizations/pass/apple_gpu_kernel_that_makes_a_struct_or_a_tuple.vx",
+        // needs --machine
         "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file
         "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
