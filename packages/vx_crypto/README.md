@@ -19,7 +19,7 @@ BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions, and Ed25519 signatures.
 | `blake2s.vx` | BLAKE2s hash and MAC, one-shot and streaming, and the BLAKE2Xs extendable output function | RFC 7693 sections 2 and 3, BLAKE2X note |
 | `ed25519.vx` | Ed25519, Ed25519ctx, and Ed25519ph signatures | RFC 8032 section 5.1 |
 | `edwards25519.vx` | Points of the edwards25519 curve, for `ed25519.vx` | RFC 8032 section 5.1 |
-| `scalar25519.vx` | Scalars modulo the group order L, for `ed25519.vx` | RFC 8032 section 5.1 |
+| `scalar25519.vx` | Scalars modulo the group order L, for `ed25519.vx` | RFC 8032 section 5.1, Barrett reduction (Handbook of Applied Cryptography, Algorithm 14.42) |
 | `field25519.vx` | Arithmetic in GF(2^255 - 19), for `ed25519.vx` | RFC 8032 section 5.1 |
 
 ## Public interface
@@ -396,8 +396,10 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | `BLAKE2/BLAKE2` | `ed1974ea8343` | CC0-1.0, OpenSSL, or Apache-2.0 | Test vectors in `blake2b-kat.txt`, `blake2s-kat.txt`, and `blake2-kat.json` |
 | RFC 8032, *Edwards-Curve Digital Signature Algorithm (EdDSA)* | January 2017 | IETF Trust | Ed25519, Ed25519ctx, and Ed25519ph (section 5.1), the Python code of section 6 (for test vectors), and test vectors (sections 7.1 to 7.3) |
 | `mit-plv/fiat-crypto` (`fiat-c/src/curve25519_32.c`) | `88d4884b1206` | MIT, Apache-2.0, or BSD-1-Clause | Field arithmetic of `field25519.vx`, ported function by function |
-| `golang/go` (`crypto/internal/fips140/edwards25519`, `crypto/internal/fips140/ed25519`, `crypto/ed25519`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design of the point, scalar, and signature code, and parity tests including `testdata/sign.input.gz` |
-| `golang.org/x/crypto` (`ed25519/internal/edwards25519`) | `c4a91bd4f524` | BSD-3-Clause (Copyright The Go Authors) | `ScReduce` and `ScMulAdd`, Go ports of ref10 (SUPERCOP, public domain) |
+| `golang/go` (`crypto/internal/fips140/edwards25519`, `crypto/internal/fips140/ed25519`, `crypto/ed25519`) | `d8a24c1c9c55` | BSD-3-Clause (Copyright The Go Authors) | Design of the point and signature code, and parity tests including `testdata/sign.input.gz` |
+| A. Menezes, P. van Oorschot and S. Vanstone, *Handbook of Applied Cryptography* | 1996, Algorithm 14.42 | Algorithm only, no code copied | Barrett reduction in `scalar25519.vx` |
+| D. J. Bernstein, N. Duif, T. Lange, P. Schwabe and B.-Y. Yang, *High-speed high-security signatures* | 2011, section 4 | Algorithm only, no code copied | Signed radix-16 digits in `scalar25519.vx` |
+| D. Hankerson, A. Menezes and S. Vanstone, *Guide to Elliptic Curve Cryptography* | 2004, Algorithm 3.35 | Algorithm only, no code copied | Width-w non-adjacent form in `scalar25519.vx` |
 | `filippo.io/mostly-harmless/ed25519vectors` | `30a2d7243a94` | BSD-3-Clause (Copyright 2019 Google LLC) | 768 edge-case vectors of Go's `TestEd25519Vectors` |
 | `C2SP/CCTV` (`ed25519/ed25519vectors.json`) | `b88c4b206254` | BSD-3-Clause | 914 edge-case vectors and the list of low-order encodings |
 | `draft-irtf-cfrg-ristretto255-decaf448-00` | Appendix A.4 | IETF Trust | `SqrtRatio` test vectors, through Go's `TestSqrtRatio` |
