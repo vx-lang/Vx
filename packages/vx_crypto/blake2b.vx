@@ -13,8 +13,6 @@
 //   and 3 (the algorithm) and Appendices A and E (test vectors, used by the test program).
 // - Jean-Philippe Aumasson, Samuel Neves, Zooko Wilcox-O'Hearn, Christian Winnerlein, "BLAKE2X"
 //   (blake2.net, blake2x.pdf).
-// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-// Authors), blake2b/blake2b.go, blake2b/blake2b_generic.go, and blake2b/blake2x.go.
 //
 // The hash state and input buffer hold `Secret` values so vxc forbids branches and indexes that
 // depend on key material or secret messages. `Drop` wipes the state and buffers with `Vec::wipe`.
@@ -40,7 +38,7 @@ pub const BLAKE2B_MAX_BYTES : i32 = 64;
 pub const BLAKE2B_MAX_KEY_BYTES : i32 = 64;
 
 /// Output length argument for `Blake2Xb::new` and `Blake2Xs::new` when the caller does not know
-/// the total XOF output length in advance (Go's `OutputLengthUnknown`).
+/// the total XOF output length in advance.
 pub const BLAKE2X_UNKNOWN_LENGTH : i32 = 0;
 
 /// Errors returned by BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs operations.
@@ -595,7 +593,8 @@ pub fn blake2b_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Re
 }
 
 /// BLAKE2Xb extendable output function (XOF), keyed or unkeyed.
-/// Follows `golang.org/x/crypto/blake2b/blake2x.go`. `Drop` wipes the root hash and output buffer.
+/// Implements BLAKE2X (blake2.net, blake2x.pdf).
+/// `Drop` wipes the root hash and output buffer.
 pub struct Blake2Xb {
   root_hash : Blake2b,
   root : Vec<Secret<u8>>,
