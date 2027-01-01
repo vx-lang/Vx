@@ -23,12 +23,12 @@
 // - `seal`, `open`, `xseal`, and `xopen` call `seal_with_cipher` or `open_with_cipher` and drop
 //   `ChaCha20`.
 //
-// SBDROP-LABEL: define hidden void @"SecretBytes$drop"(
+// SBDROP-LABEL: define internal void @"SecretBytes$drop"(
 // SBDROP-SAME: ptr noalias [[SB:%[0-9]+]])
 // SBDROP-NEXT: call void @"ref$mut$SecretBytes$wipe"(ptr [[SB]])
 // SBDROP-NEXT: ret void
 //
-// SBWIPE-LABEL: define hidden void @"ref$mut$SecretBytes$wipe"(
+// SBWIPE-LABEL: define internal void @"ref$mut$SecretBytes$wipe"(
 // SBWIPE-NOT: {{^define }}
 // SBWIPE: call void @"reset$Secret$u8"(
 // SBWIPE-NOT: {{^define }}

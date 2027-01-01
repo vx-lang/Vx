@@ -17998,6 +17998,17 @@ struct OrderRelaxedReadsPass
 // shared runtime library too, so `print`, which calls `write`, called the
 // program's function instead. A private function, marked `vx.private`, gets
 // internal linkage: no other object file can call it. `main` keeps its C name.
+//
+// Each object has its own copy of the functions of `core` and `std` that it
+// uses, marked `vx.object_local`, and of the functions that the compiler
+// makes with private symbol visibility, such as the body of a task. Each
+// compile numbers the second kind from 0. So both get internal linkage too:
+// two objects that have them link into one program, and a C function can
+// have the name of one. They also go into `llvm.compiler.used`. LLVM then
+// optimizes them as it did while they were global: it does not inline a large
+// one into its only caller just because that call is its last use. The
+// standard library relies on this, for example to keep `vec_grow` out of
+// `Vec::push`.
 // Each kernel entry point `_mlir_ciface_<kernel>`, which the dispatch runtime
 // looks up by name, stays exported as `_vx_ciface_<kernel>`, so every symbol
 // Vx exports starts with `_vx_`. Functions in an `extern` block are
@@ -18019,6 +18030,7 @@ struct HideProgramSymbolsPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
     llvm::SmallVector<LLVM::LLVMFuncOp> entryPoints;
+    llvm::SmallVector<LLVM::LLVMFuncOp> objectLocal;
     module.walk([&](LLVM::LLVMFuncOp func) {
       llvm::StringRef name = func.getSymName();
       if (func.isExternal() || name == "main")
@@ -18031,6 +18043,14 @@ struct HideProgramSymbolsPass
         return;
       if (func->removeAttr("vx.private")) {
         func.setLinkage(LLVM::Linkage::Internal);
+        return;
+      }
+      bool marked = bool(func->removeAttr("vx.object_local"));
+      if ((marked || func.isPrivate()) &&
+          func->getParentOp() == module.getOperation() &&
+          func.getLinkage() == LLVM::Linkage::External) {
+        func.setLinkage(LLVM::Linkage::Internal);
+        objectLocal.push_back(func);
         return;
       }
       // LLVM requires default visibility for locally linked definitions.
@@ -18052,6 +18072,32 @@ struct HideProgramSymbolsPass
       }
       func.setSymName(exported);
     }
+    if (!objectLocal.empty())
+      keepAsIfUsedOutside(module, objectLocal);
+  }
+
+  // Lists `functions` in `llvm.compiler.used`, which the module has no other
+  // use for.
+  static void keepAsIfUsedOutside(ModuleOp module,
+                                  llvm::ArrayRef<LLVM::LLVMFuncOp> functions) {
+    assert(!module.lookupSymbol("llvm.compiler.used") &&
+           "the module already has llvm.compiler.used");
+    MLIRContext *ctx = module.getContext();
+    Location loc = module.getLoc();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto arrayTy = LLVM::LLVMArrayType::get(ptrTy, functions.size());
+    OpBuilder b = OpBuilder::atBlockEnd(module.getBody());
+    auto used = LLVM::GlobalOp::create(b, loc, arrayTy, /*isConstant=*/false,
+                                       LLVM::Linkage::Appending,
+                                       "llvm.compiler.used", Attribute());
+    used.setSection(llvm::StringRef("llvm.metadata"));
+    b.setInsertionPointToStart(b.createBlock(&used.getInitializerRegion()));
+    Value array = LLVM::PoisonOp::create(b, loc, arrayTy);
+    for (auto [i, func] : llvm::enumerate(functions)) {
+      Value address = LLVM::AddressOfOp::create(b, loc, func);
+      array = LLVM::InsertValueOp::create(b, loc, array, address, i);
+    }
+    LLVM::ReturnOp::create(b, loc, array);
   }
 };
 
