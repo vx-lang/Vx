@@ -9,6 +9,8 @@
 // SHA-512, in one call or as a reader in parts.
 // Sources: RFC 5869 sections 2.2 and 2.3 (Extract and Expand), Appendix A.1 to A.3 (the test
 // vectors, used by the test program).
+// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
+// Authors), hkdf/hkdf.go, for the reader state (`HkdfReader`) and its limit check.
 //
 // `vx_crypto::hmac` takes the message as plain bytes (`&Slice<u8>`), because `vx_pqc::sha2` hashes
 // plain bytes. In HKDF, the input keying material (IKM) and each previous output block `T(i - 1)`
