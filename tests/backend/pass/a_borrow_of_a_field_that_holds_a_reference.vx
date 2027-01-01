@@ -1,0 +1,124 @@
+//===- a_borrow_of_a_field_that_holds_a_reference.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `&s.v` is the address of the field `v`, also when `v` holds a reference or a function. So the
+// program can read the reference through it, or put another reference in the field.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}reference to a struct 42 7 49{{$}}
+// CHECK-NEXT: {{^}}no type parameter 42{{$}}
+// CHECK-NEXT: {{^}}reference to a number 11{{$}}
+// CHECK-NEXT: {{^}}function 42{{$}}
+// CHECK-NEXT: {{^}}new reference 1, old struct 42{{$}}
+// CHECK-NEXT: {{^}}write through the field 5{{$}}
+// CHECK-NEXT: {{^}}mutex of a struct 42 49{{$}}
+// CHECK-NEXT: {{^}}mutex of a vec 20, old vec 10{{$}}
+
+import std::sync::mutex;
+import std::vec;
+
+struct Pair {
+  x : i64,
+  y : i64,
+}
+
+impl Pair {
+  fn sum(self : &Pair) -> i64 {
+    return self.x + self.y;
+  }
+}
+
+struct Slot<T> {
+  v : T,
+}
+
+struct PairSlot {
+  v : &Pair,
+}
+
+fn place<T>(s : &Slot<T>) -> &T {
+  return &s.v;
+}
+
+fn place_mut<T>(s : &mut Slot<T>) -> &mut T {
+  return &mut s.v;
+}
+
+fn place_of_pair(s : &PairSlot) -> &&Pair {
+  return &s.v;
+}
+
+fn set<T>(target : &mut T, value : T) -> void {
+  *target = value;
+  return;
+}
+
+fn double(n : i64) -> i64 {
+  return n * 2;
+}
+
+fn apply(f : &fn(i64) -> i64, n : i64) -> i64 {
+  return (*f)(n);
+}
+
+fn x_in(m : &Mutex<&Pair>) -> i64 {
+  let mut g = m.lock();
+  return (*g.get()).x;
+}
+
+fn sum_in(m : &Mutex<&Pair>) -> i64 {
+  let mut g = m.lock();
+  return g.get().sum();
+}
+
+fn put(m : &Mutex<&Vec<i64>>, value : &Vec<i64>) -> void {
+  let mut g = m.lock();
+  *g.get() = value;
+  return;
+}
+
+fn main() -> i32 {
+  let mut a = Pair { x : 42, y : 7 };
+  let b = Pair { x : 1, y : 2 };
+
+  let s = Slot<&Pair> { v : &a };
+  let r : &Pair = *place(&s);
+  println!("reference to a struct {} {} {}", r.x, (*place(&s)).y, place(&s).sum());
+
+  let p = PairSlot { v : &a };
+  println!("no type parameter {}", (*place_of_pair(&p)).x);
+
+  let n = 11i64;
+  let number = Slot<&i64> { v : &n };
+  println!("reference to a number {}", **place(&number));
+
+  let op = Slot<fn(i64) -> i64> { v : double };
+  println!("function {}", apply(place(&op), 21));
+
+  let mut changed = Slot<&Pair> { v : &a };
+  set(&mut changed.v, &b);
+  println!("new reference {}, old struct {}", changed.v.x, a.x);
+
+  let mut w = Slot<&mut Pair> { v : &mut a };
+  (*place_mut(&mut w)).x = 5;
+  println!("write through the field {}", a.x);
+
+  a.x = 42;
+  let m = Mutex<&Pair>::new(&a);
+  println!("mutex of a struct {} {}", x_in(&m), sum_in(&m));
+
+  let mut first = Vec<i64>::new();
+  first.push(10);
+  let mut second = Vec<i64>::new();
+  second.push(20);
+  let cell = Mutex<&Vec<i64>>::new(&first);
+  put(&cell, &second);
+  println!("mutex of a vec {}, old vec {}", cell.into_inner()[0], first[0]);
+  return 0;
+}

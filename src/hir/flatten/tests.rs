@@ -2397,6 +2397,50 @@ fn result_gid(w: &LocalWorkerState, op: Opcode) -> TypeId {
     w.local_type_stream[ins.type_idx.0 as usize]
 }
 
+/// `&s.v` is the address of the field `v`, also when `v` holds a reference or a function.
+#[rstest::rstest]
+#[case("&Pair")]
+#[case("&i64")]
+#[case("fn(i64) -> i64")]
+fn a_borrow_of_a_pointer_field_is_the_address_of_the_field(#[case] field: &str) {
+    let src = format!(
+        "struct Pair {{ x : i64, y : i64 }}
+         struct Slot {{ n : i64, v : {field} }}
+         fn place(s : &Slot) -> &{field} {{ return &s.v; }}"
+    );
+    let (did, w) = lower_with_registry(&src, "place");
+    assert!(did, "`&s.v` should lower for a field of type {field}");
+    assert_eq!(result_gid(&w, Opcode::FieldAddr), ptr_gid());
+    assert_eq!(count(&w, Opcode::FieldLoad), 0, "the field is not read");
+    verify_hir_stream(&w);
+}
+
+/// `(*p).x` with `p : &&Pair` loads the inner reference, and then uses the field. With
+/// `p : &Pair`, there is no inner reference to load.
+#[rstest::rstest]
+#[case("fn f(p : &&Pair) -> i64 { return (*p).x; }", 1, Opcode::FieldLoad)]
+#[case(
+    "fn f(p : &mut &mut Pair) -> void { (*p).x = 5; return; }",
+    1,
+    Opcode::FieldStore
+)]
+#[case("fn f(p : &Pair) -> i64 { return (*p).x; }", 0, Opcode::FieldLoad)]
+fn a_field_through_two_references_loads_the_inner_one(
+    #[case] function: &str,
+    #[case] loads: usize,
+    #[case] field_op: Opcode,
+) {
+    let src = format!("struct Pair {{ x : i64, y : i64 }}\n{function}");
+    let (did, w) = lower_with_registry(&src, "f");
+    assert!(did, "{function} should lower");
+    let ops = opcodes(&w);
+    assert_eq!(count(&w, Opcode::PtrIndex), loads, "{ops:?}");
+    assert_eq!(count(&w, field_op), 1, "{ops:?}");
+    let position = |op| ops.iter().position(|o| *o == op);
+    assert!(position(Opcode::PtrIndex) < position(field_op), "{ops:?}");
+    verify_hir_stream(&w);
+}
+
 #[test]
 fn tensor_elementwise_mul_yields_a_tensor() {
     // `a * b` on two tensors is elementwise: a `Mul` whose *result type* is the tensor.
