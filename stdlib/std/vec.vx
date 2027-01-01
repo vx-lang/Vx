@@ -585,10 +585,7 @@ impl<T : Eq> Eq for Vec<T> {}
 impl<T : Hash> Hash for Vec<T> {
   fn hash<H : Hasher>(self : &Vec<T>, state : &mut H) -> i32 {
     let _length = state.write_usize(self.len as usize);
-    for i in 0..self.len {
-      let _element = self.get_ref(i).hash(state);
-    }
-    return 0;
+    return T::hash_slice(self.slice(0, self.len), state);
   }
 }
 

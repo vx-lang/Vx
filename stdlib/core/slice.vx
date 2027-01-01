@@ -8,7 +8,6 @@
 // `Slice<T>`, a view of values in a row that another value owns, as Rust's `&[T]`. Vx has no
 // `&[T]` type yet, so this is a library type. `v.slice(from, to)` in `std::vec` makes one.
 import core::cmp;
-import core::hash::traits;
 import core::marker;
 import core::ops;
 import core::panic;
@@ -208,16 +207,7 @@ impl<T : PartialEq> PartialEq for Slice<T> {
 
 impl<T : Eq> Eq for Slice<T> {}
 
-/// The length, then each value, as a `Vec` hashes. So a `Vec` and a slice of all of it hash alike.
-impl<T : Hash> Hash for Slice<T> {
-  fn hash<H : Hasher>(self : &Slice<T>, state : &mut H) -> i32 {
-    let _length = state.write_usize(self.len as usize);
-    for i in 0..self.len {
-      let _value = unsafe { self.ptr[i].hash(state) };
-    }
-    return 0;
-  }
-}
+// `Hash for Slice<T>` is in `core::hash::traits`, so that `Hasher` can take a `Slice<u8>`.
 
 impl Slice<u8> {
   /// The index of the first byte that equals `byte`, or `None`. It searches 64 bytes at a time,

@@ -269,10 +269,7 @@ impl Eq for String {}
 /// in one hasher do not hash the same.
 impl Hash for String {
   fn hash<H : Hasher>(self : &String, state : &mut H) -> i32 {
-    let n = self.len();
-    for i in 0..n {
-      let _byte = state.write_u8(self.bytes[i]);
-    }
+    let _bytes = state.write_bytes(self.bytes.slice(0, self.len()));
     return state.write_u8(255u8);
   }
 }
