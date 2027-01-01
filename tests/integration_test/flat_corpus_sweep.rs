@@ -299,6 +299,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
         "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx", // needs --package
         "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_scalar25519.vx", // needs --package
