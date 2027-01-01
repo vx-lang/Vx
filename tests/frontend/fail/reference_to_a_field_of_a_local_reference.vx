@@ -5,13 +5,25 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // A field of a value reached through a local reference still points into this
-// function's stack frame when that value is local.
+// function's stack frame when that value is local. A name from a `match` on a value
+// points where the value points, so a field of that name is checked the same way.
+
+import core::option;
 
 struct Pair {
   a : i32,
+}
+
+struct Holder {
+  r : &i32,
+}
+
+enum Slot {
+  Full(&Pair),
+  Empty,
 }
 
 fn field_of_a_local(k : i32) -> &i32 {
@@ -22,6 +34,98 @@ fn field_of_a_local(k : i32) -> &i32 {
   return &r.a;
 }
 
+fn field_of_a_name_from_a_match(k : i32, q : &Pair) -> &i32 {
+  let p = Pair { a : k };
+  let o = Option<&Pair>::Some(&p);
+  match o {
+    Option<&Pair>::Some(r) => {
+      // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:7: this returns a value that points into this function's stack frame
+      return &r.a;
+    },
+    Option<&Pair>::None() => {}
+  }
+  return &q.a;
+}
+
+fn field_of_a_copy_of_the_name(k : i32, q : &Pair) -> &i32 {
+  let p = Pair { a : k };
+  let o = Option<&Pair>::Some(&p);
+  match o {
+    Option<&Pair>::Some(r) => {
+      let x = r;
+      // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:7: this returns a value that points into this function's stack frame
+      return &x.a;
+    },
+    Option<&Pair>::None() => {}
+  }
+  return &q.a;
+}
+
+fn field_of_the_value_of_the_match(k : i32, q : &Pair) -> &i32 {
+  let p = Pair { a : k };
+  let o = Option<&Pair>::Some(&p);
+  let r = match o {
+    Option<&Pair>::Some(x) => {
+      x
+    },
+    Option<&Pair>::None() => {
+      q
+    }
+  };
+  // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return &r.a;
+}
+
+fn field_from_a_match_on_an_enum_of_the_program(k : i32, q : &Pair) -> &i32 {
+  let p = Pair { a : k };
+  let s = Slot::Full(&p);
+  match s {
+    Slot::Full(r) => {
+      // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:7: this returns a value that points into this function's stack frame
+      return &r.a;
+    },
+    Slot::Empty => {}
+  }
+  return &q.a;
+}
+
+fn field_from_a_match_on_a_value_made_in_place(k : i32, q : &Pair) -> &i32 {
+  let p = Pair { a : k };
+  match Option<&Pair>::Some(&p) {
+    Option<&Pair>::Some(r) => {
+      // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:7: this returns a value that points into this function's stack frame
+      return &r.a;
+    },
+    Option<&Pair>::None() => {}
+  }
+  return &q.a;
+}
+
+// `h` lives longer than `inner`, so it cannot hold a reference into it.
+fn field_kept_in_an_outer_struct(k : i32, q : &Pair) -> i32 {
+  let mut h = Holder { r : &q.a };
+  if k > 0 {
+    let inner = Pair { a : k };
+    let o = Option<&Pair>::Some(&inner);
+    match o {
+      Option<&Pair>::Some(r) => {
+        // CHECK: Error[E4005] at {{.*}}reference_to_a_field_of_a_local_reference.vx:[[@LINE+1]]:11: `h` is given a value that points at a variable of an inner block
+        h.r = &r.a;
+      },
+      Option<&Pair>::None() => {}
+    }
+  }
+  return *h.r;
+}
+
 fn main() -> i32 {
+  let q = Pair { a : 1 };
+  print(*field_of_a_local(2));
+  print(*field_of_a_name_from_a_match(2, &q));
+  print(*field_of_a_copy_of_the_name(2, &q));
+  print(*field_of_the_value_of_the_match(2, &q));
+  print(*field_from_a_match_on_an_enum_of_the_program(2, &q));
+  print(*field_from_a_match_on_a_value_made_in_place(2, &q));
+  print(field_kept_in_an_outer_struct(2, &q));
   return 0;
 }
