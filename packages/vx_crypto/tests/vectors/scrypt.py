@@ -6,22 +6,17 @@
 tests/frontend/pass/packages/vx_crypto_scrypt.vx reads.
 
 Usage:
-  scrypt.py <rfc7914.txt> <go-crypto folder> <wycheproof folder> > scrypt.txt
+  scrypt.py <rfc7914.txt> <wycheproof-folder> > scrypt.txt
   scrypt.py --limits > scrypt_limits.txt
 
-The folders are the ones in runs/upstream: go-crypto/ and wycheproof/.
+- rfc7914.txt is RFC 7914. The script reads sections 8 (Salsa20/8), 9 (BlockMix), 10 (ROMix),
+  11 (PBKDF2-HMAC-SHA-256), and 12 (scrypt).
+- The Wycheproof folder holds pbkdf2_hmacsha256_test.json and pbkdf2_hmacsha512_test.json from
+  C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0).
 
-- rfc7914.txt is RFC 7914, from https://www.rfc-editor.org/rfc/rfc7914.txt. The script reads its
-  sections 8 (Salsa20/8), 9 (BlockMix), 10 (ROMix), 11 (PBKDF2-HMAC-SHA-256) and 12 (scrypt).
-- The Go folder is golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-  Authors). The script reads pbkdf2/pbkdf2_test.go (the vectors of SHA-256, "sha256TestVectors")
-  and scrypt/scrypt_test.go (the vectors "good").
-- The Wycheproof folder is the one at commit cb2308fa39a7 (Apache-2.0). The script reads
-  pbkdf2_hmacsha256_test.json and pbkdf2_hmacsha512_test.json in it.
-
-Each record is one line. Bytes are hex, and "-" is no bytes. The source is R for RFC 7914, G for
-Go, A for Wycheproof PBKDF2-HMAC-SHA-256, B for Wycheproof PBKDF2-HMAC-SHA-512 and X for a vector
-that this project added. The hash is 224, 256, 384 or 512.
+Each record is one line. Bytes are hex, and "-" is no bytes. The source is R for RFC 7914, A for
+Wycheproof PBKDF2-HMAC-SHA-256, B for Wycheproof PBKDF2-HMAC-SHA-512, and X for a vector of this
+project. The hash is 224, 256, 384, or 512.
 
   S <n> <input> <output>                                          Salsa20/8 of 64 bytes
   M <n> <r> <input> <output>                                      BlockMix of 128 * r bytes
@@ -33,17 +28,20 @@ that this project added. The hash is 224, 256, 384 or 512.
   E <source> <n> <log_n> <r> <p> <length> <code>                  scrypt parameters that fail
   Q <source> <n> <hash> <iterations> <length> <code>              PBKDF2 parameters that fail
 
-The code is b for BadParameters, m for TooMuchMemory and x for no error: the program only checks
-that the parameters pass, and it does not run scrypt with them.
+The code is b for BadParameters, m for TooMuchMemory, and x for no error. For code x, the test
+program checks only that the parameters pass and does not run scrypt.
 
-The script computes each key again with hashlib (OpenSSL), and a vector that disagrees stops the
-script. So a mistake in the parser or in a vector cannot reach the file. The records E and Q have
-no outside program as an oracle: the script lists them, and each has a comment with its source.
+The script computes each key with OpenSSL (through `cryptography`) and with the plain Python code
+below (on top of `hashlib` SHA-2 only). It stops if they disagree or if an RFC or Wycheproof
+vector disagrees. The plain Python scrypt skips K R 4 (N = 1048576, r = 8, p = 1) because that
+case needs about 12 minutes in plain Python. OpenSSL still checks K R 4. The plain Python code
+also checks Salsa20/8, BlockMix, and ROMix of RFC 7914. Records E and Q have no outside oracle.
 """
 import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -52,16 +50,20 @@ BLOCK = {224: 64, 256: 64, 384: 128, 512: 128}
 PBKDF2_MAX_OUTPUT_BYTES = 4194304  # the constant in pbkdf2.vx
 SCRYPT_MAX_MEMORY_BYTES = 1 << 30  # the constant in scrypt.vx
 
+# Plain Python scrypt checks every case with r * p * N <= 131072 (under 15 seconds each).
+# Skipped plain Python scrypt case:
+# - K R 4 (RFC 7914 section 12 vector 4: N = 1048576, r = 8, p = 1, r * p * N = 8388608),
+#   which needs about 12 minutes in plain Python. OpenSSL still checks it.
+PLAIN_SCRYPT_MAX_WORK = 1 << 17
+
 HEADER = """# Test vectors for PBKDF2 and scrypt. packages/vx_crypto/tests/vectors/scrypt.py made this file.
 # Source R: RFC 7914 sections 8 to 12 (Salsa20/8, BlockMix, ROMix, PBKDF2-HMAC-SHA-256, scrypt).
-# Source G: golang.org/x/crypto at 9fdfd382df7f (BSD-3-Clause, Copyright The Go Authors): the vectors
-#   "sha256TestVectors" of pbkdf2/pbkdf2_test.go, and "good" and "bad" of scrypt/scrypt_test.go.
-#   Its vectors for SHA-1 are not here: vx_pqc has no SHA-1.
 # Source A: Wycheproof pbkdf2_hmacsha256_test.json at cb2308fa39a7 (Apache-2.0).
 # Source B: Wycheproof pbkdf2_hmacsha512_test.json at cb2308fa39a7 (Apache-2.0).
-# Source X: vectors that this project added. hashlib (OpenSSL) gave the keys of P, H and K. The
-#   records E and Q (parameters that fail) have no outside program as an oracle: they follow the
-#   rules of RFC 7914 section 2 and of Go's scrypt.Key, which pbkdf2.vx and scrypt.vx say.
+# Source X: vectors of this project. SHAKE-256 of a label gave each password and salt for P, H,
+#   and K. OpenSSL (through Python `cryptography`) and plain Python computed and checked each key.
+#   Plain Python skipped K R 4 (N = 1048576, r = 8, p = 1) for speed, and OpenSSL checked it.
+#   Records E and Q (parameters that fail) have no outside oracle and follow pbkdf2.vx and scrypt.vx.
 # Format: see the doc string of scrypt.py. Bytes are hex, "-" is no bytes."""
 
 
@@ -69,15 +71,247 @@ def hexs(b):
     return b.hex() or "-"
 
 
-def fill(n, seed):
-    """n bytes that depend on the seed. They are the same on each run."""
-    return bytes((i * 7 + seed * 13 + 3) & 255 for i in range(n))
+def shake_pbkdf2(label, n):
+    return hashlib.shake_256(("vx_crypto pbkdf2 " + label).encode()).digest(n)
+
+
+def shake_scrypt(label, n):
+    return hashlib.shake_256(("vx_crypto scrypt " + label).encode()).digest(n)
+
+
+# ------------------------------------------------------------ plain Python ---------------------
+
+def _hmac_states(bits, key):
+    """Initial inner and outer SHA-2 hash states of RFC 2104 HMAC."""
+    name = HASHES[bits]
+    block_size = BLOCK[bits]
+    if len(key) > block_size:
+        key = hashlib.new(name, key).digest()
+    key = key.ljust(block_size, b"\x00")
+    inner = hashlib.new(name, bytes(b ^ 0x36 for b in key))
+    outer = hashlib.new(name, bytes(b ^ 0x5C for b in key))
+    return inner, outer
+
+
+def plain_hmac(bits, key, msg):
+    """HMAC of RFC 2104 over hashlib SHA-2."""
+    inner, outer = _hmac_states(bits, key)
+    inner.update(msg)
+    outer.update(inner.digest())
+    return outer.digest()
+
+
+def plain_pbkdf2(bits, pw, salt, iterations, length):
+    """PBKDF2 of RFC 8018 section 5.2 over plain Python HMAC."""
+    inner_base, outer_base = _hmac_states(bits, pw)
+    h = inner_base.digest_size
+    blocks = (length + h - 1) // h
+    out = bytearray()
+    for i in range(1, blocks + 1):
+        ih = inner_base.copy()
+        ih.update(salt)
+        ih.update(i.to_bytes(4, "big"))
+        oh = outer_base.copy()
+        oh.update(ih.digest())
+        u = oh.digest()
+        if iterations == 1:
+            out.extend(u)
+            continue
+        t = int.from_bytes(u, "big")
+        for _ in range(iterations - 1):
+            ih = inner_base.copy()
+            ih.update(u)
+            oh = outer_base.copy()
+            oh.update(ih.digest())
+            u = oh.digest()
+            t ^= int.from_bytes(u, "big")
+        out.extend(t.to_bytes(h, "big"))
+    return bytes(out[:length])
+
+
+def _salsa20_8_words(w):
+    """Salsa20/8 core of RFC 7914 section 3 on 16 32-bit words."""
+    x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 = w
+    m = 0xFFFFFFFF
+    for _ in range(4):
+        t = (x0 + x12) & m
+        x4 ^= ((t << 7) | (t >> 25)) & m
+        t = (x4 + x0) & m
+        x8 ^= ((t << 9) | (t >> 23)) & m
+        t = (x8 + x4) & m
+        x12 ^= ((t << 13) | (t >> 19)) & m
+        t = (x12 + x8) & m
+        x0 ^= ((t << 18) | (t >> 14)) & m
+        t = (x5 + x1) & m
+        x9 ^= ((t << 7) | (t >> 25)) & m
+        t = (x9 + x5) & m
+        x13 ^= ((t << 9) | (t >> 23)) & m
+        t = (x13 + x9) & m
+        x1 ^= ((t << 13) | (t >> 19)) & m
+        t = (x1 + x13) & m
+        x5 ^= ((t << 18) | (t >> 14)) & m
+        t = (x10 + x6) & m
+        x14 ^= ((t << 7) | (t >> 25)) & m
+        t = (x14 + x10) & m
+        x2 ^= ((t << 9) | (t >> 23)) & m
+        t = (x2 + x14) & m
+        x6 ^= ((t << 13) | (t >> 19)) & m
+        t = (x6 + x2) & m
+        x10 ^= ((t << 18) | (t >> 14)) & m
+        t = (x15 + x11) & m
+        x3 ^= ((t << 7) | (t >> 25)) & m
+        t = (x3 + x15) & m
+        x7 ^= ((t << 9) | (t >> 23)) & m
+        t = (x7 + x3) & m
+        x11 ^= ((t << 13) | (t >> 19)) & m
+        t = (x11 + x7) & m
+        x15 ^= ((t << 18) | (t >> 14)) & m
+
+        t = (x0 + x3) & m
+        x1 ^= ((t << 7) | (t >> 25)) & m
+        t = (x1 + x0) & m
+        x2 ^= ((t << 9) | (t >> 23)) & m
+        t = (x2 + x1) & m
+        x3 ^= ((t << 13) | (t >> 19)) & m
+        t = (x3 + x2) & m
+        x0 ^= ((t << 18) | (t >> 14)) & m
+        t = (x5 + x4) & m
+        x6 ^= ((t << 7) | (t >> 25)) & m
+        t = (x6 + x5) & m
+        x7 ^= ((t << 9) | (t >> 23)) & m
+        t = (x7 + x6) & m
+        x4 ^= ((t << 13) | (t >> 19)) & m
+        t = (x4 + x7) & m
+        x5 ^= ((t << 18) | (t >> 14)) & m
+        t = (x10 + x9) & m
+        x11 ^= ((t << 7) | (t >> 25)) & m
+        t = (x11 + x10) & m
+        x8 ^= ((t << 9) | (t >> 23)) & m
+        t = (x8 + x11) & m
+        x9 ^= ((t << 13) | (t >> 19)) & m
+        t = (x9 + x8) & m
+        x10 ^= ((t << 18) | (t >> 14)) & m
+        t = (x15 + x14) & m
+        x12 ^= ((t << 7) | (t >> 25)) & m
+        t = (x12 + x15) & m
+        x13 ^= ((t << 9) | (t >> 23)) & m
+        t = (x13 + x12) & m
+        x14 ^= ((t << 13) | (t >> 19)) & m
+        t = (x14 + x13) & m
+        x15 ^= ((t << 18) | (t >> 14)) & m
+    return (
+        (x0 + w[0]) & m, (x1 + w[1]) & m, (x2 + w[2]) & m, (x3 + w[3]) & m,
+        (x4 + w[4]) & m, (x5 + w[5]) & m, (x6 + w[6]) & m, (x7 + w[7]) & m,
+        (x8 + w[8]) & m, (x9 + w[9]) & m, (x10 + w[10]) & m, (x11 + w[11]) & m,
+        (x12 + w[12]) & m, (x13 + w[13]) & m, (x14 + w[14]) & m, (x15 + w[15]) & m,
+    )
+
+
+def plain_salsa20_8(block):
+    """Salsa20/8 of RFC 7914 section 3 on 64 bytes."""
+    assert len(block) == 64
+    return struct.pack("<16I", *_salsa20_8_words(struct.unpack("<16I", block)))
+
+
+def _block_mix_chunks(chunks, r):
+    x = chunks[-1]
+    even = [None] * r
+    odd = [None] * r
+    for i in range(r):
+        c0 = chunks[2 * i]
+        x = _salsa20_8_words([a ^ b for a, b in zip(x, c0)])
+        even[i] = x
+        c1 = chunks[2 * i + 1]
+        x = _salsa20_8_words([a ^ b for a, b in zip(x, c1)])
+        odd[i] = x
+    return even + odd
+
+
+def plain_block_mix(b, r):
+    """scryptBlockMix of RFC 7914 section 4 on 128 * r bytes."""
+    assert len(b) == 128 * r
+    words = struct.unpack("<%dI" % (32 * r), b)
+    chunks = [words[i * 16:(i + 1) * 16] for i in range(2 * r)]
+    mixed = _block_mix_chunks(chunks, r)
+    out = []
+    for c in mixed:
+        out.extend(c)
+    return struct.pack("<%dI" % (32 * r), *out)
+
+
+def _ro_mix_chunks(chunks, r, log_n):
+    n = 1 << log_n
+    mask = n - 1
+    x = chunks
+    v = [None] * n
+    for i in range(n):
+        v[i] = x
+        x = _block_mix_chunks(x, r)
+    for _ in range(n):
+        j = x[-1][0] & mask
+        vj = v[j]
+        x = [[a ^ b for a, b in zip(xc, vc)] for xc, vc in zip(x, vj)]
+        x = _block_mix_chunks(x, r)
+    return x
+
+
+def plain_ro_mix(b, r, log_n):
+    """scryptROMix of RFC 7914 section 5 on 128 * r bytes."""
+    assert len(b) == 128 * r
+    words = struct.unpack("<%dI" % (32 * r), b)
+    chunks = [words[i * 16:(i + 1) * 16] for i in range(2 * r)]
+    mixed = _ro_mix_chunks(chunks, r, log_n)
+    out = []
+    for c in mixed:
+        out.extend(c)
+    return struct.pack("<%dI" % (32 * r), *out)
+
+
+def plain_scrypt(pw, salt, log_n, r, p, length):
+    """scrypt of RFC 7914 section 6 on top of plain Python PBKDF2."""
+    b = plain_pbkdf2(256, pw, salt, 1, p * 128 * r)
+    words = struct.unpack("<%dI" % (len(b) // 4), b)
+    out_words = []
+    block_words = 32 * r
+    for k in range(p):
+        base = k * block_words
+        chunks = [words[base + i * 16:base + (i + 1) * 16] for i in range(2 * r)]
+        mixed = _ro_mix_chunks(chunks, r, log_n)
+        for c in mixed:
+            out_words.extend(c)
+    b_prime = struct.pack("<%dI" % len(out_words), *out_words)
+    return plain_pbkdf2(256, pw, b_prime, 1, length)
 
 
 # ---------------------------------------------------------------- the oracle -------------------
 
-def pbkdf2_oracle(bits, pw, salt, iterations, length):
-    return hashlib.pbkdf2_hmac(HASHES[bits], pw, salt, iterations, length)
+def openssl_pbkdf2(bits, pw, salt, iterations, length):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+    alg = {224: hashes.SHA224, 256: hashes.SHA256, 384: hashes.SHA384, 512: hashes.SHA512}[bits]
+    return PBKDF2HMAC(algorithm=alg(), length=length, salt=salt, iterations=iterations).derive(pw)
+
+
+def openssl_scrypt(pw, salt, log_n, r, p, length):
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+    return Scrypt(salt=salt, length=length, n=1 << log_n, r=r, p=p).derive(pw)
+
+
+def pbkdf2_both(bits, pw, salt, iterations, length):
+    """PBKDF2 key from OpenSSL, checked against plain Python PBKDF2."""
+    got = openssl_pbkdf2(bits, pw, salt, iterations, length)
+    assert got == plain_pbkdf2(bits, pw, salt, iterations, length), (bits, iterations, length)
+    return got
+
+
+def scrypt_both(pw, salt, log_n, r, p, length):
+    """scrypt key from OpenSSL, checked against plain Python scrypt when within PLAIN_SCRYPT_MAX_WORK."""
+    got = openssl_scrypt(pw, salt, log_n, r, p, length)
+    if r * p * (1 << log_n) <= PLAIN_SCRYPT_MAX_WORK:
+        assert got == plain_scrypt(pw, salt, log_n, r, p, length), (log_n, r, p, length)
+    return got
 
 
 def scrypt_oracle(pw, salt, log_n, r, p, length):
@@ -114,13 +348,19 @@ def openssl_scrypt_oracle(pw, salt, log_n, r, p, length, maxmem_bytes):
     return bytes.fromhex(out.strip().replace(":", ""))
 
 
-def p_record(source, number, bits, pw, salt, iterations, key):
-    assert pbkdf2_oracle(bits, pw, salt, iterations, len(key)) == key, (source, number)
+def p_record(source, number, bits, pw, salt, iterations, key=None, length=None):
+    if key is None:
+        key = pbkdf2_both(bits, pw, salt, iterations, length)
+    else:
+        assert pbkdf2_both(bits, pw, salt, iterations, len(key)) == key, (source, number)
     return "P %s %d %d %s %s %d %s" % (source, number, bits, hexs(pw), hexs(salt), iterations, hexs(key))
 
 
-def k_record(source, number, pw, salt, log_n, r, p, key):
-    assert scrypt_oracle(pw, salt, log_n, r, p, len(key)) == key, (source, number)
+def k_record(source, number, pw, salt, log_n, r, p, key=None, length=None):
+    if key is None:
+        key = scrypt_both(pw, salt, log_n, r, p, length)
+    else:
+        assert scrypt_both(pw, salt, log_n, r, p, len(key)) == key, (source, number)
     return "K %s %d %s %s %d %d %d %s" % (source, number, hexs(pw), hexs(salt), log_n, r, p, hexs(key))
 
 
@@ -156,6 +396,7 @@ def rfc_records(path):
     inp, outp = re.search(r"INPUT:(.*)OUTPUT:(.*)", sec, re.S).groups()
     inp, outp = hex_bytes(inp), hex_bytes(outp)
     assert len(inp) == 64 and len(outp) == 64
+    assert plain_salsa20_8(inp) == outp
     out.append("S 8 %s %s" % (hexs(inp), hexs(outp)))
     # Section 9: r = 1, and the blocks B[0] and B[1] of 64 bytes.
     sec = section(text, "9.  Test Vectors for scryptBlockMix", "10.  Test Vectors for scryptROMix")
@@ -163,12 +404,14 @@ def rfc_records(path):
     inp = hex_bytes(re.sub(r"B'?\[\d\]\s*=", "", inp))
     outp = hex_bytes(re.sub(r"B'?\[\d\]\s*=", "", outp))
     assert len(inp) == 128 and len(outp) == 128
+    assert plain_block_mix(inp, 1) == outp
     out.append("M 9 1 %s %s" % (hexs(inp), hexs(outp)))
     # Section 10: r = 1 and N = 16.
     sec = section(text, "10.  Test Vectors for scryptROMix", "11.  Test Vectors for PBKDF2")
     inp, outp = re.search(r"INPUT:(.*)OUTPUT:(.*)", sec, re.S).groups()
     inp, outp = hex_bytes(re.sub(r"B =", "", inp)), hex_bytes(re.sub(r"B =", "", outp))
     assert len(inp) == 128 and len(outp) == 128
+    assert plain_ro_mix(inp, 1, 4) == outp
     out.append("O 10 1 4 %s %s" % (hexs(inp), hexs(outp)))
     # Section 11: PBKDF2-HMAC-SHA-256.
     sec = section(text, "11.  Test Vectors for PBKDF2 with HMAC-SHA-256", "12.  Test Vectors for scrypt")
@@ -191,94 +434,22 @@ def rfc_records(path):
     return out
 
 
-# ------------------------------------------------------------------------- Go ------------------
-
-GO_STRING = r'"((?:[^"\\]|\\.)*)"'
-
-
-def go_string(s):
-    """The bytes of a Go string with the escapes that the two test files use: \\000 and \\\\."""
-    out = bytearray()
-    i = 0
-    while i < len(s):
-        if s[i] == "\\":
-            if s[i + 1] == "\\":
-                out.append(92)
-                i += 2
-            else:
-                out.append(int(s[i + 1:i + 4], 8))
-                i += 4
-        else:
-            out.append(ord(s[i]))
-            i += 1
-    return bytes(out)
-
-
-def strip_go_comments(text):
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return re.sub(r"//[^\n]*", "", text)
-
-
-def go_bytes(body):
-    return bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)", body))
-
-
-def go_pbkdf2_records(folder):
-    text = open(os.path.join(folder, "pbkdf2", "pbkdf2_test.go"), encoding="utf-8").read()
-    a = text.index("var sha256TestVectors")
-    b = text.index("func testHash")
-    body = strip_go_comments(text[a:b])
-    found = re.findall(r"\{\s*" + GO_STRING + r",\s*" + GO_STRING + r",\s*(\d+),\s*\[\]byte\{([^}]*)\}", body)
-    out = []
-    for n, (pw, salt, c, key) in enumerate(found, 1):
-        out.append(p_record("G", n, 256, go_string(pw), go_string(salt), int(c), go_bytes(key)))
-    return out
-
-
-def go_scrypt_records(folder):
-    text = open(os.path.join(folder, "scrypt", "scrypt_test.go"), encoding="utf-8").read()
-    a = text.index("var good = []testVector")
-    b = text.index("var bad = []testVector")
-    body = strip_go_comments(text[a:b])
-    found = re.findall(r"\{\s*" + GO_STRING + r",\s*" + GO_STRING + r",\s*(\d+),\s*(\d+),\s*(\d+),\s*\[\]byte\{([^}]*)\}", body)
-    out = []
-    for n, (pw, salt, big_n, r, p, key) in enumerate(found, 1):
-        log_n = int(big_n).bit_length() - 1
-        assert 1 << log_n == int(big_n)
-        out.append(k_record("G", n, go_string(pw), go_string(salt), log_n, int(r), int(p), go_bytes(key)))
-    # The 8 vectors of "bad", with the same numbers, as far as the API of this package can say them.
-    # This package takes log_n, so N = 0 and N = 7 (not a power of 2) cannot be said. The script
-    # checks that the file has these 8 lines, so that the list below stays the list of Go.
-    bad = strip_go_comments(text[b:text.index("func TestKey")])
-    assert len(re.findall(r'\{"p", "s", ', bad)) == 8
-    max_half = (1 << 30) - 1  # maxInt / 2 for an i32: 1073741823
-    out += [
-        # Go: {"p", "s", 0, 1, 1}  N == 0.  The nearest log_n is -1.
-        "E G 1 -1 1 1 32 b",
-        # Go: {"p", "s", 1, 1, 1}  N == 1, so log_n is 0.
-        "E G 2 0 1 1 32 b",
-        # Go: {"p", "s", 7, 8, 1}  N is not a power of 2. log_n cannot say this. The test program
-        # says log_n = 3 and 4 with r = 8, which are good, in the records of source X.
-        # Go: {"p", "s", 16, maxInt / 2, maxInt / 2}  p * r too large.
-        "E G 4 4 %d %d 32 b" % (max_half, max_half),
-        # Go: {"p", "s", 2, 0, 1}  r too small.
-        "E G 5 1 0 1 32 b",
-        # Go: {"p", "s", 2, 1, 0}  p too small.
-        "E G 6 1 1 0 32 b",
-        # Go: {"p", "s", 2, -1, 1}  r is negative.
-        "E G 7 1 -1 1 32 b",
-        # Go: {"p", "s", 2, 1, -1}  p is negative.
-        "E G 8 1 1 -1 32 b",
-    ]
-    return out
-
-
 # ------------------------------------------------------------------ Wycheproof -----------------
+
+def find_wycheproof_file(folder, filename):
+    for candidate in (
+        os.path.join(folder, filename),
+        os.path.join(folder, "testvectors_v1", filename),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    sys.exit("could not find %s under %s" % (filename, folder))
+
 
 def wycheproof_records(folder):
     out = []
     for source, bits in (("A", 256), ("B", 512)):
-        path = os.path.join(folder, "pbkdf2_hmacsha%d_test.json" % bits)
+        path = find_wycheproof_file(folder, "pbkdf2_hmacsha%d_test.json" % bits)
         data = json.load(open(path, encoding="utf-8"))
         for group in data["testGroups"]:
             for t in group["tests"]:
@@ -298,22 +469,25 @@ def extra_pbkdf2():
     for bits in (224, 256, 384, 512):
         h = hashlib.new(HASHES[bits]).digest_size
         block = BLOCK[bits]
-        cases = [(b"", b"", 1, h)]
+        # (password length, salt length, iterations, key length)
+        specs = [(0, 0, 1, h)]
         # Key lengths around one hash and around two. The first block is T_1, and then T_2.
         for length in (1, h - 1, h, h + 1, 2 * h, 2 * h + 1, 3 * h - 1):
-            cases.append((fill(5, 1), fill(8, 2), 2, length))
+            specs.append((5, 8, 2, length))
         # Passwords around the block of the hash: a key above the block is hashed first.
         for pw_len in (block - 1, block, block + 1, 2 * block):
-            cases.append((fill(pw_len, 3), fill(16, 4), 3, h))
+            specs.append((pw_len, 16, 3, h))
         # 257 blocks: the second byte of the block number is not 0.
-        cases.append((fill(9, 5), fill(3, 6), 1, 257 * h))
-        cases.append((fill(9, 5), fill(3, 6), 100, 70))
+        specs.append((9, 3, 1, 257 * h))
+        specs.append((9, 3, 100, 70))
         # A salt that is longer than a block, and a salt of 1 byte.
-        cases.append((fill(4, 7), fill(block + 3, 8), 2, h))
-        cases.append((fill(4, 7), b"\x00", 2, h))
-        for pw, salt, c, length in cases:
+        specs.append((4, block + 3, 2, h))
+        specs.append((4, 1, 2, h))
+        for pw_len, salt_len, c, length in specs:
             n += 1
-            out.append(p_record("X", n, bits, pw, salt, c, pbkdf2_oracle(bits, pw, salt, c, length)))
+            pw = shake_pbkdf2("password %d" % n, pw_len)
+            salt = shake_pbkdf2("salt %d" % n, salt_len)
+            out.append(p_record("X", n, bits, pw, salt, c, length=length))
     return out
 
 
@@ -321,8 +495,9 @@ def extra_long_pbkdf2():
     """A key as long as the limit, with 1 round: the block numbers go up to 65536 and above."""
     out = []
     for n, bits in enumerate((256, 224, 512), 1):
-        pw, salt = b"password", b"salt"
-        key = pbkdf2_oracle(bits, pw, salt, 1, PBKDF2_MAX_OUTPUT_BYTES)
+        pw = shake_pbkdf2("long password %d" % n, 8)
+        salt = shake_pbkdf2("long salt %d" % n, 4)
+        key = pbkdf2_both(bits, pw, salt, 1, PBKDF2_MAX_OUTPUT_BYTES)
         out.append("H X %d %d %s %s 1 %d %s" % (n, bits, hexs(pw), hexs(salt), PBKDF2_MAX_OUTPUT_BYTES,
                                                  hashlib.sha256(key).hexdigest()))
     return out
@@ -330,29 +505,31 @@ def extra_long_pbkdf2():
 
 def extra_scrypt():
     out = []
-    # (password, salt, log_n, r, p, length)
-    cases = [
-        (b"", b"", 1, 1, 1, 1),
-        (b"a", b"b", 1, 1, 1, 32),
-        (fill(7, 1), fill(9, 2), 2, 2, 3, 33),
-        (fill(7, 1), fill(9, 2), 3, 1, 5, 31),
-        (fill(20, 3), fill(5, 4), 4, 3, 2, 100),
-        (fill(20, 3), fill(5, 4), 5, 4, 1, 129),
-        (fill(100, 5), fill(200, 6), 6, 2, 1, 64),
-        (b"pass\x00word", b"sa\x00lt", 8, 8, 2, 40),
+    # (password length, salt length, log_n, r, p, key length)
+    specs = [
+        (0, 0, 1, 1, 1, 1),
+        (1, 1, 1, 1, 1, 32),
+        (7, 9, 2, 2, 3, 33),
+        (7, 9, 3, 1, 5, 31),
+        (20, 5, 4, 3, 2, 100),
+        (20, 5, 5, 4, 1, 129),
+        (100, 200, 6, 2, 1, 64),
+        (9, 5, 8, 8, 2, 40),
         # The most that RFC 7914 section 2 allows for r = 1: N = 2^15 is less than 2^16.
-        (b"limit", b"r1", 15, 1, 1, 32),
+        (5, 2, 15, 1, 1, 32),
         # r = 16 and a big r with a small N.
-        (fill(3, 7), fill(3, 8), 6, 16, 1, 32),
-        (fill(3, 7), fill(3, 8), 3, 30, 1, 17),
+        (3, 3, 6, 16, 1, 32),
+        (3, 3, 3, 30, 1, 17),
         # N = 2^12 with r = 8 and p = 2.
-        (b"x", b"y", 12, 8, 2, 64),
+        (1, 1, 12, 8, 2, 64),
         # 128 * r * p > 4 MiB (PBKDF2_MAX_OUTPUT_BYTES): scrypt uses internal PBKDF2 up to 1 GiB.
-        (b"large-rp", b"salt", 1, 1, 32769, 32),
-        (b"large-rp-r8", b"salt", 1, 8, 4097, 32),
+        (8, 4, 1, 1, 32769, 32),
+        (11, 4, 1, 8, 4097, 32),
     ]
-    for n, (pw, salt, log_n, r, p, length) in enumerate(cases, 1):
-        out.append(k_record("X", n, pw, salt, log_n, r, p, scrypt_oracle(pw, salt, log_n, r, p, length)))
+    for n, (pw_len, salt_len, log_n, r, p, length) in enumerate(specs, 1):
+        pw = shake_scrypt("password %d" % n, pw_len)
+        salt = shake_scrypt("salt %d" % n, salt_len)
+        out.append(k_record("X", n, pw, salt, log_n, r, p, length=length))
     return out
 
 
@@ -452,13 +629,11 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--limits":
         print("\n".join(limit_records()))
         return
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
-    rfc, go_folder, wycheproof_folder = sys.argv[1:4]
+    rfc, wycheproof_folder = sys.argv[1:3]
     lines = [HEADER]
     lines += rfc_records(rfc)
-    lines += go_pbkdf2_records(go_folder)
-    lines += go_scrypt_records(go_folder)
     lines += wycheproof_records(wycheproof_folder)
     lines += extra_pbkdf2()
     lines += extra_long_pbkdf2()

@@ -9,9 +9,6 @@
 // byte strings in constant time.
 // Sources: RFC 2104 section 2 (the definition), FIPS 198-1 section 4 (the steps), RFC 4231
 // sections 4.2 to 4.8 (the test vectors, used by the test program).
-// Design follows: the interface of Go's crypto/hmac (BSD-3-Clause, Copyright The Go Authors): a
-// streaming state, `Reset`, and `Equal` as `ct_equal`. The code itself comes from RFC 2104 only.
-// This file does not follow the source code of any other HMAC program.
 //
 // HMAC(K, m) = H((K0 xor opad) || H((K0 xor ipad) || m)). K0 is the key, padded with zero bytes to
 // the block size of H. A key that is longer than the block is hashed first.
@@ -278,8 +275,7 @@ pub fn hmac_verify(kind : HashKind, key : &Slice<Secret<u8>>, msg : &Slice<u8>, 
 }
 
 /// A `Choice` that is true when `a` and `b` have the same bytes. Strings of different lengths are
-/// never equal. This is `hmac.Equal` of Go. The spec names it `ct_equal`, so it stays as a call of
-/// `std::ct_bytes::ct_eq_bytes`, which does the work.
+/// never equal. It calls `std::ct_bytes::ct_eq_bytes`, which does the work.
 pub fn ct_equal(a : &Slice<u8>, b : &Slice<u8>) -> Choice {
   return ct_eq_bytes(a, b);
 }

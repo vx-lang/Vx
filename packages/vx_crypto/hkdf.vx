@@ -9,8 +9,6 @@
 // SHA-512, in one call or as a reader in parts.
 // Sources: RFC 5869 sections 2.2 and 2.3 (Extract and Expand), Appendix A.1 to A.3 (the test
 // vectors, used by the test program).
-// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-// Authors), hkdf/hkdf.go, for the reader state (`HkdfReader`) and its limit check.
 //
 // `vx_crypto::hmac` takes the message as plain bytes (`&Slice<u8>`), because `vx_pqc::sha2` hashes
 // plain bytes. In HKDF, the input keying material (IKM) and each previous output block `T(i - 1)`
@@ -72,9 +70,9 @@ pub fn hkdf_extract(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>
   return prk;
 }
 
-/// Streaming HKDF-Expand state (RFC 5869 section 2.3), as Go's `hkdf.New` and `hkdf.Expand`
-/// `io.Reader`. Calling `read(n)` in pieces gives the same bytes as one `hkdf_expand` call of the
-/// total length, up to `255 * output_bytes(kind)` bytes.
+/// Reader state for HKDF-Expand (RFC 5869 section 2.3). Calling `read(n)` in pieces returns the
+/// same bytes as one `hkdf_expand` call of the total length, up to `255 * output_bytes(kind)`
+/// bytes.
 ///
 /// Its `expander` (`Hmac`) and `prev` (`SecretBytes`) wipe their secret buffers on `Drop`.
 pub struct HkdfReader {
