@@ -1028,7 +1028,8 @@ fn lower_for_loop<'c>(
                 .build()?,
         );
 
-        let payload_ty = crate::codegen::lower::expr::enum_payload_slots(opt_ty)
+        let payload_ty = gen
+            .enum_payload_slots(opt_ty)
             .into_iter()
             .next()
             .unwrap_or(gen.i32_ty);

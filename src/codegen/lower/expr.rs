@@ -5701,23 +5701,6 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
     }
 }
 
-/// The payload slots of an enum's `{tag, slot, slot, ..}` struct type, one per payload
-/// position. An enum with no tag has one slot, which is never an `i32`.
-pub(crate) fn enum_payload_slots(enum_ty: Type<'_>) -> Vec<Type<'_>> {
-    if crate::codegen::generator::llvm_struct_name(enum_ty).is_none() {
-        return Vec::new();
-    }
-    let mut slots = crate::codegen::generator::llvm_struct_fields(enum_ty);
-    let is_tag = |t: &Type<'_>| {
-        melior::ir::r#type::IntegerType::try_from(*t)
-            .is_ok_and(|i| i.is_signless() && i.width() == 32)
-    };
-    if slots.first().is_some_and(is_tag) {
-        slots.remove(0);
-    }
-    slots
-}
-
 /// Reads the bits of `val` back as type `to`, through a stack slot of type `slot`. `slot` is
 /// an enum's byte slot, which is at least as large as either type. The stack slot goes at the
 /// start of the region being lowered, so a loop does not make a new one on each pass.
@@ -5850,6 +5833,68 @@ pub(crate) fn fit_payload_to_slot<'c>(
     Ok(block.append_operation(cast).result(0)?.into())
 }
 
+fn enum_tag_constant<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    ty: Type<'c>,
+    value: u64,
+) -> Result<Value<'c, 'c>, LowerError> {
+    if ty.is_llvm_pointer_type() {
+        return Ok(block
+            .append_operation(
+                OperationBuilder::new("llvm.mlir.zero", gen.loc())
+                    .add_results(&[ty])
+                    .build()?,
+            )
+            .result(0)?
+            .into());
+    }
+    let op = OperationBuilder::new("arith.constant", gen.loc())
+        .add_results(&[ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "value"),
+            IntegerAttribute::new(ty, value as i64).into(),
+        )])
+        .build()?;
+    Ok(block.append_operation(op).result(0)?.into())
+}
+
+fn insert_enum_value_at_path<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    ty: Type<'c>,
+    path: &[i64],
+    value: Value<'c, 'c>,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let Some((&index, rest)) = path.split_first() else {
+        return Ok(value);
+    };
+    let index = usize::try_from(index)
+        .map_err(|_| LowerError::from(format!("invalid enum field index {index}")))?;
+    let fields = crate::codegen::generator::llvm_struct_fields(ty);
+    let field_ty = *fields.get(index).ok_or_else(|| {
+        LowerError::from(format!("enum field index {index} is outside type {ty}"))
+    })?;
+    let child = insert_enum_value_at_path(gen, block, field_ty, rest, value)?;
+    let undef = block
+        .append_operation(
+            OperationBuilder::new("llvm.mlir.undef", gen.loc())
+                .add_results(&[ty])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    let insert = OperationBuilder::new("llvm.insertvalue", gen.loc())
+        .add_operands(&[undef, child])
+        .add_results(&[ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "position"),
+            DenseI64ArrayAttribute::new(gen.context, &[index as i64]).into(),
+        )])
+        .build()?;
+    Ok(block.append_operation(insert).result(0)?.into())
+}
+
 impl<'c> LowerToMelior<'c> for EnumVariantExpr {
     type Output = Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError>;
     fn lower(
@@ -5890,48 +5935,74 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         }
 
         let variant_ordinal = tag_val;
-        let i32_ty = gen.i32_ty;
-        let tag_op = OperationBuilder::new("arith.constant", gen.loc())
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "value"),
-                IntegerAttribute::new(i32_ty, tag_val).into(),
-            )])
-            .build()?;
-        let tag_val = block.append_operation(tag_op).result(0)?.into();
-
         if !has_payload {
-            return Ok((tag_val, i32_ty, block));
+            let tag_val = enum_tag_constant(gen, &block, gen.i32_ty, variant_ordinal as u64)?;
+            return Ok((tag_val, gen.i32_ty, block));
         }
 
-        // We have an Option<T> struct
+        // We have an enum payload struct.
         let struct_ty = enum_ty;
-        // An enum with no tag is a null pointer for one variant, and its payload for the other.
-        let null_variant = gen.tagless_null_variant(struct_ty);
-        let start = match null_variant {
-            Some(null) if null as i64 == variant_ordinal => "llvm.mlir.zero",
-            _ => "llvm.mlir.undef",
-        };
-        let start_op = OperationBuilder::new(start, gen.loc())
-            .add_results(&[struct_ty])
-            .build()?;
-        let mut struct_val = block.append_operation(start_op).result(0)?.into();
-        if null_variant.is_none() {
-            let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
-                .add_operands(&[struct_val, tag_val])
-                .add_results(&[struct_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "position"),
-                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-                )])
-                .build()?;
-            struct_val = block.append_operation(insert_tag_op).result(0)?.into();
-        }
-
+        let tag_layout = gen
+            .enum_tag_layout(struct_ty)
+            .ok_or_else(|| LowerError::from(format!("enum type {struct_ty} has no tag layout")))?;
         let mut block = block;
+        let undef = || -> Result<Value<'c, 'c>, LowerError> {
+            Ok(block
+                .append_operation(
+                    OperationBuilder::new("llvm.mlir.undef", gen.loc())
+                        .add_results(&[struct_ty])
+                        .build()?,
+                )
+                .result(0)?
+                .into())
+        };
+        let mut struct_val = match &tag_layout {
+            crate::layout::EnumTagLayout::Explicit { .. } => {
+                let start = block
+                    .append_operation(
+                        OperationBuilder::new("llvm.mlir.undef", gen.loc())
+                            .add_results(&[struct_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                let tag_val = enum_tag_constant(gen, &block, gen.i32_ty, variant_ordinal as u64)?;
+                let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
+                    .add_operands(&[start, tag_val])
+                    .add_results(&[struct_ty])
+                    .add_attributes(&[(
+                        Identifier::new(gen.context, "position"),
+                        melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0])
+                            .into(),
+                    )])
+                    .build()?;
+                block.append_operation(insert_tag_op).result(0)?.into()
+            }
+            crate::layout::EnumTagLayout::Niche { tag, .. } => {
+                let index = usize::try_from(variant_ordinal).map_err(|_| {
+                    LowerError::from(format!(
+                        "enum variant ordinal {variant_ordinal} is outside its tag"
+                    ))
+                })?;
+                match tag.variants.get(index) {
+                    Some(crate::layout::EnumVariantTag::Sentinel(value)) => {
+                        let (path, scalar_ty) = gen.niche_tag_path(struct_ty, tag)?;
+                        let sentinel = enum_tag_constant(gen, &block, scalar_ty, *value)?;
+                        insert_enum_value_at_path(gen, &block, struct_ty, &path, sentinel)?
+                    }
+                    Some(crate::layout::EnumVariantTag::Payload) => undef()?,
+                    None => {
+                        return Err(LowerError::from(format!(
+                            "enum variant ordinal {variant_ordinal} is outside its tag"
+                        )));
+                    }
+                }
+            }
+        };
+
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
-            let slots = enum_payload_slots(struct_ty);
+            let slots = gen.enum_payload_slots(struct_ty);
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let inferred_ty = gen.infer_ast_type(payload_expr);
                 let rank = inferred_ty.as_ref().and_then(|ty| {

@@ -507,8 +507,7 @@ fn variant_tag(
     }
 }
 
-/// An `i1` that is true when `value`, an enum of type `ty`, holds the variant `ordinal`. An enum
-/// with no tag holds the variant that its null pointer stands for when its pointer is null.
+/// An `i1` that is true when `value`, an enum of type `ty`, holds the variant `ordinal`.
 pub(crate) fn emit_variant_test<'c>(
     gen: &MeliorGenerator<'c>,
     block: &melior::ir::Block<'c>,
@@ -529,52 +528,29 @@ pub(crate) fn emit_variant_test<'c>(
             .build()?;
         Ok(block.append_operation(op).result(0)?.into())
     };
-    let (stored, expected, predicate) = match gen.tagless_null_variant(ty) {
-        Some(null) => {
-            // The slot is the pointer, or a `Box` or a `NonNull` that holds it.
-            let slots = crate::codegen::lower::expr::enum_payload_slots(ty);
-            let position: &[i64] = if slots.first() == Some(&gen.ptr_ty) {
-                &[0]
-            } else {
-                &[0, 0]
-            };
-            let pointer = extract(position, gen.ptr_ty)?;
-            let zero = block
-                .append_operation(
-                    OperationBuilder::new("llvm.mlir.zero", gen.loc())
-                        .add_results(&[gen.ptr_ty])
-                        .build()?,
-                )
-                .result(0)?
-                .into();
-            // `eq` is 0 and `ne` is 1, for `llvm.icmp` as for `arith.cmpi`.
-            let predicate = if ordinal == null as i64 { 0 } else { 1 };
-            let cmp = OperationBuilder::new("llvm.icmp", gen.loc())
-                .add_operands(&[pointer, zero])
-                .add_results(&[gen.i1_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(gen.i64_ty, predicate).into(),
-                )])
-                .build()?;
-            return Ok(block.append_operation(cmp).result(0)?.into());
-        }
-        None if ty == gen.i32_ty => (value, ordinal, 0),
-        None => (extract(&[0], gen.i32_ty)?, ordinal, 0),
+    let constant = |ty: Type<'c>, value: u64| -> Result<Value<'c, 'c>, LowerError> {
+        let op = OperationBuilder::new("arith.constant", gen.loc())
+            .add_results(&[ty])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "value"),
+                IntegerAttribute::new(ty, value as i64).into(),
+            )])
+            .build()?;
+        Ok(block.append_operation(op).result(0)?.into())
     };
-    let expected = block
-        .append_operation(
-            OperationBuilder::new("arith.constant", gen.loc())
-                .add_results(&[gen.i32_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "value"),
-                    IntegerAttribute::new(gen.i32_ty, expected).into(),
-                )])
-                .build()?,
+    let compare = |stored: Value<'c, 'c>,
+                   expected: Value<'c, 'c>,
+                   is_pointer: bool,
+                   predicate: i64|
+     -> Result<Value<'c, 'c>, LowerError> {
+        let op = OperationBuilder::new(
+            if is_pointer {
+                "llvm.icmp"
+            } else {
+                "arith.cmpi"
+            },
+            gen.loc(),
         )
-        .result(0)?
-        .into();
-    let cmp = OperationBuilder::new("arith.cmpi", gen.loc())
         .add_operands(&[stored, expected])
         .add_results(&[gen.i1_ty])
         .add_attributes(&[(
@@ -582,7 +558,66 @@ pub(crate) fn emit_variant_test<'c>(
             IntegerAttribute::new(gen.i64_ty, predicate).into(),
         )])
         .build()?;
-    Ok(block.append_operation(cmp).result(0)?.into())
+        Ok(block.append_operation(op).result(0)?.into())
+    };
+    match gen.enum_tag_layout(ty) {
+        Some(crate::layout::EnumTagLayout::Niche { tag, .. }) => {
+            let (path, scalar_ty) = gen.niche_tag_path(ty, &tag)?;
+            let stored = extract(&path, scalar_ty)?;
+            let index = usize::try_from(ordinal).map_err(|_| {
+                LowerError::from(format!("enum variant ordinal {ordinal} is outside its tag"))
+            })?;
+            let tag_kind = tag.variants.get(index).ok_or_else(|| {
+                LowerError::from(format!("enum variant ordinal {ordinal} is outside its tag"))
+            })?;
+            let (sentinel, predicate) = match tag_kind {
+                crate::layout::EnumVariantTag::Sentinel(value) => (*value, 0),
+                crate::layout::EnumVariantTag::Payload => {
+                    let sentinel = tag
+                        .variants
+                        .iter()
+                        .find_map(|v| match v {
+                            crate::layout::EnumVariantTag::Sentinel(value) => Some(*value),
+                            crate::layout::EnumVariantTag::Payload => None,
+                        })
+                        .ok_or_else(|| {
+                            LowerError::from(
+                                "an enum niche tag has no sentinel variant".to_string(),
+                            )
+                        })?;
+                    (sentinel, 1)
+                }
+            };
+            let is_pointer = scalar_ty.is_llvm_pointer_type();
+            let expected = if is_pointer {
+                block
+                    .append_operation(
+                        OperationBuilder::new("llvm.mlir.zero", gen.loc())
+                            .add_results(&[scalar_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into()
+            } else {
+                constant(scalar_ty, sentinel)?
+            };
+            compare(stored, expected, is_pointer, predicate)
+        }
+        Some(crate::layout::EnumTagLayout::Explicit { .. }) => {
+            let stored = extract(&[0], gen.i32_ty)?;
+            let expected = constant(gen.i32_ty, ordinal as u64)?;
+            compare(stored, expected, false, 0)
+        }
+        None if ty == gen.i32_ty => {
+            let expected = constant(gen.i32_ty, ordinal as u64)?;
+            compare(value, expected, false, 0)
+        }
+        None => {
+            let stored = extract(&[0], gen.i32_ty)?;
+            let expected = constant(gen.i32_ty, ordinal as u64)?;
+            compare(stored, expected, false, 0)
+        }
+    }
 }
 
 /// The field of an enum's payload at `position`: after the tag, in an enum that has one.
@@ -591,7 +626,11 @@ pub(crate) fn enum_payload_field<'c>(
     enum_ty: Type<'c>,
     position: usize,
 ) -> usize {
-    position + usize::from(gen.tagless_null_variant(enum_ty).is_none())
+    let explicit = matches!(
+        gen.enum_tag_layout(enum_ty),
+        Some(crate::layout::EnumTagLayout::Explicit { .. })
+    );
+    position + usize::from(explicit)
 }
 
 /// Check the original value before a cast to usize can discard any bits.
@@ -1290,7 +1329,7 @@ pub fn generate_match_chain<'c>(
         payload: Some(payloads),
     } = &arm.pattern
     {
-        let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
+        let slots = gen.enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
             let Pattern::Identifier(name, local) = pattern else {
                 continue;

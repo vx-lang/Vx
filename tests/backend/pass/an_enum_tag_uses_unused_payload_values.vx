@@ -1,0 +1,129 @@
+//===- an_enum_tag_uses_unused_payload_values.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An enum tag can share a payload value when that value has unused bit
+// patterns. `Option<bool>` uses 2 for `None`, `Option<Color>` uses 3, and nested
+// `Option<Option<Color>>` uses 4. `N` uses the unused `bool` values for `B`.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sizes 1 4 4 2{{$}}
+// CHECK-NEXT: {{^}}bool 1 0 -1{{$}}
+// CHECK-NEXT: {{^}}color 2 0 -1{{$}}
+// CHECK-NEXT: {{^}}nested 1 -1 -2{{$}}
+// CHECK-NEXT: {{^}}n 107 7 -8{{$}}
+
+import core::convert;
+import core::option;
+
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+impl Copy for Color {}
+
+enum N {
+  A(u8, bool),
+  B(u8),
+}
+
+fn bool_value(v : Option<bool>) -> i32 {
+  match v {
+    Option<bool>::Some(b) => {
+      if b {
+        return 1;
+      }
+      return 0;
+    },
+    Option<bool>::None() => {
+      return -1;
+    }
+  }
+}
+
+fn color_value(v : Option<Color>) -> i32 {
+  match v {
+    Option<Color>::Some(c) => {
+      match c {
+        Color::Red() => {
+          return 0;
+        },
+        Color::Green() => {
+          return 1;
+        },
+        Color::Blue() => {
+          return 2;
+        }
+      }
+    },
+    Option<Color>::None() => {
+      return -1;
+    }
+  }
+}
+
+fn nested_value(v : Option<Option<Color>>) -> i32 {
+  match v {
+    Option<Option<Color>>::Some(inner) => {
+      return color_value(inner);
+    },
+    Option<Option<Color>>::None() => {
+      return -2;
+    }
+  }
+}
+
+fn n_value(v : N) -> i32 {
+  match v {
+    N::A(x, b) => {
+      if b {
+        return i32::from(x) + 100;
+      }
+      return i32::from(x);
+    },
+    N::B(x) => {
+      return -i32::from(x) - 1;
+    }
+  }
+}
+
+fn main() -> i32 {
+  println!(
+    "sizes {} {} {} {}",
+    sizeof<Option<bool>>(),
+    sizeof<Option<Color>>(),
+    sizeof<Option<Option<Color>>>(),
+    sizeof<N>()
+  );
+  println!(
+    "bool {} {} {}",
+    bool_value(Option<bool>::Some(true)),
+    bool_value(Option<bool>::Some(false)),
+    bool_value(Option<bool>::None())
+  );
+  println!(
+    "color {} {} {}",
+    color_value(Option<Color>::Some(Color::Blue)),
+    color_value(Option<Color>::Some(Color::Red)),
+    color_value(Option<Color>::None())
+  );
+  println!(
+    "nested {} {} {}",
+    nested_value(Option<Option<Color>>::Some(Option<Color>::Some(Color::Green))),
+    nested_value(Option<Option<Color>>::Some(Option<Color>::None())),
+    nested_value(Option<Option<Color>>::None())
+  );
+  println!(
+    "n {} {} {}",
+    n_value(N::A(7, true)),
+    n_value(N::A(7, false)),
+    n_value(N::B(7))
+  );
+  return 0;
+}

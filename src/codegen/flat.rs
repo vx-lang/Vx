@@ -908,8 +908,8 @@ pub struct AggLayout {
     pub field_agg: Vec<Option<TypeId>>,
     /// Actual payload metadata for each variant, separate from shared storage fields.
     pub variant_payloads: Vec<Vec<crate::layout::GeneratedPayloadLayout>>,
-    /// The variant that a null pointer stands for in an enum with no tag.
-    pub null_variant: Option<u32>,
+    /// How the enum stores its tag, when this layout belongs to an enum.
+    pub enum_tag_layout: Option<crate::layout::EnumTagLayout>,
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
@@ -937,7 +937,7 @@ impl AggLayout {
             field_pointee: layout.fields.iter().map(|f| f.pointer_target_id).collect(),
             field_agg: layout.fields.iter().map(|f| f.aggregate_id).collect(),
             variant_payloads: layout.variant_payloads.clone(),
-            null_variant: layout.null_variant,
+            enum_tag_layout: layout.enum_tag_layout.clone(),
         }
     }
 }
@@ -975,7 +975,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
                     variant_payloads: Vec::new(),
-                    null_variant: None,
+                    enum_tag_layout: None,
                 },
             ));
         }
@@ -1063,7 +1063,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 field_pointee,
                 field_agg,
                 variant_payloads: Vec::new(),
-                null_variant: None,
+                enum_tag_layout: None,
             },
         ))
     };
@@ -3905,7 +3905,7 @@ mod tests {
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
-            null_variant: None,
+            enum_tag_layout: None,
         }
     }
 
@@ -4237,7 +4237,7 @@ mod tests {
                 })
                 .collect(),
             variant_payloads: vec![],
-            null_variant: None,
+            enum_tag_layout: None,
         };
         (registry, layout)
     }
@@ -4679,7 +4679,7 @@ mod tests {
                 pointer_target_id: None,
             }],
             variant_payloads: vec![],
-            null_variant: None,
+            enum_tag_layout: None,
         };
         let mut ctx = EmitCtx::from_registry(&registry, crate::config::Schedule::Sequential);
         // Model a nominal layout that becomes complete only during function lowering.
