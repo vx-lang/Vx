@@ -1,0 +1,173 @@
+//===- a_method_called_through_two_references.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `p.sum()` with `p : &&Pair` calls `sum` on the `Pair`, as `(**p).sum()` does. The same holds for
+// `&mut &mut Counter` and `&&&Pair`, and for a method that takes `self` by value.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}item of a loop 42{{$}}
+// CHECK-NEXT: {{^}}two references 42{{$}}
+// CHECK-NEXT: {{^}}three references 42{{$}}
+// CHECK-NEXT: {{^}}closure 43{{$}}
+// CHECK-NEXT: {{^}}trait 80{{$}}
+// CHECK-NEXT: {{^}}generic function 84{{$}}
+// CHECK-NEXT: {{^}}raw pointers 42 42{{$}}
+// CHECK-NEXT: {{^}}change 6 6{{$}}
+// CHECK-NEXT: {{^}}change in a loop 9{{$}}
+// CHECK-NEXT: {{^}}change through a raw pointer 10{{$}}
+// CHECK-NEXT: {{^}}returned reference 3{{$}}
+// CHECK-NEXT: {{^}}copy 8 8 7{{$}}
+
+import std::vec;
+
+struct Pair {
+  x : i64,
+  y : i64,
+}
+
+trait Area {
+  fn area(self : &Self) -> i64;
+}
+
+impl Pair {
+  fn sum(self : &Pair) -> i64 {
+    return self.x + self.y;
+  }
+}
+
+impl Area for Pair {
+  fn area(self : &Pair) -> i64 {
+    return self.x * self.y;
+  }
+}
+
+struct Counter {
+  n : i64,
+}
+
+impl Counter {
+  fn bump(self : &mut Counter) -> void {
+    self.n = self.n + 1;
+    return;
+  }
+}
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn all(self : &mut Bag) -> &mut Vec<i64> {
+    return &mut self.items;
+  }
+}
+
+struct Point {
+  x : i64,
+}
+
+impl Copy for Point {}
+
+impl Point {
+  fn next(self : Point) -> i64 {
+    return self.x + 1;
+  }
+}
+
+fn id(p : &&Pair) -> &&Pair {
+  return p;
+}
+
+fn id3(p : &&&Pair) -> &&&Pair {
+  return p;
+}
+
+fn id_mut(p : &mut &mut Counter) -> &mut &mut Counter {
+  return p;
+}
+
+fn area_of<T : Area>(p : &&T) -> i64 {
+  return p.area();
+}
+
+fn sum_times<T>(p : &&Pair, times : i64, _unused : T) -> i64 {
+  let mut total = 0i64;
+  for i in 0..times {
+    total = total + p.sum();
+  }
+  return total;
+}
+
+fn bump_three_times(p : &mut &mut Counter) -> void {
+  for i in 0..3 {
+    p.bump();
+  }
+  return;
+}
+
+fn fill(p : &mut &mut Bag) -> void {
+  let items = p.all();
+  items.push(1);
+  items.push(2);
+  p.all().push(3);
+  return;
+}
+
+fn next_of_two(p : &&Point) -> i64 {
+  return p.next();
+}
+
+fn next_of_three(p : &&&Point) -> i64 {
+  return p.next();
+}
+
+fn main() -> i32 {
+  let a = Pair { x : 40, y : 2 };
+  let mut v = Vec<&Pair>::new();
+  v.push(&a);
+  for r in v.iter() {
+    println!("item of a loop {}", r.sum());
+  }
+  let r = &a;
+  let rr = &r;
+  println!("two references {}", id(&r).sum());
+  println!("three references {}", id3(&rr).sum());
+  let add = |k : i64| rr.sum() + k;
+  println!("closure {}", add(1));
+  println!("trait {}", area_of(&r));
+  println!("generic function {}", sum_times(&r, 2, true));
+  let raw = &a as *const Pair;
+  let raw_to_r = &r as *const &Pair;
+  let ref_to_raw = &raw;
+  println!("raw pointers {} {}", unsafe { raw_to_r.sum() }, unsafe { ref_to_raw.sum() });
+
+  let mut c = Counter { n : 5 };
+  let mut m : &mut Counter = &mut c;
+  id_mut(&mut m).bump();
+  let seen = m.n;
+  println!("change {} {}", seen, c.n);
+  let mut m2 : &mut Counter = &mut c;
+  bump_three_times(&mut m2);
+  println!("change in a loop {}", c.n);
+  let mut m3 : &mut Counter = &mut c;
+  let raw_to_m = &mut m3 as *mut &mut Counter;
+  unsafe { raw_to_m.bump(); }
+  println!("change through a raw pointer {}", c.n);
+
+  let mut bag = Bag { items : Vec<i64>::new() };
+  let mut b : &mut Bag = &mut bag;
+  fill(&mut b);
+  println!("returned reference {}", bag.items.len());
+
+  let point = Point { x : 7 };
+  let p = &point;
+  let pp = &p;
+  println!("copy {} {} {}", next_of_two(pp), next_of_three(&pp), point.x);
+  return 0;
+}
