@@ -1556,16 +1556,37 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             };
             return assign.lower(gen, block);
         }
-        // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`: the call runs once, and the field
-        // is read and written at the address that it gives.
+        // `(*v.index_mut(i)).n op= x`, from `v[i].n op= x`, and `*f() op= x`: the call runs
+        // once, and the place is read and written at the address that it gives.
         let mut block = block;
-        let mut field_place = None;
+        let mut place_address = None;
         if let Expr::MemberAccess(m) = lhs {
             if runs_a_call(lhs) {
                 if let Some((ptr, parent, b)) = struct_address_through_pointer(gen, block, &m.base)?
                 {
                     block = b;
-                    field_place = field_address(gen, &block, ptr, &parent, &m.member)?;
+                    place_address = field_address(gen, &block, ptr, &parent, &m.member)?;
+                }
+            }
+        }
+        if let Expr::Dereference(d) = lhs {
+            let pointee = gen
+                .infer_ast_type(&d.expr)
+                .and_then(|t| super::expr::deref_pointee_type(&t));
+            if let (true, Some(pointee)) = (runs_a_call(&d.expr), pointee) {
+                let lowered = gen.lower_type(&pointee)?;
+                // A number or a vector of numbers. A tensor is a memref, and has its own path.
+                let number = lowered.is_integer()
+                    || lowered.is_vector()
+                    || super::expr::is_float_arith(lowered);
+                if number && !gen.is_memref(&lowered) {
+                    let (ptr, ptr_ty, b) = super::expr::deref_target(gen, d.expr.as_ref(), block)?;
+                    assert!(
+                        ptr_ty.is_llvm_pointer_type(),
+                        "a reference that a call gives is a pointer, not {ptr_ty}"
+                    );
+                    block = b;
+                    place_address = Some((ptr, pointee));
                 }
             }
         }
@@ -1581,7 +1602,7 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
         let whole_tensor = matches!(lhs, Expr::Identifier(_))
             && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
-        if field_place.is_none()
+        if place_address.is_none()
             && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
                 || through_raw_pointer
                 || whole_tensor)
@@ -1610,10 +1631,10 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         } else {
             None
         };
-        let (lhs_val, ty, block) = if let Some((field_ptr, field)) = &field_place {
-            let ty = gen.lower_type(field)?;
+        let (lhs_val, ty, block) = if let Some((place_ptr, place_ty)) = &place_address {
+            let ty = gen.lower_type(place_ty)?;
             let load = OperationBuilder::new("llvm.load", gen.loc())
-                .add_operands(&[*field_ptr])
+                .add_operands(&[*place_ptr])
                 .add_results(&[ty])
                 .build()?;
             (block.append_operation(load).result(0)?.into(), ty, block)
@@ -1685,10 +1706,10 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
                 }
                 return Ok(Some(block));
             }
-        } else if let Some((field_ptr, _)) = field_place {
+        } else if let Some((place_ptr, _)) = place_address {
             block.append_operation(
                 OperationBuilder::new("llvm.store", gen.loc())
-                    .add_operands(&[result_val, field_ptr])
+                    .add_operands(&[result_val, place_ptr])
                     .build()?,
             );
             return Ok(Some(block));

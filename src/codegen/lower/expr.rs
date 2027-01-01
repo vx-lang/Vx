@@ -785,7 +785,7 @@ fn lower_comptime_block<'c>(
 
 /// The pointee AST type of a pointer/borrow/ref (`*mut i32` -> `i32`), for recovering a dereference's
 /// loaded type. `None` for a non-pointer. (#242)
-fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
+pub(super) fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
     match ty {
         syntax::Type::Pointer(inner, ..)
         | syntax::Type::Borrow { inner, .. }

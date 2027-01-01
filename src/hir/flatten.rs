@@ -8959,8 +8959,10 @@ impl<'r> Lowerer<'r> {
                     self.emit_effect(Opcode::FieldStore, base_reg, combined.reg, access);
                     return Ok(());
                 }
-                // Save the base and index registers so the read and write share one evaluation.
-                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_)) {
+                // Evaluate the place once, so that the read and the write use one address: the
+                // base and index of `v[i]`, or the reference that `f()` gives in `*f()`.
+                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_) | Expr::Dereference(_))
+                {
                     Some(self.lower_place(&a.lhs)?)
                 } else {
                     None
