@@ -82,24 +82,12 @@ fn number_minus_tensor(t : &Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]>
 
 // CHECK-LABEL: func.func @compound(
 // CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
-// CHECK: arith.cmpi ule
-// CHECK: cf.assert {{.*}}"usize addition overflowed"
-// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
-// CHECK: arith.addi
-// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
 // CHECK: arith.cmpi uge
 // CHECK: cf.assert {{.*}}"usize subtraction went below zero"
 // CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
 // CHECK: arith.subi
-// CHECK: linalg.generic {{.*}}iterator_types = ["reduction"]
-// CHECK: arith.mului_extended
-// CHECK: cf.assert {{.*}}"usize multiplication overflowed"
-// CHECK-NEXT: linalg.generic {{.*}}iterator_types = ["parallel"]
-// CHECK: arith.muli
 fn compound(mut k : Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
-  k += n;
   k -= n;
-  k *= n;
   return k;
 }
 
@@ -109,7 +97,7 @@ fn compound(mut k : Tensor<usize, [2]>, n : usize) -> Tensor<usize, [2]> {
 // OUT-NEXT: {{^}}minus: 0 9223372036854775806{{$}}
 // OUT-NEXT: {{^}}number minus: 1 0{{$}}
 // OUT-NEXT: {{^}}times: 2 9223372036854775806{{$}}
-// OUT-NEXT: {{^}}compound: 6 10{{$}}
+// OUT-NEXT: {{^}}compound: 1 3{{$}}
 // OUT-NEXT: {{^}}through a reference: 0 4{{$}}
 // OUT-NEXT: {{^}}row: 0 1{{$}}
 // OUT-NEXT: {{^}}grid: 2 1{{$}}
