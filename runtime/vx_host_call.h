@@ -304,9 +304,9 @@ static inline void vx_host_ffi_call(ffi_cif *cif, void *kernel, void **args,
 ///   number of slices give the same order on each machine.
 ///
 /// A GPU runs the blocks of a kernel in an order that the program cannot know.
-/// The race checker proves that plain writes do not depend on it, but atomics
-/// can: a sum of floats through atomic adds changes with the order. A test can
-/// run a program in several orders and compare the outputs.
+/// The race checker proves that plain writes do not depend on it. Atomics can
+/// depend on it: a sum of floats through atomic adds changes with the order. A
+/// test can run a program in several orders and compare the outputs.
 ///
 /// Only the blocks of the first axis change their order. The blocks of the
 /// other axes, and the lanes of a block, still run in ascending order. A kernel
@@ -399,21 +399,25 @@ static inline long vx_host_order_slice(const vx_host_order &order, long i,
 
 /// How many blocks or passes a GPU runs for the kernel of `payload`: the trip
 /// of `launch=` (B for a two-level `launch=B,T`), or the product of the sizes
-/// of `grid=`. Returns 1 when the payload gives neither, and -1 when a size is
-/// not known.
+/// of `grid=`. Returns 1 when the payload gives neither, and -1 with the
+/// reason in `why` when a size is not one that a GPU can launch.
 static inline long vx_host_parts_for(const void *payload, size_t payload_size,
                                      void *const *device_args,
-                                     const int32_t *arg_tags,
-                                     int64_t num_args) {
+                                     const int32_t *arg_tags, int64_t num_args,
+                                     char *why, size_t why_size) {
   if (vx_payload_field(payload, payload_size, "launch=")) {
     long threads;
-    return vx_launch_trip(payload, payload_size, device_args, arg_tags,
-                          num_args, &threads);
+    long trip = vx_launch_trip(payload, payload_size, device_args, arg_tags,
+                               num_args, &threads);
+    if (trip < 0 || threads < 0) {
+      snprintf(why, why_size, "a size of its launch is not an i32");
+      return -1;
+    }
+    return trip;
   }
   unsigned grid[3], block;
-  char why[256];
   switch (vx_launch_shape(payload, payload_size, device_args, arg_tags,
-                          num_args, grid, &block, why, sizeof(why))) {
+                          num_args, grid, &block, why, why_size)) {
   case 1:
     return (long)grid[0] * (long)grid[1] * (long)grid[2];
   case 0:
@@ -432,13 +436,21 @@ static inline void vx_host_refuse_unordered(const void *payload,
                                             void *const *device_args,
                                             const int32_t *arg_tags,
                                             int64_t num_args) {
-  long parts =
-      vx_host_parts_for(payload, payload_size, device_args, arg_tags, num_args);
+  char why[256];
+  long parts = vx_host_parts_for(payload, payload_size, device_args, arg_tags,
+                                 num_args, why, sizeof why);
   if (parts == 0 || parts == 1) {
     return;
   }
   char kernel_name[512];
   vx_kernel_label(payload, payload_size, kernel_name, sizeof kernel_name);
+  if (parts < 0) {
+    fprintf(stderr,
+            "[Vx] FATAL: VX_HOST_ORDER is set, but a GPU cannot run the "
+            "launch of %s: %s.\n",
+            kernel_name, why);
+    abort();
+  }
   fprintf(stderr,
           "[Vx] FATAL: VX_HOST_ORDER is set, but %s cannot run its blocks in "
           "another order. Its CPU copy runs them all in one call, in ascending "

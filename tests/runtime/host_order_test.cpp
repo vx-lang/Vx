@@ -140,8 +140,10 @@ static std::vector<long> run(const char *entries, const char *value, long total,
   calls.clear();
   wrong_total = false;
   expected_total = total;
-  void *args[1] = {nullptr};
-  const int32_t tags[1] = {4};
+  // The kernel takes no arguments. Launch value 0 is an i32, and the others
+  // are not.
+  void *args[4] = {nullptr, nullptr, nullptr, nullptr};
+  const int32_t tags[4] = {4, 5, 5, 5};
   if (!vx_host_call_kernel(reinterpret_cast<void *>(kernel), payload.data(),
                            payload.size(), args, tags, 0)) {
     fail(std::string("no call for ") + entries);
@@ -298,6 +300,16 @@ int main() {
   expect_stop("launch=64|function=main|source=t.vx:3|", "ascending",
               "[Vx] FATAL: VX_HOST_ORDER is set, but k (from main at t.vx:3) "
               "cannot run its blocks in another order.");
+  // A launch that a GPU cannot run stops the program with its own reason.
+  expect_stop("launch=$1|", "ascending",
+              "[Vx] FATAL: VX_HOST_ORDER is set, but a GPU cannot run the "
+              "launch of k: a size of its launch is not an i32.");
+  expect_stop("launch=64,$1|", "ascending",
+              "[Vx] FATAL: VX_HOST_ORDER is set, but a GPU cannot run the "
+              "launch of k: a size of its launch is not an i32.");
+  expect_stop("grid=6|block=0|grid_loops=1|", "ascending",
+              "[Vx] FATAL: VX_HOST_ORDER is set, but a GPU cannot run the "
+              "launch of k: a block of 0 threads");
   // Without an order, such a kernel runs as before.
   expect_calls("launch=64|", nullptr, 1, "0");
   // A kernel that runs another kernel in its first slice: the later slices
