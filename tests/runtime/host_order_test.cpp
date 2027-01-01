@@ -9,7 +9,8 @@
 // Checks VX_HOST_ORDER, which sets the order in which the CPU copy of a kernel
 // runs its slices: the blocks of an `across` loop, or the passes of a split
 // loop. Each order must run each slice once, and `seeded:N` must give the same
-// order on each machine.
+// order on each machine. A kernel of more than one block that cannot follow
+// the order must stop the program.
 //
 // Driven by tests/integration_test/host_order_test.rs.
 //
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <string>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 static int failures = 0;
@@ -85,6 +87,18 @@ static void expect_refused(const char *value) {
   }
 }
 
+/// The payload of kernel `k` with `entries` (as in
+/// host_worker_count_test.cpp).
+static std::string payload_of(const char *entries) {
+  std::string payload = std::string("k|") + entries;
+  for (char &c : payload) {
+    if (c == '|') {
+      c = '\0';
+    }
+  }
+  return payload;
+}
+
 // The kernel that `vx_host_call_kernel` runs: it records which slice it is.
 static std::vector<long> calls;
 static bool wrong_total = false;
@@ -97,16 +111,29 @@ extern "C" void record_slice(void) {
   }
 }
 
-/// The calls of the kernel for `entries` (as in host_worker_count_test.cpp),
-/// with VX_HOST_ORDER set to `value`, or not set when it is null.
-static std::vector<long> run(const char *entries, const char *value,
-                             long total) {
-  std::string payload = std::string("k|") + entries;
-  for (char &c : payload) {
-    if (c == '|') {
-      c = '\0';
-    }
+// A kernel that, in its first slice, runs another kernel of 3 slices on the
+// same thread. The later slices must still see their own worker count.
+static bool nest_next = false;
+
+extern "C" void inner_slice(void) {}
+
+extern "C" void record_and_nest(void) {
+  record_slice();
+  if (nest_next) {
+    nest_next = false;
+    std::string inner = payload_of("launch=3|host_split=1|");
+    void *args[1] = {nullptr};
+    const int32_t tags[1] = {4};
+    vx_host_call_kernel(reinterpret_cast<void *>(&inner_slice), inner.data(),
+                        inner.size(), args, tags, 0);
   }
+}
+
+/// The calls of `kernel` for `entries`, with VX_HOST_ORDER set to `value`, or
+/// not set when it is null.
+static std::vector<long> run(const char *entries, const char *value, long total,
+                             void (*kernel)(void) = record_slice) {
+  std::string payload = payload_of(entries);
   if (value) {
     setenv("VX_HOST_ORDER", value, 1);
   }
@@ -115,8 +142,8 @@ static std::vector<long> run(const char *entries, const char *value,
   expected_total = total;
   void *args[1] = {nullptr};
   const int32_t tags[1] = {4};
-  if (!vx_host_call_kernel(reinterpret_cast<void *>(&record_slice),
-                           payload.data(), payload.size(), args, tags, 0)) {
+  if (!vx_host_call_kernel(reinterpret_cast<void *>(kernel), payload.data(),
+                           payload.size(), args, tags, 0)) {
     fail(std::string("no call for ") + entries);
   }
   unsetenv("VX_HOST_ORDER");
@@ -128,6 +155,41 @@ static std::vector<long> run(const char *entries, const char *value,
     fail(std::string(entries) + " did not reset the worker to 0 of 1");
   }
   return calls;
+}
+
+/// A kernel that cannot follow the order of `value` must stop the program with
+/// a message that starts with `message`.
+static void expect_stop(const char *entries, const char *value,
+                        const char *message) {
+  int out[2];
+  if (pipe(out) != 0) {
+    fail("no pipe");
+    return;
+  }
+  fflush(stderr);
+  pid_t child = fork();
+  if (child == 0) {
+    close(out[0]);
+    dup2(out[1], 2);
+    run(entries, value, 1);
+    _exit(0);
+  }
+  close(out[1]);
+  std::string said;
+  char buffer[512];
+  ssize_t got;
+  while ((got = read(out[0], buffer, sizeof buffer)) > 0) {
+    said.append(buffer, (size_t)got);
+  }
+  close(out[0]);
+  int status = 0;
+  waitpid(child, &status, 0);
+  if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+    fail(std::string(entries) + " with VX_HOST_ORDER=" + value +
+         " did not stop the program");
+  } else if (said.rfind(message, 0) != 0) {
+    fail(std::string(entries) + " stopped with \"" + said + "\"");
+  }
 }
 
 static void expect_calls(const char *entries, const char *value, long total,
@@ -218,9 +280,34 @@ int main() {
   }
   // A split loop of 5 passes.
   expect_calls("launch=5|host_split=1|", "descending", 5, "4 3 2 1 0");
-  // A kernel that the compiler did not split runs once, as the one worker.
-  expect_calls("launch=64|", "descending", 1, "0");
-  expect_calls("grid=6|block=32|grid_loops=1|", "descending", 1, "0");
+  // A kernel of one block or pass, or with no launch shape, runs once, as the
+  // one worker.
+  expect_calls("launch=1|", "descending", 1, "0");
+  expect_calls("grid=1|block=32|grid_loops=1|host_blocks=1|", "descending", 1,
+               "0");
+  expect_calls("abi=1|", "seeded:3", 1, "0");
+  // A kernel of more than one block or pass that the compiler did not split
+  // cannot follow an order, and stops the program.
+  const char *stop = "[Vx] FATAL: VX_HOST_ORDER is set, but k cannot run its "
+                     "blocks in another order.";
+  expect_stop("launch=64|", "descending", stop);
+  expect_stop("launch=64,32|host_split=1|", "ascending", stop);
+  expect_stop("grid=6|block=32|grid_loops=1|", "seeded:1", stop);
+  expect_stop("grid=1,4|block=32|grid_loops=1|host_blocks=1|", "ascending",
+              stop);
+  expect_stop("launch=64|function=main|source=t.vx:3|", "ascending",
+              "[Vx] FATAL: VX_HOST_ORDER is set, but k (from main at t.vx:3) "
+              "cannot run its blocks in another order.");
+  // Without an order, such a kernel runs as before.
+  expect_calls("launch=64|", nullptr, 1, "0");
+  // A kernel that runs another kernel in its first slice: the later slices
+  // still see 6 workers.
+  nest_next = true;
+  std::string nested = text(run("grid=6|block=32|grid_loops=1|host_blocks=1|",
+                                "descending", 6, record_and_nest));
+  if (nested != "5 4 3 2 1 0") {
+    fail("a kernel that runs another kernel ran the blocks " + nested);
+  }
   // With no order and one thread, one worker runs all the slices.
   setenv("VX_HOST_THREADS", "1", 1);
   expect_calls(blocks, nullptr, 1, "0");

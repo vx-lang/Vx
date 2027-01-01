@@ -795,11 +795,15 @@ extern "C" uint64_t vx_plugin_dispatch_async(const void *binary_payload,
   // A CoreML model runs in place of a kernel only when the compiler says what
   // the kernel computes, as for a matmul. The shapes of its buffers do not say.
   vx_note_cpu_fallback(binary_payload, payload_size, kernel_name);
-  int workers = vx_host_worker_count_for(binary_payload, payload_size,
-                                         device_args, arg_tags, num_args);
+  const bool ordered = vx_host_order_from_env().kind != vx_host_order::UNSET;
+  int workers = ordered
+                    ? 1
+                    : vx_host_worker_count_for(binary_payload, payload_size,
+                                               device_args, arg_tags, num_args);
   VX_NPU_LOG("[Vx Dispatcher] Hardware backend unsupported for %s. Falling "
-             "back to CPU libffi dispatch on %d worker%s!\n",
-             kernel_name, workers, workers == 1 ? "" : "s");
+             "back to CPU libffi dispatch on %d worker%s%s!\n",
+             kernel_name, workers, workers == 1 ? "" : "s",
+             ordered ? ", in the order of VX_HOST_ORDER" : "");
 
   // Both failures below mean the kernel did not run. Neither is recoverable:
   // the buffer the caller expected to be filled holds whatever it held before,

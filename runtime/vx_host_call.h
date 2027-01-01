@@ -294,8 +294,8 @@ static inline void vx_host_ffi_call(ffi_cif *cif, void *kernel, void **args,
 }
 
 /// The order in which the CPU copy of a kernel runs its slices, from
-/// `VX_HOST_ORDER`. When it is not set, the workers run at the same time, and
-/// each one runs its slices in ascending order. When it is set, one thread runs
+/// `VX_HOST_ORDER`. When it is not set, the workers run at the same time. Each
+/// worker runs its slices in ascending order. When it is set, one thread runs
 /// the slices one at a time, in this order:
 ///
 /// - `ascending`: slice 0 first.
@@ -306,8 +306,13 @@ static inline void vx_host_ffi_call(ffi_cif *cif, void *kernel, void **args,
 /// A GPU runs the blocks of a kernel in an order that the program cannot know.
 /// The race checker proves that plain writes do not depend on it, but atomics
 /// can: a sum of floats through atomic adds changes with the order. A test can
-/// run a program in several orders and compare the outputs. A kernel of one
-/// slice runs as before, and the lanes of a block still run in order.
+/// run a program in several orders and compare the outputs.
+///
+/// Only the blocks of the first axis change their order. The blocks of the
+/// other axes, and the lanes of a block, still run in ascending order. A kernel
+/// that the compiler did not split cannot follow an order, so
+/// `vx_host_call_kernel` stops the program when such a kernel has more than
+/// one block or pass (`vx_host_refuse_unordered`).
 struct vx_host_order {
   enum Kind { UNSET, ASCENDING, DESCENDING, SEEDED } kind;
   uint64_t seed;
@@ -392,6 +397,56 @@ static inline long vx_host_order_slice(const vx_host_order &order, long i,
   return (long)x;
 }
 
+/// How many blocks or passes a GPU runs for the kernel of `payload`: the trip
+/// of `launch=` (B for a two-level `launch=B,T`), or the product of the sizes
+/// of `grid=`. Returns 1 when the payload gives neither, and -1 when a size is
+/// not known.
+static inline long vx_host_parts_for(const void *payload, size_t payload_size,
+                                     void *const *device_args,
+                                     const int32_t *arg_tags,
+                                     int64_t num_args) {
+  if (vx_payload_field(payload, payload_size, "launch=")) {
+    long threads;
+    return vx_launch_trip(payload, payload_size, device_args, arg_tags,
+                          num_args, &threads);
+  }
+  unsigned grid[3], block;
+  char why[256];
+  switch (vx_launch_shape(payload, payload_size, device_args, arg_tags,
+                          num_args, grid, &block, why, sizeof(why))) {
+  case 1:
+    return (long)grid[0] * (long)grid[1] * (long)grid[2];
+  case 0:
+    return 1;
+  default:
+    return -1;
+  }
+}
+
+/// Stops the program when `VX_HOST_ORDER` is set, but the kernel of `payload`
+/// runs as one slice and has more than one block or pass. Its CPU copy runs
+/// them all in one call, in ascending order. A test that compares the outputs
+/// of two orders would then pass with no change of order.
+static inline void vx_host_refuse_unordered(const void *payload,
+                                            size_t payload_size,
+                                            void *const *device_args,
+                                            const int32_t *arg_tags,
+                                            int64_t num_args) {
+  long parts =
+      vx_host_parts_for(payload, payload_size, device_args, arg_tags, num_args);
+  if (parts == 0 || parts == 1) {
+    return;
+  }
+  char kernel_name[512];
+  vx_kernel_label(payload, payload_size, kernel_name, sizeof kernel_name);
+  fprintf(stderr,
+          "[Vx] FATAL: VX_HOST_ORDER is set, but %s cannot run its blocks in "
+          "another order. Its CPU copy runs them all in one call, in ascending "
+          "order. Run the program without VX_HOST_ORDER.\n",
+          kernel_name);
+  abort();
+}
+
 /// One worker's call.
 struct vx_host_worker_job {
   ffi_cif *cif;
@@ -426,8 +481,8 @@ static void vx_host_worker_apply(void *jobs, size_t w) {
 ///
 /// The payload gives how many disjoint slices to run at once
 /// (`vx_host_worker_count_for`). At 1 this is one `ffi_call` on the calling
-/// thread, which is what this function has always been. With `VX_HOST_ORDER`,
-/// the calling thread runs each slice alone, in that order. The payload also
+/// thread, as before the workers. With `VX_HOST_ORDER`, the calling thread
+/// runs each slice alone, in that order. The payload also
 /// says whether each call flushes subnormals (`vx_host_flushes_subnormals`).
 ///
 /// Threads are created per dispatch rather than kept in a standing pool. That
@@ -464,10 +519,13 @@ static inline bool vx_host_call_kernel(void *kernel, const void *payload,
   if (order.kind != vx_host_order::UNSET) {
     const long slices = vx_host_slices_for(payload, payload_size, device_args,
                                            arg_tags, num_args);
-    if (slices > 1) {
-      vx_host_worker_total = slices;
+    if (slices <= 1) {
+      vx_host_refuse_unordered(payload, payload_size, device_args, arg_tags,
+                               num_args);
+    } else {
       for (long i = 0; i < slices; ++i) {
         vx_host_worker_index = vx_host_order_slice(order, i, slices);
+        vx_host_worker_total = slices;
         vx_host_ffi_call(&cif, kernel, device_args, flush_subnormals);
       }
       vx_host_worker_index = 0;
