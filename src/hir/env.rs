@@ -1087,6 +1087,11 @@ pub struct TypeChecker<'a> {
     /// statement `match` whose arms yield nothing has no value rather than the function's
     /// return type. Every expression check takes it back to `false` on entry.
     pub(crate) value_unused: bool,
+    /// Set just before checking an expression that is the receiver of a method call: the name
+    /// of the method. `if`, `match` and `unsafe` blocks pass it on to the last expression of the
+    /// blocks inside them, which the call moves if the method takes `self` by value. Every
+    /// expression check takes it back to `None` on entry.
+    pub(crate) receiver_of: Option<crate::symbol::Symbol>,
     /// The `loop`s and `while`s around the code being checked, in this function, task or
     /// closure, innermost last, for W1035. `None` for a `while` whose body changes its condition
     /// on every pass. Otherwise the variables that the condition reads: an arm that changes one
@@ -1337,6 +1342,7 @@ impl<'a> TypeChecker<'a> {
             device_spawn: None,
             indexed_name: None,
             value_unused: false,
+            receiver_of: None,
             cancel_loops: Vec::new(),
             extent_homes: HashMap::new(),
             in_drop: false,

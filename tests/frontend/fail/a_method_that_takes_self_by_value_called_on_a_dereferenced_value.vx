@@ -1,0 +1,146 @@
+//===- a_method_that_takes_self_by_value_called_on_a_dereferenced_value.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `take` takes `self` by value, so `(*p).take()` moves the value out of `*p`. The reference or
+// the raw pointer `p` does not own that value, so the compiler refuses the call. An element
+// such as `v[0]` stays in its `Vec`, so the same rule applies to it.
+
+import core::ops;
+import std::vec;
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn take(self : Bag) -> i32 {
+    return self.items.len();
+  }
+  fn take_with<T>(self : Bag, extra : T) -> T {
+    return extra;
+  }
+}
+
+enum Parcel {
+  Full(Bag),
+  Empty,
+}
+
+impl Parcel {
+  fn open(self : Parcel) -> i64 {
+    return 1i64;
+  }
+}
+
+// `Token` needs no cleanup, but it is not `Copy`.
+struct Token {
+  x : i64,
+}
+
+impl Token {
+  fn spend(self : Token) -> i64 {
+    return self.x;
+  }
+}
+
+impl Add for Token {
+  type Output = Token;
+  fn add(self : Token, other : Token) -> Token {
+    return Token { x : self.x + other.x };
+  }
+}
+
+trait Consume {
+  fn consume(self : Self) -> i64;
+}
+
+impl Consume for Bag {
+  fn consume(self : Self) -> i64 {
+    return 1i64;
+  }
+}
+
+fn through_a_shared_reference(p : &Bag) -> i32 {
+  return (*p).take();
+}
+
+fn through_a_mutable_reference(p : &mut Bag) -> i32 {
+  return (*p).take();
+}
+
+fn as_a_statement(p : &Bag) -> void {
+  (*p).take();
+}
+
+fn a_type_without_cleanup(p : &Token) -> i64 {
+  return (*p).spend();
+}
+
+fn one_dereference_of_two_references(pp : &&Bag) -> i32 {
+  return (*pp).take();
+}
+
+fn one_dereference_of_two_mutable_references(pp : &mut &mut Bag) -> i32 {
+  return (*pp).take();
+}
+
+fn two_dereferences_of_two_references(pp : &&Bag) -> i32 {
+  return (**pp).take();
+}
+
+fn an_element_of_a_vec(v : &Vec<Bag>) -> i32 {
+  return v[0].take();
+}
+
+fn through_a_raw_pointer(raw : *const Bag) -> i32 {
+  return unsafe { (*raw).take() };
+}
+
+fn an_element_at_a_raw_pointer(raw : *const Bag) -> i32 {
+  return unsafe { raw[0].take() };
+}
+
+fn a_generic_method(p : &Bag) -> i64 {
+  return (*p).take_with(5i64);
+}
+
+fn a_trait_method_in_a_generic_function<T : Consume>(p : &T) -> i64 {
+  return (*p).consume();
+}
+
+fn an_enum(p : &Parcel) -> i64 {
+  return (*p).open();
+}
+
+fn an_operator(p : &Token) -> i64 {
+  let sum = *p + Token { x : 1i64 };
+  return sum.x;
+}
+
+fn main() -> i32 {
+  let b = Bag { items : Vec<i64>::new() };
+  let _n = a_trait_method_in_a_generic_function(&b);
+  return 0;
+}
+
+// CHECK: Error[E4008] at {{.*}}.vx:70:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:74:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:78:4: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:82:11: this moves a value of type `Token` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:86:16: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
+// CHECK: Error[E4008] at {{.*}}.vx:90:16: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
+// CHECK: Error[E4008] at {{.*}}.vx:94:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:98:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:102:20: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
+// CHECK: Error[E4008] at {{.*}}.vx:106:22: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
+// CHECK: Error[E4008] at {{.*}}.vx:110:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:118:11: this moves a value of type `Parcel` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:122:13: this moves a value of type `Token` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:114:11: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: 14 error(s) emitted
