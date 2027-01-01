@@ -381,7 +381,6 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | --- | --- | --- | --- |
 | RFC 8439, *ChaCha20 and Poly1305 for IETF Protocols* | June 2018 | IETF Trust | Specification and test vectors (sections 2.1 to 2.8 and Appendix A) |
 | `draft-irtf-cfrg-xchacha-03` | March 2020 | IETF Trust | HChaCha20, XChaCha20, and XChaCha20-Poly1305 specification and test vectors (sections 2.2, 2.3, Appendix A.2.2, and Appendix A.3.1) |
-| `golang.org/x/crypto` | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `chacha20`, `internal/poly1305`, and `chacha20poly1305` |
 | `C2SP/wycheproof` | `cb2308fa39a7` | Apache-2.0 | Test vectors in `chacha20_poly1305_test.json` (325 cases), `xchacha20_poly1305_test.json` (315 cases), and `ed25519_test.json` (210 cases) |
 | RFC 2104, *HMAC: Keyed-Hashing for Message Authentication* | February 1997 | IETF Trust | HMAC specification (section 2) |
 | FIPS 198-1, *The Keyed-Hash Message Authentication Code (HMAC)* | July 2008 | Public domain (NIST) | HMAC steps (section 4) |
@@ -411,11 +410,11 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 
 | Module | Vectors and checks | Test |
 | --- | --- | --- |
-| `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1, A.2.2), `golang.org/x/crypto/chacha20` (82 vectors plus overlap, unaligned, step, counter, and overflow tests) | `vx_crypto_chacha20.vx` |
+| `chacha20.vx` | RFC 8439 (2.1.1, 2.2.1, 2.3.2, 2.4.2, A.1, A.2), `draft-irtf-cfrg-xchacha-03` (2.2.1, A.2.2), 66 vectors of this project (50 ChaCha20 and 16 XChaCha20, outputs from OpenSSL), each run in place, at byte offsets 0 to 7, and in pieces, plus the last block before the counter overflows and the `set_counter` rules | `vx_crypto_chacha20.vx` |
 | `chacha20.vx` | LLVM IR check that `ChaCha20::drop` wipes `key` and `buf` (for both `new` and `new_x`) and `ChaCha20::new_x` drops its temporary `SecretBytes` subkey | `vx_crypto_chacha20_wipes_its_state.vx` |
-| `poly1305.vx` | RFC 8439 (2.5.2, A.3), `golang.org/x/crypto/internal/poly1305` (68 of 72 vectors, skipping the 4 that set a start state, plus split writes and burn-in) | `vx_crypto_poly1305.vx` |
+| `poly1305.vx` | RFC 8439 (2.5.2, A.3), 63 vectors of this project (tags from OpenSSL), each in one call and in parts, and a chain of 10000 tags | `vx_crypto_poly1305.vx` |
 | `poly1305.vx` | LLVM IR check that `Poly1305::drop` wipes `h`, `r`, and `s`, and `Poly1305::finish` wipes `h` | `vx_crypto_poly1305_wipes_its_state.vx` |
-| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), `golang.org/x/crypto/chacha20poly1305` (102 vectors, tamper tests, and 512 random round-trips), Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
+| `aead.vx` | RFC 8439 (2.6.2, 2.8.2, A.4, A.5), `draft-irtf-cfrg-xchacha-03` (A.3.1), 72 vectors of this project (48 ChaCha20-Poly1305 and 24 XChaCha20-Poly1305, outputs from OpenSSL) with tamper tests, 512 random round trips, Wycheproof (325 ChaCha20-Poly1305 and 315 XChaCha20-Poly1305 cases), and 3 OpenSSL-verified Poly1305 reduction boundary vectors | `vx_crypto_aead.vx` |
 | `aead.vx` | LLVM IR check that `poly1305_key_from_cipher` calls `ChaCha20::keystream_block` and drops the block 0 `SecretBytes` with no `declassify` in its body, `ChaCha20::keystream_block` calls no `declassify`, `xor_key_stream`, `xor_in_place`, `xor_byte_public`, or `xor_word_public` in its body, `seal_with_cipher` and `open_with_cipher` drop the Poly1305 key and tag `SecretBytes` on every exit path, and `seal`, `open`, `xseal`, and `xopen` drop `ChaCha20` | `vx_crypto_aead_wipes_the_poly1305_key.vx` |
 | `hmac.vx` | RFC 4231 (4.2 to 4.8: 28 vectors), `golang/go` `crypto/hmac` (20 SHA-2 vectors and `TestEqual`), Wycheproof (174 HMAC-SHA-256 and 174 HMAC-SHA-512 cases), and 96 extra boundary vectors | `vx_crypto_hmac.vx` |
 | `hmac.vx` | LLVM IR check that `Hmac::new` wipes the key block after it hashes the two padded keys, `Hmac::reset` and `Hmac::finish` drop the SHA-2 state that they replace or clone, and the drop of an `Hmac` drops its three SHA-2 states | `vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx` |
@@ -530,9 +529,9 @@ done
 To regenerate the vector files from local upstream checkouts without network access:
 
 ```bash
-python3 -I packages/vx_crypto/tests/vectors/chacha20.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/chacha20.txt
-python3 -I packages/vx_crypto/tests/vectors/poly1305.py /path/to/go-crypto > packages/vx_crypto/tests/vectors/poly1305.txt
-python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
+python3 -I packages/vx_crypto/tests/vectors/chacha20.py > packages/vx_crypto/tests/vectors/chacha20.txt
+python3 -I packages/vx_crypto/tests/vectors/poly1305.py > packages/vx_crypto/tests/vectors/poly1305.txt
+python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
 python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/to/go-std /path/to/wycheproof > packages/vx_crypto/tests/vectors/hmac.txt
 python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/go-crypto /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
@@ -544,3 +543,6 @@ python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/
 python3 -I packages/vx_crypto/tests/vectors/edwards25519.py > packages/vx_crypto/tests/vectors/edwards25519.txt
 python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
 ```
+
+`chacha20.py`, `poly1305.py` and `aead.py` need the Python package `cryptography`, which computes
+the outputs of the vectors of this project with OpenSSL.
