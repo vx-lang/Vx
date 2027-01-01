@@ -43,10 +43,12 @@ reorders memory accesses.
 
 **After a `lock`, a task sees each write that the last holder of the lock made. After a `recv`,
 a task sees each write made before the `send` of that value. The last drop of an `Arc` sees each
-write made through the other holders.**
+write made through the other holders. A `Weak` pointer keeps the block alive until its last drop,
+and a successful `upgrade` prevents the last `Arc` drop from dropping the value.**
 
 - **The checks:**
-  - A proof in Lean for each such pair of accesses, with a small test for herd7.
+  - A proof in Lean for each such pair of accesses, with a small test for herd7. `Arc.lean`
+    covers the weak count and the race between `upgrade` and the last `Arc` drop.
   - GenMC runs the LLVM IR that `vxc` generates for three small programs in every execution that
     RC11 allows. It reports a data race, a failed assertion, a use of freed memory, and a wait
     that never ends. This checks the compiled code, not a model of it.

@@ -1,0 +1,17 @@
+LISA arc_weak_upgrade_last_drop
+(* One task drops the last `Arc` while another task tries to upgrade a `Weak` pointer. The
+   upgrade is a compare-and-swap, shown here as a read-modify-write that adds 1 to `count`; its
+   branch runs only if its read saw a count above 0. The drop branch runs only if its read saw 1.
+   If the upgrade wins, the drop reads 2 and does not drop the value. If the drop wins, the
+   upgrade reads 0 and does not read the value. So the two do not race.
+   Expect: always, no data race. *)
+{ count = 1; value = 0; }
+ P0                            | P1                            ;
+ rmw[rel] r0 (add r0 -1) count | rmw[rlx] r1 (add r1 1) count  ;
+ mov r3 (neq r0 1)             | mov r4 (eq r1 0)              ;
+ b[] r3 LDROP                  | b[] r4 LUP                    ;
+ f[acq]                        | r[plain] r2 value             ;
+ w[plain] value 9              | LUP:                          ;
+ LDROP:                        |                               ;
+scopes: (system P0 P1)
+exists ((0:r0 = 1 /\ 1:r1 = 0) \/ (0:r0 = 2 /\ 1:r1 = 1))

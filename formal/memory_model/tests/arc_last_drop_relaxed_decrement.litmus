@@ -1,14 +1,21 @@
 LISA arc_last_drop_relaxed_decrement
 (* As arc_last_drop_release_acquire, but P0 drops its `Arc` with a relaxed decrement. Then
-   nothing orders P0's read before P1's free, and the two race.
+   nothing orders P0's read before P1's drop of the value, and the two race. P1 then releases the
+   implicit weak count, runs an acquire fence, and frees the block. The read and the free of the
+   block do not race because no task reads the block.
    Expect: sometimes, a data race. *)
-{ count = 2; value = 0; }
+{ count = 2; weak = 1; value = 0; block = 0; }
  P0                            | P1                            ;
  r[plain] r2 value             | rmw[rel] r0 (add r0 -1) count ;
  rmw[rlx] r0 (add r0 -1) count | mov r3 (neq r0 1)             ;
                                | b[] r3 LC01                   ;
                                | f[acq]                        ;
                                | w[plain] value 9              ;
+                               | rmw[rel] r0 (add r0 -1) weak  ;
+                               | mov r3 (neq r0 1)             ;
+                               | b[] r3 LC01                   ;
+                               | f[acq]                        ;
+                               | w[plain] block 9              ;
                                | LC01:                         ;
 scopes: (system P0 P1)
 exists (1:r0 = 1)

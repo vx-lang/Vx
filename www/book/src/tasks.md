@@ -473,6 +473,13 @@ An `Arc<T>` can move to another task only when `T` is `Send` and `Sync`
 It prints `scale 10, owners 2`, and then `owners 1`. To change a shared value, put a `Mutex` in the
 `Arc`.
 
+`downgrade()` gives a `Weak<T>` pointer that does not keep the value alive. `upgrade()` gives an
+`Arc<T>` while an `Arc` exists, and `None` after the last `Arc` drops the value. `weak_count()`
+counts the `Weak` pointers, without the implicit one that each `Arc` holds, and `strong_count()` of
+a `Weak` gives the number of `Arc`s. A `Weak<T>` can move to another task only when `T` is `Send`
+and `Sync`, as an `Arc<T>` can. The last `Weak` or `Arc` frees the block, so a `Weak` pointer keeps
+the block alive after the value drops.
+
 ## How tasks run
 
 By default, each task runs on an OS thread of its own. With `VX_TASK_RUNTIME=shared`, the program

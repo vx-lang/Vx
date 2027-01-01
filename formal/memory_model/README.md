@@ -108,7 +108,7 @@ same name, and shows why each rule is there.
 | `Fifo.lean` | Each `recv` gets the value of one `send`, in order, and no value arrives twice. |
 | `Lock.lean` | Two tasks never hold a ticket lock at the same time. |
 | `MutexOrders.lean` | The same for the memory orders that `Mutex` in the library uses. |
-| `Arc.lean` | The memory orders of `std::sync::Arc` are correct: each use of the value happens before the last drop frees it. |
+| `Arc.lean` | The memory orders of `std::sync::Arc` and `Weak` are correct: each use of the value happens before the last `Arc` drops it, the block stays alive until the last `Weak` drops, and an upgrade cannot bring the value back. |
 | `ChannelOrders.lean` | The memory orders of the slots in `std::sync::channel` are correct. |
 | `ReleaseSequence.lean` | Lemmas that `Arc.lean`, `MutexOrders.lean` and `ChannelOrders.lean` share. |
 | `Cancel.lean` | The failure design of #1893: at most one task error becomes the error of the block. The compiler does not have this design yet. |
