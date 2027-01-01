@@ -91,6 +91,11 @@ pkg fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
   return CowArray<T> { buf : SliceBuf<T>::from_unique(u) };
 }
 
+/// The buffer of `a`, to read.
+pkg fn array_vec<T>(a : &CowArray<T>) -> &Vec<T> {
+  return a.buf.buf.get();
+}
+
 /// The value of a `Nat` index, or `None` when it does not fit in a `u64`. Such an index is out of
 /// range for every array.
 pkg fn array_index(i : &Nat) -> Option<u64> {
@@ -117,7 +122,7 @@ pkg fn array_proved_index(i : &Nat) -> u64 {
 }
 
 /// Stop the program when `i` is not below `len`. For an index that Lean proved in range.
-pkg fn array_check_index(i : u64, len : u64) -> void {
+fn array_check_index(i : u64, len : u64) -> void {
   if i >= len {
     panic("CowArray: an index that Lean proved in range is out of range");
   }

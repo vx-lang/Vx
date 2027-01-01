@@ -1,0 +1,24 @@
+//===- lean_hash_bytes_with_the_start_after_the_end_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_hash_bytes` hashes the bytes from `from` up to `to`. A `from` after `to` is a wrong call,
+// so it stops the program instead of giving a number.
+import lean_core::sarray;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::new();
+  v.push(7u8);
+  v.push(8u8);
+  println!("from 1 to 1: {}", lean_hash_bytes(&v, 1, 1, 11u64));
+  println!("from 2 to 1: {}", lean_hash_bytes(&v, 2, 1, 11u64));
+  return 0;
+}
+
+// EXPECT: from 1 to 1: 9877294847684254529
+// EXIT: -6
+// STDERR: panic: lean_hash_bytes: the start is after the end

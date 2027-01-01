@@ -80,8 +80,12 @@ fn show_floats(a : &CowArray<f64>) -> String {
   return s;
 }
 
+fn copy_nat(src : &CowArray<u8>, src_off : &Nat, dest : &CowArray<u8>, dest_off : &Nat, len : &Nat) -> String {
+  return show(&lean_byte_array_copy_slice(src, src_off, dest.clone_ref(), dest_off, len, true));
+}
+
 fn copy(src : &CowArray<u8>, src_off : u64, dest : &CowArray<u8>, dest_off : u64, len : u64) -> String {
-  return show(&lean_byte_array_copy_slice(src, &n(src_off), dest.clone_ref(), &n(dest_off), &n(len), true));
+  return copy_nat(src, &n(src_off), dest, &n(dest_off), &n(len));
 }
 
 /// Lean's `ByteArray.extract`: `a.copySlice b empty 0 (e - b)`.
@@ -111,6 +115,14 @@ fn main() -> i32 {
   let b = seven_to_nine();
   println!("copy {} {} {}", copy(&b, 0u64, &a, 1u64, 2u64), copy(&b, 1u64, &a, 4u64, 5u64), copy(&b, 0u64, &a, 9u64, 3u64));
   println!("copy {} {} {}", copy(&b, 3u64, &a, 0u64, 2u64), copy(&b, 9u64, &a, 0u64, 2u64), show(&a));
+  let zero = n(0u64);
+  let two = n(2u64);
+  let p63 = n(9223372036854775808u64);
+  let max = n(18446744073709551615u64);
+  println!("copy len {} {}", copy_nat(&b, &zero, &a, &zero, &p63), copy_nat(&b, &zero, &a, &zero, &max));
+  println!("copy src {} {}", copy_nat(&b, &p63, &a, &zero, &two), copy_nat(&b, &max, &a, &zero, &two));
+  println!("copy dest {} {}", copy_nat(&b, &zero, &a, &p63, &two), copy_nat(&b, &zero, &a, &max, &two));
+  println!("copy past {}", copy_nat(&b, &n(4u64), &a, &big(), &big()));
   println!("extract {} {} {}", extract(&a, 1u64, 3u64), extract(&a, 3u64, 1u64), extract(&a, 2u64, 99u64));
   println!("append {} {} {}", show(&append(&a, &b)), show(&append(&empty(), &b)), show(&a));
   let mut values = Vec<u8>::new();
@@ -122,10 +134,15 @@ fn main() -> i32 {
   single.push(1u8);
   println!("hash {} {} {} {}", lean_byte_array_hash(&empty()), lean_byte_array_hash(&bytes(single)), lean_byte_array_hash(&b), lean_byte_array_hash(&long));
   println!("hash {} {} {}", lean_byte_array_hash(&sub(&long, 0u64, 8u64)), lean_byte_array_hash(&sub(&long, 0u64, 16u64)), lean_byte_array_hash(&sub(&long, 3u64, 20u64)));
-  let mut two = Vec<u8>::new();
-  two.push(7u8);
-  two.push(8u8);
-  println!("eq {} {} {} {}", lean_sarray_dec_eq(&a, &a), lean_sarray_dec_eq(&a, &b), lean_sarray_dec_eq(&b, &seven_to_nine()), lean_sarray_dec_eq(&b, &bytes(two)));
+  let mut seven_eight = Vec<u8>::new();
+  seven_eight.push(7u8);
+  seven_eight.push(8u8);
+  let mut seven_eight_ten = Vec<u8>::new();
+  seven_eight_ten.push(7u8);
+  seven_eight_ten.push(8u8);
+  seven_eight_ten.push(10u8);
+  println!("eq {} {} {} {} {}", lean_sarray_dec_eq(&a, &a), lean_sarray_dec_eq(&a, &b), lean_sarray_dec_eq(&b, &seven_to_nine()), lean_sarray_dec_eq(&b, &bytes(seven_eight)), lean_sarray_dec_eq(&b, &bytes(seven_eight_ten)));
+  println!("mark {} {} {} {} {}", show(&lean_sarray_mark_linear(a.clone_ref())), show(&lean_sarray_propagate_mark(&b, a.clone_ref())), show(&lean_byte_array_data(a.clone_ref())), show(&lean_byte_array_uset(a.clone_ref(), 4u64, 50u8)), show(&a));
 
   let mut fv = Vec<f64>::new();
   fv.push(1.5);
@@ -134,5 +151,7 @@ fn main() -> i32 {
   let f = lean_float_array_mk(CowArray<f64>::from_vec(fv));
   println!("float {} {} {} {}", cents(lean_float_array_get(&f, &n(1u64))), cents(lean_float_array_get(&f, &n(3u64))), show_floats(&lean_float_array_set(f.clone_ref(), &n(0u64), 4.5)), show_floats(&lean_float_array_set(f.clone_ref(), &n(3u64), 1.0)));
   println!("float {} {} {} {}", cents(lean_float_array_fget(&f, &n(2u64))), show_floats(&lean_float_array_push(f.clone_ref(), 0.75)), nat_repr(&lean_float_array_size(&f)), show_floats(&f));
+  let e = lean_float_array_push(lean_float_array_push(lean_mk_empty_float_array(&n(4u64)), 0.5), 1.25);
+  println!("float {} {} {} {} {} {}", show_floats(&e), show_floats(&lean_float_array_data(f.clone_ref())), show_floats(&lean_float_array_uset(f.clone_ref(), 1u64, 6.5)), show_floats(&lean_float_array_fset(f.clone_ref(), &n(2u64), 7.25)), cents(lean_float_array_get(&f, &big())), show_floats(&f));
   return 0;
 }

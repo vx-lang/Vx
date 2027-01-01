@@ -35,14 +35,17 @@ fn sarray_clamped(n : &Nat) -> u64 {
   }
 }
 
-/// The value of an offset or a length of `copySlice`. A value of `2^63` or more stops the
-/// program. Lean stops there too, because it cannot allocate such an array.
+/// The value of an offset or a length of `copySlice`. A value of `2^64` or more stops the
+/// program. Lean stops there too, because the value does not fit in a `size_t`.
 fn sarray_size_arg(n : &Nat) -> u64 {
-  let v = sarray_clamped(n);
-  if v >= 9223372036854775808u64 {
-    panic("ByteArray.copySlice: an offset or a length of 2^63 or more");
+  match array_index(n) {
+    Option<u64>::Some(v) => {
+      return v;
+    },
+    Option<u64>::None() => {
+      panic("ByteArray.copySlice: an offset or a length of 2^64 or more");
+    }
   }
-  return v;
 }
 
 fn sarray_min(a : u64, b : u64) -> u64 {
@@ -63,7 +66,7 @@ pub fn lean_sarray_mark_linear<T : Clone>(a : CowArray<T>) -> CowArray<T> {
 }
 
 /// `ByteArray.propagateMark` and `FloatArray.propagateMark`. The mark changes no result.
-pub fn lean_sarray_propagate_mark<T : Clone>(_src : &CowArray<T>, dst : CowArray<T>) -> CowArray<T> {
+pub fn lean_sarray_propagate_mark<T>(_src : &CowArray<T>, dst : CowArray<T>) -> CowArray<T> {
   return dst;
 }
 
@@ -82,7 +85,9 @@ pub fn lean_sarray_dec_eq(a : &CowArray<u8>, b : &CowArray<u8>) -> bool {
   return true;
 }
 
-/// `ByteArray.emptyWithCapacity`. The capacity is a hint, and changes no result.
+/// `ByteArray.emptyWithCapacity`. The capacity is a hint. A capacity above `2^61 - 4` stops the
+/// program, with the message of `Array.emptyWithCapacity`. Lean's size in bytes does not overflow
+/// there, but its `malloc` fails.
 pub fn lean_mk_empty_byte_array(capacity : &Nat) -> CowArray<u8> {
   return lean_mk_empty_array_with_capacity<u8>(capacity);
 }
@@ -150,14 +155,18 @@ pub fn lean_byte_array_set(a : CowArray<u8>, i : &Nat, v : u8) -> CowArray<u8> {
 /// `dest[0, destOff) ++ src[srcOff, srcOff + len) ++ dest[destOff + n, dest.size)`, where each
 /// range stops at the end of its array, and `n` is the number of bytes that `src` gives. So an
 /// offset past the end of `dest` writes at its end. `exact` changes only the capacity. An
-/// offset or a length of `2^63` or more stops the program, as in Lean.
+/// offset or a length of `2^64` or more stops the program, as in Lean. Lean reads the arguments
+/// in this order, and gives `dest` when `srcOff` is past the end of `src`, before it reads the
+/// others.
 pub fn lean_byte_array_copy_slice(src : &CowArray<u8>, src_off : &Nat, dest : CowArray<u8>, dest_off : &Nat, len : &Nat, _exact : bool) -> CowArray<u8> {
   let src_size = src.len();
-  let start = sarray_min(sarray_size_arg(src_off), src_size);
-  // `start` is at most `src_size`, so the subtraction does not go below 0.
+  let start = sarray_size_arg(src_off);
+  if start > src_size {
+    return dest;
+  }
   let n = sarray_min(sarray_size_arg(len), src_size - start);
-  // An offset past the end of `dest` writes each byte with `push`, so it writes at the end.
-  let at = sarray_size_arg(dest_off);
+  // `at + k` does not overflow, because `at` is at most the length of `dest`.
+  let at = sarray_min(sarray_size_arg(dest_off), dest.len());
   if n == 0u64 {
     return dest;
   }
@@ -180,7 +189,11 @@ pub fn lean_byte_array_copy_slice(src : &CowArray<u8>, src_off : &Nat, dest : Co
 /// Lean's `hash_str`, the 64-bit MurmurHash2 (`MurmurHash64A`) of the bytes from `from` up to
 /// `to` with the seed `seed`. A block of 8 bytes is read little-endian, as Lean reads it on the
 /// machines that Vx supports.
+/// A `from` after `to` stops the program.
 pub fn lean_hash_bytes(bytes : &Vec<u8>, from : i32, to : i32, seed : u64) -> u64 {
+  if from > to {
+    panic("lean_hash_bytes: the start is after the end");
+  }
   let m : u64 = 14313749767032793493u64;
   let len = (to - from) as u64;
   let mut h = seed ^ len.wrapping_mul(m);
@@ -216,16 +229,13 @@ pub fn lean_hash_bytes(bytes : &Vec<u8>, from : i32, to : i32, seed : u64) -> u6
 
 /// `hash` of a `ByteArray`.
 pub fn lean_byte_array_hash(a : &CowArray<u8>) -> u64 {
-  let mut bytes = Vec<u8>::with_capacity(a.len() as i32);
-  let mut i : u64 = 0u64;
-  while i < a.len() {
-    bytes.push(*a.get_ref(i));
-    i = i + 1u64;
-  }
-  return lean_hash_bytes(&bytes, 0, bytes.len(), 11u64);
+  let bytes = array_vec(a);
+  return lean_hash_bytes(bytes, 0, bytes.len(), 11u64);
 }
 
-/// `FloatArray.emptyWithCapacity`. The capacity is a hint, and changes no result.
+/// `FloatArray.emptyWithCapacity`. The capacity is a hint. A capacity above `2^61 - 4` stops the
+/// program, with the message of `Array.emptyWithCapacity`. Lean stops there too, because its size
+/// in bytes overflows.
 pub fn lean_mk_empty_float_array(capacity : &Nat) -> CowArray<f64> {
   return lean_mk_empty_array_with_capacity<f64>(capacity);
 }
