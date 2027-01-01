@@ -10,9 +10,6 @@
 // Sources: RFC 7914 sections 2 to 6 (the parameters and the steps), sections 8 to 12 (test
 // vectors, used by the test program), and Colin Percival, "Stronger Key Derivation via Sequential
 // Memory-Hard Functions" (the paper).
-// Design follows: golang.org/x/crypto/scrypt at 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-// Authors): the same parameter checks (plus the RFC 7914 N < 2^(16 * r) rule), and the loops of
-// ROMix, which work in place with two buffers that take turns.
 // The rounds follow RFC 7914 section 3 and Bernstein's "Salsa20 specification". ROMix works in
 // place with two buffers that take turns. The diagonal word order is a known SIMD layout of
 // Salsa20, for example in crypto_scrypt-sse.c of Colin Percival's scrypt (BSD-2-Clause). No code
@@ -70,39 +67,54 @@ const SCRYPT_SALSA_WORDS : i32 = 16;
 const SCRYPT_SALSA_BYTES : i32 = 64;
 const SCRYPT_SALSA_VECS : i32 = 4;
 
-// Checks the parameters of ROMix: log_n and r. It gives `BadParameters` when log_n is not from
-// `SCRYPT_MIN_LOG_N` to `SCRYPT_MAX_LOG_N`, when r is below 1, or when N is not below 2^(16 * r)
-// (RFC 7914 section 2). It gives `TooMuchMemory` when the table of 128 * r * N bytes is above
-// `SCRYPT_MAX_MEMORY_BYTES`. Each product is in an `i64`, and the code divides the limit
-// instead of multiplying by 128, so no product can wrap.
-fn check_cost_parameters(log_n : i32, r : i32) -> Result<void, KdfError> {
+// Checks the RFC 7914 section 2 range rules for `log_n` and `r`, without the memory limit.
+fn check_cost_bounds(log_n : i32, r : i32) -> Result<void, KdfError> {
   if log_n < SCRYPT_MIN_LOG_N || log_n > SCRYPT_MAX_LOG_N || r < 1 {
     return Result<void, KdfError>::Err(KdfError::BadParameters);
   }
-  let wide_r = i64::from(r);
-  // RFC 7914 section 2 requires N < 2^(128 * r / 8), which is log_n < 16 * r.
-  if i64::from(log_n) >= 16i64 * wide_r {
+  // RFC 7914 section 2 requires N < 2^(16 * r), which means log_n < 16 * r.
+  // Because `r` is an `i32`, `16 * r` stays at most 2^35 - 16 and never wraps `i64`.
+  if i64::from(log_n) >= 16i64 * i64::from(r) {
     return Result<void, KdfError>::Err(KdfError::BadParameters);
   }
-  if wide_r * (1i64 << i64::from(log_n)) > SCRYPT_MAX_MEMORY_BYTES / i64::from(SCRYPT_BLOCK_BYTES_PER_R) {
+  return Result<void, KdfError>::Ok();
+}
+
+// Checks `log_n` and `r` against RFC 7914 section 2 and the `SCRYPT_MAX_MEMORY_BYTES` table limit.
+fn check_cost_parameters(log_n : i32, r : i32) -> Result<void, KdfError> {
+  check_cost_bounds(log_n, r)?;
+  // `log_n` is from 1 to 30, so `n = 2^log_n` stays between 2 and 2^30 and fits in `i32` and `i64`.
+  let n : i64 = i64::from(1 << log_n);
+  // `r` is at most 2^31 - 1, so `128 * r` stays at most 2^38 - 128 and never wraps `i64`.
+  let block_bytes : i64 = i64::from(SCRYPT_BLOCK_BYTES_PER_R) * i64::from(r);
+  // Dividing the limit by `n` avoids computing `128 * r * n`, which can reach 2^68 and wrap `i64`.
+  // For positive integers `block_bytes`, `n` and `M`, `block_bytes * n > M` holds if and only if
+  // `block_bytes > M / n`.
+  if block_bytes > SCRYPT_MAX_MEMORY_BYTES / n {
     return Result<void, KdfError>::Err(KdfError::TooMuchMemory);
   }
   return Result<void, KdfError>::Ok();
 }
 
-/// Checks the parameters of `scrypt`. It gives the errors of `check_cost_parameters`. It also gives
-/// `BadParameters` when p is below 1, when length is not from 1 to `PBKDF2_MAX_OUTPUT_BYTES`, or
-/// when r * p is not below 2^30 (RFC 7914 section 2). It gives `TooMuchMemory` when the block B
-/// of 128 * r * p bytes is above `SCRYPT_MAX_MEMORY_BYTES`.
+/// Checks `log_n`, `r`, `p` and `length` against RFC 7914 section 2 and `SCRYPT_MAX_MEMORY_BYTES`.
+/// Reports `BadParameters` before `TooMuchMemory` when two rules fail at the same time.
 pub fn check_scrypt_parameters(log_n : i32, r : i32, p : i32, length : i32) -> Result<void, KdfError> {
+  check_cost_bounds(log_n, r)?;
   if p < 1 || length < 1 || length > PBKDF2_MAX_OUTPUT_BYTES {
     return Result<void, KdfError>::Err(KdfError::BadParameters);
   }
-  if i64::from(r) * i64::from(p) >= SCRYPT_MAX_R_TIMES_P {
+  // Both `r` and `p` are positive `i32` values (at most 2^31 - 1).
+  // Their product stays below 2^62 and never wraps `i64`.
+  // RFC 7914 section 2 requires p <= ((2^32 - 1) * 32) / (128 * r), which means r * p < 2^30.
+  let r_times_p : i64 = i64::from(r) * i64::from(p);
+  if r_times_p >= SCRYPT_MAX_R_TIMES_P {
     return Result<void, KdfError>::Err(KdfError::BadParameters);
   }
+  // All parameter range checks passed, so `check_cost_parameters` now checks only table memory.
   check_cost_parameters(log_n, r)?;
-  if i64::from(r) * i64::from(p) > SCRYPT_MAX_MEMORY_BYTES / i64::from(SCRYPT_BLOCK_BYTES_PER_R) {
+  // `r_times_p` is below 2^30, so `128 * r * p` stays below 2^37 and never wraps `i64`.
+  let block_b_bytes : i64 = i64::from(SCRYPT_BLOCK_BYTES_PER_R) * r_times_p;
+  if block_b_bytes > SCRYPT_MAX_MEMORY_BYTES {
     return Result<void, KdfError>::Err(KdfError::TooMuchMemory);
   }
   return Result<void, KdfError>::Ok();
@@ -315,39 +327,39 @@ fn integerify(x : &Vec<<4 x u32>>, vecs : i32, mask : u32) -> i32 {
   return (x[vecs - SCRYPT_SALSA_VECS][0] & mask) as i32;
 }
 
-// ROMix of RFC 7914 section 5 in place on `x` (`8 * r` diagonal `<4 x u32>` vectors), for
-// parameters that passed `check_cost_parameters`. `y` (`8 * r` vectors) and `v` (`N * 8 * r`
-// vectors) are caller-owned scratch buffers reused across all `p` blocks. The two ROMix loops do
-// not allocate or grow any vector.
+// Runs scryptROMix of RFC 7914 section 5 on `x` in place, using caller-owned `y` and `v`.
+// Allocates nothing. It stops the program when `x` or `y` does not have `8 * r` vectors, or `v`
+// does not have `N * 8 * r`.
 fn ro_mix_in_place(x : &mut Vec<<4 x u32>>, y : &mut Vec<<4 x u32>>, v : &mut Vec<<4 x u32>>, r : i32, log_n : i32) -> void {
   let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
   let n = 1 << log_n;
   assert(x.len() == vecs && y.len() == vecs && v.len() == n * vecs, "ro_mix_in_place: x and y need 8 * r vectors, and v needs N * 8 * r");
   let mask = (n - 1) as u32;
-  // N is even, so each turn of the loops does 2 steps.
-  let half = n / 2;
-  let mut row = 0;
-  for _step in 0..half {
-    for k in 0..vecs {
-      v[row + k] = x[k];
+  // Phase 1 (RFC 7914 section 5 step 2): store each state into `v` and mix into the other buffer.
+  // `n = 2^log_n` is even (`log_n >= 1`), so `x` holds the final state after the loop.
+  let mut in_x = true;
+  for i in 0..n {
+    let slot = i * vecs;
+    if in_x {
+      for k in 0..vecs {
+        v[slot + k] = x[k];
+      }
+      block_mix_into(x, y, r);
+    } else {
+      for k in 0..vecs {
+        v[slot + k] = y[k];
+      }
+      block_mix_into(y, x, r);
     }
-    row = row + vecs;
-    block_mix_into(x, y, r);
-    for k in 0..vecs {
-      v[row + k] = y[k];
-    }
-    row = row + vecs;
-    block_mix_into(y, x, r);
+    in_x = !in_x;
   }
-  for _step in 0..half {
-    let jx = integerify(x, vecs, mask) * vecs;
+  // Phase 2 (RFC 7914 section 5 step 3): pick `V[j]` with `Integerify(X) mod N`, XOR into `y`,
+  // and mix `y` directly back into `x`.
+  for _i in 0..n {
+    let j = integerify(x, vecs, mask);
+    let slot = j * vecs;
     for k in 0..vecs {
-      x[k] = x[k] ^ v[jx + k];
-    }
-    block_mix_into(x, y, r);
-    let jy = integerify(y, vecs, mask) * vecs;
-    for k in 0..vecs {
-      y[k] = y[k] ^ v[jy + k];
+      y[k] = x[k] ^ v[slot + k];
     }
     block_mix_into(y, x, r);
   }
@@ -414,27 +426,27 @@ fn initial_diag_blocks(password : &Slice<Secret<u8>>, salt : &Slice<u8>, p : i32
   return Result<Vec<<4 x u32>>, KdfError>::Ok(out);
 }
 
-// Runs ROMix on each of the `p` blocks inside `blocks` in place, reusing one table and two work
-// buffers across all `p` blocks. The table and work buffers are wiped and freed on return.
+// Runs ROMix on each of the `p` blocks of `blocks` in place (RFC 7914 section 6 step 2).
+// Allocates the scratch buffers and table once, then wipes all three before returning.
 fn mix_all_blocks(blocks : &mut Vec<<4 x u32>>, r : i32, log_n : i32, p : i32) -> void {
   let vecs = SCRYPT_BLOCK_VECS_PER_R * r;
   let n = 1 << log_n;
   let mut x = zero_diag_vec(vecs);
   let mut y = zero_diag_vec(vecs);
-  let mut table = zero_diag_vec(n * vecs);
-  for i in 0..p {
-    let base = i * vecs;
+  let mut v = zero_diag_vec(n * vecs);
+  for blk in 0..p {
+    let base = blk * vecs;
     for k in 0..vecs {
       x[k] = blocks[base + k];
     }
-    ro_mix_in_place(&mut x, &mut y, &mut table, r, log_n);
+    ro_mix_in_place(&mut x, &mut y, &mut v, r, log_n);
     for k in 0..vecs {
       blocks[base + k] = x[k];
     }
   }
   x.wipe();
   y.wipe();
-  table.wipe();
+  v.wipe();
 }
 
 // Appends one 32-bit word to `out` in little-endian order.
