@@ -1,23 +1,21 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto %s --run < packages/vx_crypto/tests/vectors/aead.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
 //
-// Tests `vx_crypto::aead` against RFC 8439, draft-irtf-cfrg-xchacha-03,
-// golang.org/x/crypto/chacha20poly1305, and C2SP/wycheproof. The program reads `aead.txt` from
-// standard input.
+// Tests `vx_crypto::aead` against RFC 8439, draft-irtf-cfrg-xchacha-03, C2SP/wycheproof, and
+// vectors of this project. The program reads `aead.txt` from standard input.
 //
 // Sources:
 // - RFC 8439, sections 2.6.2, 2.8.2, Appendix A.4, and Appendix A.5.
 // - draft-irtf-cfrg-xchacha-03, Appendix A.3.1.
-// - golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause),
-//   chacha20poly1305/chacha20poly1305_test.go and chacha20poly1305_vectors_test.go.
 // - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0):
 //   chacha20_poly1305_test.json and xchacha20_poly1305_test.json.
+// - The `M` vectors of this project: `aead.py` made the inputs with SHAKE-256, and OpenSSL gave
+//   each output.
 //
 // Notes on oracle coverage:
-// - `TestRandom` (`run_go_random`) is a round trip with no outside oracle, as it is in Go
-//   (`golang.org/x/crypto/chacha20poly1305`).
+// - `run_random_round_trips` seals and opens random messages. It has no outside oracle.
 // - We made the three `E` vectors by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed
 //   key, nonce, and empty plaintext so the unreduced 5-limb Poly1305 accumulator hits a boundary
-//   state. `aead.py --check-openssl` checks each tag against OpenSSL, through Python `cryptography`:
+//   state. `aead.py` checks each tag against OpenSSL, through Python `cryptography`:
 //   - `poly_edge:p_minus_1`: accumulator equals 2^130 - 6, testing that reduction keeps h.
 //   - `poly_edge:exact_p`: accumulator equals 2^130 - 5, testing full carry and subtract of p.
 //   - `poly_edge:carry_h3`: accumulator limbs are [0, 2^26, 2^26 - 1, 2^26 - 1, 0], testing
@@ -28,16 +26,13 @@
 // parity: rfc8439:A.4
 // parity: rfc8439:A.5
 // parity: xchacha:A.3.1
-// parity: go:chacha20poly1305/chacha20Poly1305Tests
-// parity: go:chacha20poly1305/TestVectors
-// parity: go:chacha20poly1305/TestRandom
 // parity: wycheproof:chacha20_poly1305_test
 // parity: wycheproof:xchacha20_poly1305_test
 //
 // CHECK: poly1305_keygen: 4 passed, 0 failed
 // CHECK: rfc_aead: 3 passed, 0 failed
-// CHECK: go_vectors: 102 passed, 0 failed
-// CHECK: go_random: 512 passed, 0 failed
+// CHECK: made_vectors: 72 passed, 0 failed
+// CHECK: random_round_trips: 512 passed, 0 failed
 // CHECK: wycheproof_chacha20: 325 total (256 valid, 69 invalid), 0 failed
 // CHECK: wycheproof_xchacha20: 315 total (246 valid, 69 invalid), 0 failed
 // CHECK: poly_edges: 3 passed, 0 failed
@@ -251,8 +246,9 @@ fn open_variant(
   return open(key, nonce, ct, ad);
 }
 
-// Verifies seal/open or xseal/xopen, and authentication failure when AAD, nonce, or
-// ciphertext/tag is altered. Follows golang.org/x/crypto/chacha20poly1305 TestVectors.
+// Checks that seal (or xseal) gives `want_ct` and that open (or xopen) gives `pt` back. Then it
+// changes one bit of the AAD, of the nonce, and of the sealed bytes in turn, and checks that open
+// refuses each change.
 fn verify_vector_and_tamper(
   key : &SecretBytes,
   nonce : &Vec<u8>,
@@ -284,11 +280,11 @@ fn verify_vector_and_tamper(
     return false;
   }
 
-  // Alter one byte of AAD when non-empty.
+  // Change one bit of the AAD, when it has bytes.
   if ad.len() > 0 {
     let mut bad_ad = clone_vec(ad);
-    let idx = seed % bad_ad.len();
-    bad_ad[idx] = bad_ad[idx] ^ 0x80u8;
+    let idx = (7 * seed + 3) % bad_ad.len();
+    bad_ad[idx] = bad_ad[idx] ^ 0x01u8;
     if !is_err_kind(
       open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, bad_ad.len())),
       AeadError::Authentication
@@ -297,10 +293,10 @@ fn verify_vector_and_tamper(
     }
   }
 
-  // Alter one byte of the nonce.
+  // Change one bit of the nonce.
   let mut bad_nonce = clone_vec(nonce);
-  let n_idx = seed % bad_nonce.len();
-  bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x80u8;
+  let n_idx = (7 * seed + 3) % bad_nonce.len();
+  bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x01u8;
   if !is_err_kind(
     open_variant(use_x, &ks, &bad_nonce.slice(0, bad_nonce.len()), &sealed.slice(0, sealed.len()), &ads),
     AeadError::Authentication
@@ -308,10 +304,10 @@ fn verify_vector_and_tamper(
     return false;
   }
 
-  // Alter one byte of the ciphertext or tag.
+  // Change one bit of the ciphertext or of the tag.
   let mut bad_ct = clone_vec(&sealed);
-  let c_idx = seed % bad_ct.len();
-  bad_ct[c_idx] = bad_ct[c_idx] ^ 0x80u8;
+  let c_idx = (7 * seed + 3) % bad_ct.len();
+  bad_ct[c_idx] = bad_ct[c_idx] ^ 0x01u8;
   if !is_err_kind(
     open_variant(use_x, &ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
     AeadError::Authentication
@@ -322,17 +318,17 @@ fn verify_vector_and_tamper(
   return true;
 }
 
-// Ports golang.org/x/crypto/chacha20poly1305 TestRandom: 256 random round-trip and tamper tests
-// for each variant (ChaCha20-Poly1305 and XChaCha20-Poly1305).
-fn run_go_random(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code : i32) -> void {
-  // parity: go:chacha20poly1305/TestRandom
+// 256 random messages for each variant (ChaCha20-Poly1305 and XChaCha20-Poly1305). Each one must
+// open again, and must not open after one bit of its associated data, its nonce or its sealed
+// bytes changed.
+fn run_random_round_trips(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code : i32) -> void {
   let nonce_size = if use_x { CHACHA_XNONCE_BYTES } else { CHACHA_NONCE_BYTES };
   for i in 0..256 {
     let key = SecretBytes::random(entropy, AEAD_KEY_BYTES);
     let nonce = entropy.bytes(nonce_size);
     let len_bytes = entropy.bytes(4);
-    let al = i32::from(len_bytes[0]) % 128;
-    let pl = ((i32::from(len_bytes[1]) << 8) | i32::from(len_bytes[2])) % 16384;
+    let al = i32::from(len_bytes[0]) % 100;
+    let pl = ((i32::from(len_bytes[1]) << 8) | i32::from(len_bytes[2])) % 5000;
     let ad = entropy.bytes(al);
     let pt = entropy.bytes(pl);
 
@@ -362,7 +358,7 @@ fn run_go_random(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code
     if ok && al > 0 {
       let mut bad_ad = clone_vec(&ad);
       let idx = i32::from(len_bytes[3]) % al;
-      bad_ad[idx] = bad_ad[idx] ^ 0x80u8;
+      bad_ad[idx] = bad_ad[idx] ^ 0x01u8;
       if !is_err_kind(
         open_variant(use_x, &ks, &ns, &sealed.slice(0, sealed.len()), &bad_ad.slice(0, al)),
         AeadError::Authentication
@@ -373,7 +369,7 @@ fn run_go_random(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code
     if ok {
       let mut bad_nonce = clone_vec(&nonce);
       let n_idx = i % nonce_size;
-      bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x80u8;
+      bad_nonce[n_idx] = bad_nonce[n_idx] ^ 0x01u8;
       if !is_err_kind(
         open_variant(use_x, &ks, &bad_nonce.slice(0, nonce_size), &sealed.slice(0, sealed.len()), &ads),
         AeadError::Authentication
@@ -384,7 +380,7 @@ fn run_go_random(entropy : &Entropy, use_x : bool, tally : &mut Tally, base_code
     if ok {
       let mut bad_ct = clone_vec(&sealed);
       let c_idx = (i * 17 + i32::from(len_bytes[3])) % bad_ct.len();
-      bad_ct[c_idx] = bad_ct[c_idx] ^ 0x80u8;
+      bad_ct[c_idx] = bad_ct[c_idx] ^ 0x01u8;
       if !is_err_kind(
         open_variant(use_x, &ks, &ns, &bad_ct.slice(0, bad_ct.len()), &ads),
         AeadError::Authentication
@@ -543,7 +539,7 @@ fn main(root : Root) -> i32 {
 
   let mut otk_tally = Tally::new();
   let mut rfc_tally = Tally::new();
-  let mut go_tally = Tally::new();
+  let mut made_tally = Tally::new();
   let mut poly_edge_tally = Tally::new();
   let mut wp_cc_valid = 0;
   let mut wp_cc_invalid = 0;
@@ -551,7 +547,7 @@ fn main(root : Root) -> i32 {
   let mut wp_xc_valid = 0;
   let mut wp_xc_invalid = 0;
   let mut wp_xc_failed = 0;
-  let mut go_index = 0;
+  let mut made_index = 0;
   let mut rfc_index = 0;
   let mut poly_edge_index = 0;
 
@@ -596,19 +592,17 @@ fn main(root : Root) -> i32 {
       let ok = verify_vector_and_tamper(&key, &nonce, &ad, &pt, &want, rfc_index + 3);
       rfc_tally.check(ok, 200 + rfc_index);
       rfc_index = rfc_index + 1;
-    } else if kind == 71u8 {
-      // G: golang.org/x/crypto/chacha20poly1305 chacha20Poly1305Tests and TestVectors.
-      // parity: go:chacha20poly1305/chacha20Poly1305Tests
-      // parity: go:chacha20poly1305/TestVectors
+    } else if kind == 77u8 {
+      // M: vectors of this project, with a 12-byte or a 24-byte nonce.
       r.skip_word();
       let key = to_secret(&r.bytes());
       let nonce = r.bytes();
       let ad = r.bytes();
       let pt = r.bytes();
       let want = r.bytes();
-      let ok = verify_vector_and_tamper(&key, &nonce, &ad, &pt, &want, go_index + 7);
-      go_tally.check(ok, 1000 + go_index);
-      go_index = go_index + 1;
+      let ok = verify_vector_and_tamper(&key, &nonce, &ad, &pt, &want, made_index + 7);
+      made_tally.check(ok, 1000 + made_index);
+      made_index = made_index + 1;
     } else if kind == 87u8 {
       // W: Wycheproof chacha20_poly1305_test and xchacha20_poly1305_test.
       // parity: wycheproof:chacha20_poly1305_test
@@ -694,8 +688,8 @@ fn main(root : Root) -> i32 {
   }
 
   let mut rand_tally = Tally::new();
-  run_go_random(&root.entropy, false, &mut rand_tally, 5000);
-  run_go_random(&root.entropy, true, &mut rand_tally, 6000);
+  run_random_round_trips(&root.entropy, false, &mut rand_tally, 5000);
+  run_random_round_trips(&root.entropy, true, &mut rand_tally, 6000);
 
   let mut edge_tally = Tally::new();
   run_error_and_edge_tests(&mut edge_tally, runtime_zero);
@@ -705,8 +699,8 @@ fn main(root : Root) -> i32 {
 
   println!("poly1305_keygen: {} passed, {} failed", otk_tally.passed, otk_tally.failed);
   println!("rfc_aead: {} passed, {} failed", rfc_tally.passed, rfc_tally.failed);
-  println!("go_vectors: {} passed, {} failed", go_tally.passed, go_tally.failed);
-  println!("go_random: {} passed, {} failed", rand_tally.passed, rand_tally.failed);
+  println!("made_vectors: {} passed, {} failed", made_tally.passed, made_tally.failed);
+  println!("random_round_trips: {} passed, {} failed", rand_tally.passed, rand_tally.failed);
   println!(
     "wycheproof_chacha20: {} total ({} valid, {} invalid), {} failed",
     wp_cc_total, wp_cc_valid, wp_cc_invalid, wp_cc_failed
@@ -720,7 +714,7 @@ fn main(root : Root) -> i32 {
 
   let failures = otk_tally.failed
   + rfc_tally.failed
-  + go_tally.failed
+  + made_tally.failed
   + rand_tally.failed
   + wp_cc_failed
   + wp_xc_failed

@@ -5,33 +5,28 @@
 """Writes the test vectors of Poly1305 as the text records that
 tests/frontend/pass/packages/vx_crypto_poly1305.vx reads.
 
-Usage:
-  poly1305.py <go-crypto folder> > poly1305.txt
-  poly1305.py --check-openssl
+Usage: python3 -I poly1305.py > poly1305.txt
 
-The folder is golang.org/x/crypto at commit 9fdfd382df7f. The script reads
-internal/poly1305/vectors_test.go in it.
+The script needs the Python package `cryptography`, which computes Poly1305 with OpenSSL.
 
 The records start with the vectors of RFC 8439: section 2.5.2 and all of Appendix A.3. The vectors
-of the Go package follow. Each record is one line, and bytes are hex, lowest byte first:
+of this project follow. Each record is one line, and bytes are hex, lowest byte first:
 
-  V <source> <number> <key> <message> <tag> <state>
-  B <rounds> <tag>
+  V <source> <number> <key> <message> <tag>
+  C <rounds> <key> <tag>
 
-A B record is the burn-in test of Go with fewer rounds. Go runs 10^10 rounds only with its -stress
-flag, and its tag is 5e3b866aea0b636d240c83c428f84bfa. Each round sets the key and the message
-from the tag of the round before. This script computes the 10000-round tag with its own Python
-Poly1305, and `poly1305.py --check-openssl` checks both that burn-in tag and the X vector against
-OpenSSL through Python `cryptography`.
+The source is R for RFC 8439 and X for a vector of this project. The number counts the vectors of
+a source from 1. A message of 0 bytes is "-". SHAKE-256 of a label gives the key and the message of
+most vectors of this project. The others have keys and messages with many bits set.
 
-The source is R for RFC 8439, G for Go and X for a vector that this project added. The number counts the vectors of a source from 1.
-A message of 0 bytes is "-". The state is "-", or the start value of the accumulator h in hex
-for the 4 vectors of Go that set it. A program that has no way to set h skips those.
+A C record is a chain of tags. Round i tags the first i % 64 bytes of the key twice over. The tag
+and the first 16 bytes of the key are the key of the next round. The record gives the first key and
+the tag of the last round.
 
-The script computes each tag again with the plain Poly1305 below, which uses Python integers. A
-mistake in a vector stops it. A vector with a state is checked with that start value.
+The script computes each tag with the plain Poly1305 below, which uses Python integers, and with
+OpenSSL. It stops when they differ, or when a vector of the RFC gives another tag.
 """
-import re
+import hashlib
 import sys
 
 P = 2**130 - 5
@@ -86,14 +81,9 @@ RFC_8439 = [
 
 HEADER = """# Test vectors for Poly1305. packages/vx_crypto/tests/vectors/poly1305.py made this file.
 # Source 1, records R: RFC 8439, section 2.5.2 and Appendix A.3 (vectors 1 to 11).
-# Source 2, records G: golang.org/x/crypto at commit 9fdfd382df7f, internal/poly1305/vectors_test.go.
-#   Copyright 2018 The Go Authors (BSD-3-Clause). Four of its vectors set the start value of h.
-# Source 3, records X: vectors that this project added. The Python code in poly1305.py computes
-#   the tag, and `poly1305.py --check-openssl` checks it against OpenSSL.
-# Format: V <source> <number> <key> <message> <tag> <state>. Bytes are hex. "-" is an empty message
-# or no state. The record "B <rounds> <tag>" is the burn-in test of Go with 10000 rounds. The
-# Python code in poly1305.py computes its tag, and `poly1305.py --check-openssl` checks it against
-# OpenSSL."""
+# Source 2, records X: vectors of this project. Python and OpenSSL computed each tag.
+# Format: V <source> <number> <key> <message> <tag>. Bytes are hex. "-" is an empty message.
+# The record "C <rounds> <key> <tag>" is a chain of tags. poly1305.py describes it."""
 
 
 def poly1305(key, msg, h=0):
@@ -107,100 +97,72 @@ def poly1305(key, msg, h=0):
     return ((h % P + s) % 2**128).to_bytes(16, "little")
 
 
-def record(source, number, key, msg, tag, state=None):
-    assert len(key) == 64 and len(tag) == 32, (source, number)
-    h = 0
-    if state is not None:
-        # The Go test writes the state as 3 words of 64 bits, most significant word first.
-        h = int(state, 16)
-    got = poly1305(bytes.fromhex(key), bytes.fromhex(msg), h)
-    assert got.hex() == tag, (source, number, got.hex())
-    return "V %s %d %s %s %s %s" % (source, number, key, msg or "-", tag, state or "-")
-
-
-# Vectors that this project added. Each makes a limb of h reach 2^26 in the code of poly1305.vx,
-# so the carry of that limb matters. The tag (06000000000000000000000000000000) comes from the
-# Python Poly1305 above, and `poly1305.py --check-openssl` checks it against OpenSSL.
-EXTRA = [
-    ("04" + "00" * 31, "ff" * 16),
-]
-
-# Reduced round count for Go's TestBurnin loop. The tag (5c79f178bdbed31fee694ffae49915c5) comes
-# from the Python Poly1305 above, and `poly1305.py --check-openssl` checks it against OpenSSL.
-BURN_IN_ROUNDS = 10000
-
-
-def burn_in(rounds):
-    """The loop of TestBurnin in Go: a key of 1s, a message of 25 bytes of 2, and `rounds` rounds."""
-    key = bytes([1] * 32)
-    msg = bytes([2] * 25)
-    for _ in range(rounds):
-        out = poly1305(key, msg)
-        key = out + out
-        msg = out + out[:9]
-    return out.hex()
-
-
-def check_openssl():
-    """Check the EXTRA vectors and the burn-in tag against OpenSSL through Python `cryptography`."""
-    from cryptography.hazmat.backends.openssl import backend
+def openssl_tag(key, msg):
     from cryptography.hazmat.primitives.poly1305 import Poly1305
 
-    failed = 0
-    for number, (key_hex, msg_hex) in enumerate(EXTRA, 1):
-        key = bytes.fromhex(key_hex)
-        msg = bytes.fromhex(msg_hex)
-        want = poly1305(key, msg).hex()
-        got = Poly1305.generate_tag(key, msg).hex()
-        ok = got == want
-        failed += 0 if ok else 1
-        print(f"X {number} ({got}): {'same as' if ok else 'NOT the same as'} {backend.openssl_version_text()}")
-
-    key = bytes([1] * 32)
-    msg = bytes([2] * 25)
-    for _ in range(BURN_IN_ROUNDS):
-        out = Poly1305.generate_tag(key, msg)
-        key = out + out
-        msg = out + out[:9]
-    got_burn = out.hex()
-    want_burn = burn_in(BURN_IN_ROUNDS)
-    ok_burn = got_burn == want_burn
-    failed += 0 if ok_burn else 1
-    print(
-        f"B {BURN_IN_ROUNDS} ({got_burn}): "
-        f"{'same as' if ok_burn else 'NOT the same as'} {backend.openssl_version_text()}"
-    )
-    return 1 if failed else 0
+    return Poly1305.generate_tag(key, msg)
 
 
-def go_vectors(text):
-    text = re.sub(r"//[^\n]*", "", text)
-    text = text[text.index("var testData"):]
-    out = []
-    for chunk in re.split(r"\n\t\{", text)[1:]:
-        fields = {}
-        for name, value in re.findall(r'(key|tag|in|state):\s*((?:"[0-9a-f]*"\s*\+?\s*)+)', chunk):
-            fields[name] = "".join(re.findall(r'"([0-9a-f]*)"', value))
-        out.append(fields)
+def tag_both(key, msg):
+    """The tag of OpenSSL, after a check that the Python Poly1305 gives the same."""
+    got = openssl_tag(key, msg)
+    if got != poly1305(key, msg):
+        sys.exit(f"OpenSSL and the Python Poly1305 differ for key {key.hex()}")
+    return got
+
+
+def record(source, number, key, msg, tag):
+    assert len(key) == 64 and len(tag) == 32, (source, number)
+    assert tag_both(bytes.fromhex(key), bytes.fromhex(msg)).hex() == tag, (source, number)
+    return "V %s %d %s %s %s" % (source, number, key, msg or "-", tag)
+
+
+def shake(label, n):
+    return hashlib.shake_256(("vx_crypto poly1305 " + label).encode()).digest(n)
+
+
+def made_vectors():
+    """The key and the message of each vector of this project."""
+    out = [
+        # A limb of h reaches 2^26 in the code of poly1305.vx, so the carry of that limb matters.
+        (bytes.fromhex("04" + "00" * 31), bytes.fromhex("ff" * 16)),
+    ]
+    # Each bit that the clamp keeps is set in r, and s is 2^128 - 1. The bytes of the message are
+    # all 0xff, so each limb of h is large, and h + s passes 2^128.
+    for n in (1, 15, 16, 17, 32, 64, 160, 256):
+        out.append((b"\xff" * 32, b"\xff" * n))
+    # s is 2^128 - 1, and r and the message come from SHAKE-256.
+    for n in (16, 33, 100):
+        out.append((shake(f"top s {n} r", 16) + b"\xff" * 16, shake(f"top s {n} message", n)))
+    # Each length from 0 to 33 bytes, and lengths near multiples of 16 up to 1024 bytes.
+    for n in list(range(34)) + [47, 48, 49, 63, 64, 65, 79, 80, 81, 127, 128, 129, 255, 256, 257, 1000, 1024]:
+        out.append((shake(f"length {n} key", 32), shake(f"length {n} message", n)))
     return out
 
 
+CHAIN_ROUNDS = 10000
+
+
+def chain(rounds, key, tag_of):
+    """The chain of tags of the C record. `tag_of` computes one tag."""
+    for i in range(rounds):
+        tag = tag_of(key, (key + key)[: i % 64])
+        key = tag + key[:16]
+    return tag
+
+
 def main():
-    if sys.argv[1:] == ["--check-openssl"]:
-        return check_openssl()
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 1:
         sys.exit(__doc__)
-    text = open(sys.argv[1] + "/internal/poly1305/vectors_test.go").read()
     print(HEADER)
     for number, (key, msg, tag) in enumerate(RFC_8439, 1):
         print(record("R", number, key, msg, tag))
-    vectors = go_vectors(text)
-    assert len(vectors) == 72, len(vectors)
-    for number, v in enumerate(vectors, 1):
-        print(record("G", number, v["key"], v.get("in", ""), v["tag"], v.get("state")))
-    for number, (key, msg) in enumerate(EXTRA, 1):
-        print(record("X", number, key, msg, poly1305(bytes.fromhex(key), bytes.fromhex(msg)).hex()))
-    print("B %d %s" % (BURN_IN_ROUNDS, burn_in(BURN_IN_ROUNDS)))
+    for number, (key, msg) in enumerate(made_vectors(), 1):
+        print(record("X", number, key.hex(), msg.hex(), tag_both(key, msg).hex()))
+    key = shake("chain key", 32)
+    tag = chain(CHAIN_ROUNDS, key, openssl_tag)
+    assert tag == chain(CHAIN_ROUNDS, key, poly1305), "OpenSSL and the Python Poly1305 differ in the chain"
+    print("C %d %s %s" % (CHAIN_ROUNDS, key.hex(), tag.hex()))
     return 0
 
 

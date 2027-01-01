@@ -3,14 +3,12 @@
 # See LICENSE for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Builds packages/vx_crypto/tests/vectors/aead.txt from RFC 8439,
-draft-irtf-cfrg-xchacha-03, golang.org/x/crypto, and C2SP/wycheproof.
+draft-irtf-cfrg-xchacha-03, C2SP/wycheproof, and vectors of this project.
 
-Usage:
-  python3 -I aead.py <upstream-folder>
-  python3 -I aead.py <go-crypto-folder> <wycheproof-folder>
+Usage: python3 -I aead.py <wycheproof-folder> > aead.txt
 
-<upstream-folder> contains go-crypto/ (golang.org/x/crypto at commit 9fdfd382df7f)
-and wycheproof/ (C2SP/wycheproof at commit cb2308fa39a7).
+<wycheproof-folder> is C2SP/wycheproof at commit cb2308fa39a7. The script needs the Python
+package `cryptography`, which computes ChaCha20-Poly1305 with OpenSSL.
 
 Record format (one record per line, lowercase hex bytes, "-" for empty):
 
@@ -20,8 +18,10 @@ Record format (one record per line, lowercase hex bytes, "-" for empty):
   R <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     RFC 8439 (section 2.8.2, Appendix A.5) and draft-irtf-cfrg-xchacha-03 (Appendix A.3.1).
 
-  G <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
-    golang.org/x/crypto/chacha20poly1305 chacha20Poly1305Tests entry (102 vectors).
+  M <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
+    A vector of this project, with a 12-byte nonce (ChaCha20-Poly1305) or a 24-byte nonce
+    (XChaCha20-Poly1305). SHAKE-256 of a label gives the inputs, and OpenSSL the output. For
+    XChaCha20-Poly1305, the Python HChaCha20 below gives the key that OpenSSL uses.
 
   W <suite> <tcId> <V|I> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     Wycheproof AEAD test case. <suite> is C (chacha20_poly1305_test) or
@@ -30,17 +30,15 @@ Record format (one record per line, lowercase hex bytes, "-" for empty):
   E <id> <key> <nonce> <aad> <plaintext> <ciphertext_and_tag>
     Poly1305 mod 2^130 - 5 carry and final-reduction boundary AEAD vectors. We made each vector
     by solving a 16-byte AAD block modulo 2^130 - 5 for a fixed key, nonce, and empty plaintext
-    so the unreduced 5-limb accumulator hits a boundary state. `aead.py --check-openssl` checks
-    each tag against OpenSSL, through the ChaCha20Poly1305 class of the Python package
-    `cryptography`.
+    so the unreduced 5-limb accumulator hits a boundary state.
 
-The script cross-checks every RFC vector and every valid vector with a plain Python
-implementation of RFC 8439 and draft-irtf-cfrg-xchacha-03.
+The script checks every RFC vector and every valid vector with a plain Python implementation of
+RFC 8439 and draft-irtf-cfrg-xchacha-03. It checks each M and E vector with OpenSSL too.
 """
 
+import hashlib
 import json
 import os
-import re
 import struct
 import sys
 
@@ -244,8 +242,8 @@ RFC_AEAD_VECTORS = [
 ]
 
 
-# Poly1305 mod 2^130 - 5 final-carry and reduction boundary AEAD vectors.
-# `aead.py --check-openssl` checks each tag against OpenSSL (Python cryptography ChaCha20Poly1305).
+# Poly1305 mod 2^130 - 5 final-carry and reduction boundary AEAD vectors. The script checks each
+# tag against OpenSSL.
 POLY_BOUNDARY_AEAD_VECTORS = [
     # Accumulator before final reduction equals 2^130 - 6 (no subtract of p).
     (
@@ -281,24 +279,6 @@ def fmt_hex(h):
     return h.lower() if h else "-"
 
 
-def parse_go_vectors(path):
-    with open(path, "r", encoding="utf-8") as f:
-        text = f.read()
-    entry_re = re.compile(
-        r'\{\s*(?://[^\n]*\n\s*)*'
-        r'"([0-9a-fA-F]*)"\s*,\s*'
-        r'"([0-9a-fA-F]*)"\s*,\s*'
-        r'"([0-9a-fA-F]*)"\s*,\s*'
-        r'"([0-9a-fA-F]*)"\s*,\s*'
-        r'"([0-9a-fA-F]*)"\s*,?\s*\}',
-        re.MULTILINE,
-    )
-    vectors = entry_re.findall(text)
-    if len(vectors) != 102:
-        sys.exit(f"expected 102 Go chacha20Poly1305Tests in {path}, found {len(vectors)}")
-    return vectors
-
-
 def find_wycheproof_file(wp_dir, filename):
     for candidate in (
         os.path.join(wp_dir, filename),
@@ -321,39 +301,54 @@ def parse_wycheproof(path, expected_count):
     return cases
 
 
-def check_openssl():
-    """Check the E vectors against OpenSSL, through the Python package `cryptography`."""
-    from cryptography.hazmat.backends.openssl import backend
+def openssl_seal(key, nonce, pt, aad):
+    """ChaCha20-Poly1305 of OpenSSL. A 24-byte nonce takes the HChaCha20 subkey first."""
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
-    failed = 0
-    for vid, key, nonce, aad, pt, out in POLY_BOUNDARY_AEAD_VECTORS:
-        got = ChaCha20Poly1305(bytes.fromhex(key)).encrypt(
-            bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)
-        )
-        ok = got.hex() == out
-        failed += 0 if ok else 1
-        print(f"{vid}: {'same as' if ok else 'NOT the same as'} {backend.openssl_version_text()}")
-    return 1 if failed else 0
+    if len(nonce) == 24:
+        key, nonce = _hchacha20(key, nonce[:16]), bytes(4) + nonce[16:]
+    return ChaCha20Poly1305(key).encrypt(nonce, pt, aad)
+
+
+def seal_both(key, nonce, pt, aad):
+    """The output of OpenSSL, after a check that the Python code gives the same."""
+    got = openssl_seal(key, nonce, pt, aad)
+    if got != _aead_seal(key, nonce, pt, aad):
+        sys.exit(f"OpenSSL and the Python code differ for a {len(nonce)}-byte nonce")
+    return got
+
+
+def shake(label, n):
+    return hashlib.shake_256(("vx_crypto aead " + label).encode()).digest(n)
+
+
+# The lengths of the associated data and of the plaintext of the vectors of this project: each
+# side of a 16-byte boundary, where Poly1305 pads, and of a 64-byte boundary, where ChaCha20 starts
+# a block.
+AAD_LENGTHS = [0, 1, 12, 15, 16, 17, 31, 32, 33, 64]
+PT_LENGTHS = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 300, 1000]
+
+
+def made_vectors():
+    out = []
+    for kind, nonce_bytes, count, step_a, step_p in (("chacha20", 12, 48, 1, 1), ("xchacha20", 24, 24, 3, 5)):
+        for i in range(count):
+            label = f"{kind} {i}"
+            key = shake(label + " key", 32)
+            nonce = shake(label + " nonce", nonce_bytes)
+            aad = shake(label + " aad", AAD_LENGTHS[(i * step_a) % len(AAD_LENGTHS)])
+            pt = shake(label + " plaintext", PT_LENGTHS[(i * step_p) % len(PT_LENGTHS)])
+            out.append((f"vx:{kind}:{i + 1}", key, nonce, aad, pt, seal_both(key, nonce, pt, aad)))
+    return out
 
 
 def main():
-    if sys.argv[1:] == ["--check-openssl"]:
-        return check_openssl()
-    if len(sys.argv) == 2:
-        go_dir = os.path.join(sys.argv[1], "go-crypto")
-        wp_dir = os.path.join(sys.argv[1], "wycheproof")
-    elif len(sys.argv) == 3:
-        go_dir = sys.argv[1]
-        wp_dir = sys.argv[2]
-    else:
+    if len(sys.argv) != 2:
         sys.exit(__doc__)
-
-    go_path = os.path.join(go_dir, "chacha20poly1305", "chacha20poly1305_vectors_test.go")
+    wp_dir = sys.argv[1]
     wp_cc_path = find_wycheproof_file(wp_dir, "chacha20_poly1305_test.json")
     wp_xc_path = find_wycheproof_file(wp_dir, "xchacha20_poly1305_test.json")
 
-    go_vectors = parse_go_vectors(go_path)
     wp_cc = parse_wycheproof(wp_cc_path, 325)
     wp_xc = parse_wycheproof(wp_xc_path, 315)
 
@@ -365,13 +360,11 @@ def main():
         "# - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.6.2, 2.8.2,",
         "#   Appendix A.4, and Appendix A.5 (IETF Trust).",
         "# - draft-irtf-cfrg-xchacha-03, Appendix A.3.1 (IETF Trust).",
-        "# - golang.org/x/crypto at commit 9fdfd382df7f,",
-        "#   chacha20poly1305/chacha20poly1305_vectors_test.go.",
-        "#   Copyright 2016 The Go Authors (BSD-3-Clause)",
         "# - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0):",
         "#   chacha20_poly1305_test.json (325 cases, 69 invalid) and",
         "#   xchacha20_poly1305_test.json (315 cases, 69 invalid).",
-        "# - Poly1305 mod 2^130 - 5 carry and reduction boundary vectors. aead.py --check-openssl checks them.",
+        "# - Vectors of this project (M): SHAKE-256 gives the inputs, and OpenSSL the outputs.",
+        "# - Poly1305 mod 2^130 - 5 carry and reduction boundary vectors (E), checked with OpenSSL.",
     ]
 
     for vid, key, nonce, otk in RFC8439_OTK_VECTORS:
@@ -380,14 +373,12 @@ def main():
         lines.append(f"K {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(otk)}")
 
     for vid, key, nonce, aad, pt, out in RFC_AEAD_VECTORS:
-        got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
+        got = seal_both(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
         assert got == out, (vid, got, out)
         lines.append(f"R {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(aad)} {fmt_hex(pt)} {fmt_hex(out)}")
 
-    for idx, (pt, aad, key, nonce, out) in enumerate(go_vectors):
-        got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
-        assert got == out.lower(), (f"go:{idx}", got, out)
-        lines.append(f"G go:{idx} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(aad)} {fmt_hex(pt)} {fmt_hex(out)}")
+    for vid, key, nonce, aad, pt, out in made_vectors():
+        lines.append(f"M {vid} {fmt_hex(key.hex())} {fmt_hex(nonce.hex())} {fmt_hex(aad.hex())} {fmt_hex(pt.hex())} {fmt_hex(out.hex())}")
 
     for suite, cases in (("C", wp_cc), ("X", wp_xc)):
         for tc in cases:
@@ -408,7 +399,7 @@ def main():
             )
 
     for vid, key, nonce, aad, pt, out in POLY_BOUNDARY_AEAD_VECTORS:
-        got = _aead_seal(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
+        got = seal_both(bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(pt), bytes.fromhex(aad)).hex()
         assert got == out, (vid, got, out)
         lines.append(f"E {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(aad)} {fmt_hex(pt)} {fmt_hex(out)}")
 
