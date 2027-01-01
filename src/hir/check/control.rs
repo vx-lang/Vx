@@ -1737,6 +1737,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The names of `pattern`, in a `match` on the value `scrutinee`, hold copies of its parts.
+    /// So each name that can hold a reference holds what `scrutinee` holds. `provenance` is that
+    /// of `scrutinee`, found before the arm's names hide a variable of the same name.
     fn hold_what_the_matched_value_holds(
         &mut self,
         pattern: &Pattern,
@@ -1745,6 +1748,7 @@ impl<'a> TypeChecker<'a> {
             crate::hir::borrow_cx::BorrowedVar,
             crate::hir::env::BorrowRecord,
         )],
+        provenance: Option<crate::hir::env::RefProvenance>,
     ) {
         if self.speculating {
             return;
@@ -1772,6 +1776,8 @@ impl<'a> TypeChecker<'a> {
             {
                 continue;
             }
+            let local = binder_local.expect("the numbering pass gives each binder an ID");
+            self.set_ref_provenance_of(local, provenance);
             let holder = crate::hir::env::Holder {
                 name: name.to_string(),
                 local: binder_local,
@@ -2155,15 +2161,16 @@ impl<'a> TypeChecker<'a> {
                 if !arms.is_empty() {
                     self.record_loop_branch_start();
                 }
-                let (scrutinee_provenance, scrutinee_store_target) =
-                    if *binds_references && !self.speculating {
-                        (
-                            self.ref_provenance_of(match_expr),
-                            self.store_target_of(match_expr),
-                        )
-                    } else {
-                        (None, None)
-                    };
+                let (scrutinee_provenance, scrutinee_store_target) = if self.speculating {
+                    (None, None)
+                } else if *binds_references {
+                    (
+                        self.ref_provenance_of(match_expr),
+                        self.store_target_of(match_expr),
+                    )
+                } else {
+                    (self.ref_provenance_of(match_expr), None)
+                };
                 let mut value_parts = Vec::new();
                 for (i, arm) in arms.iter_mut().enumerate() {
                     let literal_arm = self.expected_type.is_none()
@@ -2253,6 +2260,7 @@ impl<'a> TypeChecker<'a> {
                             &arm.pattern,
                             match_expr,
                             &scrutinee_borrows,
+                            scrutinee_provenance,
                         );
                     }
                     if !self.speculating {
