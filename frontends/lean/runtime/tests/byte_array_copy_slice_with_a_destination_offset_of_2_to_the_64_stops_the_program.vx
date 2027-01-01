@@ -1,0 +1,40 @@
+//===- byte_array_copy_slice_with_a_destination_offset_of_2_to_the_64_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `ByteArray.copySlice` with a destination offset of 2^64. Lean's definition would write at
+// the end of the destination, but Lean's C function stops with "INTERNAL PANIC: out of memory",
+// because the offset does not fit in a `size_t`. So lean_core stops the program too. The source
+// offset is 0, because Lean gives the destination before it reads the destination offset when the
+// source offset is past the end of the source. A destination offset of 2^64 - 1 writes the byte
+// at the end.
+// Lean exits with code 1, and a Vx `panic` with SIGABRT.
+import lean_core::array;
+import lean_core::nat;
+import lean_core::sarray;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn main() -> i32 {
+  let mut v = Vec<u8>::new();
+  v.push(7u8);
+  let src = CowArray<u8>::from_vec(v);
+  let dest = lean_mk_empty_byte_array(&n(0u64));
+  let two_to_the_64 = nat_of_decimal(&String::from_literal("18446744073709551616"));
+  let below = lean_byte_array_copy_slice(&src, &n(0u64), dest.clone_ref(), &n(18446744073709551615u64), &n(1u64), true);
+  println!("2^64 - 1: size {}", below.len());
+  let at = lean_byte_array_copy_slice(&src, &n(0u64), dest, &two_to_the_64, &n(1u64), true);
+  println!("2^64: size {}", at.len());
+  return 0;
+}
+
+// EXPECT: 2^64 - 1: size 1
+// EXIT: -6
+// STDERR: panic: ByteArray.copySlice: an offset or a length of 2^64 or more
