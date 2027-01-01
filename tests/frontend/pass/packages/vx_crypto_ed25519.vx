@@ -1,54 +1,38 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/ed25519.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
 //
-// Tests `vx_crypto::ed25519` against RFC 8032 (sections 7.1, 7.2, 7.3), Go's sign.input.gz
-// golden vectors, Wycheproof, Go's 768 edge-case vectors, C2SP CCTV's 914 edge-case vectors,
-// key round-trip/mismatch checks, byte-by-byte mutation checks, and exact error variants.
+// Tests `vx_crypto::ed25519` against RFC 8032, Wycheproof and vectors of this
+// project. The program reads `ed25519.txt` from standard input.
+// The script `ed25519.py` parses RFC 8032 sections 7.1 to 7.3 and Wycheproof,
+// builds our own pure, ctx, ph and edge-case vectors from exact Python integer
+// arithmetic and SHAKE-256, and cross-checks each pure signature.
 //
 // Sources:
-// - RFC 8032, sections 5.1, 7.1 (5 vectors), 7.2 (4 vectors) and 7.3 (1 vector).
-// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
-//   crypto/ed25519/{ed25519_test.go,ed25519_wycheproof_test.go,ed25519vectors_test.go}
-//   and testdata/sign.input.gz.
-// - C2SP/wycheproof at commit cb2308fa39a7 (Apache-2.0), ed25519_test.json (210 vectors).
-// - filippo.io/mostly-harmless/ed25519vectors at commit 30a2d7243a94 (BSD-3-Clause, 768).
-// - C2SP/CCTV ed25519/ed25519vectors.json at commit b88c4b206254 (BSD-3-Clause, 914).
+// - RFC 8032, sections 2, 5.1, 5.1.1 to 5.1.7, and 7.1 to 7.3.
+// - Wycheproof `ed25519_test.json` (Apache-2.0, commit cb2308fa39a7451e03405ef4796d62dc9924d82d).
+// - Exact integer Python arithmetic in `packages/vx_crypto/tests/vectors/ed25519.py`.
 //
-// parity: go:crypto/ed25519/TestGenerateKey
-// parity: go:crypto/ed25519/TestSignVerify
-// parity: go:crypto/ed25519/TestSignVerifyHashed
-// parity: go:crypto/ed25519/TestSignVerifyContext
-// parity: go:crypto/ed25519/TestCryptoSigner
-// parity: go:crypto/ed25519/TestKeys
-// parity: go:crypto/ed25519/TestGolden
-// parity: go:crypto/ed25519/TestMalleability
-// parity: go:crypto/ed25519/TestEd25519Wycheproof
-// parity: go:crypto/ed25519/TestEd25519Vectors
-// parity: rfc8032:7.1
-// parity: rfc8032:7.2
-// parity: rfc8032:7.3
-//
-// Go tests not in the parity list:
-// - TestAllocations: checks Go's heap allocator count; Vx has no allocation counter API.
-//
-// CHECK: rfc8032_7_1: 5 passed, 0 failed.
-// CHECK: rfc8032_7_2: 4 passed, 0 failed.
-// CHECK: rfc8032_7_3: 1 passed, 0 failed.
-// CHECK: golden: 128 passed, 0 failed.
-// CHECK: wycheproof: 210 passed, 0 failed.
-// CHECK: go_vectors: 768 passed, 0 failed.
-// CHECK: cctv_vectors: 914 passed, 0 failed.
-// CHECK: long_ctx: 2 passed, 0 failed.
-// CHECK: long_ph: 2 passed, 0 failed.
-// CHECK: dom_ctx_edges: 7 passed, 0 failed.
-// CHECK: dom_ph_edges: 7 passed, 0 failed.
-// CHECK: bad_pub_keys: 12 passed, 0 failed.
-// CHECK: PASS: TestGenerateKey, TestKeys and PrivateKeyMismatch
-// CHECK: PASS: TestSignVerify, TestCryptoSigner and byte-by-byte mutation
-// CHECK: PASS: TestSignVerifyHashed and TestSignVerifyContext edge cases
-// CHECK: PASS: TestMalleability and error precedence checks
-// CHECK: every check passed
+// CHECK: rfc8032: 10 passed, 0 failed
+// CHECK: wycheproof: 210 passed, 0 failed
+// CHECK: own_pure: 128 passed, 0 failed
+// CHECK: own_ctx: 28 passed, 0 failed
+// CHECK: own_ph: 28 passed, 0 failed
+// CHECK: edge_small_a: 142 passed, 0 failed
+// CHECK: edge_mixed_a: 154 passed, 0 failed
+// CHECK: edge_noncanon_a: 124 passed, 0 failed
+// CHECK: edge_r: 148 passed, 0 failed
+// CHECK: edge_s: 128 passed, 0 failed
+// CHECK: edge_cofactor: 128 passed, 0 failed
+// CHECK: edge_domain_and_hash: 64 passed, 0 failed
+// CHECK: bad_public_keys: 24 passed, 0 failed
+// CHECK: context_and_hash_lens: 36 passed, 0 failed
+// CHECK: key_api: 58 passed, 0 failed
+// CHECK: byte_mutations: 454 passed, 0 failed
+// CHECK: error_order: 26 passed, 0 failed
+// CHECK: every vector passed
 
+import core::convert;
 import core::ct;
+import core::marker;
 import core::result;
 import core::slice;
 import std::ct_bytes;
@@ -56,63 +40,90 @@ import std::io;
 import std::root;
 import std::vec;
 import vx_crypto::ed25519;
+import vx_crypto::edwards25519;
 import vx_pqc::sha2;
 
-const ED25519_TEST_SPACE : u8 = 32u8;
-const ED25519_TEST_NEWLINE : u8 = 10u8;
-const ED25519_TEST_HASH : u8 = 35u8;
-const ED25519_TEST_DASH : u8 = 45u8;
+const TEST_SPACE : u8 = 32u8;
+const TEST_NEWLINE : u8 = 10u8;
+const TEST_DASH : u8 = 45u8;
 
-struct Ed25519Records {
+const MODE_PURE : i32 = 0;
+const MODE_CTX : i32 = 1;
+const MODE_PH : i32 = 2;
+
+const WANT_OK : i32 = 0;
+const WANT_BAD_SIG_LEN : i32 = 1;
+const WANT_BAD_PK_LEN : i32 = 2;
+const WANT_BAD_PK : i32 = 3;
+const WANT_BAD_CTX_LEN : i32 = 4;
+const WANT_BAD_HASH_LEN : i32 = 5;
+const WANT_INVALID_SIG : i32 = 6;
+
+// Group order L in little-endian bytes for computing S + L in byte mutation tests.
+const ORDER_L_BYTES : Tensor<u8, [32]> = [
+  0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+  0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+  0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+  0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8
+];
+
+struct Records {
   text : Vec<u8>,
   at : i32,
 }
 
-fn ed_hex_nibble(c : u8) -> u8 {
+fn hex_digit(c : u8) -> u8 {
   if c >= 97u8 {
     return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
   }
   return c - 48u8;
 }
 
-impl Ed25519Records {
-  fn word(self : &mut Ed25519Records) -> (i32, i32) {
+impl Records {
+  fn word(self : &mut Records) -> (i32, i32) {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] == ED25519_TEST_SPACE {
+    while self.at < n && self.text[self.at] == TEST_SPACE {
       self.at = self.at + 1;
     }
     let start = self.at;
-    while self.at < n && self.text[self.at] != ED25519_TEST_SPACE && self.text[self.at] != ED25519_TEST_NEWLINE {
+    while self.at < n && self.text[self.at] != TEST_SPACE && self.text[self.at] != TEST_NEWLINE {
       self.at = self.at + 1;
     }
     return (start, self.at);
   }
 
-  fn hex_bytes(self : &mut Ed25519Records) -> Vec<u8> {
+  fn kind(self : &mut Records) -> u8 {
     let (start, end) = self.word();
-    let mut out = Vec<u8>::new();
-    if end - start == 1 && self.text[start] == ED25519_TEST_DASH {
-      return out;
-    }
-    let mut i = start;
-    while i + 1 < end {
-      out.push(ed_hex_nibble(self.text[i]) * 16u8 + ed_hex_nibble(self.text[i + 1]));
-      i = i + 2;
-    }
-    return out;
-  }
-
-  fn first_byte_of_word(self : &mut Ed25519Records) -> u8 {
-    let (start, end) = self.word();
-    if start >= end {
+    if end == start {
       return 0u8;
     }
     return self.text[start];
   }
 
-  fn next_line(self : &mut Ed25519Records) -> void {
+  fn skip_word(self : &mut Records) -> void {
+    let (_s, _e) = self.word();
+  }
+
+  fn bytes(self : &mut Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    if end - start == 1 && self.text[start] == TEST_DASH {
+      return Vec<u8>::new();
+    }
+    let mut out = Vec<u8>::with_capacity((end - start) / 2);
+    let mut i = start;
+    while i + 1 < end {
+      out.push(hex_digit(self.text[i]) * 16u8 + hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn next_line(self : &mut Records) -> void {
     let n = self.text.len();
-    while self.at < n && self.text[self.at] != ED25519_TEST_NEWLINE {
+    while self.at < n && self.text[self.at] != TEST_NEWLINE {
       self.at = self.at + 1;
     }
     if self.at < n {
@@ -120,28 +131,12 @@ impl Ed25519Records {
     }
   }
 
-  fn at_end(self : &Ed25519Records) -> bool {
+  fn at_end(self : &Records) -> bool {
     return self.at >= self.text.len();
   }
 }
 
-fn ed_to_secret(v : &Vec<u8>) -> SecretBytes {
-  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
-  for i in 0..v.len() {
-    out.push(secret(v[i]));
-  }
-  return SecretBytes::from_vec(out);
-}
-
-fn ed_secret_to_plain(s : &SecretBytes) -> Vec<u8> {
-  let mut out = Vec<u8>::with_capacity(s.len());
-  for i in 0..s.len() {
-    out.push(s[i].declassify());
-  }
-  return out;
-}
-
-fn ed_bytes_eq(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+fn same_u8(a : &Vec<u8>, b : &Vec<u8>) -> bool {
   if a.len() != b.len() {
     return false;
   }
@@ -153,626 +148,731 @@ fn ed_bytes_eq(a : &Vec<u8>, b : &Vec<u8>) -> bool {
   return true;
 }
 
-fn ed_concat(a : &Vec<u8>, b : &Vec<u8>) -> Vec<u8> {
-  let mut out = Vec<u8>::with_capacity(a.len() + b.len());
-  for i in 0..a.len() {
-    out.push(a[i]);
-  }
-  for i in 0..b.len() {
-    out.push(b[i]);
+fn clone_vec(v : &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i]);
   }
   return out;
 }
 
-fn ed_is_err<T>(r : Result<T, Ed25519Error>, want : Ed25519Error) -> bool {
-  match r {
-    Result<T, Ed25519Error>::Ok(_v) => {
+fn to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn declassify_secret(v : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i].declassify());
+  }
+  return out;
+}
+
+fn make_pattern_vec(n : i32, start : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  for i in 0..n {
+    out.push(((i32::from(start) + i * 17) & 255) as u8);
+  }
+  return out;
+}
+
+fn sha512_vec(data : &Vec<u8>) -> Vec<u8> {
+  let mut h = Sha512::sha512();
+  h.absorb(&data.slice(0, data.len()));
+  return h.finish();
+}
+
+// Adds L to the S half (bytes 32..64) of a 64-byte signature.
+fn sig_add_order_l(sig : &Vec<u8>) -> Vec<u8> {
+  let mut out = clone_vec(sig);
+  let mut carry : u32 = 0u32;
+  for i in 0..32 {
+    let sum = u32::from(out[32 + i]) + u32::from(ORDER_L_BYTES[i]) + carry;
+    out[32 + i] = (sum & 0xffu32) as u8;
+    carry = sum >> 8u32;
+  }
+  return out;
+}
+
+fn parse_mode(text : &Vec<u8>, s : i32, e : i32) -> i32 {
+  let n = e - s;
+  if n == 4 && text[s] == 112u8 {
+    return MODE_PURE;
+  }
+  if n == 3 && text[s] == 99u8 {
+    return MODE_CTX;
+  }
+  if n == 2 && text[s] == 112u8 {
+    return MODE_PH;
+  }
+  return -1;
+}
+
+fn parse_want(text : &Vec<u8>, s : i32, e : i32) -> i32 {
+  let n = e - s;
+  if n == 2 && text[s] == 111u8 {
+    return WANT_OK;
+  }
+  if n == 11 && text[s] == 98u8 && text[s + 4] == 115u8 {
+    return WANT_BAD_SIG_LEN;
+  }
+  if n == 10 && text[s] == 98u8 && text[s + 4] == 112u8 {
+    return WANT_BAD_PK_LEN;
+  }
+  if n == 6 && text[s] == 98u8 && text[s + 4] == 112u8 {
+    return WANT_BAD_PK;
+  }
+  if n == 11 && text[s] == 98u8 && text[s + 4] == 99u8 {
+    return WANT_BAD_CTX_LEN;
+  }
+  if n == 12 && text[s] == 98u8 && text[s + 4] == 104u8 {
+    return WANT_BAD_HASH_LEN;
+  }
+  if n == 11 && text[s] == 105u8 {
+    return WANT_INVALID_SIG;
+  }
+  return -1;
+}
+
+fn parse_group(text : &Vec<u8>, s : i32, e : i32) -> i32 {
+  let n = e - s;
+  if n == 7 && text[s] == 114u8 {
+    return 0; // rfc8032
+  }
+  if n == 10 && text[s] == 119u8 {
+    return 1; // wycheproof
+  }
+  if n == 8 && text[s] == 111u8 && text[s + 4] == 112u8 {
+    return 2; // own_pure
+  }
+  if n == 7 && text[s] == 111u8 && text[s + 4] == 99u8 {
+    return 3; // own_ctx
+  }
+  if n == 6 && text[s] == 111u8 && text[s + 4] == 112u8 {
+    return 4; // own_ph
+  }
+  if n == 12 && text[s] == 101u8 && text[s + 5] == 115u8 {
+    return 5; // edge_small_a
+  }
+  if n == 12 && text[s] == 101u8 && text[s + 5] == 109u8 {
+    return 6; // edge_mixed_a
+  }
+  if n == 15 && text[s] == 101u8 && text[s + 5] == 110u8 {
+    return 7; // edge_noncanon_a
+  }
+  if n == 6 && text[s] == 101u8 && text[s + 5] == 114u8 {
+    return 8; // edge_r
+  }
+  if n == 6 && text[s] == 101u8 && text[s + 5] == 115u8 {
+    return 9; // edge_s
+  }
+  if n == 13 && text[s] == 101u8 && text[s + 5] == 99u8 {
+    return 10; // edge_cofactor
+  }
+  if n == 20 && text[s] == 101u8 && text[s + 5] == 100u8 {
+    return 11; // edge_domain_and_hash
+  }
+  if n == 15 && text[s] == 98u8 {
+    return 12; // bad_public_keys
+  }
+  return -1;
+}
+
+fn verify_res_matches(res : Result<void, Ed25519Error>, want : i32) -> bool {
+  match res {
+    Result<void, Ed25519Error>::Ok() => {
+      return want == WANT_OK;
+    }
+    Result<void, Ed25519Error>::Err(e) => {
+      if want == WANT_BAD_SIG_LEN {
+        return e == Ed25519Error::BadSignatureLength;
+      }
+      if want == WANT_BAD_PK_LEN {
+        return e == Ed25519Error::BadPublicKeyLength;
+      }
+      if want == WANT_BAD_PK {
+        return e == Ed25519Error::BadPublicKey;
+      }
+      if want == WANT_BAD_CTX_LEN {
+        return e == Ed25519Error::BadContextLength;
+      }
+      if want == WANT_BAD_HASH_LEN {
+        return e == Ed25519Error::BadHashLength;
+      }
+      if want == WANT_INVALID_SIG {
+        return e == Ed25519Error::InvalidSignature;
+      }
       return false;
     }
-    Result<T, Ed25519Error>::Err(e) => {
+  }
+}
+
+fn is_key_err(res : Result<Ed25519PrivateKey, Ed25519Error>, want : Ed25519Error) -> bool {
+  match res {
+    Result<Ed25519PrivateKey, Ed25519Error>::Ok(_k) => {
+      return false;
+    }
+    Result<Ed25519PrivateKey, Ed25519Error>::Err(e) => {
       return e == want;
     }
   }
 }
 
-fn ed_copy(src : &Vec<u8>) -> Vec<u8> {
-  let mut out = Vec<u8>::with_capacity(src.len());
-  for i in 0..src.len() {
-    out.push(src[i]);
+fn is_sign_err(res : Result<Vec<u8>, Ed25519Error>, want : Ed25519Error) -> bool {
+  match res {
+    Result<Vec<u8>, Ed25519Error>::Ok(_s) => {
+      return false;
+    }
+    Result<Vec<u8>, Ed25519Error>::Err(e) => {
+      return e == want;
+    }
   }
-  return out;
 }
 
-fn ed_filled(len : i32, val : u8) -> Vec<u8> {
-  let mut out = Vec<u8>::with_capacity(len);
-  for _i in 0..len {
-    out.push(val);
+fn run_verify(mode : i32, pk : &Vec<u8>, payload : &Vec<u8>, sig : &Vec<u8>, ctx : &Vec<u8>) -> Result<void, Ed25519Error> {
+  if mode == MODE_PURE {
+    return ed25519_verify(&pk.slice(0, pk.len()), &payload.slice(0, payload.len()), &sig.slice(0, sig.len()));
   }
-  return out;
+  if mode == MODE_CTX {
+    return ed25519ctx_verify(
+      &pk.slice(0, pk.len()),
+      &payload.slice(0, payload.len()),
+      &sig.slice(0, sig.len()),
+      &ctx.slice(0, ctx.len())
+    );
+  }
+  return ed25519ph_verify(
+    &pk.slice(0, pk.len()),
+    &payload.slice(0, payload.len()),
+    &sig.slice(0, sig.len()),
+    &ctx.slice(0, ctx.len())
+  );
 }
 
-fn ed_ascii_bytes(tag : i32) -> Vec<u8> {
-  let mut out = Vec<u8>::new();
-  if tag == 1 {
-    // "test message"
-    let s : Tensor<u8, [12]> = [116u8, 101u8, 115u8, 116u8, 32u8, 109u8, 101u8, 115u8, 115u8, 97u8, 103u8, 101u8];
-    for i in 0..12 {
-      out.push(s[i]);
-    }
-  } else if tag == 2 {
-    // "wrong message"
-    let s : Tensor<u8, [13]> = [119u8, 114u8, 111u8, 110u8, 103u8, 32u8, 109u8, 101u8, 115u8, 115u8, 97u8, 103u8, 101u8];
-    for i in 0..13 {
-      out.push(s[i]);
-    }
-  } else if tag == 3 {
-    // "message"
-    let s : Tensor<u8, [7]> = [109u8, 101u8, 115u8, 115u8, 97u8, 103u8, 101u8];
-    for i in 0..7 {
-      out.push(s[i]);
-    }
-  } else if tag == 4 {
-    // "123"
-    out.push(49u8);
-    out.push(50u8);
-    out.push(51u8);
-  } else if tag == 5 {
-    // "321"
-    out.push(51u8);
-    out.push(50u8);
-    out.push(49u8);
-  } else if tag == 6 {
-    // "bar"
-    out.push(98u8);
-    out.push(97u8);
-    out.push(114u8);
-  } else {
-    // "Test"
-    out.push(0x54u8);
-    out.push(0x65u8);
-    out.push(0x73u8);
-    out.push(0x74u8);
-  }
-  return out;
+struct Tally {
+  passed : i64,
+  failed : i64,
 }
 
-// Checks Go's TestGenerateKey, TestKeys, bad lengths, and PrivateKeyMismatch on every byte.
-fn check_keys_and_generate() -> bool {
-  let seed1_raw = ed_filled(32, 0u8);
-  let mut seed2_raw = ed_filled(32, 0u8);
-  seed2_raw[0] = 1u8;
-  seed2_raw[31] = 0x5au8;
+impl Copy for Tally {}
 
-  let seed1 = ed_to_secret(&seed1_raw);
-  let seed2 = ed_to_secret(&seed2_raw);
-  let k1 = Ed25519PrivateKey::from_seed(&seed1.slice(0, 32)).unwrap();
-  let k2 = Ed25519PrivateKey::from_seed(&seed2.slice(0, 32)).unwrap();
-
-  let mut pub1 = k1.public_key();
-  let pub2 = k2.public_key();
-  let bytes1 = ed_secret_to_plain(&k1.to_bytes());
-  let bytes2 = ed_secret_to_plain(&k2.to_bytes());
-  let got_seed1 = ed_secret_to_plain(&k1.seed());
-
-  if pub1.len() != 32 || bytes1.len() != 64 || got_seed1.len() != 32 || !ed_bytes_eq(&got_seed1, &seed1_raw) || !ed_bytes_eq(&bytes1, &ed_concat(&seed1_raw, &pub1)) || ed_bytes_eq(&bytes1, &bytes2) || ed_bytes_eq(&pub1, &pub2) {
-    return false;
+impl Tally {
+  fn new() -> Tally {
+    return Tally { passed : 0, failed : 0 };
   }
 
-  // Mutating the returned public key copy must not affect k1.
-  pub1[0] = pub1[0] ^ 0xffu8;
-  let pub1_again = k1.public_key();
-  if ed_bytes_eq(&pub1, &pub1_again) {
-    return false;
+  fn check(self : &mut Tally, ok : bool, group : i32, case_id : i32) -> void {
+    if ok {
+      self.passed = self.passed + 1;
+    } else {
+      self.failed = self.failed + 1;
+      println!("FAIL: group {} case {}", group, case_id);
+    }
+  }
+}
+
+// Tests context lengths 0, 1, 128, 254, 255 and 256, plus bad hash lengths for ph.
+fn run_context_and_hash_tests(t : &mut Tally, seed : &Vec<u8>) -> void {
+  let sec_seed = to_secret(seed);
+  let key = Ed25519PrivateKey::from_seed(&sec_seed.slice(0, 32)).unwrap();
+  let pk = key.public_key();
+  let msg = make_pattern_vec(48, 0x21u8);
+  let hash = sha512_vec(&msg);
+
+  // Valid context lengths 0, 1, 128, 254, 255 for ctx and ph (5 * 4 = 20 checks).
+  let valid_lens : Tensor<i32, [5]> = [0, 1, 128, 254, 255];
+  for i in 0..5 {
+    let clen = valid_lens[i];
+    let ctx = make_pattern_vec(clen, (0x40 + i) as u8);
+
+    // Ed25519ctx roundtrip and context flip rejection.
+    let sig_c = ed25519ctx_sign(&key, &msg.slice(0, msg.len()), &ctx.slice(0, clen)).unwrap();
+    let ok_c = ed25519ctx_verify(&pk.slice(0, 32), &msg.slice(0, msg.len()), &sig_c.slice(0, 64), &ctx.slice(0, clen)).is_ok();
+    t.check(ok_c, 13, i * 4);
+    let mut bad_ctx = clone_vec(&ctx);
+    if clen == 0 {
+      bad_ctx.push(0u8);
+    } else {
+      bad_ctx[clen - 1] = bad_ctx[clen - 1] ^ 1u8;
+    }
+    let rej_c = verify_res_matches(
+      ed25519ctx_verify(&pk.slice(0, 32), &msg.slice(0, msg.len()), &sig_c.slice(0, 64), &bad_ctx.slice(0, bad_ctx.len())),
+      WANT_INVALID_SIG
+    );
+    t.check(rej_c, 13, i * 4 + 1);
+
+    // Ed25519ph roundtrip and context flip rejection.
+    let sig_p = ed25519ph_sign(&key, &hash.slice(0, 64), &ctx.slice(0, clen)).unwrap();
+    let ok_p = ed25519ph_verify(&pk.slice(0, 32), &hash.slice(0, 64), &sig_p.slice(0, 64), &ctx.slice(0, clen)).is_ok();
+    t.check(ok_p, 13, i * 4 + 2);
+    let rej_p = verify_res_matches(
+      ed25519ph_verify(&pk.slice(0, 32), &hash.slice(0, 64), &sig_p.slice(0, 64), &bad_ctx.slice(0, bad_ctx.len())),
+      WANT_INVALID_SIG
+    );
+    t.check(rej_p, 13, i * 4 + 3);
   }
 
-  // Recreating from seed and from 64-byte form must match exactly.
-  let k1_from_seed = Ed25519PrivateKey::from_seed(&k1.seed().slice(0, 32)).unwrap();
-  let k1_bytes_sec = ed_to_secret(&bytes1);
-  let k1_from_bytes = Ed25519PrivateKey::from_bytes(&k1_bytes_sec.slice(0, 64)).unwrap();
-  if !ed_bytes_eq(&ed_secret_to_plain(&k1_from_seed.to_bytes()), &bytes1) || !ed_bytes_eq(&ed_secret_to_plain(&k1_from_bytes.to_bytes()), &bytes1) || !ed_bytes_eq(&k1_from_bytes.public_key(), &pub1_again) {
-    return false;
-  }
+  // Context length 256 and 300 must fail with BadContextLength (4 checks).
+  let sig_dummy = ed25519_sign(&key, &msg.slice(0, msg.len()));
+  let ctx256 = make_pattern_vec(256, 0x11u8);
+  t.check(is_sign_err(ed25519ctx_sign(&key, &msg.slice(0, msg.len()), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength), 13, 20);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk.slice(0, 32), &msg.slice(0, msg.len()), &sig_dummy.slice(0, 64), &ctx256.slice(0, 256)), WANT_BAD_CTX_LEN), 13, 21);
+  t.check(is_sign_err(ed25519ph_sign(&key, &hash.slice(0, 64), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength), 13, 22);
+  t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &hash.slice(0, 64), &sig_dummy.slice(0, 64), &ctx256.slice(0, 256)), WANT_BAD_CTX_LEN), 13, 23);
 
-  // Bad seed lengths must return BadSeedLength.
+  // Bad hash lengths 0, 1, 32, 63, 65, 128 for ed25519ph_sign and ed25519ph_verify (12 checks).
+  let bad_hlens : Tensor<i32, [6]> = [0, 1, 32, 63, 65, 128];
+  let empty = Vec<u8>::new();
+  for i in 0..6 {
+    let hbuf = make_pattern_vec(bad_hlens[i], 0x55u8);
+    t.check(is_sign_err(ed25519ph_sign(&key, &hbuf.slice(0, hbuf.len()), &empty.slice(0, 0)), Ed25519Error::BadHashLength), 13, 30 + i * 2);
+    t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &hbuf.slice(0, hbuf.len()), &sig_dummy.slice(0, 64), &empty.slice(0, 0)), WANT_BAD_HASH_LEN), 13, 31 + i * 2);
+  }
+}
+
+// Tests public constants and Ed25519PrivateKey API methods and error cases.
+fn run_key_api_tests(t : &mut Tally, seed1 : &Vec<u8>, pk1 : &Vec<u8>, seed2 : &Vec<u8>) -> void {
+  // Public constants (1 check).
+  let consts_ok = ED25519_SEED_BYTES == 32 && ED25519_PUBLIC_KEY_BYTES == 32 && ED25519_PRIVATE_KEY_BYTES == 64 && ED25519_SIGNATURE_BYTES == 64 && ED25519_MAX_CONTEXT_BYTES == 255 && ED25519PH_HASH_BYTES == 64;
+  t.check(consts_ok, 14, 0);
+
+  // BadSeedLength for lengths 0, 1, 31, 33, 64 (5 checks).
   let bad_seed_lens : Tensor<i32, [5]> = [0, 1, 31, 33, 64];
-  for idx in 0..5 {
-    let raw = ed_filled(bad_seed_lens[idx], 7u8);
-    let sec = ed_to_secret(&raw);
-    if !ed_is_err(Ed25519PrivateKey::from_seed(&sec.slice(0, raw.len())), Ed25519Error::BadSeedLength) {
-      return false;
-    }
+  for i in 0..5 {
+    let s = to_secret(&make_pattern_vec(bad_seed_lens[i], 0x10u8));
+    t.check(is_key_err(Ed25519PrivateKey::from_seed(&s.slice(0, s.len())), Ed25519Error::BadSeedLength), 14, 1 + i);
   }
 
-  // Bad private key lengths must return BadPrivateKeyLength.
-  let bad_priv_lens : Tensor<i32, [5]> = [0, 1, 32, 63, 65];
-  for idx in 0..5 {
-    let raw = ed_filled(bad_priv_lens[idx], 7u8);
-    let sec = ed_to_secret(&raw);
-    if !ed_is_err(Ed25519PrivateKey::from_bytes(&sec.slice(0, raw.len())), Ed25519Error::BadPrivateKeyLength) {
-      return false;
-    }
+  // BadPrivateKeyLength for lengths 0, 1, 32, 63, 65, 128 (6 checks).
+  let bad_key_lens : Tensor<i32, [6]> = [0, 1, 32, 63, 65, 128];
+  for i in 0..6 {
+    let b = to_secret(&make_pattern_vec(bad_key_lens[i], 0x20u8));
+    t.check(is_key_err(Ed25519PrivateKey::from_bytes(&b.slice(0, b.len())), Ed25519Error::BadPrivateKeyLength), 14, 10 + i);
   }
 
-  // PrivateKeyMismatch: flipping every byte of the public half (32..64) must fail with PrivateKeyMismatch.
+  // from_seed, seed, public_key, to_bytes and matching from_bytes (6 checks).
+  let s1_sec = to_secret(seed1);
+  let k1 = Ed25519PrivateKey::from_seed(&s1_sec.slice(0, 32)).unwrap();
+  let got_seed = declassify_secret(&k1.seed());
+  let got_pk = k1.public_key();
+  let got_bytes = declassify_secret(&k1.to_bytes());
+  let mut want_bytes = Vec<u8>::with_capacity(64);
   for i in 0..32 {
-    let mut bad = ed_concat(&seed1_raw, &pub1_again);
+    want_bytes.push(seed1[i]);
+  }
+  for i in 0..32 {
+    want_bytes.push(pk1[i]);
+  }
+  t.check(same_u8(&got_seed, seed1), 14, 20);
+  t.check(same_u8(&got_pk, pk1), 14, 21);
+  t.check(same_u8(&got_bytes, &want_bytes), 14, 22);
+
+  let full_sec = k1.to_bytes();
+  let k1_copy = Ed25519PrivateKey::from_bytes(&full_sec.slice(0, 64)).unwrap();
+  t.check(same_u8(&declassify_secret(&k1_copy.seed()), seed1) && same_u8(&k1_copy.public_key(), pk1), 14, 23);
+  t.check(same_u8(&declassify_secret(&k1_copy.to_bytes()), &want_bytes), 14, 24);
+  let msg = make_pattern_vec(32, 0x77u8);
+  let sig_a = ed25519_sign(&k1, &msg.slice(0, 32));
+  let sig_b = ed25519_sign(&k1_copy, &msg.slice(0, 32));
+  t.check(same_u8(&sig_a, &sig_b), 14, 25);
+
+  // PrivateKeyMismatch: flip every single byte 0..31 of the public half (32 checks).
+  for i in 0..32 {
+    let mut bad = clone_vec(&want_bytes);
     bad[32 + i] = bad[32 + i] ^ 1u8;
-    let bad_sec = ed_to_secret(&bad);
-    if !ed_is_err(Ed25519PrivateKey::from_bytes(&bad_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch) {
-      return false;
-    }
-  }
-  // Flipping byte 0 of the seed half must also return PrivateKeyMismatch.
-  let mut bad_seed_half = ed_concat(&seed1_raw, &pub1_again);
-  bad_seed_half[0] = bad_seed_half[0] ^ 1u8;
-  let bad_seed_half_sec = ed_to_secret(&bad_seed_half);
-  if !ed_is_err(Ed25519PrivateKey::from_bytes(&bad_seed_half_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch) {
-    return false;
+    let bad_sec = to_secret(&bad);
+    t.check(is_key_err(Ed25519PrivateKey::from_bytes(&bad_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch), 14, 30 + i);
   }
 
-  return true;
-}
+  // PrivateKeyMismatch: flip bit 7 of byte 63, all-zero public half, and another key's public half (3 checks).
+  let mut bad_msb = clone_vec(&want_bytes);
+  bad_msb[63] = bad_msb[63] ^ 0x80u8;
+  let bad_msb_sec = to_secret(&bad_msb);
+  t.check(is_key_err(Ed25519PrivateKey::from_bytes(&bad_msb_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch), 14, 70);
 
-// Checks Go's TestSignVerify, TestCryptoSigner, and mutating every byte of signature and public key.
-fn check_sign_verify_and_mutations() -> bool {
-  let zero_seed = ed_to_secret(&ed_filled(32, 0u8));
-  let priv_key = Ed25519PrivateKey::from_seed(&zero_seed.slice(0, 32)).unwrap();
-  let pub_key = priv_key.public_key();
-
-  // TestSignVerify.
-  let msg = ed_ascii_bytes(1);
-  let wrong_msg = ed_ascii_bytes(2);
-  let sig = ed25519_sign(&priv_key, &msg.slice(0, msg.len()));
-  if sig.len() != 64 {
-    return false;
-  }
-  if ed25519_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &sig.slice(0, 64)).is_err() {
-    return false;
-  }
-  if !ed_is_err(ed25519_verify(&pub_key.slice(0, 32), &wrong_msg.slice(0, wrong_msg.len()), &sig.slice(0, 64)), Ed25519Error::InvalidSignature) {
-    return false;
-  }
-
-  // TestCryptoSigner: determinism and public key consistency.
-  let msg2 = ed_ascii_bytes(3);
-  let sig_a = ed25519_sign(&priv_key, &msg2.slice(0, msg2.len()));
-  let sig_b = ed25519_sign(&priv_key, &msg2.slice(0, msg2.len()));
-  if !ed_bytes_eq(&sig_a, &sig_b) {
-    return false;
-  }
-  if ed25519_verify(&priv_key.public_key().slice(0, 32), &msg2.slice(0, msg2.len()), &sig_a.slice(0, 64)).is_err() {
-    return false;
-  }
-
-  // Change every single byte of the signature in turn (0..64): every one must return InvalidSignature.
-  for i in 0..64 {
-    let mut bad_sig = ed_copy(&sig);
-    bad_sig[i] = bad_sig[i] ^ 1u8;
-    if !ed_is_err(ed25519_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &bad_sig.slice(0, 64)), Ed25519Error::InvalidSignature) {
-      return false;
-    }
-  }
-
-  // Change every single byte of the public key in turn (0..32): every one must fail with
-  // BadPublicKey or InvalidSignature (never Ok).
+  let mut bad_zero = clone_vec(&want_bytes);
   for i in 0..32 {
-    let mut bad_pub = ed_copy(&pub_key);
-    bad_pub[i] = bad_pub[i] ^ 1u8;
-    match ed25519_verify(&bad_pub.slice(0, 32), &msg.slice(0, msg.len()), &sig.slice(0, 64)) {
-      Result<void, Ed25519Error>::Ok() => {
-        return false;
-      }
-      Result<void, Ed25519Error>::Err(e) => {
-        if e != Ed25519Error::BadPublicKey && e != Ed25519Error::InvalidSignature {
-          return false;
-        }
-      }
-    }
+    bad_zero[32 + i] = 0u8;
   }
+  let bad_zero_sec = to_secret(&bad_zero);
+  t.check(is_key_err(Ed25519PrivateKey::from_bytes(&bad_zero_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch), 14, 71);
 
-  return true;
-}
-
-// Checks Ed25519ph and Ed25519ctx context/hash/domain edge cases.
-fn check_ph_and_ctx_edge_cases() -> bool {
-  let seed = ed_to_secret(&ed_filled(32, 0x42u8));
-  let priv_key = Ed25519PrivateKey::from_seed(&seed.slice(0, 32)).unwrap();
-  let pub_key = priv_key.public_key();
-  let msg = ed_ascii_bytes(1);
-  let wrong_msg = ed_ascii_bytes(2);
-  let hash = sha512(&msg.slice(0, msg.len()));
-  let wrong_hash = sha512(&wrong_msg.slice(0, wrong_msg.len()));
-  let ctx_empty = Vec<u8>::new();
-  let ctx123 = ed_ascii_bytes(4);
-  let ctx321 = ed_ascii_bytes(5);
-  let ctx255 = ed_filled(255, 0x61u8);
-  let ctx256 = ed_filled(256, 0x61u8);
-
-  // Ed25519ph with context "123", wrong context "321", wrong hash, and domain separation.
-  let ph_sig = ed25519ph_sign(&priv_key, &hash.slice(0, 64), &ctx123.slice(0, ctx123.len())).unwrap();
-  let mut ok = ed25519ph_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig.slice(0, 64), &ctx123.slice(0, ctx123.len())).is_ok();
-  ok = ok && ed_is_err(ed25519ph_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig.slice(0, 64), &ctx321.slice(0, ctx321.len())), Ed25519Error::InvalidSignature);
-  ok = ok && ed_is_err(ed25519ph_verify(&pub_key.slice(0, 32), &wrong_hash.slice(0, 64), &ph_sig.slice(0, 64), &ctx123.slice(0, ctx123.len())), Ed25519Error::InvalidSignature);
-  // Ed25519ph signature must not verify under Ed25519ctx or pure Ed25519 (checks ph_flag and dom2).
-  ok = ok && ed_is_err(ed25519ctx_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig.slice(0, 64), &ctx123.slice(0, ctx123.len())), Ed25519Error::InvalidSignature);
-  ok = ok && ed_is_err(ed25519_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig.slice(0, 64)), Ed25519Error::InvalidSignature);
-
-  // Ed25519ph at max context length (255) succeeds; 256 fails with BadContextLength.
-  let ph_sig255 = ed25519ph_sign(&priv_key, &hash.slice(0, 64), &ctx255.slice(0, 255)).unwrap();
-  ok = ok && ed25519ph_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig255.slice(0, 64), &ctx255.slice(0, 255)).is_ok();
-  ok = ok && ed_is_err(ed25519ph_sign(&priv_key, &hash.slice(0, 64), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength);
-  ok = ok && ed_is_err(ed25519ph_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &ph_sig255.slice(0, 64), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength);
-
-  // Ed25519ph bad hash lengths (0, 32, 63, 65) return BadHashLength.
-  let bad_hash_lens : Tensor<i32, [4]> = [0, 32, 63, 65];
-  for idx in 0..4 {
-    let bh = ed_filled(bad_hash_lens[idx], 0x11u8);
-    ok = ok && ed_is_err(ed25519ph_sign(&priv_key, &bh.slice(0, bh.len()), &ctx_empty.slice(0, 0)), Ed25519Error::BadHashLength);
-    ok = ok && ed_is_err(ed25519ph_verify(&pub_key.slice(0, 32), &bh.slice(0, bh.len()), &ph_sig.slice(0, 64), &ctx_empty.slice(0, 0)), Ed25519Error::BadHashLength);
-  }
-
-  // Ed25519ctx allows empty context and differs from pure Ed25519.
-  let ctx_sig0 = ed25519ctx_sign(&priv_key, &msg.slice(0, msg.len()), &ctx_empty.slice(0, 0)).unwrap();
-  ok = ok && ed25519ctx_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &ctx_sig0.slice(0, 64), &ctx_empty.slice(0, 0)).is_ok();
-  ok = ok && ed_is_err(ed25519_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &ctx_sig0.slice(0, 64)), Ed25519Error::InvalidSignature);
-
-  // Ed25519ctx at max context length (255) succeeds; 256 fails with BadContextLength.
-  let ctx_sig255 = ed25519ctx_sign(&priv_key, &msg.slice(0, msg.len()), &ctx255.slice(0, 255)).unwrap();
-  ok = ok && ed25519ctx_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &ctx_sig255.slice(0, 64), &ctx255.slice(0, 255)).is_ok();
-  ok = ok && ed_is_err(ed25519ctx_sign(&priv_key, &msg.slice(0, msg.len()), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &ctx_sig255.slice(0, 64), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength);
-
-  // Flipping byte 0 and byte 63 of Ed25519ph and Ed25519ctx signatures returns InvalidSignature.
-  let mut bad_ph = ed_copy(&ph_sig);
-  let mut bad_ctx = ed_copy(&ctx_sig255);
-  bad_ph[0] = bad_ph[0] ^ 0xffu8;
-  bad_ctx[63] = bad_ctx[63] ^ 0xffu8;
-  ok = ok && ed_is_err(ed25519ph_verify(&pub_key.slice(0, 32), &hash.slice(0, 64), &bad_ph.slice(0, 64), &ctx123.slice(0, ctx123.len())), Ed25519Error::InvalidSignature);
-  ok = ok && ed_is_err(ed25519ctx_verify(&pub_key.slice(0, 32), &msg.slice(0, msg.len()), &bad_ctx.slice(0, 64), &ctx255.slice(0, 255)), Ed25519Error::InvalidSignature);
-  return ok;
-}
-
-// Checks Go's TestMalleability, non-curve BadPublicKey, high-bit S rejection, and check order.
-fn check_malleability_and_errors() -> bool {
-  // Go crypto/ed25519/ed25519_test.go: TestMalleability (S >= L with top 3 bits zero).
-  let msg = ed_ascii_bytes(7);
-  let sig_arr : Tensor<u8, [64]> = [
-    0x7cu8, 0x38u8, 0xe0u8, 0x26u8, 0xf2u8, 0x9eu8, 0x14u8, 0xaau8,
-    0xbdu8, 0x05u8, 0x9au8, 0x0fu8, 0x2du8, 0xb8u8, 0xb0u8, 0xcdu8,
-    0x78u8, 0x30u8, 0x40u8, 0x60u8, 0x9au8, 0x8bu8, 0xe6u8, 0x84u8,
-    0xdbu8, 0x12u8, 0xf8u8, 0x2au8, 0x27u8, 0x77u8, 0x4au8, 0xb0u8,
-    0x67u8, 0x65u8, 0x4bu8, 0xceu8, 0x38u8, 0x32u8, 0xc2u8, 0xd7u8,
-    0x6fu8, 0x8fu8, 0x6fu8, 0x5du8, 0xafu8, 0xc0u8, 0x8du8, 0x93u8,
-    0x39u8, 0xd4u8, 0xeeu8, 0xf6u8, 0x76u8, 0x57u8, 0x33u8, 0x36u8,
-    0xa5u8, 0xc5u8, 0x1eu8, 0xb6u8, 0xf9u8, 0x46u8, 0xb3u8, 0x1du8
-  ];
-  let pub_arr : Tensor<u8, [32]> = [
-    0x7du8, 0x4du8, 0x0eu8, 0x7fu8, 0x61u8, 0x53u8, 0xa6u8, 0x9bu8,
-    0x62u8, 0x42u8, 0xb5u8, 0x22u8, 0xabu8, 0xbeu8, 0xe6u8, 0x85u8,
-    0xfdu8, 0xa4u8, 0x42u8, 0x0fu8, 0x88u8, 0x34u8, 0xb1u8, 0x08u8,
-    0xc3u8, 0xbdu8, 0xaeu8, 0x36u8, 0x9eu8, 0xf5u8, 0x49u8, 0xfau8
-  ];
-  let mut sig = Vec<u8>::with_capacity(64);
-  for i in 0..64 {
-    sig.push(sig_arr[i]);
-  }
-  let mut pub_k = Vec<u8>::with_capacity(32);
+  let s2_sec = to_secret(seed2);
+  let k2 = Ed25519PrivateKey::from_seed(&s2_sec.slice(0, 32)).unwrap();
+  let pk2 = k2.public_key();
+  let mut bad_other = clone_vec(&want_bytes);
   for i in 0..32 {
-    pub_k.push(pub_arr[i]);
+    bad_other[32 + i] = pk2[i];
   }
-  if !ed_is_err(ed25519_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &sig.slice(0, 64)), Ed25519Error::InvalidSignature) {
-    return false;
-  }
+  let bad_other_sec = to_secret(&bad_other);
+  t.check(is_key_err(Ed25519PrivateKey::from_bytes(&bad_other_sec.slice(0, 64)), Ed25519Error::PrivateKeyMismatch), 14, 72);
 
-  // High bits of sig[63] (0x20, 0x40, 0x80, 0xe0) must return InvalidSignature.
-  // The sig[63] & 224 check returns InvalidSignature just like the canonical S check, so no test can tell them apart.
-  let high_masks : Tensor<u8, [4]> = [0x20u8, 0x40u8, 0x80u8, 0xe0u8];
-  for idx in 0..4 {
-    let mut s_hi = ed_filled(64, 0u8);
-    s_hi[63] = high_masks[idx];
-    if !ed_is_err(ed25519_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &s_hi.slice(0, 64)), Ed25519Error::InvalidSignature) {
-      return false;
-    }
-  }
-
-  // Length errors and order for pure Ed25519: BadSignatureLength before BadPublicKeyLength.
-  let short_pub = ed_filled(31, 0u8);
-  let long_pub = ed_filled(33, 0u8);
-  let short_sig = ed_filled(63, 0u8);
-  let long_sig = ed_filled(65, 0u8);
-  let mut ok = ed_is_err(ed25519_verify(&short_pub.slice(0, 31), &msg.slice(0, 4), &short_sig.slice(0, 63)), Ed25519Error::BadSignatureLength);
-  ok = ok && ed_is_err(ed25519_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &long_sig.slice(0, 65)), Ed25519Error::BadSignatureLength);
-  ok = ok && ed_is_err(ed25519_verify(&short_pub.slice(0, 31), &msg.slice(0, 4), &sig.slice(0, 64)), Ed25519Error::BadPublicKeyLength);
-  ok = ok && ed_is_err(ed25519_verify(&long_pub.slice(0, 33), &msg.slice(0, 4), &sig.slice(0, 64)), Ed25519Error::BadPublicKeyLength);
-
-  // Go error order for Ed25519ph and Ed25519ctx:
-  // BadHashLength -> BadContextLength -> BadSignatureLength -> BadPublicKeyLength -> BadPublicKey.
-  let seed = ed_to_secret(&ed_filled(32, 0x42u8));
-  let priv_key = Ed25519PrivateKey::from_seed(&seed.slice(0, 32)).unwrap();
-  let ok_hash = ed_filled(64, 0x11u8);
-  let bad_hash = ed_filled(32, 0x11u8);
-  let ok_ctx = ed_ascii_bytes(4);
-  let bad_ctx = ed_filled(256, 0x61u8);
-
-  // Bad hash length and bad context together must return BadHashLength (both sign and verify).
-  ok = ok && ed_is_err(ed25519ph_sign(&priv_key, &bad_hash.slice(0, 32), &bad_ctx.slice(0, 256)), Ed25519Error::BadHashLength);
-  ok = ok && ed_is_err(ed25519ph_verify(&short_pub.slice(0, 31), &bad_hash.slice(0, 32), &short_sig.slice(0, 63), &bad_ctx.slice(0, 256)), Ed25519Error::BadHashLength);
-  // Bad context beats bad signature length in both ph and ctx verify.
-  ok = ok && ed_is_err(ed25519ph_verify(&short_pub.slice(0, 31), &ok_hash.slice(0, 64), &short_sig.slice(0, 63), &bad_ctx.slice(0, 256)), Ed25519Error::BadContextLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&short_pub.slice(0, 31), &msg.slice(0, 4), &short_sig.slice(0, 63), &bad_ctx.slice(0, 256)), Ed25519Error::BadContextLength);
-  // Bad signature length (short and long) beats bad public key length in ph and ctx verify.
-  ok = ok && ed_is_err(ed25519ph_verify(&short_pub.slice(0, 31), &ok_hash.slice(0, 64), &short_sig.slice(0, 63), &ok_ctx.slice(0, 3)), Ed25519Error::BadSignatureLength);
-  ok = ok && ed_is_err(ed25519ph_verify(&pub_k.slice(0, 32), &ok_hash.slice(0, 64), &long_sig.slice(0, 65), &ok_ctx.slice(0, 3)), Ed25519Error::BadSignatureLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&short_pub.slice(0, 31), &msg.slice(0, 4), &short_sig.slice(0, 63), &ok_ctx.slice(0, 3)), Ed25519Error::BadSignatureLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &long_sig.slice(0, 65), &ok_ctx.slice(0, 3)), Ed25519Error::BadSignatureLength);
-  // Bad public key length (short and long) in ph and ctx verify.
-  ok = ok && ed_is_err(ed25519ph_verify(&short_pub.slice(0, 31), &ok_hash.slice(0, 64), &sig.slice(0, 64), &ok_ctx.slice(0, 3)), Ed25519Error::BadPublicKeyLength);
-  ok = ok && ed_is_err(ed25519ph_verify(&long_pub.slice(0, 33), &ok_hash.slice(0, 64), &sig.slice(0, 64), &ok_ctx.slice(0, 3)), Ed25519Error::BadPublicKeyLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&short_pub.slice(0, 31), &msg.slice(0, 4), &sig.slice(0, 64), &ok_ctx.slice(0, 3)), Ed25519Error::BadPublicKeyLength);
-  ok = ok && ed_is_err(ed25519ctx_verify(&long_pub.slice(0, 33), &msg.slice(0, 4), &sig.slice(0, 64), &ok_ctx.slice(0, 3)), Ed25519Error::BadPublicKeyLength);
-  return ok;
+  // Also test second seed through from_bytes roundtrip (5 checks).
+  let full2 = k2.to_bytes();
+  let k2_copy = Ed25519PrivateKey::from_bytes(&full2.slice(0, 64)).unwrap();
+  t.check(same_u8(&declassify_secret(&k2_copy.seed()), seed2), 14, 73);
+  t.check(same_u8(&k2_copy.public_key(), &pk2), 14, 74);
+  let sig2_a = ed25519_sign(&k2, &msg.slice(0, 32));
+  let sig2_b = ed25519_sign(&k2_copy, &msg.slice(0, 32));
+  t.check(same_u8(&sig2_a, &sig2_b), 14, 75);
+  t.check(ed25519_verify(&pk2.slice(0, 32), &msg.slice(0, 32), &sig2_a.slice(0, 64)).is_ok(), 14, 76);
+  t.check(verify_res_matches(ed25519_verify(&pk1.slice(0, 32), &msg.slice(0, 32), &sig2_a.slice(0, 64)), WANT_INVALID_SIG), 14, 77);
 }
 
-fn check_ctx_sv_line(r : &mut Ed25519Records) -> bool {
-  let _name = r.word();
-  let seed_raw = r.hex_bytes();
-  let pub_exp = r.hex_bytes();
-  let msg = r.hex_bytes();
-  let ctx = r.hex_bytes();
-  let sig_exp = r.hex_bytes();
-  r.next_line();
+// Tests that changing any single byte of message, signature, public key or context
+// makes a valid signature fail, and that S + L fails in pure, ctx and ph modes.
+fn run_byte_mutation_tests(t : &mut Tally, seed : &Vec<u8>) -> void {
+  let s_sec = to_secret(seed);
+  let key = Ed25519PrivateKey::from_seed(&s_sec.slice(0, 32)).unwrap();
+  let pk = key.public_key();
+  let msg64 = make_pattern_vec(64, 0x33u8);
+  let msg32 = make_pattern_vec(32, 0x44u8);
+  let ctx32 = make_pattern_vec(32, 0x55u8);
+  let hash64 = sha512_vec(&msg64);
 
-  let seed_sec = ed_to_secret(&seed_raw);
-  let key = Ed25519PrivateKey::from_seed(&seed_sec.slice(0, 32)).unwrap();
-  let got_pub = key.public_key();
-  let got_sig = ed25519ctx_sign(&key, &msg.slice(0, msg.len()), &ctx.slice(0, ctx.len())).unwrap();
-  let ver_ok = ed25519ctx_verify(&pub_exp.slice(0, 32), &msg.slice(0, msg.len()), &sig_exp.slice(0, 64), &ctx.slice(0, ctx.len())).is_ok();
-  let wrong_msg = ed_ascii_bytes(6);
-  let wrong_ctx = ed_ascii_bytes(5);
-  let rej_msg = ed_is_err(ed25519ctx_verify(&pub_exp.slice(0, 32), &wrong_msg.slice(0, wrong_msg.len()), &sig_exp.slice(0, 64), &ctx.slice(0, ctx.len())), Ed25519Error::InvalidSignature);
-  let rej_ctx = ed_is_err(ed25519ctx_verify(&pub_exp.slice(0, 32), &msg.slice(0, msg.len()), &sig_exp.slice(0, 64), &wrong_ctx.slice(0, wrong_ctx.len())), Ed25519Error::InvalidSignature);
-  return ed_bytes_eq(&got_pub, &pub_exp) && ed_bytes_eq(&got_sig, &sig_exp) && ver_ok && rej_msg && rej_ctx;
-}
+  let sig_p = ed25519_sign(&key, &msg64.slice(0, 64));
+  let sig_c = ed25519ctx_sign(&key, &msg32.slice(0, 32), &ctx32.slice(0, 32)).unwrap();
+  let sig_h = ed25519ph_sign(&key, &hash64.slice(0, 64), &ctx32.slice(0, 32)).unwrap();
 
-fn check_ph_sv_line(r : &mut Ed25519Records) -> bool {
-  let _name = r.word();
-  let seed_raw = r.hex_bytes();
-  let pub_exp = r.hex_bytes();
-  let msg = r.hex_bytes();
-  let hash_exp = r.hex_bytes();
-  let ctx = r.hex_bytes();
-  let sig_exp = r.hex_bytes();
-  r.next_line();
-
-  let got_hash = sha512(&msg.slice(0, msg.len()));
-  let seed_sec = ed_to_secret(&seed_raw);
-  let key = Ed25519PrivateKey::from_seed(&seed_sec.slice(0, 32)).unwrap();
-  let got_pub = key.public_key();
-  let got_sig = ed25519ph_sign(&key, &got_hash.slice(0, 64), &ctx.slice(0, ctx.len())).unwrap();
-  let ver_ok = ed25519ph_verify(&pub_exp.slice(0, 32), &hash_exp.slice(0, 64), &sig_exp.slice(0, 64), &ctx.slice(0, ctx.len())).is_ok();
-  let wrong_ctx = ed_ascii_bytes(5);
-  let rej_ctx = ed_is_err(ed25519ph_verify(&pub_exp.slice(0, 32), &hash_exp.slice(0, 64), &sig_exp.slice(0, 64), &wrong_ctx.slice(0, wrong_ctx.len())), Ed25519Error::InvalidSignature);
-  return ed_bytes_eq(&got_hash, &hash_exp) && ed_bytes_eq(&got_pub, &pub_exp) && ed_bytes_eq(&got_sig, &sig_exp) && ver_ok && rej_ctx;
-}
-
-fn check_dom_edge_line(r : &mut Ed25519Records, is_ph : bool) -> bool {
-  let _name = r.word();
-  let kind = r.first_byte_of_word();
-  let _err_b = r.first_byte_of_word();
-  let pub_k = r.hex_bytes();
-  let data = r.hex_bytes();
-  let ctx = r.hex_bytes();
-  let sig = r.hex_bytes();
-  r.next_line();
-
-  let res = if is_ph {
-    ed25519ph_verify(&pub_k.slice(0, pub_k.len()), &data.slice(0, data.len()), &sig.slice(0, sig.len()), &ctx.slice(0, ctx.len()))
-  } else {
-    ed25519ctx_verify(&pub_k.slice(0, pub_k.len()), &data.slice(0, data.len()), &sig.slice(0, sig.len()), &ctx.slice(0, ctx.len()))
-  };
-  if kind != 86u8 {
-    return ed_is_err(res, Ed25519Error::InvalidSignature);
+  // Pure: flip every byte of msg (64), sig (64), pk (32) = 160 checks.
+  for i in 0..64 {
+    let mut m = clone_vec(&msg64);
+    m[i] = m[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519_verify(&pk.slice(0, 32), &m.slice(0, 64), &sig_p.slice(0, 64)), WANT_INVALID_SIG), 15, i);
   }
-  if res.is_err() {
-    return false;
+  for i in 0..64 {
+    let mut s = clone_vec(&sig_p);
+    s[i] = s[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519_verify(&pk.slice(0, 32), &msg64.slice(0, 64), &s.slice(0, 64)), WANT_INVALID_SIG), 15, 100 + i);
   }
-  // Accepted ctx/ph edge vectors must fail under pure Ed25519 and under the opposite dom flag.
-  let pure_rej = ed_is_err(ed25519_verify(&pub_k.slice(0, pub_k.len()), &data.slice(0, data.len()), &sig.slice(0, sig.len())), Ed25519Error::InvalidSignature);
-  let other_res = if is_ph {
-    ed25519ctx_verify(&pub_k.slice(0, pub_k.len()), &data.slice(0, data.len()), &sig.slice(0, sig.len()), &ctx.slice(0, ctx.len()))
-  } else {
-    ed25519ph_verify(&pub_k.slice(0, pub_k.len()), &data.slice(0, data.len()), &sig.slice(0, sig.len()), &ctx.slice(0, ctx.len()))
-  };
-  return pure_rej && ed_is_err(other_res, Ed25519Error::InvalidSignature);
-}
-
-fn check_bad_pk_line(r : &mut Ed25519Records) -> bool {
-  let _name = r.word();
-  let pub_k = r.hex_bytes();
-  r.next_line();
-
-  let msg = ed_ascii_bytes(7);
-  let ok_hash = ed_filled(64, 0x22u8);
-  let ctx = ed_ascii_bytes(4);
-  // Set high bits in sig[63] to also pin order: BadPublicKey before sig[63] & 224.
-  let mut s_hi = ed_filled(64, 0u8);
-  s_hi[63] = 0xe0u8;
-  let r1 = ed_is_err(ed25519_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &s_hi.slice(0, 64)), Ed25519Error::BadPublicKey);
-  let r2 = ed_is_err(ed25519ctx_verify(&pub_k.slice(0, 32), &msg.slice(0, 4), &s_hi.slice(0, 64), &ctx.slice(0, 3)), Ed25519Error::BadPublicKey);
-  let r3 = ed_is_err(ed25519ph_verify(&pub_k.slice(0, 32), &ok_hash.slice(0, 64), &s_hi.slice(0, 64), &ctx.slice(0, 3)), Ed25519Error::BadPublicKey);
-  return r1 && r2 && r3;
-}
-
-fn check_verify_line(r : &mut Ed25519Records) -> bool {
-  let _id = r.word();
-  let kind = r.first_byte_of_word();
-  let err_b = r.first_byte_of_word();
-  let pub_k = r.hex_bytes();
-  let msg = r.hex_bytes();
-  let sig = r.hex_bytes();
-  r.next_line();
-
-  let res = ed25519_verify(&pub_k.slice(0, pub_k.len()), &msg.slice(0, msg.len()), &sig.slice(0, sig.len()));
-  if kind == 86u8 || kind == 65u8 {
-    return res.is_ok();
+  for i in 0..32 {
+    let mut p = clone_vec(&pk);
+    p[i] = p[i] ^ 0x01u8;
+    let want = if point_from_bytes(&p.slice(0, 32)).is_ok() {
+      WANT_INVALID_SIG
+    } else {
+      WANT_BAD_PK
+    };
+    t.check(verify_res_matches(ed25519_verify(&p.slice(0, 32), &msg64.slice(0, 64), &sig_p.slice(0, 64)), want), 15, 200 + i);
   }
-  if err_b == 66u8 {
-    return ed_is_err(res, Ed25519Error::BadSignatureLength);
+
+  // Ctx: flip every byte of msg (32), ctx (32), sig (64) = 128 checks.
+  for i in 0..32 {
+    let mut m = clone_vec(&msg32);
+    m[i] = m[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ctx_verify(&pk.slice(0, 32), &m.slice(0, 32), &sig_c.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 300 + i);
   }
-  return ed_is_err(res, Ed25519Error::InvalidSignature);
-}
-
-fn ed_tally(ok : bool, pass : &mut Tensor<i32, [12]>, fail : &mut Tensor<i32, [12]>, idx : i32) -> void {
-  if ok {
-    pass[idx] = pass[idx] + 1;
-  } else {
-    println!("FAIL: vector mismatch in group {}", idx);
-    fail[idx] = fail[idx] + 1;
+  for i in 0..32 {
+    let mut c = clone_vec(&ctx32);
+    c[i] = c[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ctx_verify(&pk.slice(0, 32), &msg32.slice(0, 32), &sig_c.slice(0, 64), &c.slice(0, 32)), WANT_INVALID_SIG), 15, 350 + i);
   }
+  for i in 0..64 {
+    let mut s = clone_vec(&sig_c);
+    s[i] = s[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ctx_verify(&pk.slice(0, 32), &msg32.slice(0, 32), &s.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 400 + i);
+  }
+
+  // Ph: flip every byte of hash (64), ctx (32), sig (64) = 160 checks.
+  for i in 0..64 {
+    let mut h = clone_vec(&hash64);
+    h[i] = h[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &h.slice(0, 64), &sig_h.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 500 + i);
+  }
+  for i in 0..32 {
+    let mut c = clone_vec(&ctx32);
+    c[i] = c[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &hash64.slice(0, 64), &sig_h.slice(0, 64), &c.slice(0, 32)), WANT_INVALID_SIG), 15, 600 + i);
+  }
+  for i in 0..64 {
+    let mut s = clone_vec(&sig_h);
+    s[i] = s[i] ^ 0x01u8;
+    t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &hash64.slice(0, 64), &s.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 650 + i);
+  }
+
+  // S + L fails in pure, ctx and ph, plus baseline valid checks (6 checks).
+  t.check(ed25519_verify(&pk.slice(0, 32), &msg64.slice(0, 64), &sig_p.slice(0, 64)).is_ok(), 15, 750);
+  t.check(ed25519ctx_verify(&pk.slice(0, 32), &msg32.slice(0, 32), &sig_c.slice(0, 64), &ctx32.slice(0, 32)).is_ok(), 15, 751);
+  t.check(ed25519ph_verify(&pk.slice(0, 32), &hash64.slice(0, 64), &sig_h.slice(0, 64), &ctx32.slice(0, 32)).is_ok(), 15, 752);
+  let sig_p_l = sig_add_order_l(&sig_p);
+  let sig_c_l = sig_add_order_l(&sig_c);
+  let sig_h_l = sig_add_order_l(&sig_h);
+  t.check(verify_res_matches(ed25519_verify(&pk.slice(0, 32), &msg64.slice(0, 64), &sig_p_l.slice(0, 64)), WANT_INVALID_SIG), 15, 753);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk.slice(0, 32), &msg32.slice(0, 32), &sig_c_l.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 754);
+  t.check(verify_res_matches(ed25519ph_verify(&pk.slice(0, 32), &hash64.slice(0, 64), &sig_h_l.slice(0, 64), &ctx32.slice(0, 32)), WANT_INVALID_SIG), 15, 755);
 }
 
-fn check_r1_line(r : &mut Ed25519Records) -> bool {
-  let _name = r.word();
-  let seed_raw = r.hex_bytes();
-  let pub_exp = r.hex_bytes();
-  let msg = r.hex_bytes();
-  let sig_exp = r.hex_bytes();
-  r.next_line();
+// Tests the exact order of errors when multiple inputs are invalid at once.
+fn run_error_order_tests(t : &mut Tally, seed : &Vec<u8>) -> void {
+  let s_sec = to_secret(seed);
+  let key = Ed25519PrivateKey::from_seed(&s_sec.slice(0, 32)).unwrap();
+  let pk_ok = key.public_key();
+  let msg = make_pattern_vec(16, 0x12u8);
+  let hash64 = sha512_vec(&msg);
+  let hash63 = make_pattern_vec(63, 0x13u8);
+  let hash65 = make_pattern_vec(65, 0x14u8);
+  let ctx255 = make_pattern_vec(255, 0x15u8);
+  let ctx256 = make_pattern_vec(256, 0x16u8);
+  let ctx300 = make_pattern_vec(300, 0x17u8);
+  let sig63 = make_pattern_vec(63, 0x18u8);
+  let sig65 = make_pattern_vec(65, 0x19u8);
+  let pk31 = make_pattern_vec(31, 0x1au8);
+  let pk33 = make_pattern_vec(33, 0x1bu8);
 
-  let seed_sec = ed_to_secret(&seed_raw);
-  let key = Ed25519PrivateKey::from_seed(&seed_sec.slice(0, 32)).unwrap();
-  let got_pub = key.public_key();
-  let got_sig = ed25519_sign(&key, &msg.slice(0, msg.len()));
-  let ver_ok = ed25519_verify(&pub_exp.slice(0, 32), &msg.slice(0, msg.len()), &sig_exp.slice(0, 64)).is_ok();
-  return ed_bytes_eq(&got_pub, &pub_exp) && ed_bytes_eq(&got_sig, &sig_exp) && ver_ok;
-}
+  // Off-curve 32-byte public key (y = 2 has no x on edwards25519).
+  let mut pk_off = Vec<u8>::with_capacity(32);
+  pk_off.push(2u8);
+  for _i in 1..32 {
+    pk_off.push(0u8);
+  }
 
-fn check_golden_line(r : &mut Ed25519Records) -> bool {
-  let _line = r.word();
-  let seed_raw = r.hex_bytes();
-  let pub_exp = r.hex_bytes();
-  let msg = r.hex_bytes();
-  let sig_exp = r.hex_bytes();
-  r.next_line();
+  // Non-canonical valid public key (y = 1, bit 255 = 1, decodes to identity).
+  let mut pk_nc = Vec<u8>::with_capacity(32);
+  pk_nc.push(1u8);
+  for _i in 1..31 {
+    pk_nc.push(0u8);
+  }
+  pk_nc.push(0x80u8);
 
-  let full_priv = ed_concat(&seed_raw, &pub_exp);
-  let full_priv_sec = ed_to_secret(&full_priv);
-  let key_from_bytes = Ed25519PrivateKey::from_bytes(&full_priv_sec.slice(0, 64)).unwrap();
-  let sig1 = ed25519_sign(&key_from_bytes, &msg.slice(0, msg.len()));
-  let ver1 = ed25519_verify(&pub_exp.slice(0, 32), &msg.slice(0, msg.len()), &sig1.slice(0, 64)).is_ok();
+  // 64-byte signature with S = L.
+  let mut sig_s_l = Vec<u8>::with_capacity(64);
+  sig_s_l.push(1u8);
+  for _i in 1..32 {
+    sig_s_l.push(0u8);
+  }
+  for i in 0..32 {
+    sig_s_l.push(ORDER_L_BYTES[i]);
+  }
 
-  let seed_sec = ed_to_secret(&seed_raw);
-  let key_from_seed = Ed25519PrivateKey::from_seed(&seed_sec.slice(0, 32)).unwrap();
-  let pub_ok = ed_bytes_eq(&key_from_seed.public_key(), &pub_exp);
-  let priv_ok = ed_bytes_eq(&ed_secret_to_plain(&key_from_seed.to_bytes()), &full_priv);
-  let seed_ok = ed_bytes_eq(&ed_secret_to_plain(&key_from_seed.seed()), &seed_raw);
-  return ed_bytes_eq(&sig1, &sig_exp) && ver1 && pub_ok && priv_ok && seed_ok;
+  // 64-byte signature with S = 2^256 - 1.
+  let mut sig_s_max = Vec<u8>::with_capacity(64);
+  for _i in 0..32 {
+    sig_s_max.push(0u8);
+  }
+  for _i in 0..32 {
+    sig_s_max.push(0xffu8);
+  }
+
+  // 64-byte signature with canonical S = 1 and wrong R.
+  let mut sig_bad_r = Vec<u8>::with_capacity(64);
+  for _i in 0..32 {
+    sig_bad_r.push(0u8);
+  }
+  sig_bad_r.push(1u8);
+  for _i in 1..32 {
+    sig_bad_r.push(0u8);
+  }
+
+  // ed25519_verify: BadSignatureLength > BadPublicKeyLength > BadPublicKey > InvalidSignature (9 checks).
+  t.check(verify_res_matches(ed25519_verify(&pk31.slice(0, 31), &msg.slice(0, 16), &sig63.slice(0, 63)), WANT_BAD_SIG_LEN), 16, 0);
+  t.check(verify_res_matches(ed25519_verify(&pk_off.slice(0, 32), &msg.slice(0, 16), &sig65.slice(0, 65)), WANT_BAD_SIG_LEN), 16, 1);
+  t.check(verify_res_matches(ed25519_verify(&pk31.slice(0, 31), &msg.slice(0, 16), &sig_s_l.slice(0, 64)), WANT_BAD_PK_LEN), 16, 2);
+  t.check(verify_res_matches(ed25519_verify(&pk33.slice(0, 33), &msg.slice(0, 16), &sig_s_max.slice(0, 64)), WANT_BAD_PK_LEN), 16, 3);
+  t.check(verify_res_matches(ed25519_verify(&pk_off.slice(0, 32), &msg.slice(0, 16), &sig_s_l.slice(0, 64)), WANT_BAD_PK), 16, 4);
+  t.check(verify_res_matches(ed25519_verify(&pk_off.slice(0, 32), &msg.slice(0, 16), &sig_s_max.slice(0, 64)), WANT_BAD_PK), 16, 5);
+  t.check(verify_res_matches(ed25519_verify(&pk_ok.slice(0, 32), &msg.slice(0, 16), &sig_s_l.slice(0, 64)), WANT_INVALID_SIG), 16, 6);
+  t.check(verify_res_matches(ed25519_verify(&pk_nc.slice(0, 32), &msg.slice(0, 16), &sig_s_l.slice(0, 64)), WANT_INVALID_SIG), 16, 7);
+  t.check(verify_res_matches(ed25519_verify(&pk_ok.slice(0, 32), &msg.slice(0, 16), &sig_bad_r.slice(0, 64)), WANT_INVALID_SIG), 16, 8);
+
+  // ed25519ctx_sign: BadContextLength (2 checks).
+  t.check(is_sign_err(ed25519ctx_sign(&key, &msg.slice(0, 16), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength), 16, 9);
+  t.check(is_sign_err(ed25519ctx_sign(&key, &msg.slice(0, 16), &ctx300.slice(0, 300)), Ed25519Error::BadContextLength), 16, 10);
+
+  // ed25519ctx_verify: BadContextLength > BadSignatureLength > BadPublicKeyLength > BadPublicKey > InvalidSignature (5 checks).
+  t.check(verify_res_matches(ed25519ctx_verify(&pk31.slice(0, 31), &msg.slice(0, 16), &sig63.slice(0, 63), &ctx256.slice(0, 256)), WANT_BAD_CTX_LEN), 16, 11);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk31.slice(0, 31), &msg.slice(0, 16), &sig63.slice(0, 63), &ctx255.slice(0, 255)), WANT_BAD_SIG_LEN), 16, 12);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk31.slice(0, 31), &msg.slice(0, 16), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_BAD_PK_LEN), 16, 13);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk_off.slice(0, 32), &msg.slice(0, 16), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_BAD_PK), 16, 14);
+  t.check(verify_res_matches(ed25519ctx_verify(&pk_ok.slice(0, 32), &msg.slice(0, 16), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_INVALID_SIG), 16, 15);
+
+  // ed25519ph_sign: BadHashLength > BadContextLength (3 checks).
+  t.check(is_sign_err(ed25519ph_sign(&key, &hash63.slice(0, 63), &ctx256.slice(0, 256)), Ed25519Error::BadHashLength), 16, 16);
+  t.check(is_sign_err(ed25519ph_sign(&key, &hash65.slice(0, 65), &ctx256.slice(0, 256)), Ed25519Error::BadHashLength), 16, 17);
+  t.check(is_sign_err(ed25519ph_sign(&key, &hash64.slice(0, 64), &ctx256.slice(0, 256)), Ed25519Error::BadContextLength), 16, 18);
+
+  // ed25519ph_verify: BadHashLength > BadContextLength > BadSignatureLength > BadPublicKeyLength > BadPublicKey > InvalidSignature (7 checks).
+  t.check(verify_res_matches(ed25519ph_verify(&pk31.slice(0, 31), &hash63.slice(0, 63), &sig63.slice(0, 63), &ctx256.slice(0, 256)), WANT_BAD_HASH_LEN), 16, 19);
+  t.check(verify_res_matches(ed25519ph_verify(&pk31.slice(0, 31), &hash65.slice(0, 65), &sig63.slice(0, 63), &ctx256.slice(0, 256)), WANT_BAD_HASH_LEN), 16, 20);
+  t.check(verify_res_matches(ed25519ph_verify(&pk31.slice(0, 31), &hash64.slice(0, 64), &sig63.slice(0, 63), &ctx256.slice(0, 256)), WANT_BAD_CTX_LEN), 16, 21);
+  t.check(verify_res_matches(ed25519ph_verify(&pk31.slice(0, 31), &hash64.slice(0, 64), &sig63.slice(0, 63), &ctx255.slice(0, 255)), WANT_BAD_SIG_LEN), 16, 22);
+  t.check(verify_res_matches(ed25519ph_verify(&pk31.slice(0, 31), &hash64.slice(0, 64), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_BAD_PK_LEN), 16, 23);
+  t.check(verify_res_matches(ed25519ph_verify(&pk_off.slice(0, 32), &hash64.slice(0, 64), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_BAD_PK), 16, 24);
+  t.check(verify_res_matches(ed25519ph_verify(&pk_ok.slice(0, 32), &hash64.slice(0, 64), &sig_s_l.slice(0, 64), &ctx255.slice(0, 255)), WANT_INVALID_SIG), 16, 25);
 }
 
 fn main(root : Root) -> i32 {
   let mut input = root.stdin;
   let mut text = Vec<u8>::new();
   let _read = input.read_to_end(&mut text).unwrap();
-  let mut r = Ed25519Records { text : text, at : 0 };
-  let mut failed = 0;
-  let mut pass : Tensor<i32, [12]> = Tensor<i32, [12]>::new();
-  let mut fail : Tensor<i32, [12]> = Tensor<i32, [12]>::new();
+  let mut r = Records { text : text, at : 0 };
+
+  let mut tallies = Vec<Tally>::with_capacity(13);
+  let mut counts = Vec<i32>::with_capacity(13);
+  for _i in 0..13 {
+    tallies.push(Tally::new());
+    counts.push(0);
+  }
+
+  let mut first_seed = Vec<u8>::new();
+  let mut first_pk = Vec<u8>::new();
+  let mut second_seed = Vec<u8>::new();
 
   while !r.at_end() {
-    let ch = r.text[r.at];
-    if ch == ED25519_TEST_HASH || ch == ED25519_TEST_NEWLINE {
-      r.next_line();
-      continue;
+    let kind = r.kind();
+    if kind == 83u8 {
+      // S: sign and check record.
+      let (gs, ge) = r.word();
+      let grp = parse_group(&r.text, gs, ge);
+      if grp < 0 {
+        println!("FAIL: unknown sign group");
+        return 1;
+      }
+      r.skip_word();
+      let (ms, me) = r.word();
+      let mode = parse_mode(&r.text, ms, me);
+      if mode < 0 {
+        println!("FAIL: unknown sign mode");
+        return 1;
+      }
+      let seed = r.bytes();
+      let pk = r.bytes();
+      let ctx = r.bytes();
+      let payload = r.bytes();
+      let sig = r.bytes();
+
+      if grp == 0 && counts[0] == 0 {
+        first_seed = clone_vec(&seed);
+        first_pk = clone_vec(&pk);
+      } else if grp == 0 && counts[0] == 1 {
+        second_seed = clone_vec(&seed);
+      }
+
+      let sec_seed = to_secret(&seed);
+      let key = Ed25519PrivateKey::from_seed(&sec_seed.slice(0, sec_seed.len())).unwrap();
+      let got_pk = key.public_key();
+      let mut got_sig = Vec<u8>::new();
+      let mut sign_ok = false;
+      if mode == MODE_PURE {
+        got_sig = ed25519_sign(&key, &payload.slice(0, payload.len()));
+        sign_ok = true;
+      } else if mode == MODE_CTX {
+        match ed25519ctx_sign(&key, &payload.slice(0, payload.len()), &ctx.slice(0, ctx.len())) {
+          Result<Vec<u8>, Ed25519Error>::Ok(s) => {
+            got_sig = s;
+            sign_ok = true;
+          }
+          Result<Vec<u8>, Ed25519Error>::Err(_e) => {
+            sign_ok = false;
+          }
+        }
+      } else {
+        match ed25519ph_sign(&key, &payload.slice(0, payload.len()), &ctx.slice(0, ctx.len())) {
+          Result<Vec<u8>, Ed25519Error>::Ok(s) => {
+            got_sig = s;
+            sign_ok = true;
+          }
+          Result<Vec<u8>, Ed25519Error>::Err(_e) => {
+            sign_ok = false;
+          }
+        }
+      }
+
+      let ver_ok = run_verify(mode, &pk, &payload, &sig, &ctx).is_ok();
+      let mut extra_ok = true;
+      // For RFC 8032 section 7.3 (TEST abc), also check SHA-512("abc") matches payload.
+      if grp == 0 && mode == MODE_PH {
+        let mut abc = Vec<u8>::with_capacity(3);
+        abc.push(97u8);
+        abc.push(98u8);
+        abc.push(99u8);
+        let abc_hash = sha512_vec(&abc);
+        extra_ok = same_u8(&abc_hash, &payload);
+      }
+
+      let ok = sign_ok && same_u8(&got_pk, &pk) && same_u8(&got_sig, &sig) && ver_ok && extra_ok;
+      let idx = counts[grp];
+      let mut t = tallies[grp];
+      t.check(ok, grp, idx);
+      tallies[grp] = t;
+      counts[grp] = idx + 1;
+    } else if kind == 86u8 {
+      // V: signature check record.
+      let (gs, ge) = r.word();
+      let grp = parse_group(&r.text, gs, ge);
+      if grp < 0 {
+        println!("FAIL: unknown verify group");
+        return 1;
+      }
+      r.skip_word();
+      let (ms, me) = r.word();
+      let mode = parse_mode(&r.text, ms, me);
+      let (ws, we) = r.word();
+      let want = parse_want(&r.text, ws, we);
+      if mode < 0 || want < 0 {
+        println!("FAIL: unknown verify mode or want");
+        return 1;
+      }
+      let pk = r.bytes();
+      let ctx = r.bytes();
+      let payload = r.bytes();
+      let sig = r.bytes();
+
+      let res = run_verify(mode, &pk, &payload, &sig, &ctx);
+      let ok = verify_res_matches(res, want);
+      let idx = counts[grp];
+      let mut t = tallies[grp];
+      t.check(ok, grp, idx);
+      tallies[grp] = t;
+      counts[grp] = idx + 1;
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: unknown record kind {}", kind);
+      return 1;
     }
-    let (ts, te) = r.word();
-    let t0 = r.text[ts];
-    let t1 = if te - ts > 1 { r.text[ts + 1] } else { 0u8 };
-
-    if t0 == 82u8 && t1 == 49u8 {
-      ed_tally(check_r1_line(&mut r), &mut pass, &mut fail, 0);
-    } else if t0 == 82u8 && t1 == 50u8 {
-      ed_tally(check_ctx_sv_line(&mut r), &mut pass, &mut fail, 1);
-    } else if t0 == 82u8 && t1 == 51u8 {
-      ed_tally(check_ph_sv_line(&mut r), &mut pass, &mut fail, 2);
-    } else if t0 == 71u8 {
-      ed_tally(check_golden_line(&mut r), &mut pass, &mut fail, 3);
-    } else if t0 == 87u8 {
-      ed_tally(check_verify_line(&mut r), &mut pass, &mut fail, 4);
-    } else if t0 == 69u8 {
-      ed_tally(check_verify_line(&mut r), &mut pass, &mut fail, 5);
-    } else if t0 == 67u8 {
-      ed_tally(check_verify_line(&mut r), &mut pass, &mut fail, 6);
-    } else if t0 == 76u8 && t1 == 50u8 {
-      ed_tally(check_ctx_sv_line(&mut r), &mut pass, &mut fail, 7);
-    } else if t0 == 76u8 && t1 == 51u8 {
-      ed_tally(check_ph_sv_line(&mut r), &mut pass, &mut fail, 8);
-    } else if t0 == 68u8 && t1 == 50u8 {
-      ed_tally(check_dom_edge_line(&mut r, false), &mut pass, &mut fail, 9);
-    } else if t0 == 68u8 && t1 == 51u8 {
-      ed_tally(check_dom_edge_line(&mut r, true), &mut pass, &mut fail, 10);
-    } else if t0 == 66u8 {
-      ed_tally(check_bad_pk_line(&mut r), &mut pass, &mut fail, 11);
-    } else {
-      println!("FAIL: unknown record tag {}", t0);
-      failed = failed + 1;
-      r.next_line();
-    }
+    r.next_line();
   }
 
-  println!("rfc8032_7_1: {} passed, {} failed.", pass[0], fail[0]);
-  println!("rfc8032_7_2: {} passed, {} failed.", pass[1], fail[1]);
-  println!("rfc8032_7_3: {} passed, {} failed.", pass[2], fail[2]);
-  println!("golden: {} passed, {} failed.", pass[3], fail[3]);
-  println!("wycheproof: {} passed, {} failed.", pass[4], fail[4]);
-  println!("go_vectors: {} passed, {} failed.", pass[5], fail[5]);
-  println!("cctv_vectors: {} passed, {} failed.", pass[6], fail[6]);
-  println!("long_ctx: {} passed, {} failed.", pass[7], fail[7]);
-  println!("long_ph: {} passed, {} failed.", pass[8], fail[8]);
-  println!("dom_ctx_edges: {} passed, {} failed.", pass[9], fail[9]);
-  println!("dom_ph_edges: {} passed, {} failed.", pass[10], fail[10]);
-  println!("bad_pub_keys: {} passed, {} failed.", pass[11], fail[11]);
+  let mut ctx_hash_tally = Tally::new();
+  run_context_and_hash_tests(&mut ctx_hash_tally, &first_seed);
 
-  for i in 0..12 {
-    failed = failed + fail[i];
+  let mut key_api_tally = Tally::new();
+  run_key_api_tests(&mut key_api_tally, &first_seed, &first_pk, &second_seed);
+
+  let mut mut_tally = Tally::new();
+  run_byte_mutation_tests(&mut mut_tally, &first_seed);
+
+  let mut err_ord_tally = Tally::new();
+  run_error_order_tests(&mut err_ord_tally, &first_seed);
+
+  println!("rfc8032: {} passed, {} failed", tallies[0].passed, tallies[0].failed);
+  println!("wycheproof: {} passed, {} failed", tallies[1].passed, tallies[1].failed);
+  println!("own_pure: {} passed, {} failed", tallies[2].passed, tallies[2].failed);
+  println!("own_ctx: {} passed, {} failed", tallies[3].passed, tallies[3].failed);
+  println!("own_ph: {} passed, {} failed", tallies[4].passed, tallies[4].failed);
+  println!("edge_small_a: {} passed, {} failed", tallies[5].passed, tallies[5].failed);
+  println!("edge_mixed_a: {} passed, {} failed", tallies[6].passed, tallies[6].failed);
+  println!("edge_noncanon_a: {} passed, {} failed", tallies[7].passed, tallies[7].failed);
+  println!("edge_r: {} passed, {} failed", tallies[8].passed, tallies[8].failed);
+  println!("edge_s: {} passed, {} failed", tallies[9].passed, tallies[9].failed);
+  println!("edge_cofactor: {} passed, {} failed", tallies[10].passed, tallies[10].failed);
+  println!("edge_domain_and_hash: {} passed, {} failed", tallies[11].passed, tallies[11].failed);
+  println!("bad_public_keys: {} passed, {} failed", tallies[12].passed, tallies[12].failed);
+  println!("context_and_hash_lens: {} passed, {} failed", ctx_hash_tally.passed, ctx_hash_tally.failed);
+  println!("key_api: {} passed, {} failed", key_api_tally.passed, key_api_tally.failed);
+  println!("byte_mutations: {} passed, {} failed", mut_tally.passed, mut_tally.failed);
+  println!("error_order: {} passed, {} failed", err_ord_tally.passed, err_ord_tally.failed);
+
+  let mut failures = ctx_hash_tally.failed + key_api_tally.failed + mut_tally.failed + err_ord_tally.failed;
+  for i in 0..13 {
+    failures = failures + tallies[i].failed;
   }
 
-  // Check public constants with a runtime zero so vxc cannot fold them at compile time.
-  let rz = if r.text.len() > 0 { 0 } else { 1 };
-  if ED25519_SEED_BYTES + rz != 32 || ED25519_PUBLIC_KEY_BYTES + rz != 32 || ED25519_PRIVATE_KEY_BYTES + rz != 64 || ED25519_SIGNATURE_BYTES + rz != 64 || ED25519_MAX_CONTEXT_BYTES + rz != 255 || ED25519PH_HASH_BYTES + rz != 64 {
-    println!("FAIL: wrong public Ed25519 constants");
-    failed = failed + 1;
+  if failures == 0 {
+    println!("every vector passed");
+    return 0;
   }
-
-  if check_keys_and_generate() {
-    println!("PASS: TestGenerateKey, TestKeys and PrivateKeyMismatch");
-  } else {
-    println!("FAIL: TestGenerateKey, TestKeys and PrivateKeyMismatch");
-    failed = failed + 1;
-  }
-
-  if check_sign_verify_and_mutations() {
-    println!("PASS: TestSignVerify, TestCryptoSigner and byte-by-byte mutation");
-  } else {
-    println!("FAIL: TestSignVerify, TestCryptoSigner and byte-by-byte mutation");
-    failed = failed + 1;
-  }
-
-  if check_ph_and_ctx_edge_cases() {
-    println!("PASS: TestSignVerifyHashed and TestSignVerifyContext edge cases");
-  } else {
-    println!("FAIL: TestSignVerifyHashed and TestSignVerifyContext edge cases");
-    failed = failed + 1;
-  }
-
-  if check_malleability_and_errors() {
-    println!("PASS: TestMalleability and error precedence checks");
-  } else {
-    println!("FAIL: TestMalleability and error precedence checks");
-    failed = failed + 1;
-  }
-
-  if failed == 0 {
-    println!("every check passed");
-  }
-  return failed;
+  return 1;
 }
