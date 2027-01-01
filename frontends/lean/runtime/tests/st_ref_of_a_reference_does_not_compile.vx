@@ -1,0 +1,21 @@
+//===- st_ref_of_a_reference_does_not_compile.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_st_mk_ref` takes only a value that holds no reference. An `StRef<&Vec<i64>>` could keep
+// a reference to a vector after the vector is dropped.
+import lean_core::st;
+import std::vec;
+
+fn main() -> i32 {
+  let mut a = Vec<i64>::new();
+  a.push(1);
+  let r = lean_st_mk_ref<&Vec<i64>>(&a);
+  println!("{}", lean_st_ref_take(&r)[0]);
+  return 0;
+}
+
+// ERROR: does not implement trait 'Owned' required by parameter 'T'

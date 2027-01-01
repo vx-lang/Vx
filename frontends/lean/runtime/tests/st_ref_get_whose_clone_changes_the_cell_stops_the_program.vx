@@ -1,0 +1,55 @@
+//===- st_ref_get_whose_clone_changes_the_cell_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_st_ref_get` clones the value of the cell. Here the `clone` of a `Changer` puts a new value
+// in the same cell, which would drop the value that `get` clones. So `get` stops the program
+// instead of reading freed memory. The value of the cell holds a reference to its own cell.
+import core::clone;
+import core::option;
+import lean_core::st;
+import std::vec;
+
+struct Changer {
+  values : Vec<i64>,
+  own_cell : Option<StRef<Changer>>,
+}
+
+fn changer(v : i64) -> Changer {
+  let mut values = Vec<i64>::new();
+  values.push(v);
+  return Changer {
+    values : values,
+    own_cell : Option<StRef<Changer>>::None()
+  };
+}
+
+impl Clone for Changer {
+  fn clone(self : &Changer) -> Changer {
+    let first = self.values[0];
+    match &self.own_cell {
+      Option<StRef<Changer>>::Some(r) => {
+        lean_st_ref_put(r, changer(99));
+      },
+      Option<StRef<Changer>>::None() => {}
+    }
+    return changer(first);
+  }
+}
+
+fn main() -> i32 {
+  let r = lean_st_mk_ref(changer(1));
+  println!("get {}", lean_st_ref_get(&r).values[0]);
+  let mut looped = changer(2);
+  looped.own_cell = Option<StRef<Changer>>::Some(r.clone_ref());
+  lean_st_ref_put(&r, looped);
+  println!("get {}", lean_st_ref_get(&r).values[0]);
+  return 0;
+}
+
+// EXPECT: get 1
+// EXIT: -6
+// STDERR: panic: LeanCell: the clone of the value changed the cell

@@ -11,10 +11,10 @@
 // Why the writes are safe:
 // - No function gives a reference to the value. `get` gives a clone, and the others move a value
 //   in or out. So no reference to the value is alive when a write changes it.
-// - `SharedCell` is never `Sync`, so a `LeanCell` cannot be shared between tasks. #4517 adds the
-//   form of `IO.Ref` that tasks share.
-// - `get` calls `clone` on the value while it reads it. The `clone` of a Lean value never uses a
-//   `LeanCell`. A `clone` that changes this cell would break the rule above.
+// - `SharedCell` is never `Sync`, so two tasks cannot share a `LeanCell`. #4517 adds the form of
+//   `IO.Ref` that tasks share.
+// - `get` moves the value out of the cell while it calls `clone`. So a `clone` that writes this
+//   cell writes an empty cell, and `get` then stops the program.
 //===----------------------------------------------------------------------===//
 import core::cell;
 import core::clone;
@@ -45,14 +45,19 @@ LeanCell<T> {
 
 impl<T : Clone>
 LeanCell<T> {
-  /// A clone of the value. `None` when the cell is empty.
+  /// A clone of the value. `None` when the cell is empty. A `clone` that changes this cell stops
+  /// the program.
   pub fn get(self : &LeanCell<T>) -> Option<T> {
-    let p = self.value.get();
-    // No write happens while this reference is alive. See the rule for `clone` above.
-    let v : &Option<T> = unsafe { &*p };
-    match v {
+    match self.replace(Option<T>::None()) {
       Option<T>::Some(x) => {
-        return Option<T>::Some(x.clone());
+        let copy = x.clone();
+        match self.replace(Option<T>::Some(x)) {
+          Option<T>::Some(_) => {
+            panic("LeanCell: the clone of the value changed the cell");
+          },
+          Option<T>::None() => {}
+        }
+        return Option<T>::Some(copy);
       },
       Option<T>::None() => {
         return Option<T>::None();

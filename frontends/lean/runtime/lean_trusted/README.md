@@ -7,7 +7,7 @@ The only Vx package of the Lean frontend that may hold `unsafe` code. Section 5.
   object is. `Unique<T>` is its value when the count is 1, so that the caller can change it in
   place.
 - `cell.vx`: `LeanCell<T>`, the cell of a Lean `ST.Ref`. It changes its value through a `&`, and
-  never gives a reference to the value. A `LeanCell` cannot go to another task.
+  never gives a reference to the value. Two tasks cannot share a `LeanCell`.
 - `stderr.vx`: writes the message of a Lean `panic!` to standard error. A Lean function that
   panics has no IO right, so safe Vx cannot write it.
 

@@ -14,9 +14,10 @@
 //   an array in a reference copies nothing, when nothing else shares the array.
 // - A read of a cell whose value was taken, and not put back, stops the program. Lean's code
 //   always puts the value back first.
-// - A `StRef` stays in one task. #4517 adds the form of `IO.Ref` that tasks share.
+// - An `StRef` stays in one task: a task cannot move it or share it. #4517 adds the form of `IO.Ref` that tasks share.
 //===----------------------------------------------------------------------===//
 import core::clone;
+import core::marker;
 import core::option;
 import core::ptr;
 import lean_trusted::cell;
@@ -52,8 +53,9 @@ fn st_value<T>(v : Option<T>) -> T {
   }
 }
 
-/// `ST.mkRef` and `IO.mkRef`: a new cell that holds `v`.
-pub fn lean_st_mk_ref<T>(v : T) -> StRef<T> {
+/// `ST.mkRef` and `IO.mkRef`: a new cell that holds `v`. `T` holds no reference, so the cell
+/// cannot outlive a value that it points at.
+pub fn lean_st_mk_ref<T : Owned>(v : T) -> StRef<T> {
   return StRef<T> {
     cell : Shared<LeanCell<T>>::new(LeanCell<T>::new(v))
   };
