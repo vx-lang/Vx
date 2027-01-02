@@ -371,6 +371,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/the_cpu_workers_share_the_blocks_of_an_across_loop.vx",
         // needs --machine
+        "optimizations/pass/vx_host_order_sets_the_order_of_the_blocks.vx",
+        // needs --machine
         "optimizations/pass/the_cpu_copy_of_an_apple_gpu_kernel_flushes_subnormals.vx",
         // needs --machine
         "optimizations/pass/a_library_for_the_apple_gpu_waits_before_it_returns.vx",
