@@ -294,31 +294,6 @@ fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, Str
         .map_err(|e| format!("could not print the MLIR module: {e}"))
 }
 
-/// Refuse to run a program for a machine this process cannot execute.
-///
-/// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
-/// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
-/// but they name an OS the Mac does not run. `None` is the native path, which has
-/// nothing to refuse.
-fn refuse_foreign_execution(target: Option<&TargetSpec>) -> Result<(), String> {
-    let Some(spec) = target else {
-        return Ok(());
-    };
-    let native = host_target_triple()?;
-    let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
-    let (native_arch, native_os) = triple_arch_and_os(&native);
-    if declared_arch == native_arch && declared_os == native_os {
-        return Ok(());
-    }
-    Err(format!(
-        "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-         run a program for another machine yet: --run links an executable for the machine vxc \
-         runs on. Use --action emit-exe to cross-link, then run the executable with the \
-         target's loader or emulator. Name a host file that describes this machine, or omit --host.",
-        spec.triple, native
-    ))
-}
-
 /// Ask `llc` which CPUs it knows for `triple`, and refuse `cpu` if it is not one.
 ///
 /// `llc` takes a CPU name as `-mcpu`, but a profile such as `rva23u64` is not a CPU.
@@ -1463,8 +1438,9 @@ fn link_program(
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
 ///
-/// `target` is the machine a host file declares. This function refuses foreign targets
-/// because `--run` links for the machine running vxc. `VX_RUN_WITH` wraps that native program.
+/// `target` is the machine a host file declares. A foreign target is cross-linked and must
+/// run through the wrapper `VX_RUN_WITH` names, such as QEMU's RISC-V user mode. A native
+/// target runs directly, and `VX_RUN_WITH` still wraps it when it is set.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_mlir_streams(
     mlir_src: &str,
@@ -1526,7 +1502,22 @@ fn execute_streams(
 ) -> Result<ProgramOutput, String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
 
-    refuse_foreign_execution(target)?;
+    // A foreign target needs a cross link, which also needs an emulator to run the result.
+    // The wrapper runs the compiled program, so the answer is the program's, not the wrapper's.
+    let cross_link = cross_link_config_for_target(target)?;
+    let is_foreign = cross_link.is_some();
+    let with = match run_with_command()? {
+        Some(cmd) => Some(cmd),
+        None if is_foreign => {
+            return Err(format!(
+                "the host file declares '{}', but VX_RUN_WITH is not set. Name the emulator \
+                 that runs the program, for example VX_RUN_WITH=\"qemu-riscv64 -L \
+                 /usr/riscv64-linux-gnu\".",
+                target.expect("a foreign target has a host file").triple
+            ));
+        }
+        None => None,
+    };
 
     let temp_obj = compile_to_object(
         input,
@@ -1552,12 +1543,17 @@ fn execute_streams(
         thread_sanitizer,
         profile == Some(&Profile::Generate),
         true,
-        None,
-        None,
+        target,
+        cross_link.as_ref(),
     )?;
 
-    let with = run_with_command()?;
     match &with {
+        Some(with) if is_foreign => {
+            println!(
+                "[JIT] Executing foreign binary through '{}'...",
+                with.join(" ")
+            );
+        }
         Some(with) => println!(
             "[JIT] Executing native binary through '{}'...",
             with.join(" ")
