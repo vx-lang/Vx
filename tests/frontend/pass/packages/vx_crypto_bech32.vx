@@ -1,0 +1,723 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/bech32.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+// Tests `vx_crypto::bech32` (Bech32, Bech32m, bit conversion, and constant-time secret encode and
+// decode) against BIP-173 and BIP-350 test vectors, generated age-style vectors, and error checks.
+//
+// Sources:
+// - BIP-173 ("Base32 address format for native v0-16 witness outputs"), Authors: Pieter Wuille
+//   and Greg Maxwell, License: BSD-2-Clause, bitcoin/bips commit
+//   242abfcffd4c15bba17513ef707931063954bebb.
+// - BIP-350 ("Bech32m format for v1+ witness addresses"), Author: Pieter Wuille, License:
+//   BSD-2-Clause, bitcoin/bips commit 242abfcffd4c15bba17513ef707931063954bebb.
+//
+// `packages/vx_crypto/tests/vectors/bech32.py` built `bech32.txt` after verifying its own BIP
+// implementation against every BIP-173 and BIP-350 vector. The other segwit address vectors in
+// BIP-173 and BIP-350 check segwit rules (witness version, program length, and HRP "bc"/"tb"),
+// which are out of scope for generic Bech32/Bech32m.
+//
+// parity: bip173:valid-checksums
+// parity: bip173:invalid-checksums
+// parity: bip173:invalid-padding
+// parity: bip350:valid-checksums
+// parity: bip350:invalid-checksums
+//
+// CHECK: BIP-173 valid checksums: 7 vectors, 7 right and 0 wrong.
+// CHECK: BIP-350 valid checksums: 7 vectors, 7 right and 0 wrong.
+// CHECK: BIP-173 invalid checksums: 12 vectors, 12 right and 0 wrong.
+// CHECK: BIP-350 invalid checksums: 14 vectors, 14 right and 0 wrong.
+// CHECK: BIP-173 invalid padding: 2 vectors, 2 right and 0 wrong.
+// CHECK: BIP-350 invalid padding: 2 vectors, 2 right and 0 wrong.
+// CHECK: Generated age vectors: 168 vectors, 168 right and 0 wrong.
+// CHECK: PASS: decode error check order, boundaries, and max_len
+// CHECK: PASS: encode and padding error checks
+// CHECK: PASS: secret path mutations, swaps, case flips, and padding
+// CHECK: every check passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import vx_crypto::bech32;
+
+const BECH32_TEST_SPACE : u8 = 32u8;
+const BECH32_TEST_NEWLINE : u8 = 10u8;
+const BECH32_TEST_HASH : u8 = 35u8;
+const BECH32_TEST_DASH : u8 = 45u8;
+const BECH32_ERR_TOO_LONG : i32 = 1;
+const BECH32_ERR_TOO_SHORT : i32 = 2;
+const BECH32_ERR_MIXED_CASE : i32 = 3;
+const BECH32_ERR_NO_SEPARATOR : i32 = 4;
+const BECH32_ERR_EMPTY_HRP : i32 = 5;
+const BECH32_ERR_BAD_HRP_CHAR : i32 = 6;
+const BECH32_ERR_BAD_CHAR : i32 = 7;
+const BECH32_ERR_BAD_CHECKSUM : i32 = 8;
+const BECH32_ERR_BAD_WORD : i32 = 9;
+const BECH32_ERR_BAD_PADDING : i32 = 10;
+const BECH32_ERR_INVALID : i32 = 11;
+
+struct Bech32Records {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn bt_hex_nibble(c : u8) -> u8 {
+  return if c >= 97u8 { c - 87u8 } else { c - 48u8 };
+}
+
+impl Bech32Records {
+  fn at_end(self : &Bech32Records) -> bool {
+    return self.at >= self.text.len();
+  }
+
+  fn next_line(self : &mut Bech32Records) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != BECH32_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn word(self : &mut Bech32Records) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == BECH32_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != BECH32_TEST_SPACE && self.text[self.at] != BECH32_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn letter(self : &mut Bech32Records) -> u8 {
+    let (start, end) = self.word();
+    return if start == end { BECH32_TEST_NEWLINE } else { self.text[start] };
+  }
+
+  fn number(self : &mut Bech32Records) -> i32 {
+    let (start, end) = self.word();
+    let mut neg = false;
+    let mut i = start;
+    if i < end && self.text[i] == BECH32_TEST_DASH {
+      neg = true;
+      i = i + 1;
+    }
+    let mut value = 0;
+    while i < end {
+      value = value * 10 + i32::from(self.text[i] - 48u8);
+      i = i + 1;
+    }
+    return if neg { 0 - value } else { value };
+  }
+
+  fn bytes(self : &mut Bech32Records) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::new();
+    if end - start == 1 && self.text[start] == BECH32_TEST_DASH {
+      return out;
+    }
+    let mut i = start;
+    while i + 1 < end {
+      out.push((bt_hex_nibble(self.text[i]) << 4u8) | bt_hex_nibble(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn err_tag(self : &mut Bech32Records) -> i32 {
+    let (start, end) = self.word();
+    let len = end - start;
+    let c0 = self.text[start];
+    let c3 = if len > 3 { self.text[start + 3] } else { 0u8 };
+    if len == 7 && c0 == 84u8 && c3 == 76u8 {
+      return BECH32_ERR_TOO_LONG;
+    }
+    if len == 8 && c0 == 84u8 && c3 == 83u8 {
+      return BECH32_ERR_TOO_SHORT;
+    }
+    if len == 9 && c0 == 77u8 {
+      return BECH32_ERR_MIXED_CASE;
+    }
+    if len == 11 && c0 == 78u8 {
+      return BECH32_ERR_NO_SEPARATOR;
+    }
+    if len == 8 && c0 == 69u8 {
+      return BECH32_ERR_EMPTY_HRP;
+    }
+    if len == 10 && c0 == 66u8 && c3 == 72u8 {
+      return BECH32_ERR_BAD_HRP_CHAR;
+    }
+    if len == 7 && c0 == 66u8 && c3 == 67u8 {
+      return BECH32_ERR_BAD_CHAR;
+    }
+    if len == 11 && c0 == 66u8 && c3 == 67u8 {
+      return BECH32_ERR_BAD_CHECKSUM;
+    }
+    return 0;
+  }
+}
+
+fn bt_error_is(e : Bech32Error, tag : i32, idx : i32) -> bool {
+  match e {
+    Bech32Error::TooLong => {
+      return tag == BECH32_ERR_TOO_LONG && idx == -1;
+    },
+    Bech32Error::TooShort => {
+      return tag == BECH32_ERR_TOO_SHORT && idx == -1;
+    },
+    Bech32Error::MixedCase => {
+      return tag == BECH32_ERR_MIXED_CASE && idx == -1;
+    },
+    Bech32Error::NoSeparator => {
+      return tag == BECH32_ERR_NO_SEPARATOR && idx == -1;
+    },
+    Bech32Error::EmptyHrp => {
+      return tag == BECH32_ERR_EMPTY_HRP && idx == -1;
+    },
+    Bech32Error::BadHrpChar(k) => {
+      return tag == BECH32_ERR_BAD_HRP_CHAR && idx == k;
+    },
+    Bech32Error::BadChar(k) => {
+      return tag == BECH32_ERR_BAD_CHAR && idx == k;
+    },
+    Bech32Error::BadChecksum => {
+      return tag == BECH32_ERR_BAD_CHECKSUM && idx == -1;
+    },
+    Bech32Error::BadWord(k) => {
+      return tag == BECH32_ERR_BAD_WORD && idx == k;
+    },
+    Bech32Error::BadPadding => {
+      return tag == BECH32_ERR_BAD_PADDING && idx == -1;
+    },
+    Bech32Error::Invalid => {
+      return tag == BECH32_ERR_INVALID && idx == -1;
+    }
+  }
+}
+
+fn bt_variant_tag(v : Bech32Variant) -> i32 {
+  match v {
+    Bech32Variant::Bech32 => {
+      return 0;
+    },
+    Bech32Variant::Bech32m => {
+      return 1;
+    }
+  }
+}
+
+fn bt_other_variant(v : Bech32Variant) -> Bech32Variant {
+  match v {
+    Bech32Variant::Bech32 => {
+      return Bech32Variant::Bech32m;
+    },
+    Bech32Variant::Bech32m => {
+      return Bech32Variant::Bech32;
+    }
+  }
+}
+
+fn bt_parse_variant(c : u8) -> Bech32Variant {
+  return if c == 109u8 { Bech32Variant::Bech32m } else { Bech32Variant::Bech32 };
+}
+
+fn bt_str(v : &Vec<u8>) -> String {
+  return String::from_utf8(v).unwrap();
+}
+
+fn bt_lower_str(s : &String) -> String {
+  let mut out = String::new();
+  for i in 0..s.len() {
+    let b = s.byte(i);
+    out.push_ascii(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b });
+  }
+  return out;
+}
+
+fn bt_flip_case_str(s : &String) -> String {
+  let mut out = String::new();
+  for i in 0..s.len() {
+    let b = s.byte(i);
+    let c : u8 = if b >= 65u8 && b <= 90u8 {
+      b + 32u8
+    } else if b >= 97u8 && b <= 122u8 {
+      b - 32u8
+    } else {
+      b
+    };
+    out.push_ascii(c);
+  }
+  return out;
+}
+
+fn bt_orig_hrp(s : &String) -> String {
+  let mut sep = 0;
+  for i in 0..s.len() {
+    if s.byte(i) == 49u8 {
+      sep = i;
+    }
+  }
+  let mut out = String::new();
+  for i in 0..sep {
+    out.push_ascii(s.byte(i));
+  }
+  return out;
+}
+
+fn bt_to_secret(bytes : &Vec<u8>) -> SecretBytes {
+  let mut v = Vec<Secret<u8>>::with_capacity(bytes.len());
+  for i in 0..bytes.len() {
+    v.push(secret(bytes[i]));
+  }
+  return SecretBytes::from_vec(v);
+}
+
+fn bt_secret_eq(sb : &SecretBytes, expected : &Vec<u8>) -> bool {
+  if sb.len() != expected.len() {
+    return false;
+  }
+  let mut diff = secret(0u8);
+  for i in 0..expected.len() {
+    diff = diff | (sb[i] ^ secret(expected[i]));
+  }
+  return diff.ct_eq(secret(0u8)).declassify();
+}
+
+fn bt_is_err<T>(res : Result<T, Bech32Error>, tag : i32, idx : i32) -> bool {
+  match res {
+    Result<T, Bech32Error>::Ok(_) => {
+      return false;
+    },
+    Result<T, Bech32Error>::Err(e) => {
+      return bt_error_is(e, tag, idx);
+    }
+  }
+}
+
+fn bt_sdec_err(v : Bech32Variant, hrp : &String, raw : &Vec<u8>, tag : i32, idx : i32) -> bool {
+  let sb = bt_to_secret(raw);
+  return bt_is_err(bech32_decode_secret(v, hrp, &sb.slice(0, sb.len())), tag, idx);
+}
+
+fn bt_sdec_ok(v : Bech32Variant, hrp : &String, raw : &Vec<u8>, want : &Vec<u8>) -> bool {
+  let sb = bt_to_secret(raw);
+  match bech32_decode_secret(v, hrp, &sb.slice(0, sb.len())) {
+    Result<SecretBytes, Bech32Error>::Ok(got) => {
+      return bt_secret_eq(&got, want);
+    },
+    Result<SecretBytes, Bech32Error>::Err(_) => {
+      return false;
+    }
+  }
+}
+
+fn bt_sdec_expect_err(v : Bech32Variant, hrp : &String, raw : &Vec<u8>) -> bool {
+  let want = if raw.len() < hrp.len() + 7 { BECH32_ERR_TOO_SHORT } else { BECH32_ERR_INVALID };
+  return bt_sdec_err(v, hrp, raw, want, -1);
+}
+
+fn check_valid_vector(
+  variant : Bech32Variant,
+  max_len : i32,
+  text_bytes : &Vec<u8>,
+  want_hrp_bytes : &Vec<u8>,
+  want_words : &Vec<u8>,
+  bytes_ok : i32,
+  want_bytes : &Vec<u8>
+) -> bool {
+  let text = bt_str(text_bytes);
+  let want_hrp = bt_str(want_hrp_bytes);
+  let dec_r = bech32_decode(&text, max_len);
+  if !dec_r.is_ok() {
+    return false;
+  }
+  let dec = dec_r.unwrap();
+  let mut ok = dec.hrp == want_hrp && dec.words == *want_words && bt_variant_tag(dec.variant) == bt_variant_tag(variant);
+  let enc_lo = bech32_encode(variant, &dec.hrp, &dec.words.slice(0, dec.words.len()));
+  let orig_hrp = bt_orig_hrp(&text);
+  let enc_orig = bech32_encode(variant, &orig_hrp, &dec.words.slice(0, dec.words.len()));
+  if !enc_lo.is_ok() || !enc_orig.is_ok() {
+    return false;
+  }
+  ok = ok && enc_lo.unwrap() == bt_lower_str(&text) && enc_orig.unwrap() == text;
+  if bytes_ok == 1 {
+    let raw_r = bech32_words_to_bytes(&dec.words.slice(0, dec.words.len()));
+    if !raw_r.is_ok() {
+      return false;
+    }
+    let raw_b = raw_r.unwrap();
+    ok = ok && raw_b == *want_bytes && bech32_bytes_to_words(&raw_b.slice(0, raw_b.len())) == *want_words;
+    ok = ok && bt_sdec_ok(variant, &dec.hrp, text_bytes, want_bytes);
+    return ok && bt_sdec_err(bt_other_variant(variant), &dec.hrp, text_bytes, BECH32_ERR_INVALID, -1);
+  }
+  return ok && bt_is_err(bech32_words_to_bytes(&dec.words.slice(0, dec.words.len())), BECH32_ERR_BAD_PADDING, -1) && bt_sdec_err(variant, &dec.hrp, text_bytes, BECH32_ERR_INVALID, -1);
+}
+
+fn check_invalid_vector(
+  source : u8,
+  max_len : i32,
+  text_bytes : &Vec<u8>,
+  want_err : i32,
+  want_idx : i32,
+  secret_hrp_bytes : &Vec<u8>,
+  raw_bytes : &Vec<u8>
+) -> bool {
+  let text = bt_str(text_bytes);
+  let s_hrp = bt_str(secret_hrp_bytes);
+  let ok = bt_is_err(bech32_decode(&text, max_len), want_err, want_idx);
+  if want_err == BECH32_ERR_TOO_LONG {
+    let wrong_var = if source == 66u8 { Bech32Variant::Bech32m } else { Bech32Variant::Bech32 };
+    return ok && bech32_decode(&text, text.len()).is_ok() && bt_sdec_err(wrong_var, &s_hrp, raw_bytes, BECH32_ERR_INVALID, -1);
+  }
+  return ok && bt_sdec_expect_err(Bech32Variant::Bech32, &s_hrp, text_bytes) && bt_sdec_expect_err(Bech32Variant::Bech32m, &s_hrp, text_bytes) && bt_sdec_expect_err(Bech32Variant::Bech32, &s_hrp, raw_bytes) && bt_sdec_expect_err(Bech32Variant::Bech32m, &s_hrp, raw_bytes);
+}
+
+fn check_padding_vector(variant : Bech32Variant, text_bytes : &Vec<u8>, want_hrp_bytes : &Vec<u8>) -> bool {
+  let dec_r = bech32_decode(&bt_str(text_bytes), BECH32_MAX_LEN);
+  if !dec_r.is_ok() {
+    return false;
+  }
+  let dec = dec_r.unwrap();
+  let ok = dec.hrp == bt_str(want_hrp_bytes) && bt_variant_tag(dec.variant) == bt_variant_tag(variant) && dec.words.len() >= 2;
+  return ok && bt_is_err(bech32_words_to_bytes(&dec.words.slice(1, dec.words.len())), BECH32_ERR_BAD_PADDING, -1);
+}
+
+fn check_generated_vector(
+  variant : Bech32Variant,
+  hrp_bytes : &Vec<u8>,
+  data : &Vec<u8>,
+  want_encoded_bytes : &Vec<u8>
+) -> bool {
+  let hrp = bt_str(hrp_bytes);
+  let words = bech32_bytes_to_words(&data.slice(0, data.len()));
+  let enc_r = bech32_encode(variant, &hrp, &words.slice(0, words.len()));
+  if !enc_r.is_ok() {
+    return false;
+  }
+  let enc = enc_r.unwrap();
+  let dec_r = bech32_decode(&enc, enc.len());
+  if !dec_r.is_ok() {
+    return false;
+  }
+  let dec = dec_r.unwrap();
+  let rt_r = bech32_words_to_bytes(&dec.words.slice(0, dec.words.len()));
+  let s_data = bt_to_secret(data);
+  let s_enc_r = bech32_encode_secret(variant, &hrp, &s_data.slice(0, s_data.len()));
+  if !rt_r.is_ok() || !s_enc_r.is_ok() {
+    return false;
+  }
+  let s_enc = s_enc_r.unwrap();
+  let mut ok = enc == bt_str(want_encoded_bytes) && dec.hrp == bt_lower_str(&hrp) && dec.words == words && bt_variant_tag(dec.variant) == bt_variant_tag(variant) && rt_r.unwrap() == *data && bt_secret_eq(&s_enc, want_encoded_bytes);
+  ok = ok && bt_sdec_ok(variant, &hrp, want_encoded_bytes, data);
+  ok = ok && bt_sdec_ok(variant, &bt_flip_case_str(&hrp), want_encoded_bytes, data);
+  return ok && bt_sdec_err(bt_other_variant(variant), &hrp, want_encoded_bytes, BECH32_ERR_INVALID, -1);
+}
+
+fn check_decode_order_and_limits(z : i32) -> bool {
+  let mut bad_hrp = Vec<u8>::new();
+  bad_hrp.push(97u8);
+  bad_hrp.push(127u8);
+  bad_hrp.push(49u8);
+  bad_hrp.push(98u8);
+  let valid = String::from_literal("a12uel5l");
+  let empty = Vec<u8>::new();
+  let hrp_b = String::from_literal("!~");
+  let enc_b = bech32_encode(Bech32Variant::Bech32, &hrp_b, &empty.slice(0, 0)).unwrap();
+  let mut ok = BECH32_MAX_LEN == 90 + z;
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("aB1qqqqqq"), 5 + z), BECH32_ERR_TOO_LONG, -1);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("aB"), BECH32_MAX_LEN), BECH32_ERR_MIXED_CASE, -1);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal(" "), BECH32_MAX_LEN), BECH32_ERR_NO_SEPARATOR, -1);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("1b"), BECH32_MAX_LEN), BECH32_ERR_EMPTY_HRP, -1);
+  ok = ok && bt_is_err(bech32_decode(&bt_str(&bad_hrp), BECH32_MAX_LEN), BECH32_ERR_BAD_HRP_CHAR, 1);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("a1bbbbb"), BECH32_MAX_LEN), BECH32_ERR_TOO_SHORT, -1);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("a1qqqqqb"), BECH32_MAX_LEN), BECH32_ERR_BAD_CHAR, 7);
+  ok = ok && bt_is_err(bech32_decode(&String::from_literal("a1qqqqqq"), BECH32_MAX_LEN), BECH32_ERR_BAD_CHECKSUM, -1);
+  ok = ok && bt_is_err(bech32_decode(&valid, valid.len() - 1 + z), BECH32_ERR_TOO_LONG, -1);
+  ok = ok && bt_is_err(bech32_decode(&valid, -1 + z), BECH32_ERR_TOO_LONG, -1);
+  ok = ok && bech32_decode(&valid, valid.len() + z).is_ok();
+  return ok && bech32_decode(&enc_b, BECH32_MAX_LEN).unwrap().hrp == hrp_b;
+}
+
+fn check_encode_and_padding_errors(z : i32) -> bool {
+  let empty = Vec<u8>::new();
+  let mut hi = Vec<u8>::new();
+  hi.push(127u8);
+  let mixed = String::from_literal("Ag");
+  let mut bad_w = Vec<u8>::new();
+  bad_w.push(31u8);
+  bad_w.push((32 + z) as u8);
+  let mut ok = bt_is_err(bech32_encode(Bech32Variant::Bech32, &String::new(), &empty.slice(0, 0)), BECH32_ERR_EMPTY_HRP, -1);
+  ok = ok && bt_is_err(bech32_encode(Bech32Variant::Bech32, &String::from_literal("a "), &empty.slice(0, 0)), BECH32_ERR_BAD_HRP_CHAR, 1);
+  ok = ok && bt_is_err(bech32_encode(Bech32Variant::Bech32, &bt_str(&hi), &empty.slice(0, 0)), BECH32_ERR_BAD_HRP_CHAR, 0);
+  ok = ok && bt_is_err(bech32_encode(Bech32Variant::Bech32, &mixed, &empty.slice(0, 0)), BECH32_ERR_MIXED_CASE, -1);
+  ok = ok && bt_is_err(bech32_encode(Bech32Variant::Bech32, &String::from_literal("age"), &bad_w.slice(0, 2)), BECH32_ERR_BAD_WORD, 1);
+  ok = ok && bt_is_err(bech32_words_to_bytes(&bad_w.slice(0, 2)), BECH32_ERR_BAD_WORD, 1);
+  let pad_counts : Tensor<i32, [3]> = [1, 3, 6];
+  for c in 0..3 {
+    let mut w = Vec<u8>::new();
+    for _ in 0..pad_counts[c] {
+      w.push(0u8);
+    }
+    ok = ok && bt_is_err(bech32_words_to_bytes(&w.slice(0, w.len())), BECH32_ERR_BAD_PADDING, -1);
+  }
+  let nz_counts : Tensor<i32, [4]> = [5, 2, 7, 4];
+  for c in 0..4 {
+    let mut w = Vec<u8>::new();
+    for k in 0..nz_counts[c] {
+      w.push(if k == nz_counts[c] - 1 { 1u8 } else { 0u8 });
+    }
+    ok = ok && bt_is_err(bech32_words_to_bytes(&w.slice(0, w.len())), BECH32_ERR_BAD_PADDING, -1);
+  }
+  let s_empty = bt_to_secret(&empty);
+  return ok && bt_is_err(bech32_encode_secret(Bech32Variant::Bech32, &mixed, &s_empty.slice(0, 0)), BECH32_ERR_MIXED_CASE, -1);
+}
+
+fn check_secret_mutations(z : i32) -> bool {
+  let mut key = Vec<u8>::new();
+  for i in 0..32 {
+    key.push(((i * 37 + 11 + z) & 255) as u8);
+  }
+  let hrp_lo = String::from_literal("age");
+  let hrp_up = String::from_literal("AGE-SECRET-KEY-");
+  let words = bech32_bytes_to_words(&key.slice(0, 32));
+  let enc_lo = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &words.slice(0, words.len())).unwrap();
+  let enc_up = bech32_encode(Bech32Variant::Bech32m, &hrp_up, &words.slice(0, words.len())).unwrap();
+  let enc_lo_b = enc_lo.to_bytes();
+  let enc_up_b = enc_up.to_bytes();
+  let short_b = String::from_literal("age1qqqqq").to_bytes();
+
+  let mut ok = bt_sdec_err(Bech32Variant::Bech32, &String::from_literal("agf"), &enc_lo_b, BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &String::from_literal("ages"), &enc_lo_b, BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32m, &hrp_lo, &enc_lo_b, BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_up, &enc_up_b, BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &String::new(), &enc_lo_b, BECH32_ERR_EMPTY_HRP, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &String::from_literal("Ag"), &enc_lo_b, BECH32_ERR_MIXED_CASE, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &short_b, BECH32_ERR_TOO_SHORT, -1);
+
+  for i in 0..enc_lo_b.len() {
+    let mut mut_b = enc_lo.to_bytes();
+    mut_b[i] = if mut_b[i] == 113u8 { 112u8 } else { 113u8 };
+    ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &mut_b, BECH32_ERR_INVALID, -1) && !bech32_decode(&bt_str(&mut_b), 200).is_ok();
+  }
+  for i in 0..enc_up_b.len() {
+    let mut mut_b = enc_up.to_bytes();
+    mut_b[i] = if mut_b[i] == 81u8 { 80u8 } else { 81u8 };
+    ok = ok && bt_sdec_err(Bech32Variant::Bech32m, &hrp_up, &mut_b, BECH32_ERR_INVALID, -1);
+  }
+  for i in 0..(enc_lo_b.len() - 1) {
+    if enc_lo_b[i] != enc_lo_b[i + 1] {
+      let mut sw = enc_lo.to_bytes();
+      let tmp = sw[i];
+      sw[i] = sw[i + 1];
+      sw[i + 1] = tmp;
+      ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &sw, BECH32_ERR_INVALID, -1) && !bech32_decode(&bt_str(&sw), 200).is_ok();
+    }
+  }
+  for i in 0..enc_lo_b.len() {
+    let c = enc_lo_b[i];
+    if c >= 97u8 && c <= 122u8 {
+      let mut mc = enc_lo.to_bytes();
+      mc[i] = c - 32u8;
+      ok = ok && bt_is_err(bech32_decode(&bt_str(&mc), 200), BECH32_ERR_MIXED_CASE, -1) && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &mc, BECH32_ERR_INVALID, -1);
+    }
+  }
+  for i in 0..enc_up_b.len() {
+    let c = enc_up_b[i];
+    if c >= 65u8 && c <= 90u8 {
+      let mut mc = enc_up.to_bytes();
+      mc[i] = c + 32u8;
+      ok = ok && bt_is_err(bech32_decode(&bt_str(&mc), 200), BECH32_ERR_MIXED_CASE, -1) && bt_sdec_err(Bech32Variant::Bech32m, &hrp_up, &mc, BECH32_ERR_INVALID, -1);
+    }
+  }
+  let mut w5 = Vec<u8>::new();
+  w5.push(0u8);
+  let enc_p5 = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &w5.slice(0, 1)).unwrap();
+  let mut w_nz = Vec<u8>::new();
+  w_nz.push(0u8);
+  w_nz.push(1u8);
+  let enc_nz = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &w_nz.slice(0, 2)).unwrap();
+  let mut w_nz1 = Vec<u8>::new();
+  for k in 0..5 {
+    w_nz1.push(if k == 4 { 1u8 } else { 0u8 });
+  }
+  let enc_nz1 = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &w_nz1.slice(0, 5)).unwrap();
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &enc_p5.to_bytes(), BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &enc_nz.to_bytes(), BECH32_ERR_INVALID, -1);
+  ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &enc_nz1.to_bytes(), BECH32_ERR_INVALID, -1);
+
+  // 3 and 6 words leave 7 and 6 pad bits, more than 4. Words [0, 2] and [0, 0, 0, 8] set a pad
+  // bit other than the lowest one. Both decoders refuse all four.
+  let mut pad_cases = Vec<Vec<u8>>::new();
+  let mut three = Vec<u8>::new();
+  let mut six = Vec<u8>::new();
+  for k in 0..6 {
+    if k < 3 {
+      three.push(z as u8);
+    }
+    six.push(z as u8);
+  }
+  pad_cases.push(three);
+  pad_cases.push(six);
+  let mut two_bits = Vec<u8>::new();
+  two_bits.push(0u8);
+  two_bits.push(2u8);
+  pad_cases.push(two_bits);
+  let mut four_bits = Vec<u8>::new();
+  four_bits.push(0u8);
+  four_bits.push(0u8);
+  four_bits.push(0u8);
+  four_bits.push(8u8);
+  pad_cases.push(four_bits);
+  for c in 0..pad_cases.len() {
+    let w = pad_cases.get_ref(c);
+    let enc = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &w.slice(0, w.len())).unwrap();
+    ok = ok && bt_is_err(bech32_words_to_bytes(&w.slice(0, w.len())), BECH32_ERR_BAD_PADDING, -1);
+    ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &enc.to_bytes(), BECH32_ERR_INVALID, -1);
+  }
+
+  let orig = enc_lo_b[4];
+  for b_i in 0..256 {
+    let b = b_i as u8;
+    if b != orig {
+      let mut trial = enc_lo.to_bytes();
+      trial[4] = b;
+      ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &trial, BECH32_ERR_INVALID, -1);
+    }
+  }
+
+  // A byte outside the character set decodes to the word 0, which is the word of 'q'. So when it
+  // takes the place of a 'q', the checksum stays right, and only the character check refuses it.
+  let mut zeros = Vec<u8>::new();
+  for _ in 0..32 {
+    zeros.push(z as u8);
+  }
+  let zero_words = bech32_bytes_to_words(&zeros.slice(0, 32));
+  let enc_zero_b = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &zero_words.slice(0, zero_words.len())).unwrap().to_bytes();
+  ok = ok && enc_zero_b[4] == 113u8 && bt_sdec_ok(Bech32Variant::Bech32, &hrp_lo, &enc_zero_b, &zeros);
+  for b_i in 0..256 {
+    let b = b_i as u8;
+    if b != 113u8 {
+      let mut trial = bech32_encode(Bech32Variant::Bech32, &hrp_lo, &zero_words.slice(0, zero_words.len())).unwrap().to_bytes();
+      trial[4] = b;
+      ok = ok && bt_sdec_err(Bech32Variant::Bech32, &hrp_lo, &trial, BECH32_ERR_INVALID, -1);
+      // The public decoder takes a `String`, so it gets the ASCII bytes only.
+      if b < 128u8 {
+        ok = ok && !bech32_decode(&bt_str(&trial), 200).is_ok();
+      }
+    }
+  }
+  return ok;
+}
+
+fn bt_tally(ok : bool, label : String, num : i32, bucket : i32, total : &mut Tensor<i32, [7]>, right : &mut Tensor<i32, [7]>, failed : &mut i32) -> void {
+  total[bucket] = total[bucket] + 1;
+  if ok {
+    right[bucket] = right[bucket] + 1;
+  } else {
+    println!("FAIL: {} vector {}", label, num);
+    *failed = *failed + 1;
+  }
+}
+
+macro_rules report_check {
+  ($ok : expr , $label : expr , $failed : ident) => {
+    if $ok {
+      println!("PASS: {}", $label);
+    } else {
+      println!("FAIL: {}", $label);
+      $failed = $failed + 1;
+    }
+  };
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let z = if text.len() > 0 { 0 } else { 1 };
+  let mut r = Bech32Records { text : text, at : 0 };
+  let mut failed = 0;
+  let mut total : Tensor<i32, [7]> = Tensor<i32, [7]>::new();
+  let mut right : Tensor<i32, [7]> = Tensor<i32, [7]>::new();
+
+  while !r.at_end() {
+    let kind = r.letter();
+    if kind == BECH32_TEST_HASH || kind == BECH32_TEST_NEWLINE {
+      r.next_line();
+    } else if kind == 86u8 {
+      let src = r.letter();
+      let num = r.number();
+      let var = bt_parse_variant(r.letter());
+      let ml = r.number();
+      let vt = r.bytes();
+      let hrp = r.bytes();
+      let w = r.bytes();
+      let bok = r.number();
+      let wb = r.bytes();
+      r.next_line();
+      bt_tally(check_valid_vector(var, ml, &vt, &hrp, &w, bok, &wb), String::from_literal("valid"), num, if src == 66u8 {
+        0
+      } else {
+        1
+      }, &mut total, &mut right, &mut failed);
+    } else if kind == 73u8 {
+      let src = r.letter();
+      let num = r.number();
+      let ml = r.number();
+      let vt = r.bytes();
+      let et = r.err_tag();
+      let ei = r.number();
+      let sh = r.bytes();
+      let raw = r.bytes();
+      r.next_line();
+      bt_tally(check_invalid_vector(src, ml, &vt, et, ei, &sh, &raw), String::from_literal("invalid"), num, if src == 66u8 {
+        2
+      } else {
+        3
+      }, &mut total, &mut right, &mut failed);
+    } else if kind == 80u8 {
+      let src = r.letter();
+      let num = r.number();
+      let var = bt_parse_variant(r.letter());
+      let vt = r.bytes();
+      let hrp = r.bytes();
+      r.next_line();
+      bt_tally(check_padding_vector(var, &vt, &hrp), String::from_literal("padding"), num, if src == 66u8 {
+        4
+      } else {
+        5
+      }, &mut total, &mut right, &mut failed);
+    } else if kind == 71u8 {
+      let num = r.number();
+      let var = bt_parse_variant(r.letter());
+      let hrp = r.bytes();
+      let data = r.bytes();
+      let enc = r.bytes();
+      r.next_line();
+      bt_tally(check_generated_vector(var, &hrp, &data, &enc), String::from_literal("generated"), num, 6, &mut total, &mut right, &mut failed);
+    } else {
+      r.next_line();
+    }
+  }
+
+  println!("BIP-173 valid checksums: {} vectors, {} right and {} wrong.", total[0], right[0], total[0] - right[0]);
+  println!("BIP-350 valid checksums: {} vectors, {} right and {} wrong.", total[1], right[1], total[1] - right[1]);
+  println!("BIP-173 invalid checksums: {} vectors, {} right and {} wrong.", total[2], right[2], total[2] - right[2]);
+  println!("BIP-350 invalid checksums: {} vectors, {} right and {} wrong.", total[3], right[3], total[3] - right[3]);
+  println!("BIP-173 invalid padding: {} vectors, {} right and {} wrong.", total[4], right[4], total[4] - right[4]);
+  println!("BIP-350 invalid padding: {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
+  println!("Generated age vectors: {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
+  report_check!(check_decode_order_and_limits(z), "decode error check order, boundaries, and max_len", failed);
+  report_check!(check_encode_and_padding_errors(z), "encode and padding error checks", failed);
+  report_check!(check_secret_mutations(z), "secret path mutations, swaps, case flips, and padding", failed);
+  if failed == 0 {
+    println!("every check passed");
+  }
+  return failed;
+}

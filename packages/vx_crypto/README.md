@@ -206,6 +206,21 @@ them, but apps use `ed25519.vx`. `field25519.vx` keeps fiat-crypto's bounds in t
 `fe_carry_mul` and `fe_carry_square` take `FeLoose` and give `Fe`, so a chain of additions that
 fiat's proof does not cover does not compile.
 
+### `vx_crypto::bech32`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `BECH32_MAX_LEN` | `pub const BECH32_MAX_LEN : i32 = 90` | BIP-173 maximum length of a Bech32 or Bech32m string, in bytes |
+| `Bech32Variant` | `pub enum Bech32Variant { Bech32, Bech32m }` | Checksum variant (BIP-173 or BIP-350) |
+| `Bech32Error` | `pub enum Bech32Error { TooLong, TooShort, MixedCase, NoSeparator, EmptyHrp, BadHrpChar(i32), BadChar(i32), BadChecksum, BadWord(i32), BadPadding, Invalid }` | Errors from encoding, decoding, and 5-to-8 bit conversion |
+| `Bech32Decoded` | `pub struct Bech32Decoded { pub hrp : String, pub words : Vec<u8>, pub variant : Bech32Variant }` | Decoded lowercase HRP, payload 5-bit words (without checksum), and detected variant |
+| `bech32_encode` | `pub fn bech32_encode(variant : Bech32Variant, hrp : &String, words : &Slice<u8>) -> Result<String, Bech32Error>` | Encodes `hrp` and 5-bit `words` in the case of `hrp`, with no length limit |
+| `bech32_decode` | `pub fn bech32_decode(text : &String, max_len : i32) -> Result<Bech32Decoded, Bech32Error>` | Decodes Bech32 or Bech32m up to `max_len`, returning lowercase `hrp` and payload words |
+| `bech32_bytes_to_words` | `pub fn bech32_bytes_to_words(bytes : &Slice<u8>) -> Vec<u8>` | Converts 8-bit bytes to 5-bit words with zero pad bits |
+| `bech32_words_to_bytes` | `pub fn bech32_words_to_bytes(words : &Slice<u8>) -> Result<Vec<u8>, Bech32Error>` | Converts 5-bit words to 8-bit bytes, refusing more than 4 pad bits or any non-zero pad bit |
+| `bech32_encode_secret` | `pub fn bech32_encode_secret(variant : Bech32Variant, hrp : &String, data : &Slice<Secret<u8>>) -> Result<SecretBytes, Bech32Error>` | Encodes secret bytes in constant time with no `declassify`, in the case of `hrp` |
+| `bech32_decode_secret` | `pub fn bech32_decode_secret(variant : Bech32Variant, hrp : &String, text : &Slice<Secret<u8>>) -> Result<SecretBytes, Bech32Error>` | Decodes a secret string in constant time for expected `variant` and `hrp` (either case), wiping the output buffer on error |
+
 ## Sealing and opening a message
 
 Give `vxc` the folder of the package with `--package`:
@@ -341,6 +356,10 @@ uses SHA-512 from `vx_pqc`.
     `B`, which is the design of scrypt, and `vxc` rejects an index on a `Secret`. ROMix then passes
     its output `B'` to the final PBKDF2 call as a public salt. `B'` is as sensitive as the
     password, and only the wipes of `blocks` and `new_salt` protect it.
+  - `bech32.vx`: one call in `bech32_decode_secret`, on the final validity `Choice` that combines
+    the HRP, separator, character-set, case, checksum, and padding checks, to return either
+    `Ok(SecretBytes)` or `Err(Bech32Error::Invalid)` after wiping the output buffer.
+    `bech32_encode_secret` calls no `declassify`.
 - **scrypt addressing and memory limit.** Because scrypt indexes memory by data-dependent
   addresses, a co-located process on the same machine can mount a cache attack against it. The
   password and salt only enter constant-time PBKDF2. `SCRYPT_MAX_MEMORY_BYTES` (1 GiB) bounds both

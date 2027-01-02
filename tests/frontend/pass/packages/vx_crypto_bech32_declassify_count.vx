@@ -1,0 +1,16 @@
+// RUN: vxc --audit --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s > %t.audit 2>&1
+// RUN: awk '/\/bech32.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=BECH32
+//
+// Counts `declassify` calls in `packages/vx_crypto/bech32.vx` via `vxc --audit`.
+// Sources: BIP-173 and BIP-350 (bitcoin/bips commit 242abfcffd4c15bba17513ef707931063954bebb,
+// BSD-2-Clause); design follows `vx_crypto_ed25519_declassify_count.vx`.
+//
+// A new `declassify` anywhere on the secret path fails this test even when outputs stay right.
+// A change of the count needs a reason in `packages/vx_crypto/README.md`, which lists each call.
+//
+// BECH32: {{^1$}}
+import vx_crypto::bech32;
+
+fn main() -> i32 {
+  return 0;
+}
