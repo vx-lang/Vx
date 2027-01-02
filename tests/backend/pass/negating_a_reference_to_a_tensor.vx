@@ -1,0 +1,48 @@
+//===- negating_a_reference_to_a_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `-&m` and `!&m` read the tensor `m` and give a new tensor, as `&a + &b` does. `m` keeps its
+// values. So a function can return `-t` or `!t` for a `&Tensor` parameter `t`, and `-&v`
+// negates a broadcast view `v`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}borrow -3 3{{$}}
+// CHECK: {{^}}parameter -3 -4{{$}}
+// CHECK: {{^}}integers -5 -6 -6 5{{$}}
+// CHECK: {{^}}view -2 2{{$}}
+
+fn negate(t : &Tensor<f32, [2, 3]>) -> Tensor<f32, [2, 3]> {
+  return -t;
+}
+
+fn flip(t : &Tensor<i32, [3]>) -> Tensor<i32, [3]> {
+  return !t;
+}
+
+fn main() -> i32 {
+  let m = Tensor<f32, [2, 3]>::fill(3.0);
+  let n = -&m;
+  println!("borrow {} {}", n[1][2], m[1][2]);
+
+  let four = Tensor<f32, [2, 3]>::fill(4.0);
+  let p = negate(&m);
+  let q = negate(&four);
+  println!("parameter {} {}", p[0][0], q[1][1]);
+
+  let bits = Tensor<i32, [3]>::fill(5);
+  let minus = -&bits;
+  let not = !&bits;
+  let flipped = flip(&bits);
+  println!("integers {} {} {} {}", minus[0], not[1], flipped[2], bits[0]);
+
+  let row = Tensor<f32, [4]>::fill(2.0);
+  let v = row.broadcast([3, 4]);
+  let negated = -&v;
+  println!("view {} {}", negated[2][3], v[1][1]);
+  return 0;
+}
