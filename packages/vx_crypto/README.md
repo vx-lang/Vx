@@ -388,7 +388,6 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | RFC 5869, *HMAC-based Extract-and-Expand Key Derivation Function (HKDF)* | May 2010 | IETF Trust | HKDF specification (sections 2.2 and 2.3) and test vectors (Appendix A.1 to A.3) |
 | RFC 8018, *PKCS #5: Password-Based Cryptography Specification Version 2.1* | January 2017 | IETF Trust | PBKDF2 specification (section 5.2) |
 | RFC 7914, *The scrypt Password-Based Key Derivation Function* | August 2016 | IETF Trust | scrypt specification (sections 2 to 6) and test vectors (sections 8 to 12) |
-| `golang.org/x/crypto` (`hkdf`, `scrypt`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design of `HkdfReader` and its limit check, and of the ROMix loops and parameter checks of `scrypt` |
 | RFC 7693, *The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC)* | November 2015 | IETF Trust | BLAKE2b and BLAKE2s specification (sections 2 and 3) and test vectors (Appendices A, B, and E) |
 | BLAKE2X note by Aumasson, Neves, Wilcox-O'Hearn, and Winnerlein | `blake2x.pdf` on blake2.net | Specification only, no text or code copied | BLAKE2Xb and BLAKE2Xs parameter blocks |
 | `golang.org/x/crypto` (`blake2b`, `blake2s`) | `9fdfd382df7f` | BSD-3-Clause (Copyright The Go Authors) | Design reference and parity test vectors for `blake2b` and `blake2s` |
