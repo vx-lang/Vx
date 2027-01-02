@@ -1,0 +1,259 @@
+//===- base64_passes_the_rfc_4648_vectors_and_python_vectors.vx ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Checks std::base64 on the RFC 4648 section 10 vectors and on Python's
+// base64.b64encode vectors for lengths 0..=66, 255, and 256, in all four forms
+// across encode, decode, decode_string, encode_secret, and decode_secret.
+// Sources: RFC 4648 sections 9 and 10; Python 3 base64.b64encode.
+//
+// Python script that generated the expected standard padded strings:
+//   import base64
+//   for n in list(range(67)) + [255, 256]:
+//       data = bytes((k * 167 + n * 29 + 7) % 256 for k in range(n))
+//       print(n, base64.b64encode(data).decode("ascii"))
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: rfc4648 section 10 vectors: 7 passed
+// CHECK: rfc4648 section 9 examples: 3 passed
+// CHECK: python b64encode vectors: 69 passed
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::base64;
+import std::ct_bytes;
+import std::root;
+import std::string;
+import std::vec;
+
+fn to_secret_vec(bytes : &Vec<u8>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(bytes.len());
+  for i in 0..bytes.len() {
+    out.push(secret(bytes[i]));
+  }
+  return out;
+}
+
+fn secret_bytes_eq(sec : &SecretBytes, plain : &Vec<u8>) -> bool {
+  if sec.len() != plain.len() {
+    return false;
+  }
+  for i in 0..sec.len() {
+    if sec[i].declassify() != plain[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn derive_variant(std_padded : &String, url : bool, padded : bool) -> String {
+  let mut out = String::new();
+  for i in 0..std_padded.len() {
+    let mut b = std_padded.byte(i);
+    if !padded && b == 61u8 {
+      continue;
+    }
+    if url {
+      if b == 43u8 {
+        b = 45u8;
+      } else if b == 47u8 {
+        b = 95u8;
+      }
+    }
+    out.push_ascii(b);
+  }
+  return out;
+}
+
+fn check_one_form(codec : Base64, data : &Vec<u8>, expected : &String) -> void {
+  let data_sl = data.slice(0, data.len());
+  assert(codec.encoded_len(data.len()) == expected.len(), "encoded_len mismatch");
+
+  let enc = codec.encode(&data_sl);
+  assert(enc == *expected, "encode mismatch");
+
+  let exp_bytes = expected.to_bytes();
+  let exp_sl = exp_bytes.slice(0, exp_bytes.len());
+  match codec.decode(&exp_sl) {
+    Result<Vec<u8>, Base64Error>::Ok(dec) => {
+      assert(dec == *data, "decode mismatch");
+    }
+    Result<Vec<u8>, Base64Error>::Err(_) => {
+      panic("decode returned error on valid vector");
+    }
+  }
+
+  match codec.decode_string(expected) {
+    Result<Vec<u8>, Base64Error>::Ok(dec) => {
+      assert(dec == *data, "decode_string mismatch");
+    }
+    Result<Vec<u8>, Base64Error>::Err(_) => {
+      panic("decode_string returned error on valid vector");
+    }
+  }
+
+  let sec_in = to_secret_vec(data);
+  let sec_in_sl = sec_in.slice(0, sec_in.len());
+  let sec_enc = codec.encode_secret(&sec_in_sl);
+  assert(secret_bytes_eq(&sec_enc, &exp_bytes), "encode_secret mismatch");
+
+  let sec_txt_sl = sec_enc.slice(0, sec_enc.len());
+  match codec.decode_secret(&sec_txt_sl, data.len()) {
+    Result<SecretBytes, Base64Error>::Ok(sec_dec) => {
+      assert(secret_bytes_eq(&sec_dec, data), "decode_secret mismatch");
+    }
+    Result<SecretBytes, Base64Error>::Err(_) => {
+      panic("decode_secret returned error on valid vector");
+    }
+  }
+}
+
+fn check_all_forms(data : &Vec<u8>, std_padded : &String) -> void {
+  let std_unpad = derive_variant(std_padded, false, false);
+  let url_pad = derive_variant(std_padded, true, true);
+  let url_unpad = derive_variant(std_padded, true, false);
+  check_one_form(Base64::standard(), data, std_padded);
+  check_one_form(Base64::standard_unpadded(), data, &std_unpad);
+  check_one_form(Base64::url(), data, &url_pad);
+  check_one_form(Base64::url_unpadded(), data, &url_unpad);
+}
+
+fn make_python_input(len : i32, zero : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(len);
+  for k in 0..len {
+    let val = (k * 167 + len * 29 + 7 + zero) % 256;
+    out.push(val as u8);
+  }
+  return out;
+}
+
+fn check_rfc_str(plain : String, expected : String, zero : i32) -> i32 {
+  let mut bytes = plain.to_bytes();
+  if zero != 0 {
+    bytes.push(0u8);
+  }
+  check_all_forms(&bytes, &expected);
+  return 1;
+}
+
+fn check_python_vec(len : i32, expected : String, zero : i32) -> i32 {
+  let data = make_python_input(len, zero);
+  check_all_forms(&data, &expected);
+  return 1;
+}
+
+fn run(n : i32) -> void {
+  let z = if n < 0 { 1 } else { 0 };
+
+  // parity: rfc4648:section-10
+  let mut rfc_ok = 0;
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal(""), String::from_literal(""), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("f"), String::from_literal("Zg=="), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("fo"), String::from_literal("Zm8="), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("foo"), String::from_literal("Zm9v"), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("foob"), String::from_literal("Zm9vYg=="), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("fooba"), String::from_literal("Zm9vYmE="), z);
+  rfc_ok = rfc_ok + check_rfc_str(String::from_literal("foobar"), String::from_literal("Zm9vYmFy"), z);
+  println!("rfc4648 section 10 vectors: {} passed", rfc_ok);
+
+  // RFC 4648 section 9 examples: 0x14fb9c03d97e, 0x14fb9c03d9, 0x14fb9c03.
+  let mut ex_ok = 0;
+  let mut ex6 = Vec<u8>::new();
+  ex6.push((0x14 + z) as u8);
+  ex6.push(0xfbu8);
+  ex6.push(0x9cu8);
+  ex6.push(0x03u8);
+  ex6.push(0xd9u8);
+  ex6.push(0x7eu8);
+  check_all_forms(&ex6, &String::from_literal("FPucA9l+"));
+  ex_ok = ex_ok + 1;
+  ex6.truncate(5);
+  check_all_forms(&ex6, &String::from_literal("FPucA9k="));
+  ex_ok = ex_ok + 1;
+  ex6.truncate(4);
+  check_all_forms(&ex6, &String::from_literal("FPucAw=="));
+  ex_ok = ex_ok + 1;
+  println!("rfc4648 section 9 examples: {} passed", ex_ok);
+
+  // parity: python:base64/b64encode
+  let mut py_ok = 0;
+  py_ok = py_ok + check_python_vec(0, String::from_literal(""), z);
+  py_ok = py_ok + check_python_vec(1, String::from_literal("JA=="), z);
+  py_ok = py_ok + check_python_vec(2, String::from_literal("Qeg="), z);
+  py_ok = py_ok + check_python_vec(3, String::from_literal("XgWs"), z);
+  py_ok = py_ok + check_python_vec(4, String::from_literal("eyLJcA=="), z);
+  py_ok = py_ok + check_python_vec(5, String::from_literal("mD/mjTQ="), z);
+  py_ok = py_ok + check_python_vec(6, String::from_literal("tVwDqlH4"), z);
+  py_ok = py_ok + check_python_vec(7, String::from_literal("0nkgx24VvA=="), z);
+  py_ok = py_ok + check_python_vec(8, String::from_literal("75Y95Isy2YA="), z);
+  py_ok = py_ok + check_python_vec(9, String::from_literal("DLNaAahP9p1E"), z);
+  py_ok = py_ok + check_python_vec(10, String::from_literal("KdB3HsVsE7phCA=="), z);
+  py_ok = py_ok + check_python_vec(11, String::from_literal("Ru2UO+KJMNd+Jcw="), z);
+  py_ok = py_ok + check_python_vec(12, String::from_literal("YwqxWP+mTfSbQumQ"), z);
+  py_ok = py_ok + check_python_vec(13, String::from_literal("gCfOdRzDahG4XwatVA=="), z);
+  py_ok = py_ok + check_python_vec(14, String::from_literal("nUTrkjnghy7VfCPKcRg="), z);
+  py_ok = py_ok + check_python_vec(15, String::from_literal("umEIr1b9pEvymUDnjjXc"), z);
+  py_ok = py_ok + check_python_vec(16, String::from_literal("134lzHMawWgPtl0Eq1L5oA=="), z);
+  py_ok = py_ok + check_python_vec(17, String::from_literal("9JtC6ZA33oUs03ohyG8WvWQ="), z);
+  py_ok = py_ok + check_python_vec(18, String::from_literal("EbhfBq1U+6JJ8Jc+5Ywz2oEo"), z);
+  py_ok = py_ok + check_python_vec(19, String::from_literal("LtV8I8pxGL9mDbRbAqlQ955F7A=="), z);
+  py_ok = py_ok + check_python_vec(20, String::from_literal("S/KZQOeONdyDKtF4H8ZtFLtiCbA="), z);
+  py_ok = py_ok + check_python_vec(21, String::from_literal("aA+2XQSrUvmgR+6VPOOKMdh/Js10"), z);
+  py_ok = py_ok + check_python_vec(22, String::from_literal("hSzTeiHIbxa9ZAuyWQCnTvWcQ+qROA=="), z);
+  py_ok = py_ok + check_python_vec(23, String::from_literal("oknwlz7ljDPagSjPdh3EaxK5YAeuVfw="), z);
+  py_ok = py_ok + check_python_vec(24, String::from_literal("v2YNtFsCqVD3nkXskzrhiC/WfSTLchnA"), z);
+  py_ok = py_ok + check_python_vec(25, String::from_literal("3IMq0Xgfxm0Uu2IJsFf+pUzzmkHojzbdhA=="), z);
+  py_ok = py_ok + check_python_vec(26, String::from_literal("+aBH7pU844ox2H8mzXQbwmkQt14FrFP6oUg="), z);
+  py_ok = py_ok + check_python_vec(27, String::from_literal("Fr1kC7JZAKdO9ZxD6pE434Yt1HsiyXAXvmUM"), z);
+  py_ok = py_ok + check_python_vec(28, String::from_literal("M9qBKM92HcRrErlgB65V/KNK8Zg/5o0024Ip0A=="), z);
+  py_ok = py_ok + check_python_vec(29, String::from_literal("UPeeReyTOuGIL9Z9JMtyGcBnDrVcA6pR+J9G7ZQ="), z);
+  py_ok = py_ok + check_python_vec(30, String::from_literal("bRS7YgmwV/6lTPOaQeiPNt2EK9J5IMduFbxjCrFY"), z);
+  py_ok = py_ok + check_python_vec(31, String::from_literal("ijHYfybNdBvCaRC3XgWsU/qhSO+WPeSLMtmAJ851HA=="), z);
+  py_ok = py_ok + check_python_vec(32, String::from_literal("p071nEPqkTjfhi3UeyLJcBe+ZQyzWgGoT/adROuSOeA="), z);
+  py_ok = py_ok + check_python_vec(33, String::from_literal("xGsSuWAHrlX8o0rxmD/mjTTbginQdx7FbBO6YQivVv2k"), z);
+  py_ok = py_ok + check_python_vec(34, String::from_literal("4Ygv1n0ky3IZwGcOtVwDqlH4n0btlDviiTDXfiXMcxrBaA=="), z);
+  py_ok = py_ok + check_python_vec(35, String::from_literal("/qVM85pB6I823YQr0nkgx24VvGMKsVj/pk30m0LpkDfehSw="), z);
+  py_ok = py_ok + check_python_vec(36, String::from_literal("G8JpELdeBaxT+qFI75Y95Isy2YAnznUcw2oRuF8GrVT7oknw"), z);
+  py_ok = py_ok + check_python_vec(37, String::from_literal("ON+GLdR7IslwF75lDLNaAahP9p1E65I54Icu1XwjynEYv2YNtA=="), z);
+  py_ok = py_ok + check_python_vec(38, String::from_literal("VfyjSvGYP+aNNNuCKdB3HsVsE7phCK9W/aRL8plA54413IMq0Xg="), z);
+  py_ok = py_ok + check_python_vec(39, String::from_literal("chnAZw61XAOqUfifRu2UO+KJMNd+JcxzGsFoD7ZdBKtS+aBH7pU8"), z);
+  py_ok = py_ok + check_python_vec(40, String::from_literal("jzbdhCvSeSDHbhW8YwqxWP+mTfSbQumQN96FLNN6IchvFr1kC7JZAA=="), z);
+  py_ok = py_ok + check_python_vec(41, String::from_literal("rFP6oUjvlj3kizLZgCfOdRzDahG4XwatVPuiSfCXPuWMM9qBKM92HcQ="), z);
+  py_ok = py_ok + check_python_vec(42, String::from_literal("yXAXvmUMs1oBqE/2nUTrkjnghy7VfCPKcRi/Zg20WwKpUPeeReyTOuGI"), z);
+  py_ok = py_ok + check_python_vec(43, String::from_literal("5o0024Ip0HcexWwTumEIr1b9pEvymUDnjjXcgyrReB/GbRS7YgmwV/6lTA=="), z);
+  py_ok = py_ok + check_python_vec(44, String::from_literal("A6pR+J9G7ZQ74okw134lzHMawWgPtl0Eq1L5oEfulTzjijHYfybNdBvCaRA="), z);
+  py_ok = py_ok + check_python_vec(45, String::from_literal("IMduFbxjCrFY/6ZN9JtC6ZA33oUs03ohyG8WvWQLslkAp071nEPqkTjfhi3U"), z);
+  py_ok = py_ok + check_python_vec(46, String::from_literal("PeSLMtmAJ851HMNqEbhfBq1U+6JJ8Jc+5Ywz2oEoz3YdxGsSuWAHrlX8o0rxmA=="), z);
+  py_ok = py_ok + check_python_vec(47, String::from_literal("WgGoT/adROuSOeCHLtV8I8pxGL9mDbRbAqlQ955F7JM64Ygv1n0ky3IZwGcOtVw="), z);
+  py_ok = py_ok + check_python_vec(48, String::from_literal("dx7FbBO6YQivVv2kS/KZQOeONdyDKtF4H8ZtFLtiCbBX/qVM85pB6I823YQr0nkg"), z);
+  py_ok = py_ok + check_python_vec(49, String::from_literal("lDviiTDXfiXMcxrBaA+2XQSrUvmgR+6VPOOKMdh/Js10G8JpELdeBaxT+qFI75Y95A=="), z);
+  py_ok = py_ok + check_python_vec(50, String::from_literal("sVj/pk30m0LpkDfehSzTeiHIbxa9ZAuyWQCnTvWcQ+qRON+GLdR7IslwF75lDLNaAag="), z);
+  py_ok = py_ok + check_python_vec(51, String::from_literal("znUcw2oRuF8GrVT7oknwlz7ljDPagSjPdh3EaxK5YAeuVfyjSvGYP+aNNNuCKdB3HsVs"), z);
+  py_ok = py_ok + check_python_vec(52, String::from_literal("65I54Icu1XwjynEYv2YNtFsCqVD3nkXskzrhiC/WfSTLchnAZw61XAOqUfifRu2UO+KJMA=="), z);
+  py_ok = py_ok + check_python_vec(53, String::from_literal("CK9W/aRL8plA54413IMq0Xgfxm0Uu2IJsFf+pUzzmkHojzbdhCvSeSDHbhW8YwqxWP+mTfQ="), z);
+  py_ok = py_ok + check_python_vec(54, String::from_literal("JcxzGsFoD7ZdBKtS+aBH7pU844ox2H8mzXQbwmkQt14FrFP6oUjvlj3kizLZgCfOdRzDahG4"), z);
+  py_ok = py_ok + check_python_vec(55, String::from_literal("QumQN96FLNN6IchvFr1kC7JZAKdO9ZxD6pE434Yt1HsiyXAXvmUMs1oBqE/2nUTrkjnghy7VfA=="), z);
+  py_ok = py_ok + check_python_vec(56, String::from_literal("XwatVPuiSfCXPuWMM9qBKM92HcRrErlgB65V/KNK8Zg/5o0024Ip0HcexWwTumEIr1b9pEvymUA="), z);
+  py_ok = py_ok + check_python_vec(57, String::from_literal("fCPKcRi/Zg20WwKpUPeeReyTOuGIL9Z9JMtyGcBnDrVcA6pR+J9G7ZQ74okw134lzHMawWgPtl0E"), z);
+  py_ok = py_ok + check_python_vec(58, String::from_literal("mUDnjjXcgyrReB/GbRS7YgmwV/6lTPOaQeiPNt2EK9J5IMduFbxjCrFY/6ZN9JtC6ZA33oUs03ohyA=="), z);
+  py_ok = py_ok + check_python_vec(59, String::from_literal("tl0Eq1L5oEfulTzjijHYfybNdBvCaRC3XgWsU/qhSO+WPeSLMtmAJ851HMNqEbhfBq1U+6JJ8Jc+5Yw="), z);
+  py_ok = py_ok + check_python_vec(60, String::from_literal("03ohyG8WvWQLslkAp071nEPqkTjfhi3UeyLJcBe+ZQyzWgGoT/adROuSOeCHLtV8I8pxGL9mDbRbAqlQ"), z);
+  py_ok = py_ok + check_python_vec(61, String::from_literal("8Jc+5Ywz2oEoz3YdxGsSuWAHrlX8o0rxmD/mjTTbginQdx7FbBO6YQivVv2kS/KZQOeONdyDKtF4H8ZtFA=="), z);
+  py_ok = py_ok + check_python_vec(62, String::from_literal("DbRbAqlQ955F7JM64Ygv1n0ky3IZwGcOtVwDqlH4n0btlDviiTDXfiXMcxrBaA+2XQSrUvmgR+6VPOOKMdg="), z);
+  py_ok = py_ok + check_python_vec(63, String::from_literal("KtF4H8ZtFLtiCbBX/qVM85pB6I823YQr0nkgx24VvGMKsVj/pk30m0LpkDfehSzTeiHIbxa9ZAuyWQCnTvWc"), z);
+  py_ok = py_ok + check_python_vec(64, String::from_literal("R+6VPOOKMdh/Js10G8JpELdeBaxT+qFI75Y95Isy2YAnznUcw2oRuF8GrVT7oknwlz7ljDPagSjPdh3EaxK5YA=="), z);
+  py_ok = py_ok + check_python_vec(65, String::from_literal("ZAuyWQCnTvWcQ+qRON+GLdR7IslwF75lDLNaAahP9p1E65I54Icu1XwjynEYv2YNtFsCqVD3nkXskzrhiC/WfSQ="), z);
+  py_ok = py_ok + check_python_vec(66, String::from_literal("gSjPdh3EaxK5YAeuVfyjSvGYP+aNNNuCKdB3HsVsE7phCK9W/aRL8plA54413IMq0Xgfxm0Uu2IJsFf+pUzzmkHo"), z);
+  py_ok = py_ok + check_python_vec(255, String::from_literal("6pE434Yt1HsiyXAXvmUMs1oBqE/2nUTrkjnghy7VfCPKcRi/Zg20WwKpUPeeReyTOuGIL9Z9JMtyGcBnDrVcA6pR+J9G7ZQ74okw134lzHMawWgPtl0Eq1L5oEfulTzjijHYfybNdBvCaRC3XgWsU/qhSO+WPeSLMtmAJ851HMNqEbhfBq1U+6JJ8Jc+5Ywz2oEoz3YdxGsSuWAHrlX8o0rxmD/mjTTbginQdx7FbBO6YQivVv2kS/KZQOeONdyDKtF4H8ZtFLtiCbBX/qVM85pB6I823YQr0nkgx24VvGMKsVj/pk30m0LpkDfehSzTeiHIbxa9ZAuyWQCnTvWc"), z);
+  py_ok = py_ok + check_python_vec(256, String::from_literal("B65V/KNK8Zg/5o0024Ip0HcexWwTumEIr1b9pEvymUDnjjXcgyrReB/GbRS7YgmwV/6lTPOaQeiPNt2EK9J5IMduFbxjCrFY/6ZN9JtC6ZA33oUs03ohyG8WvWQLslkAp071nEPqkTjfhi3UeyLJcBe+ZQyzWgGoT/adROuSOeCHLtV8I8pxGL9mDbRbAqlQ955F7JM64Ygv1n0ky3IZwGcOtVwDqlH4n0btlDviiTDXfiXMcxrBaA+2XQSrUvmgR+6VPOOKMdh/Js10G8JpELdeBaxT+qFI75Y95Isy2YAnznUcw2oRuF8GrVT7oknwlz7ljDPagSjPdh3EaxK5YA=="), z);
+  println!("python b64encode vectors: {} passed", py_ok);
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  run(args.len());
+  return 0;
+}
