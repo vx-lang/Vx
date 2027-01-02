@@ -5504,6 +5504,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         gen.expected_type = outer_expected;
         let (mut match_val, mut match_ty, block) = scrutinee?;
         let mut matched_reference = None;
+        // The reference itself, when the scrutinee is one. A name arm gets it.
+        let mut scrutinee_address = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
@@ -5515,6 +5517,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                 if self.binds_references {
                     matched_reference = Some((match_val, subject_ty.clone()));
                 }
+                scrutinee_address = Some(match_val);
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5611,6 +5614,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_address,
             scrutinee_ty.as_ref(),
             block,
             merge_block,

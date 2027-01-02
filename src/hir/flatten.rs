@@ -3751,14 +3751,19 @@ impl<'r> Lowerer<'r> {
             return self.lower_data_match(m, deref_to_pointee(&enum_ty), result);
         }
         let mut subj = self.lower_expr(&m.expr)?;
+        let subject_ty = self.infer_ast_type(&m.expr);
         // A reference to an enum with no payloads (`match self` with `self : &Op`) points to its
         // `i32` tag. Load the tag, as `*self` would.
         let through_a_reference = matches!(
-            self.infer_ast_type(&m.expr),
+            subject_ty,
             Some(Type::Borrow { ref inner, .. } | Type::Ref(ref inner, _) | Type::Pointer(ref inner, ..))
                 if matches!(lowered_ty(inner, self.registry), Some(LoweredTy::Scalar(ElementType::I32)))
         );
-        if matches!(subj.ty, LoweredTy::Ptr) && through_a_reference {
+        let loads_the_tag = matches!(subj.ty, LoweredTy::Ptr) && through_a_reference;
+        // The type of the subject that a name arm binds, so that `p.y` in the arm finds `p`'s
+        // struct. A loaded tag is not the reference any more.
+        let name_ty = if loads_the_tag { None } else { subject_ty };
+        if loads_the_tag {
             let zero =
                 self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0);
             subj = self.emit_typed(
@@ -3892,7 +3897,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // An identifier arm is the default with the subject bound under the name.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, None);
+                    let local = self.declare(name, *local, name_ty.clone());
                     self.scope.insert(local, Binding::Reg(subj.clone()));
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
@@ -4186,16 +4191,29 @@ impl<'r> Lowerer<'r> {
                     break;
                 }
                 // The default with the subject under the name. The checker writes one for a `_`
-                // that must drop the payloads that the other arms did not take.
+                // that must drop the payloads that the other arms did not take. Through a
+                // reference, the name is the reference, as in Rust: `slot` is its pointer.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, Some(enum_ty.clone()));
-                    self.scope.insert(
-                        local,
-                        Binding::Slot {
-                            reg: slot,
-                            ty: LoweredTy::Aggregate(gid),
-                        },
-                    );
+                    match self.infer_ast_type(&m.expr) {
+                        Some(reference @ Type::Borrow { .. }) => {
+                            let local = self.declare(name, *local, Some(reference));
+                            let pointer = Val {
+                                reg: slot,
+                                ty: LoweredTy::Ptr,
+                            };
+                            self.scope.insert(local, Binding::Reg(pointer));
+                        }
+                        _ => {
+                            let local = self.declare(name, *local, Some(enum_ty.clone()));
+                            self.scope.insert(
+                                local,
+                                Binding::Slot {
+                                    reg: slot,
+                                    ty: LoweredTy::Aggregate(gid),
+                                },
+                            );
+                        }
+                    }
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
                         self.emit_effect(Opcode::Br, Register(0), Register(0), merge as u64);

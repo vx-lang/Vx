@@ -1,0 +1,110 @@
+//===- a_name_arm_of_a_match_on_a_reference_is_the_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` on a reference with a name arm, such as `p => ..`, gives the name the reference, as in
+// Rust. The arm can give it back, read a field through it, pass it to a function that takes a
+// reference, and write through it when it is a `&mut`. The AST code generator gave the name the
+// value that the reference points at, so `first` did not compile and `set` would change a copy.
+// The default code generator refused the field read and the write, and for `describe` it made
+// MLIR that does not parse. A name arm of a `match` on a value still gets the value.
+// `VX_NO_AST_FALLBACK=1` makes a refusal of the default code generator an error.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}first 2.5{{$}}
+// CHECK-NEXT: {{^}}field 3.5{{$}}
+// CHECK-NEXT: {{^}}other 9{{$}}
+// CHECK-NEXT: {{^}}other value 4{{$}}
+// CHECK-NEXT: {{^}}set 7.5{{$}}
+// CHECK-NEXT: {{^}}by value 8{{$}}
+
+struct Big {
+  y : f64,
+}
+
+enum Shape {
+  Circle(f64),
+  Square(f64),
+}
+
+fn first(k : &Big) -> f64 {
+  let s = match k {
+    p => {
+      p
+    }
+  };
+  return s.y;
+}
+
+fn field_in_arm(k : &Big) -> f64 {
+  return match k {
+    p => {
+      p.y + 1.0
+    }
+  };
+}
+
+fn area(s : &Shape) -> f64 {
+  match s {
+    Shape::Circle(r) => {
+      return 3.0 * r * r;
+    }
+    Shape::Square(a) => {
+      return a * a;
+    }
+  }
+}
+
+fn describe(s : &Shape) -> f64 {
+  return match s {
+    Shape::Circle(_) => {
+      0.0
+    }
+    other => {
+      area(other)
+    }
+  };
+}
+
+fn describe_value(s : Shape) -> f64 {
+  return match s {
+    Shape::Circle(_) => {
+      0.0
+    }
+    other => {
+      area(&other)
+    }
+  };
+}
+
+fn set(k : &mut Big) -> void {
+  match k {
+    p => {
+      p.y = 7.5;
+    }
+  }
+}
+
+fn by_value(b : Big) -> f64 {
+  return match b {
+    p => {
+      p.y * 2.0
+    }
+  };
+}
+
+fn main() -> i32 {
+  let mut b = Big { y: 2.5 };
+  println!("first {}", first(&b));
+  println!("field {}", field_in_arm(&b));
+  println!("other {}", describe(&Shape::Square(3.0)));
+  println!("other value {}", describe_value(Shape::Square(2.0)));
+  set(&mut b);
+  println!("set {}", b.y);
+  println!("by value {}", by_value(Big { y: 4.0 }));
+  return 0;
+}
