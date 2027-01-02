@@ -1,0 +1,492 @@
+//===- census_matmul.vx - the bits of the tile matmuls on a chip -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A kernel computes `acc + a @ b` for 64 tiles, with a 32 x 64 tile `a`, a 64 x 16 tile `b` and
+// f32 sums, in the code of a subgroup. On an NVIDIA GPU from sm_80, the matmuls of bf16 and f16
+// tiles run on the tensor cores (`mma.sync`), and from sm_89 those of fp8 tiles too. The host
+// computes each sum as the CPU copy does: the products in the order of k from 0, and then `acc`.
+// Each product is exact in f32, so the order of the adds alone decides the bits.
+//
+// The inputs are f32 values that the host rounds to the type of the tile first, so the
+// conversion in the kernel is exact. There are 5 pairs of tile types and 6 families of inputs.
+// Each pair and family prints `matmul <types> <family> hash <h> differ <n> nan_payload <p>
+// ulp <u>`, with the same meaning as the lines of census_f32.vx, over its 32768 sums. Up to 4
+// lines `differ ...` before it give the tile, row, column and the bits of differing sums.
+import core::convert;
+import core::num;
+import std::root;
+import std::string;
+
+const TILES : i32 = 64;
+const K : i32 = 64;
+const TYPES : i32 = 5;
+const FAMILIES : i32 = 6;
+const SHOWN : i32 = 4;
+
+fn types_name(ty : i32) -> *const i8 {
+  if ty == 0 {
+    return "bf16";
+  }
+  if ty == 1 {
+    return "f16";
+  }
+  if ty == 2 {
+    return "f8e4m3";
+  }
+  if ty == 3 {
+    return "f8e5m2";
+  }
+  return "f8e4m3_f16";
+}
+
+fn family_name(f : i32) -> *const i8 {
+  if f == 0 {
+    return "uniform";
+  }
+  if f == 1 {
+    return "wide";
+  }
+  if f == 2 {
+    return "large_acc";
+  }
+  if f == 3 {
+    return "cancel";
+  }
+  if f == 4 {
+    return "inf_nan";
+  }
+  return "subnormal";
+}
+
+// `x` rounded to the type of tile `a` (which is 0) or `b` (which is 1) of pair `ty`.
+fn round_to(ty : i32, which : i32, x : f32) -> f32 {
+  if ty == 0 {
+    return (x as bf16) as f32;
+  }
+  if ty == 1 || (ty == 4 && which == 1) {
+    return (x as f16) as f32;
+  }
+  if ty == 3 {
+    return (x as f8e5m2) as f32;
+  }
+  return (x as f8e4m3) as f32;
+}
+
+// The largest power of 2 that the family `wide` uses for a tile element of pair `ty`.
+fn wide_exponent(ty : i32) -> i32 {
+  if ty == 0 {
+    return 20;
+  }
+  if ty == 1 || ty == 3 {
+    return 6;
+  }
+  return 3;
+}
+
+fn power_of_two(e : i32) -> f32 {
+  let mut v : f32 = 1.0;
+  let mut i = 0;
+  while i < e {
+    v = v * 2.0;
+    i = i + 1;
+  }
+  while i > e {
+    v = v / 2.0;
+    i = i - 1;
+  }
+  return v;
+}
+
+// A generator of pseudo-random numbers (the LCG of Knuth's MMIX), so that every run gets the
+// same inputs.
+struct Random {
+  state : u64,
+}
+
+impl Random {
+  fn next(self : &mut Random) -> u64 {
+    self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64;
+    return self.state >> 33u64;
+  }
+
+  // A number from -1 to 1, with 24 random bits.
+  fn unit(self : &mut Random) -> f32 {
+    return ((self.next() >> 7u64) as f32) / 8388608.0 - 1.0;
+  }
+
+  // A number from 0 to n - 1.
+  fn below(self : &mut Random, n : i32) -> i32 {
+    return (self.next() % (n as u64)) as i32;
+  }
+
+  // A random sign times 2^e times a number from 1 to 2, for e from `low` to `high`.
+  fn scaled(self : &mut Random, low : i32, high : i32) -> f32 {
+    let e = low + self.below(high - low + 1);
+    let m = 1.5 + 0.5 * self.unit();
+    let v = m * power_of_two(e);
+    if self.below(2) == 0 {
+      return v;
+    }
+    return 0.0 - v;
+  }
+}
+
+// A value of family `f`, before the rounding to the type. `which` is 0 for `a`, 1 for `b` and 2
+// for `acc`.
+fn family_value(f : i32, ty : i32, which : i32, r : &mut Random) -> f32 {
+  if f == 1 {
+    let e = wide_exponent(ty);
+    if which == 2 {
+      return r.scaled(0 - 2 * e, 2 * e);
+    }
+    return r.scaled(0 - e, e);
+  }
+  if f == 2 {
+    if which == 2 {
+      return r.scaled(10, 14);
+    }
+    return r.unit();
+  }
+  if f == 4 {
+    let pick = r.below(4096);
+    if pick == 0 {
+      return 1.0 / 0.0;
+    }
+    if pick == 1 {
+      return -1.0 / 0.0;
+    }
+    if pick == 2 {
+      return 0.0 / 0.0;
+    }
+    return r.unit();
+  }
+  if f == 5 {
+    if which == 2 {
+      // f32 subnormals, from 2^-149 up.
+      return r.scaled(-149, -127);
+    }
+    if ty == 0 {
+      // Products from 2^-150 to 2^-120: many are f32 subnormals.
+      return r.scaled(-75, -61);
+    }
+    // The smallest values of the type.
+    return r.scaled(-24, -14);
+  }
+  return r.unit();
+}
+
+// Fills the inputs of pair `ty` and family `f`. In the family `cancel`, each odd k repeats the
+// `a` of k - 1 and negates its `b`, so the products cancel in pairs and each exact sum is `acc`,
+// which is +0 or -0.
+fn fill(ty : i32, f : i32, a : &mut Tensor<f32, [64, 32, 64]>, b : &mut Tensor<f32, [64, 64, 16]>, c : &mut Tensor<f32, [64, 32, 16]>) -> void {
+  let mut r = Random {
+    state : u64::from(ty as u32) * 1000003u64 + u64::from(f as u32) * 7919u64 + 1u64,
+  };
+  for t in 0..TILES {
+    for i in 0..32 {
+      for k in 0..K {
+        a[t][i][k] = round_to(ty, 0, family_value(f, ty, 0, &mut r));
+        if f == 3 && k % 2 == 1 {
+          a[t][i][k] = a[t][i][k - 1];
+        }
+      }
+    }
+    for k in 0..K {
+      for j in 0..16 {
+        b[t][k][j] = round_to(ty, 1, family_value(f, ty, 1, &mut r));
+        if f == 3 && k % 2 == 1 {
+          b[t][k][j] = 0.0 - b[t][k - 1][j];
+        }
+      }
+    }
+    for i in 0..32 {
+      for j in 0..16 {
+        c[t][i][j] = family_value(f, ty, 2, &mut r);
+        if f == 3 {
+          c[t][i][j] = 0.0;
+          if (i + j) % 2 == 1 {
+            c[t][i][j] = -0.0;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn mm_bf16(out : &mut Tensor<f32, [64, 32, 16], Memory::HBM>, a : &Tensor<f32, [64, 32, 64], Memory::HBM>, b : &Tensor<f32, [64, 64, 16], Memory::HBM>, c : &Tensor<f32, [64, 32, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..32 across blocks {
+      let mut sa = unsafe {
+        Tensor<bf16, [2, 32, 64], Memory::SMEM>::uninit()
+      };
+      let mut sb = unsafe {
+        Tensor<bf16, [2, 64, 16], Memory::SMEM>::uninit()
+      };
+      let mut acc = unsafe {
+        Tensor<f32, [2, 32, 16], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          for k in 0..64 {
+            sa[w][i][k] = a[blk * 2 + w][i][k] as bf16;
+          }
+          for j in 0..16 {
+            sb[w][i][j] = b[blk * 2 + w][i][j] as bf16;
+            sb[w][i + 32][j] = b[blk * 2 + w][i + 32][j] as bf16;
+            acc[w][i][j] = c[blk * 2 + w][i][j];
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        for i in 0..32 across lanes {
+          for j in 0..16 {
+            out[blk * 2 + w][i][j] = acc[w][i][j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn mm_f16(out : &mut Tensor<f32, [64, 32, 16], Memory::HBM>, a : &Tensor<f32, [64, 32, 64], Memory::HBM>, b : &Tensor<f32, [64, 64, 16], Memory::HBM>, c : &Tensor<f32, [64, 32, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..32 across blocks {
+      let mut sa = unsafe { Tensor<f16, [2, 32, 64], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [2, 64, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe {
+        Tensor<f32, [2, 32, 16], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          for k in 0..64 {
+            sa[w][i][k] = a[blk * 2 + w][i][k] as f16;
+          }
+          for j in 0..16 {
+            sb[w][i][j] = b[blk * 2 + w][i][j] as f16;
+            sb[w][i + 32][j] = b[blk * 2 + w][i + 32][j] as f16;
+            acc[w][i][j] = c[blk * 2 + w][i][j];
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        for i in 0..32 across lanes {
+          for j in 0..16 {
+            out[blk * 2 + w][i][j] = acc[w][i][j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn mm_e4m3(out : &mut Tensor<f32, [64, 32, 16], Memory::HBM>, a : &Tensor<f32, [64, 32, 64], Memory::HBM>, b : &Tensor<f32, [64, 64, 16], Memory::HBM>, c : &Tensor<f32, [64, 32, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..32 across blocks {
+      let mut sa = unsafe {
+        Tensor<f8e4m3, [2, 32, 64], Memory::SMEM>::uninit()
+      };
+      let mut sb = unsafe {
+        Tensor<f8e4m3, [2, 64, 16], Memory::SMEM>::uninit()
+      };
+      let mut acc = unsafe {
+        Tensor<f32, [2, 32, 16], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          for k in 0..64 {
+            sa[w][i][k] = a[blk * 2 + w][i][k] as f8e4m3;
+          }
+          for j in 0..16 {
+            sb[w][i][j] = b[blk * 2 + w][i][j] as f8e4m3;
+            sb[w][i + 32][j] = b[blk * 2 + w][i + 32][j] as f8e4m3;
+            acc[w][i][j] = c[blk * 2 + w][i][j];
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        for i in 0..32 across lanes {
+          for j in 0..16 {
+            out[blk * 2 + w][i][j] = acc[w][i][j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn mm_e5m2(out : &mut Tensor<f32, [64, 32, 16], Memory::HBM>, a : &Tensor<f32, [64, 32, 64], Memory::HBM>, b : &Tensor<f32, [64, 64, 16], Memory::HBM>, c : &Tensor<f32, [64, 32, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..32 across blocks {
+      let mut sa = unsafe {
+        Tensor<f8e5m2, [2, 32, 64], Memory::SMEM>::uninit()
+      };
+      let mut sb = unsafe {
+        Tensor<f8e5m2, [2, 64, 16], Memory::SMEM>::uninit()
+      };
+      let mut acc = unsafe {
+        Tensor<f32, [2, 32, 16], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          for k in 0..64 {
+            sa[w][i][k] = a[blk * 2 + w][i][k] as f8e5m2;
+          }
+          for j in 0..16 {
+            sb[w][i][j] = b[blk * 2 + w][i][j] as f8e5m2;
+            sb[w][i + 32][j] = b[blk * 2 + w][i + 32][j] as f8e5m2;
+            acc[w][i][j] = c[blk * 2 + w][i][j];
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        for i in 0..32 across lanes {
+          for j in 0..16 {
+            out[blk * 2 + w][i][j] = acc[w][i][j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub fn mm_e4m3_f16(out : &mut Tensor<f32, [64, 32, 16], Memory::HBM>, a : &Tensor<f32, [64, 32, 64], Memory::HBM>, b : &Tensor<f32, [64, 64, 16], Memory::HBM>, c : &Tensor<f32, [64, 32, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..32 across blocks {
+      let mut sa = unsafe {
+        Tensor<f8e4m3, [2, 32, 64], Memory::SMEM>::uninit()
+      };
+      let mut sb = unsafe { Tensor<f16, [2, 64, 16], Memory::SMEM>::uninit() };
+      let mut acc = unsafe {
+        Tensor<f32, [2, 32, 16], Memory::SMEM>::uninit()
+      };
+      for w in 0..2 across subgroups {
+        for i in 0..32 across lanes {
+          for k in 0..64 {
+            sa[w][i][k] = a[blk * 2 + w][i][k] as f8e4m3;
+          }
+          for j in 0..16 {
+            sb[w][i][j] = b[blk * 2 + w][i][j] as f16;
+            sb[w][i + 32][j] = b[blk * 2 + w][i + 32][j] as f16;
+            acc[w][i][j] = c[blk * 2 + w][i][j];
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        for i in 0..32 across lanes {
+          for j in 0..16 {
+            out[blk * 2 + w][i][j] = acc[w][i][j];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+// The `digits` lowest hex digits of `v`, most significant first.
+fn hex(v : u64, digits : i32) -> String {
+  let mut s = String::new();
+  let mut k = digits - 1;
+  while k >= 0 {
+    let d = ((v >> ((k * 4) as u64)) & 15u64) as u8;
+    if d < 10u8 {
+      s.push_ascii(48u8 + d);
+    } else {
+      s.push_ascii(87u8 + d);
+    }
+    k = k - 1;
+  }
+  return s;
+}
+
+// The bits as a signed integer in the order of the values, as in census_f32.vx.
+fn ordered(bits : u32) -> i64 {
+  let magnitude = i64::from(bits & 2147483647u32);
+  if (bits >> 31u32) == 1u32 {
+    return 0i64 - magnitude;
+  }
+  return magnitude;
+}
+
+fn is_nan_bits(bits : u32) -> bool {
+  return (bits & 2147483647u32) > 2139095040u32;
+}
+
+// Runs pair `ty` on family `f` and prints its line.
+fn census(ty : i32, f : i32) -> void {
+  let mut ha = Tensor<f32, [64, 32, 64]>::fill(0.0);
+  let mut hb = Tensor<f32, [64, 64, 16]>::fill(0.0);
+  let mut hc = Tensor<f32, [64, 32, 16]>::fill(0.0);
+  fill(ty, f, &mut ha, &mut hb, &mut hc);
+  let a = transfer(ha, Memory::HBM);
+  let b = transfer(hb, Memory::HBM);
+  let c = transfer(hc, Memory::HBM);
+  let mut out = transfer(Tensor<f32, [64, 32, 16]>::fill(0.0), Memory::HBM);
+  if ty == 0 {
+    mm_bf16(&mut out, &a, &b, &c);
+  } else if ty == 1 {
+    mm_f16(&mut out, &a, &b, &c);
+  } else if ty == 2 {
+    mm_e4m3(&mut out, &a, &b, &c);
+  } else if ty == 3 {
+    mm_e5m2(&mut out, &a, &b, &c);
+  } else {
+    mm_e4m3_f16(&mut out, &a, &b, &c);
+  }
+  let got = transfer(out, Memory::CPU_DRAM);
+  let ha = transfer(a, Memory::CPU_DRAM);
+  let hb = transfer(b, Memory::CPU_DRAM);
+  let hc = transfer(c, Memory::CPU_DRAM);
+  let mut hash : u64 = 14695981039346656037u64;
+  let mut differ = 0;
+  let mut differ_nan = 0;
+  let mut ulp : i64 = 0i64;
+  for t in 0..TILES {
+    for i in 0..32 {
+      for j in 0..16 {
+        let mut p : f32 = 0.0;
+        for k in 0..K {
+          p = p + ha[t][i][k] * hb[t][k][j];
+        }
+        let want = (hc[t][i][j] + p).to_bits();
+        let bits = got[t][i][j].to_bits();
+        hash = (hash ^ u64::from(bits)) * 1099511628211u64;
+        if bits != want {
+          if is_nan_bits(bits) && is_nan_bits(want) {
+            differ_nan = differ_nan + 1;
+          } else {
+            let mut d = ordered(bits) - ordered(want);
+            if d < 0i64 {
+              d = 0i64 - d;
+            }
+            if is_nan_bits(bits) || is_nan_bits(want) {
+              d = 4294967296i64;
+            }
+            if d > ulp {
+              ulp = d;
+            }
+            if differ < SHOWN {
+              println!("differ {} {} tile {} row {} col {} kernel {} host {}", types_name(ty), family_name(f), t, i, j, hex(u64::from(bits), 8), hex(u64::from(want), 8));
+            }
+            differ = differ + 1;
+          }
+        }
+      }
+    }
+  }
+  println!("matmul {} {} hash {} differ {} nan_payload {} ulp {}", types_name(ty), family_name(f), hex(hash, 16), differ, differ_nan, ulp);
+  return;
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  for ty in 0..TYPES {
+    for f in 0..FAMILIES {
+      census(ty, f);
+    }
+  }
+  return 0;
+}

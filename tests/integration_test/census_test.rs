@@ -5,14 +5,16 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-//! Runs the census of scripts/campaigns/census on the CPU copy, on a few chunks of f32 inputs:
-//! the CPU copy of the kernel must give the same bits as host code for each operation. Also
-//! checks that a run for a chip stops when its kernels ran on the CPU copy.
+//! Runs the census of scripts/campaigns/census on the CPU copy: the f32 operations on a few
+//! chunks of inputs, and the tile matmuls. The CPU copy of each kernel must give the same bits
+//! as host code. Also checks that a run for a chip stops when its kernels ran on the CPU copy.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const OPS: usize = 16;
+/// The pairs of tile types times the families of inputs of census_matmul.
+const MATMULS: usize = 30;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -71,6 +73,22 @@ fn the_cpu_copy_of_the_census_gives_the_bits_of_host_code() {
     );
     let text = std::fs::read_to_string(out.join("census_f32.txt")).unwrap();
     assert_no_difference(&text, 2, "chunks 1016 and 1017");
+    let matmul = std::fs::read_to_string(out.join("census_matmul.txt")).unwrap();
+    let lines: Vec<&str> = matmul
+        .lines()
+        .filter(|l| l.starts_with("matmul "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        MATMULS,
+        "not one line for each matmul:\n{matmul}"
+    );
+    for line in lines {
+        assert!(
+            line.ends_with(" differ 0 nan_payload 0 ulp 0"),
+            "the CPU copy of a matmul and host code gave different bits: {line}"
+        );
+    }
     let about = std::fs::read_to_string(out.join("about.txt")).unwrap();
     assert!(about.starts_with("chip: cpu\n"), "about.txt:\n{about}");
 
@@ -98,7 +116,7 @@ fn a_census_of_a_chip_stops_when_its_kernels_ran_on_the_cpu_copy() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success(), "the run did not stop:\n{stderr}");
     assert!(
-        stderr.contains("error: 0 of 1 kernels ran on the GPU"),
+        stderr.contains("error: 0 of 31 kernels ran on the GPU"),
         "the run stopped for another reason:\n{stderr}"
     );
 }
