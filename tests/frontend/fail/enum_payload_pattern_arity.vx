@@ -1,0 +1,50 @@
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// A list of payload patterns must match the number of fields in the variant. A bare
+// variant can skip its payload.
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK-DAG: Error[E3009]{{.*}}this pattern has 2 payload patterns, but `Packet::Pair` has 1
+// CHECK-DAG: Error[E3009]{{.*}}this pattern has 1 payload patterns, but `Packet::Tagged` has 2
+// CHECK-DAG: Error[E3009]{{.*}}this pattern has 0 payload patterns, but `Packet::Plain` has 1
+// CHECK-DAG: Error[E3009]{{.*}}this pattern has 1 payload patterns, but `Packet::Empty` has 0
+
+enum Packet {
+  Pair((i32, i32)),
+  Tagged((i32, i32), i32),
+  Plain(i32),
+  Empty,
+}
+
+fn too_many(value : Packet) -> void {
+  match value {
+    Packet::Pair((_, _), _) => {},
+    _ => {}
+  }
+}
+
+fn too_few(value : Packet) -> void {
+  match value {
+    Packet::Tagged((_, _)) => {},
+    _ => {}
+  }
+}
+
+fn empty_list(value : Packet) -> void {
+  match value {
+    Packet::Plain() => {},
+    _ => {}
+  }
+}
+
+fn no_fields(value : Packet) -> void {
+  match value {
+    Packet::Empty((_, _)) => {},
+    _ => {}
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

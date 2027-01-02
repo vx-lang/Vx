@@ -252,6 +252,11 @@ impl Pattern {
         match self {
             Pattern::Wildcard | Pattern::Identifier(_, _) => {}
             Pattern::Literal(e) => e.resolve_names(scope),
+            Pattern::Tuple(parts) => {
+                for part in parts {
+                    part.resolve_names(scope);
+                }
+            }
             Pattern::EnumVariant {
                 type_args, payload, ..
             } => {

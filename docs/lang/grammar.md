@@ -187,12 +187,13 @@ primary_expr ::=
     | string_literal
     | identifier
 
-pattern ::= 
+pattern ::=
     | "_"
     | "-"? number_literal
     | string_literal
     | "true" | "false"
-    | identifier ( "<" identifier ">" )? "::" identifier ( "(" ( pattern ","? )* ")" )?
+    | "(" pattern ( "," pattern )+ ","? ")"
+    | identifier ( "<" type ( "," type )* ">" )? "::" identifier ( "(" ( pattern ","? )* ")" )?
     | identifier
 
 // How a number is spelled. The base prefix and the `_` separators change nothing about the
@@ -222,6 +223,7 @@ type ::=
     | "<" number "x" element_type ">"          // a SIMD vector, spelled as LLVM spells it
     | "fn" "(" ( type ","? )* ")" "->" type
     | ( "|" ( type ","? )* "|" )? "->" type
+    | "(" type ( "," type )+ ","? ")"
     | named_type
 
 // The element type and the shape are BOTH required: a tensor's shape is part of its type, so

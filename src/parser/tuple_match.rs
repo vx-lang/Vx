@@ -25,35 +25,12 @@
 use super::*;
 use crate::symbol::Symbol;
 
-/// A `match` arm's pattern: a tuple of patterns, or any other pattern.
-pub(crate) enum ArmPattern {
-    Tuple(Vec<ArmPattern>),
-    Plain(Box<Pattern>),
-}
-
 impl<'a> Parser<'a> {
-    /// A `match` arm's pattern, which may be a tuple: `(0, y)`.
-    pub(crate) fn parse_arm_pattern(&mut self) -> ParseResult<'a, ArmPattern> {
-        if !self.match_token(&TokenType::LeftParen) {
-            return Ok(ArmPattern::Plain(Box::new(self.parse_pattern()?)));
-        }
-        let mut elems = Vec::new();
-        while !self.check(&TokenType::RightParen) {
-            elems.push(self.parse_arm_pattern()?);
-            if !self.match_token(&TokenType::Comma) {
-                break;
-            }
-        }
-        self.consume(&TokenType::RightParen, "Expected ')' after a tuple pattern")?;
-        self.tuple_struct(elems.len())?;
-        Ok(ArmPattern::Tuple(elems))
-    }
-
     /// Rewrite `match scrutinee { arms }`, where some arm is a tuple pattern, into `if`s and `match`es.
     pub(crate) fn lower_tuple_match(
         &mut self,
         scrutinee: Expr,
-        arms: Vec<(ArmPattern, Vec<Statement>, Token<'a>)>,
+        arms: Vec<(Pattern, Vec<Statement>, Token<'a>)>,
         at_statement: bool,
     ) -> ParseResult<'a, Expr> {
         // The matched value is read once per test, so it must be one that can be read again: a
@@ -84,8 +61,8 @@ impl<'a> Parser<'a> {
         let (arity, first_tuple) = arms
             .iter()
             .find_map(|(p, _, token)| match p {
-                ArmPattern::Tuple(e) => Some((e.len(), token)),
-                ArmPattern::Plain(_) => None,
+                Pattern::Tuple(e) => Some((e.len(), token)),
+                _ => None,
             })
             .expect("a tuple match has a tuple pattern");
         let first_tuple = Span {
@@ -120,7 +97,7 @@ impl<'a> Parser<'a> {
                 length: token.length,
                 expansion: self.expansion(),
             };
-            if let ArmPattern::Tuple(e) = &pattern {
+            if let Pattern::Tuple(e) = &pattern {
                 if e.len() != arity {
                     return Err(self.error_at(
                         &token,
@@ -175,80 +152,71 @@ impl<'a> Parser<'a> {
     /// element of the tuple gets `span`, the place of the arm.
     fn arm_steps(
         &mut self,
-        pattern: &ArmPattern,
+        pattern: &Pattern,
         value: &Expr,
         span: Span,
         steps: &mut Vec<Step>,
         binds: &mut Vec<Statement>,
     ) {
         match pattern {
-            ArmPattern::Tuple(elems) => {
+            Pattern::Tuple(elems) => {
                 for (i, elem) in elems.iter().enumerate() {
                     self.arm_steps(elem, &element(value, i, span), span, steps, binds);
                 }
             }
-            ArmPattern::Plain(plain) => match plain.as_ref() {
-                Pattern::Wildcard => {}
-                Pattern::Literal(lit) => steps.push(Step::Equals {
-                    value: value.clone(),
-                    literal: lit.clone(),
-                }),
-                Pattern::Identifier(name, _) => binds.push(Statement::LetDecl(LetDeclStmt {
-                    local: None,
-                    name: name.clone(),
-                    is_mut: false,
-                    ty_ann: None,
-                    expr: value.clone(),
-                    span: Span::default(),
-                })),
-                // A name or `_` in the payload stays a part of the variant's pattern. Anything
-                // else, a literal or another variant, is bound to a temporary and tested.
-                Pattern::EnumVariant {
-                    enum_name,
-                    type_args,
-                    variant_name: variant,
-                    payload,
-                } => {
-                    let parts = payload.as_ref().map(|elems| {
-                        elems
-                            .iter()
-                            .map(|p| match p {
-                                Pattern::Wildcard => Part::Any,
-                                Pattern::Identifier(name, _) => Part::Name(name.clone()),
-                                _ => {
-                                    let temp = format!("$payload{}", self.tuple_lets);
-                                    self.tuple_lets += 1;
-                                    let mut steps = Vec::new();
-                                    self.arm_steps(
-                                        &ArmPattern::Plain(Box::new(p.clone())),
-                                        &identifier(&temp),
-                                        span,
-                                        &mut steps,
-                                        binds,
-                                    );
-                                    Part::Tested {
-                                        temp: temp.into(),
-                                        steps,
-                                    }
+            Pattern::Wildcard => {}
+            Pattern::Literal(lit) => steps.push(Step::Equals {
+                value: value.clone(),
+                literal: lit.clone(),
+            }),
+            Pattern::Identifier(name, _) => binds.push(Statement::LetDecl(LetDeclStmt {
+                local: None,
+                name: name.clone(),
+                is_mut: false,
+                ty_ann: None,
+                expr: value.clone(),
+                span: Span::default(),
+            })),
+            // Keep tuple patterns for the binding match after the arm's tests pass.
+            Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                variant_name: variant,
+                payload,
+            } => {
+                let parts = payload.as_ref().map(|elems| {
+                    elems
+                        .iter()
+                        .map(|p| match p {
+                            Pattern::Wildcard => Part::Any,
+                            Pattern::Identifier(..) | Pattern::Tuple(_) => Part::Binding(p.clone()),
+                            _ => {
+                                let temp = format!("$payload{}", self.tuple_lets);
+                                self.tuple_lets += 1;
+                                let mut steps = Vec::new();
+                                self.arm_steps(p, &identifier(&temp), span, &mut steps, binds);
+                                Part::Tested {
+                                    temp: temp.into(),
+                                    steps,
                                 }
-                            })
-                            .collect()
-                    });
-                    let holder = (!matches!(value, Expr::Identifier(_))).then(|| {
-                        let temp = format!("$element{}", self.tuple_lets);
-                        self.tuple_lets += 1;
-                        temp.into()
-                    });
-                    steps.push(Step::Variant {
-                        value: value.clone(),
-                        holder,
-                        enum_name: enum_name.clone(),
-                        type_args: type_args.clone(),
-                        variant: variant.clone(),
-                        parts,
-                    });
-                }
-            },
+                            }
+                        })
+                        .collect()
+                });
+                let holder = (!matches!(value, Expr::Identifier(_))).then(|| {
+                    let temp = format!("$element{}", self.tuple_lets);
+                    self.tuple_lets += 1;
+                    temp.into()
+                });
+                steps.push(Step::Variant {
+                    value: value.clone(),
+                    holder,
+                    enum_name: enum_name.clone(),
+                    type_args: type_args.clone(),
+                    variant: variant.clone(),
+                    parts,
+                });
+            }
         }
     }
 }
@@ -278,8 +246,8 @@ enum Step {
 enum Part {
     /// `_`.
     Any,
-    /// A name that the arm binds to the part.
-    Name(Symbol),
+    /// A name or tuple pattern handled after the variant test.
+    Binding(Pattern),
     /// A literal or another variant: `temp` holds the part, and `steps` test it.
     Tested { temp: Symbol, steps: Vec<Step> },
 }
@@ -326,7 +294,7 @@ fn test(step: &Step, behind_ref: bool) -> Expr {
                 parts
                     .iter()
                     .map(|p| match p {
-                        Part::Any | Part::Name(_) => Pattern::Wildcard,
+                        Part::Any | Part::Binding(_) => Pattern::Wildcard,
                         Part::Tested { temp, .. } => Pattern::Identifier(temp.clone(), None),
                     })
                     .collect()
@@ -336,7 +304,7 @@ fn test(step: &Step, behind_ref: bool) -> Expr {
                 .flatten()
                 .flat_map(|p| match p {
                     Part::Tested { steps, .. } => steps.iter().map(|s| test(s, true)).collect(),
-                    Part::Any | Part::Name(_) => Vec::new(),
+                    Part::Any | Part::Binding(_) => Vec::new(),
                 })
                 .collect();
             let matched = if tests.is_empty() {
@@ -356,8 +324,7 @@ fn test(step: &Step, behind_ref: bool) -> Expr {
     }
 }
 
-/// `body`, inside a `match` for each variant in `steps` that binds a name. The tests passed, so
-/// each `match` takes the arm of its variant, and its other arm never runs.
+/// Wrap `body` in the matches that bind payloads after the tests pass.
 fn bind(steps: &[Step], body: Vec<Statement>) -> Vec<Statement> {
     steps.iter().rev().fold(body, |body, step| {
         let Step::Variant {
@@ -369,19 +336,19 @@ fn bind(steps: &[Step], body: Vec<Statement>) -> Vec<Statement> {
         else {
             return body;
         };
-        if !binds_a_name(step) {
+        if !needs_binding_match(step) {
             return body;
         }
         let parts = parts.as_deref().unwrap_or_default();
         let inner = parts.iter().rev().fold(body, |body, part| match part {
             Part::Tested { steps, .. } => bind(steps, body),
-            Part::Any | Part::Name(_) => body,
+            Part::Any | Part::Binding(_) => body,
         });
         let payload = parts
             .iter()
             .map(|p| match p {
-                Part::Name(name) => Pattern::Identifier(name.clone(), None),
-                Part::Tested { temp, steps } if steps.iter().any(binds_a_name) => {
+                Part::Binding(pattern) => pattern.clone(),
+                Part::Tested { temp, steps } if steps.iter().any(needs_binding_match) => {
                     Pattern::Identifier(temp.clone(), None)
                 }
                 Part::Any | Part::Tested { .. } => Pattern::Wildcard,
@@ -424,14 +391,14 @@ fn bind(steps: &[Step], body: Vec<Statement>) -> Vec<Statement> {
     })
 }
 
-/// Whether `step` is a variant with a name somewhere in its payload.
-fn binds_a_name(step: &Step) -> bool {
+/// A tuple payload needs type checking even if every element is a wildcard.
+fn needs_binding_match(step: &Step) -> bool {
     let Step::Variant { parts, .. } = step else {
         return false;
     };
     parts.iter().flatten().any(|p| match p {
-        Part::Name(_) => true,
-        Part::Tested { steps, .. } => steps.iter().any(binds_a_name),
+        Part::Binding(_) => true,
+        Part::Tested { steps, .. } => steps.iter().any(needs_binding_match),
         Part::Any => false,
     })
 }

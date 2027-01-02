@@ -543,7 +543,8 @@ fn pattern_names(pattern: &Pattern) -> Vec<String> {
         Pattern::EnumVariant {
             payload: Some(parts),
             ..
-        } => parts.iter().flat_map(pattern_names).collect(),
+        }
+        | Pattern::Tuple(parts) => parts.iter().flat_map(pattern_names).collect(),
         Pattern::EnumVariant { payload: None, .. } | Pattern::Wildcard | Pattern::Literal(_) => {
             Vec::new()
         }

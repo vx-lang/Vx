@@ -132,6 +132,34 @@ fn each_match_arm_declares_its_own_names() {
 }
 
 #[test]
+fn nested_tuple_payload_bindings_get_their_own_ids() {
+    let f = numbered(
+        "fn f(o : Option<((i64, i64), i64)>, v : i64) -> i64 {
+           let r = match o {
+             Option::Some(((v, _), w)) => { v + w }
+             Option::None => { v }
+           };
+           return r;
+         }",
+    );
+    use LocalKind::*;
+    assert_eq!(
+        names(&f),
+        [
+            ("o", Param),
+            ("v", Param),
+            ("v", Pattern),
+            ("w", Pattern),
+            ("r", Let)
+        ]
+    );
+    assert_eq!(
+        uses(&f),
+        [u("o", 0), u("v", 2), u("w", 3), u("v", 1), u("r", 4)]
+    );
+}
+
+#[test]
 fn a_closure_parameter_hides_and_a_capture_keeps_the_outer_local() {
     let f = numbered(
         "fn f(x : i64, k : i64) -> i64 {

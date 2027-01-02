@@ -59,8 +59,13 @@ fn pattern_keys(pattern: &crate::syntax::Pattern, out: &mut Vec<VarKey>) {
         crate::syntax::Pattern::EnumVariant {
             payload: Some(parts),
             ..
-        } => parts.iter().for_each(|p| pattern_keys(p, out)),
-        _ => {}
+        }
+        | crate::syntax::Pattern::Tuple(parts) => {
+            parts.iter().for_each(|p| pattern_keys(p, out));
+        }
+        crate::syntax::Pattern::Wildcard
+        | crate::syntax::Pattern::Literal(_)
+        | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 

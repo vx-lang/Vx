@@ -12,6 +12,7 @@
 
 use super::formatting::{RecordedKind, SyntaxRecord};
 use super::*;
+use std::collections::HashSet;
 
 /// Split a numeric literal token into its numeric part and *explicit* element type.
 ///
@@ -562,11 +563,32 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_pattern(&mut self) -> ParseResult<'a, Pattern> {
+        self.parse_pattern_with_bindings(&mut HashSet::new())
+    }
+
+    /// Check repeated names before tuple matching splits an arm into several scopes.
+    fn parse_pattern_with_bindings(
+        &mut self,
+        bindings: &mut HashSet<crate::symbol::Symbol>,
+    ) -> ParseResult<'a, Pattern> {
         if self.match_token(&TokenType::Identifier("_")) {
             return Ok(Pattern::Wildcard);
         }
         let token = self.peek().clone();
         match token.kind {
+            TokenType::LeftParen => {
+                self.advance();
+                let mut elements = Vec::new();
+                while !self.check(&TokenType::RightParen) {
+                    elements.push(self.parse_pattern_with_bindings(bindings)?);
+                    if !self.match_token(&TokenType::Comma) {
+                        break;
+                    }
+                }
+                self.consume(&TokenType::RightParen, "Expected ')' after a tuple pattern")?;
+                self.tuple_struct(elements.len())?;
+                Ok(Pattern::Tuple(elements))
+            }
             TokenType::Number(_) | TokenType::StringLiteral(_) => {
                 let expr = self.parse_primary_expr()?; // parses number or string
                 Ok(Pattern::Literal(Box::new(expr)))
@@ -634,7 +656,7 @@ impl<'a> Parser<'a> {
                         let mut p = Vec::new();
                         if !self.check(&TokenType::RightParen) {
                             loop {
-                                p.push(self.parse_pattern()?);
+                                p.push(self.parse_pattern_with_bindings(bindings)?);
                                 if !self.match_token(&TokenType::Comma) {
                                     break;
                                 }
@@ -651,15 +673,23 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     // A name with no `::Variant`, printed the way a type prints.
-                    let name = match type_args {
+                    let name: crate::symbol::Symbol = match type_args {
                         Some(args) => Type::GenericInstance(
                             Box::new(Type::Struct(enum_name.into(), None)),
                             args,
                         )
                         .to_string(),
                         None => enum_name,
-                    };
-                    Ok(Pattern::Identifier(name.into(), None))
+                    }
+                    .into();
+                    // The formatter records syntax even when a name is repeated.
+                    if self.recorder.is_none() && !bindings.insert(name.clone()) {
+                        return Err(self.error_at(
+                            &token,
+                            &format!("this match pattern binds `{name}` more than once"),
+                        ));
+                    }
+                    Ok(Pattern::Identifier(name, None))
                 }
             }
             _ => Err(self.error(&format!("Unexpected token in pattern: {:?}", token.kind))),
@@ -1181,7 +1211,7 @@ impl<'a> Parser<'a> {
             while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
                 let arm_token = self.peek().clone();
                 let arm_start = self.pos;
-                let pattern = self.parse_arm_pattern()?;
+                let pattern = self.parse_pattern()?;
                 self.consume(&TokenType::FatArrow, "Expected '=>' after pattern")?;
                 let mut body = Vec::new();
                 if self.match_token(&TokenType::LeftBrace) {
@@ -1217,17 +1247,14 @@ impl<'a> Parser<'a> {
             self.record(RecordedKind::Match, match_start);
             if tuple_arms
                 .iter()
-                .any(|(p, _, _)| matches!(p, tuple_match::ArmPattern::Tuple(_)))
+                .any(|(p, _, _)| matches!(p, Pattern::Tuple(_)))
             {
                 let expr = self.lower_tuple_match(expr, tuple_arms, at_statement)?;
                 return Ok(self.wrap_try(expr));
             }
             for (pattern, body, arm_token) in tuple_arms {
-                let tuple_match::ArmPattern::Plain(pattern) = pattern else {
-                    unreachable!("a tuple pattern is lowered above")
-                };
                 arms.push(MatchArm {
-                    pattern: *pattern,
+                    pattern,
                     body,
                     span: Span {
                         line: arm_token.line,
@@ -2416,6 +2443,91 @@ mod tests {
         assert_eq!(args[1], Type::Scalar(ElementType::I32));
         assert_eq!(variant_name.as_ref(), "Ok");
         assert_eq!(payload, Some(vec![Pattern::Identifier("p".into(), None)]));
+    }
+
+    #[test]
+    fn a_match_with_a_tuple_payload_is_not_rewritten() {
+        let expr =
+            parse_expr("match value { Option::Some((a, b)) => { a + b }, Option::None => { 0 } }");
+        assert!(matches!(expr, Expr::Match(_)), "{expr:?}");
+    }
+
+    #[test]
+    fn tuple_payload_pattern_preserves_nesting_and_other_payloads() {
+        let input = "Packet::Data(tag, ((a, _), b,), tail)";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let pattern = parser
+            .parse_pattern()
+            .expect("a nested tuple payload pattern");
+        let Pattern::EnumVariant { payload, .. } = pattern else {
+            panic!("expected an enum pattern, got {pattern:?}");
+        };
+        assert_eq!(
+            payload,
+            Some(vec![
+                Pattern::Identifier("tag".into(), None),
+                Pattern::Tuple(vec![
+                    Pattern::Tuple(vec![
+                        Pattern::Identifier("a".into(), None),
+                        Pattern::Wildcard
+                    ]),
+                    Pattern::Identifier("b".into(), None),
+                ]),
+                Pattern::Identifier("tail".into(), None),
+            ])
+        );
+        assert!(parser.uses_tuples);
+        assert!(parser.check(&TokenType::Eof));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_accepts_the_largest_tuple() {
+        let input = "Packet::Data((a, b, c, d, e, f))";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let pattern = parser.parse_pattern().expect("a six-element tuple pattern");
+        let Pattern::EnumVariant { payload, .. } = pattern else {
+            panic!("expected an enum pattern, got {pattern:?}");
+        };
+        let parts = payload.expect("a payload");
+        let Pattern::Tuple(elements) = &parts[0] else {
+            panic!("expected a tuple, got {parts:?}");
+        };
+        assert_eq!(elements.len(), Parser::MAX_TUPLE);
+        assert!(parser.check(&TokenType::Eof));
+    }
+
+    #[test]
+    fn tuple_payload_pattern_rejects_unsupported_arities() {
+        for (input, arity) in [
+            ("Packet::Data(())", 0),
+            ("Packet::Data((a))", 1),
+            ("Packet::Data((a,))", 1),
+            ("Packet::Data((a, b, c, d, e, f, g))", 7),
+        ] {
+            let tokens = Lexer::new(input).tokenize();
+            let mut parser = Parser::new(&tokens, input);
+            let error = parser.parse_pattern().expect_err(input);
+            assert!(
+                error.format(input, None).contains(&format!(
+                    "a tuple has 2 to {} elements; this one has {arity}",
+                    Parser::MAX_TUPLE
+                )),
+                "{input}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_payload_pattern_requires_a_closing_parenthesis() {
+        let input = "Packet::Data((a, b";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let error = parser.parse_pattern().expect_err("an unclosed tuple");
+        assert!(error
+            .format(input, None)
+            .contains("Expected ')' after a tuple pattern"));
     }
 
     #[test]

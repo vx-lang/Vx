@@ -210,6 +210,20 @@ fn add(a: Option<i64>, b: Option<i64>) -> i64 {
 }
 ```
 
+An enum payload pattern can bind the elements of a tuple. Use `_` to skip an element.
+An element can also be a tuple.
+
+```rust
+import core::option;
+
+fn add_pair(value : Option<(i64, i64)>) -> i64 {
+    match value {
+        Option::Some((a, b)) => { return a + b; },
+        Option::None => { return 0; }
+    }
+}
+```
+
 ## Enums and pattern matching
 
 Enums carry data:
