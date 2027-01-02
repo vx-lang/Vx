@@ -1,0 +1,138 @@
+//===- subgroup_matmuls_of_f32_tensors_in_gpu_memory_on_apple_gpu.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One side of a subgroup matmul can be an `f32` tensor in GPU memory (`Memory::HBM`), written with
+// no `as f32`. It can be a whole tensor `a`, or a row `a[sg]` of a tensor of rank 3. The Apple GPU
+// keeps the sums `acc` in simdgroup matrices (`vx_sums0`), with `acc` in `Memory::REG` or in shared
+// memory. The compiler warns (W1037) when the sums stay in shared memory, and it must not warn
+// here.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal 2>&1 | FileCheck %s --check-prefix=LOG --allow-empty
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal 2>&1 | FileCheck %s --check-prefix=LOG --allow-empty
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// LOG-NOT: Error
+// LOG-NOT: W1037
+//
+// `b` is the only tile in shared memory in each kernel. The matmul loads `a` from GPU memory, `p1`.
+//
+// MSL-LABEL: kernel void row_of_a_tensor(
+// MSL: threadgroup float {{.*}}[256];
+// MSL-NOT: threadgroup float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_load({{ma[0-9]+}}[i], p1 +
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+//
+// MSL-LABEL: kernel void sums_in_shared_memory(
+// MSL: threadgroup float {{.*}}[256];
+// MSL-NOT: threadgroup float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_load({{ma[0-9]+}}[i], p1 +
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+//
+// MSL-LABEL: kernel void whole_tensor(
+// MSL: threadgroup float {{.*}}[256];
+// MSL-NOT: threadgroup float
+// MSL: simdgroup_float8x8 vx_sums0[1];
+// MSL: simdgroup_load({{ma[0-9]+}}[i], p1 +
+// MSL: simdgroup_multiply_accumulate(vx_sums0[
+//
+// OUT: {{^}}whole: 16 32 row: 16 48 shared: 16 32{{$}}
+
+pub fn whole_tensor(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for j in 0..8 {
+              b[sg][l][j] = (sg + 1) as f32;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn row_of_a_tensor(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [2, 8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for j in 0..8 {
+              b[sg][l][j] = 1.0;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + a[sg] @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+pub fn sums_in_shared_memory(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, 16], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        for l in 0..32 across lanes {
+          if l < 16 {
+            for j in 0..8 {
+              b[sg][l][j] = (sg + 1) as f32;
+            }
+          }
+        }
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let a = transfer(Tensor<f32, [8, 16]>::fill(1.0), Memory::HBM);
+  let mut whole = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  whole_tensor(&mut whole, &a);
+  let h_whole = transfer(whole, Memory::CPU_DRAM);
+
+  let mut rows = Tensor<f32, [2, 8, 16]>::fill(1.0);
+  for i in 0..8 {
+    for k in 0..16 {
+      rows[1][i][k] = 3.0;
+    }
+  }
+  let d_rows = transfer(rows, Memory::HBM);
+  let mut row = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  row_of_a_tensor(&mut row, &d_rows);
+  let h_row = transfer(row, Memory::CPU_DRAM);
+
+  let mut shared = transfer(Tensor<f32, [8, 16]>::fill(0.0), Memory::HBM);
+  sums_in_shared_memory(&mut shared, &a);
+  let h_shared = transfer(shared, Memory::CPU_DRAM);
+
+  println!("whole: {} {} row: {} {} shared: {} {}", h_whole[0][0] as i32, h_whole[7][15] as i32, h_row[0][0] as i32, h_row[7][15] as i32, h_shared[0][0] as i32, h_shared[7][15] as i32);
+  return 0;
+}

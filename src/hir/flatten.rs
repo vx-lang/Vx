@@ -6008,10 +6008,9 @@ impl<'r> Lowerer<'r> {
         let saved_ranges = std::mem::take(&mut self.range_loops);
         let saved_clauses = std::mem::take(&mut self.overlap_clauses);
         let saved_lane = self.across.lane_element.take();
-        let saved_row = self
-            .across
-            .subgroup_row
-            .take_if(|row| matches!(row, across::SubgroupRow::Index(_)));
+        let saved_row = self.across.subgroup_row;
+        self.across.subgroup_row =
+            saved_row.and_then(crate::hir::check::across_lanes::SubgroupRow::without_local);
         let depth = self.open_block();
         let mut lowered = Ok(());
         for (i, ((name, ty), val)) in body.params.iter().zip([src, dst]).enumerate() {
@@ -6039,9 +6038,7 @@ impl<'r> Lowerer<'r> {
         self.range_loops = saved_ranges;
         self.overlap_clauses = saved_clauses;
         self.across.lane_element = saved_lane;
-        if saved_row.is_some() {
-            self.across.subgroup_row = saved_row;
-        }
+        self.across.subgroup_row = saved_row;
         lowered
     }
 

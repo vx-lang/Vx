@@ -53,7 +53,7 @@ use crate::hir::comptime_interpreter::ComptimeInterpreter;
 use crate::hir::flatten::is_tensor_alloc_call;
 use crate::syntax::stmt::{AcrossClause, ForLoopStmt, Statement};
 use crate::syntax::types::{scalar_of, ElementType};
-use crate::syntax::{BinaryOp, Expr, LogicalOp, RelationalOp, Span, UnaryOp};
+use crate::syntax::{BinaryOp, Expr, LogicalOp, Pattern, RelationalOp, Span, UnaryOp};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -127,6 +127,9 @@ enum Binding {
     Value(Affine, Option<ElementType>),
     /// A tensor that the pass makes, so no other pass sees it.
     Tensor,
+    /// A name that a `match` arm binds, with the form and the type of its value when the proof
+    /// knows them. It can also name a tensor from outside the loop.
+    Arm(Option<Affine>, Option<ElementType>),
     /// Any other name of the pass.
     Other,
 }
@@ -406,6 +409,11 @@ impl Proof<'_> {
                     Some((a, b)) if b > a => Some((a as i128, b as i128 - 1)),
                     _ => self.type_ranges.get(key).copied(),
                 },
+                Some(Binding::Arm(Some(a), _))
+                    if a.terms.keys().all(|v| v.ends_with("#outside")) =>
+                {
+                    ty
+                }
                 None => ty,
                 _ => None,
             },
@@ -559,8 +567,9 @@ impl Proof<'_> {
         }
     }
 
+    /// Whether `name` can name a tensor from outside the loop.
     fn outside(&self, name: &str) -> bool {
-        self.lookup(name).is_none()
+        matches!(self.lookup(name), None | Some(Binding::Arm(..)))
     }
 
     /// The claim of the parameter that `id` is. A variable that hides the parameter has none.
@@ -590,7 +599,7 @@ impl Proof<'_> {
             return None;
         }
         let tensor = crate::hir::check::atomic_contracts::passed_tensor(&fc.args[0])?;
-        if !self.outside(tensor) {
+        if self.lookup(tensor).is_some() {
             return None;
         }
         let index = self.affine(&fc.args[1])?;
@@ -954,16 +963,31 @@ impl Proof<'_> {
             }
             Expr::Match(m) => {
                 self.expr(&m.expr);
+                let invariant = self.pass_invariant(&m.expr);
                 for arm in &m.arms {
-                    // A name of the pattern holds a value of this pass that the proof does not
-                    // know, not a value from outside the loop.
                     self.scopes.push(HashMap::new());
                     let mut names = Vec::new();
                     crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
+                    // `v => ..` binds the whole value, as `let v = ..` does. A payload bound out
+                    // of a variant of a pass-invariant value is also the same in every pass, so
+                    // model it as a fresh outside value.
+                    let whole = matches!(arm.pattern, Pattern::Identifier(..));
+                    let form = whole.then(|| self.affine(&m.expr)).flatten();
+                    let ty = whole.then(|| self.int_type(&m.expr)).flatten();
                     for name in names {
-                        self.bind(name.as_ref(), Binding::Other);
+                        let binding = if whole {
+                            Binding::Arm(form.clone(), ty.clone())
+                        } else if invariant {
+                            let id = self.next_key;
+                            self.next_key += 1;
+                            let key = format!("{name}#arm{id}#outside");
+                            Binding::Arm(Some(Affine::var(key)), None)
+                        } else {
+                            Binding::Arm(None, None)
+                        };
+                        self.bind(name.as_ref(), binding);
                     }
-                    self.block(&arm.body);
+                    self.stmts(&arm.body);
                     self.scopes.pop();
                 }
             }
@@ -1036,6 +1060,36 @@ impl Proof<'_> {
         }
     }
 
+    /// Whether `e` evaluates to the same value in every pass of the `across` loop.
+    fn pass_invariant(&self, e: &Expr) -> bool {
+        let affine_outside = |f: &Affine| f.terms.keys().all(|v| v.ends_with("#outside"));
+        match e {
+            Expr::Number(_) | Expr::StringLiteral(_) => true,
+            Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
+                None => true,
+                Some(Binding::Value(a, _) | Binding::Arm(Some(a), _)) => affine_outside(a),
+                _ => false,
+            },
+            Expr::MemberAccess(m) => self.pass_invariant(&m.base),
+            Expr::UnaryOp(u) => self.pass_invariant(&u.expr),
+            Expr::AsCast(c) => self.pass_invariant(&c.expr),
+            Expr::BinaryOp(b) => self.pass_invariant(&b.lhs) && self.pass_invariant(&b.rhs),
+            Expr::RelationalOp(r) => self.pass_invariant(&r.lhs) && self.pass_invariant(&r.rhs),
+            Expr::LogicalOp(l) => self.pass_invariant(&l.lhs) && self.pass_invariant(&l.rhs),
+            Expr::EnumVariant(v) => v
+                .payload
+                .as_ref()
+                .is_none_or(|ps| ps.iter().all(|p| self.pass_invariant(p))),
+            Expr::Array(a) => a.elements.iter().all(|el| self.pass_invariant(el)),
+            Expr::StructInit(s) => s.fields.iter().all(|(_, v)| self.pass_invariant(v)),
+            Expr::Borrow(b) => !b.is_mut && self.pass_invariant(&b.expr),
+            Expr::IndexAccess(ix) => {
+                self.pass_invariant(&ix.base) && self.pass_invariant(&ix.index)
+            }
+            _ => false,
+        }
+    }
+
     /// The form of `e`, when the program computes it as an exact integer. A cast that may change
     /// the value, or arithmetic that may wrap, has no form: two passes could then meet.
     fn affine(&self, e: &Expr) -> Option<Affine> {
@@ -1044,6 +1098,7 @@ impl Proof<'_> {
             Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
                 Some(Binding::Index { key, .. }) => Some(Affine::var(key.clone())),
                 Some(Binding::Value(a, _)) => Some(a.clone()),
+                Some(Binding::Arm(a, _)) => a.clone(),
                 Some(Binding::Tensor | Binding::Other) => None,
                 // From outside the loop: the same in every pass.
                 None => Some(Affine::var(format!("{}#outside", id.name))),
@@ -1243,7 +1298,9 @@ impl Proof<'_> {
             Expr::AsCast(c) => scalar_of(&c.target_ty),
             Expr::UnaryOp(u) => self.int_type(&u.expr),
             Expr::Identifier(id) => match self.lookup(id.name.as_ref()) {
-                Some(Binding::Index { ty, .. } | Binding::Value(_, ty)) => ty.clone(),
+                Some(Binding::Index { ty, .. } | Binding::Value(_, ty) | Binding::Arm(_, ty)) => {
+                    ty.clone()
+                }
                 _ => None,
             },
             _ => None,

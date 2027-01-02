@@ -18,6 +18,26 @@ use crate::syntax::{ElementType, Expr, MemorySpace, Span, StructDecl, Topology, 
 use crate::{hir::env::Value, syntax::Function};
 use std::collections::{HashMap, HashSet};
 
+/// Per-function lane and register-tile analysis state, swapped out on nested function checks
+/// (such as generic instantiations) and restored on exit.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FunctionLaneState {
+    /// The size of the tensor of each lane reduction, by the position of its call.
+    pub lane_reductions: HashMap<Span, u64>,
+    /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
+    /// call.
+    pub lane_copies_out: HashMap<Span, Vec<u64>>,
+    /// The types of the two operands of each `@` in a device region, by the position of the `@`.
+    pub matmul_operands: HashMap<Span, [Type; 2]>,
+    /// The tensors in a `scope: thread` space that the code of a block makes outside its lane
+    /// loops, with the position of each `let` and the type of the tensor. Each one must be a tile
+    /// of sums that stays in the registers of the subgroups (check/subgroup_registers.rs).
+    pub block_register_tiles: Vec<(String, Span, Type)>,
+    /// Each index into a register tensor with the variable of an `across` loop: the tensor, the
+    /// variable and the position of the index.
+    pub across_register_indices: Vec<(String, String, Span)>,
+}
+
 /// One copy of a memory, which the capacity check counts on its own. Each device of a topology
 /// with more than one device has its own copy of the memory of that topology, and `device` names
 /// it (`Card[1]`). Any other memory has one copy, with no device.

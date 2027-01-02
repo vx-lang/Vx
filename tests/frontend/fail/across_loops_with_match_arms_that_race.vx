@@ -1,0 +1,129 @@
+//===- across_loops_with_match_arms_that_race.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` arm such as `sg => { .. }` declares a new variable. In the arm, `sg` is the matched
+// value, also when a loop index outside the arm has the same name. A write that uses the new `sg`
+// goes to the same element in every pass, so the passes race. Both code generators refuse it.
+//
+// RUN: not vxc %s --host default --machine fleet/m4-uma.vx --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not='Error['
+// RUN: not vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not='Error['
+
+// `sg` in the arm is `pick`, not the index of the subgroup loop.
+pub fn arm_named_as_the_subgroup_index(out : &mut Tensor<i32, [64], Memory::HBM>, pick : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        let w = sg;
+        match pick {
+          sg => {
+            for l in 0..32 across lanes {
+              // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:15: two passes of this subgroup loop may write the same element of `out`
+              out[sg * 32 + l] = w;
+            }
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+// `l` in the arm is `pick`, not the index of the lane loop.
+pub fn arm_named_as_the_lane_index(out : &mut Tensor<i32, [64], Memory::HBM>, pick : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        let v = l;
+        match pick {
+          l => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[l] = v;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+// `first` in the arm is `pick`, not the parameter `first`, so the two writes can meet.
+pub fn arm_named_as_a_parameter(out : &mut Tensor<i32, [?], Memory::HBM>, first : i32, pick : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        out[first + l] = 1;
+        match pick {
+          first => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[first + l] = 2;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+// `all` is another name for `out`, so every lane writes `out[0]`.
+pub fn arm_that_names_a_tensor(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        match out {
+          all => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `all`
+            all[0] = l;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+pub enum Offset {
+  At(i32),
+}
+
+// `k` is invariant across passes, so `out[k]` writes the same element in every lane.
+pub fn enum_payload_without_loop_index_races(out : &mut Tensor<i32, [64], Memory::HBM>, start : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let offset = Offset::At(start);
+      for l in 0..32 across lanes {
+        match offset {
+          Offset::At(k) => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[k] = 1;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+// The matched enum depends on `l`, so `k` is not invariant across passes (`k + l == 31` for all lanes).
+pub fn lane_varying_enum_payload_races(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        match Offset::At(31 - l) {
+          Offset::At(k) => {
+            // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:13: two passes of this lane loop may write the same element of `out`
+            out[k + l] = 1;
+          },
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

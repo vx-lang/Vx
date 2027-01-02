@@ -1,0 +1,55 @@
+//===- apple_gpu_block_matmul_of_a_tile_in_gpu_memory.vx ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// All 64 lanes of a block share a matmul that is not in a loop across subgroups. On the Apple GPU,
+// one side of the `@` can be a tile in GPU memory (`Memory::HBM`).
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.ast.metal
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --run 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
+//
+// A lane reads an element of `a` from GPU memory (`p1`) and multiplies it by an element of `b`.
+// MSL-LABEL: kernel void block_matmul(
+// MSL: half [[A:v[0-9]+]] = p1[
+// MSL: float [[A32:v[0-9]+]] = (float)[[A]];
+// MSL: = [[A32]] * v{{[0-9]+}};
+//
+// OUT: {{^}}16 16{{$}}
+
+pub fn block_matmul(out : &mut Tensor<f32, [?, 8, 8], Memory::HBM>, a : &Tensor<f16, [8, 16], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..n across blocks {
+      let mut b = unsafe { Tensor<f16, [16, 8], Memory::SMEM>::uninit() };
+      let mut c = unsafe { Tensor<f32, [1, 8, 8], Memory::SMEM>::uninit() };
+      for l in 0..64 across lanes {
+        if l < 16 {
+          for j in 0..8 {
+            b[l][j] = 1.0 as f16;
+          }
+        }
+        c[0][l / 8][l % 8] = 0.0;
+      }
+      c[0] = c[0] + (a as f32) @ (b as f32);
+      for l in 0..64 across lanes {
+        out[blk][l / 8][l % 8] = c[0][l / 8][l % 8];
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let a = transfer(Tensor<f16, [8, 16]>::fill(1.0 as f16), Memory::HBM);
+  let mut out = transfer(Tensor<f32, [2, 8, 8]>::fill(0.0), Memory::HBM);
+  block_matmul(&mut out, &a, 2);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{} {}", h[0][0][0], h[1][7][7]);
+  return 0;
+}

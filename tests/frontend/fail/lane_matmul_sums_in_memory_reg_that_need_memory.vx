@@ -29,7 +29,7 @@ pub fn read_by_the_lanes(out : &mut Tensor<f32, [?, ?], Memory::HBM>, a : &Tenso
         lanes::copy(&mut sa[s], a, [s * 16, 0]);
         acc[s] = acc[s] + (sa[s] as f32) @ (sb as f32);
         for l in 0..32 across lanes {
-          // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:28: this use of `acc` needs it in memory, but it is a tile in registers. Each use must take the row of its subgroup, `acc[w]`: a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to it, or a `lanes::copy` out of it into a tensor that is not in shared memory
+          // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:28: this use of `acc` needs it in memory, but it is a tile in registers. Each use must take the row of its subgroup, `acc[w]`: a `lanes::fill`, a `lanes::scale_rows`, a lane matmul that adds to it, or a `lanes::copy` out of it into a tensor in memory
           out[s * 16][l] = acc[s][0][l];
         }
       }

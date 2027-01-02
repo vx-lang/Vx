@@ -1,0 +1,389 @@
+//===- subgroup_register_tiles_and_schedule_barriers_that_are_refused.vx -*===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Invalid uses of `lanes::schedule_barrier()`, non-uniform `match` arms around barriers,
+// `Memory::REG` subgroup tiles with too few rows, wrong row indices, capacity overflow on the
+// Apple GPU, overlapping copies to shared memory, copies into another register tile, and matmuls of
+// a tensor in CPU memory or of a size that is not known at compile time are refused at compile
+// time.
+//
+// RUN: not vxc %s --host default --machine fleet/m4-uma.vx --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
+
+// `lanes::schedule_barrier()` takes no arguments.
+pub fn schedule_barrier_with_argument(out : &mut Tensor<i32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      // CHECK: Error[E3003] at {{.*}}.vx:[[@LINE+1]]:7: `lanes::schedule_barrier` takes no arguments, but it got 1
+      lanes::schedule_barrier(1);
+      for l in 0..32 across lanes {
+        out[l] = l;
+      }
+    }
+  }
+  return;
+}
+
+// `lanes::schedule_barrier()` cannot run inside a lane loop.
+pub fn schedule_barrier_in_lanes(out : &mut Tensor<i32, [32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes {
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:9: `lanes::schedule_barrier` must be a statement of its own in the code of a loop of blocks or subgroups, outside its lane loops. Every lane of the block or the subgroup must get to it
+        lanes::schedule_barrier();
+        out[l] = l;
+      }
+    }
+  }
+  return;
+}
+
+// `lanes::schedule_barrier()` cannot run outside a block loop.
+pub fn schedule_barrier_outside_blocks() -> void {
+  // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:3: `lanes::schedule_barrier` must be a statement of its own in the code of a loop of blocks or subgroups, outside its lane loops. Every lane of the block or the subgroup must get to it
+  lanes::schedule_barrier();
+  return;
+}
+
+// `lanes::schedule_barrier()` inside a non-uniform `if`.
+pub fn schedule_barrier_in_non_uniform_if(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        let mut flag = 0;
+        flag = flag + 1;
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:12: this condition decides whether the lanes reach the end of a lane loop or a lane reduction, so it must be the same for every lane of the subgroup
+        if flag == 1 {
+          lanes::schedule_barrier();
+        }
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = l;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// `lanes::schedule_barrier()` inside a non-uniform `match`.
+pub fn schedule_barrier_in_non_uniform_match(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        let mut flag = 0;
+        flag = flag + 1;
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:15: the value of this `match` decides whether the lanes reach the end of a lane loop or a lane reduction, so it must be the same for every lane of the subgroup
+        match flag {
+          1 => {
+            lanes::schedule_barrier();
+          },
+          _ => {},
+        }
+        for l in 0..32 across lanes {
+          out[sg * 32 + l] = l;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Non-uniform `match` around an `across lanes` loop.
+pub fn match_non_uniform_around_lanes(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        let mut flag = 0;
+        flag = flag + 1;
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:15: the value of this `match` decides whether the lanes reach the end of a lane loop or a lane reduction, so it must be the same for every lane of the subgroup
+        match flag {
+          1 => {
+            for l in 0..32 across lanes {
+              out[sg * 32 + l] = l;
+            }
+          },
+          _ => {},
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Non-uniform `match` with `break` inside a barrier loop.
+pub fn match_non_uniform_break_in_barrier_loop(out : &mut Tensor<i32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for sg in 0..2 across subgroups {
+        for step in 0..2 {
+          let mut flag = 0;
+          flag = flag + step;
+          // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:17: the value of this `match` decides whether the lanes reach the end of a lane loop or a lane reduction, so it must be the same for every lane of the subgroup
+          match flag {
+            1 => {
+              break;
+            },
+            _ => {},
+          }
+          for l in 0..32 across lanes {
+            out[sg * 32 + l] = step;
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+// A `Memory::REG` tile whose first dimension is smaller than the subgroup count.
+pub fn reg_tile_too_few_rows(out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [16, 32], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 16, 32], Memory::REG>::uninit() };
+      for sg in 0..4 across subgroups {
+        if sg < 2 {
+          // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:28: this use of `acc` needs it in memory
+          lanes::fill(&mut acc[sg], 0.0);
+          acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb as f32);
+          lanes::copy(out, &acc[sg], [sg * 16, 0]);
+        }
+      }
+    }
+  }
+  return;
+}
+
+// A subgroup accessing another subgroup's row of a `Memory::REG` tile.
+pub fn reg_tile_other_subgroup_row(out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [16, 32], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [4, 16, 32], Memory::REG>::uninit() };
+      for sg in 0..4 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb as f32);
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+2]]:30: a pass of this subgroup loop may read an element of `acc` that another pass writes
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:27: this use of `acc` needs it in memory
+        lanes::copy(out, &acc[3 - sg], [sg * 16, 0]);
+      }
+    }
+  }
+  return;
+}
+
+// A `Memory::REG` tile exceeding M4's 512 B per-lane capacity (64 * 72 * 4 / 32 = 576 B).
+pub fn reg_tile_exceeds_m4_capacity(out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [2, 64, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [16, 72], Memory::SMEM>::uninit() };
+      // CHECK: Error[E6009] at {{.*}}.vx:[[@LINE+1]]:7: each lane holds 576 bytes of `acc`, but memory space 'REG' has capacity 512 bytes
+      let mut acc = unsafe { Tensor<f32, [2, 64, 72], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb as f32);
+        lanes::copy(out, &acc[sg], [sg * 64, 0]);
+      }
+    }
+  }
+  return;
+}
+
+// Overlapping `lanes::copy` out of `Memory::REG` into shared memory is a data race.
+pub fn overlapping_reg_copy_to_smem(out : &mut Tensor<f32, [8, 24], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [2, 8, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut ss = unsafe { Tensor<f32, [8, 24], Memory::SMEM>::uninit() };
+      let mut qk = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut qk[sg], 0.0);
+        qk[sg] = qk[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:21: two passes of this subgroup loop may write the same element of `ss`: an index of the write must fix `sg`
+        lanes::copy(&mut ss, &qk[sg], [0, sg * 8]);
+      }
+      for sg in 0..2 across subgroups {
+        for l in 0..32 across lanes {
+          if l < 24 {
+            out[sg][l] = ss[sg][l];
+          }
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Copying from one `Memory::REG` tile into another `Memory::REG` tile is refused.
+pub fn reg_copy_into_other_reg(out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [2, 8, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      let mut src = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      let mut dst = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut src[sg], 0.0);
+        src[sg] = src[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        lanes::fill(&mut dst[sg], 0.0);
+        dst[sg] = dst[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+2]]:36: this use of `src` needs it in memory
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:26: this use of `dst` needs it in memory
+        lanes::copy(&mut dst[sg], &src[sg], [0, 0]);
+        lanes::copy(out, &dst[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
+// Shadowing a `Memory::REG` tile name inside a `match` arm is refused.
+pub fn reg_tile_shadowed_in_match(out : &mut Tensor<f32, [?, ?], Memory::HBM>, pick : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f16, [2, 8, 16], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f16, [2, 16, 16], Memory::SMEM>::uninit() };
+      // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:7: `acc` is a tensor in registers
+      let mut acc = unsafe { Tensor<f32, [2, 8, 16], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        acc[sg] = acc[sg] + (sa[sg] as f32) @ (sb[sg] as f32);
+        match pick {
+          0 => {
+            let acc = 1;
+            let _x = acc;
+          },
+          _ => {},
+        }
+        lanes::copy(out, &acc[sg], [0, sg * 16]);
+      }
+    }
+  }
+  return;
+}
+
+// The GPU does not see CPU memory, so it cannot load `a` into its registers.
+pub fn matmul_of_a_tensor_in_cpu_memory(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, 16], Memory::CPU_DRAM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:31: this use of `acc` needs it in memory
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// The matmul needs the number of columns of `a` at compile time.
+pub fn matmul_of_a_tensor_of_unknown_size(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [8, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:31: this use of `acc` needs it in memory
+        acc[sg] = acc[sg] + a @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// A device-memory range slice at a runtime offset has a dynamic row extent (`[?, 16]`), so the
+// matmul result `[?, 8]` does not match the static `[8, 8]` accumulator tile.
+pub fn matmul_of_a_runtime_range_slice_in_device_memory(out : &mut Tensor<f32, [8, 16], Memory::HBM>, a : &Tensor<f32, [?, 16], Memory::HBM>, k : i32) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let b = unsafe { Tensor<f32, [2, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..2 across subgroups {
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+2]]:27: Type mismatch in binary operation: Tensor<f32, [8, 8], Memory::REG> vs Tensor<f32, [?, 8], Memory::REG>
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE+1]]:41: this use of `acc` needs it in memory
+        acc[sg] = acc[sg] + a[k..k + 8] @ b[sg];
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+      }
+    }
+  }
+  return;
+}
+
+// A schedule barrier inside an assignment or compound-assignment right-hand side still makes the
+// enclosing `match` or `if` require a uniform scrutinee/condition.
+pub fn schedule_barrier_inside_assign_rhs_under_non_uniform_branch() -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut out = unsafe { Tensor<i32, [2, 32], Memory::SMEM>::uninit() };
+      for sg in 0..2 across subgroups {
+        let mut flag = 0;
+        flag = flag + 1;
+        let mut x = 0;
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:15: the value of this `match` decides whether the lanes reach
+        match flag {
+          1 => {
+            x = if true {
+              lanes::schedule_barrier();
+              1
+            } else {
+              0
+            };
+          },
+          _ => {},
+        }
+        // CHECK: Error[E6032] at {{.*}}.vx:[[@LINE+1]]:12: this condition decides whether the lanes reach
+        if flag == 1 {
+          x += if true {
+            lanes::schedule_barrier();
+            1
+          } else {
+            0
+          };
+        }
+        for l in 0..32 across lanes {
+          out[sg][l] = x;
+        }
+      }
+    }
+  }
+  return;
+}
+
+// Three active subgroup passes exceed the two rows of `acc`.
+pub fn trips_exceed_register_tile_rows(out : &mut Tensor<f32, [8, 32], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let sa = unsafe { Tensor<f32, [4, 8, 8], Memory::SMEM>::uninit() };
+      let sb = unsafe { Tensor<f32, [4, 8, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [2, 8, 8], Memory::REG>::uninit() };
+      for sg in 0..3 across subgroups(4) {
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:29: index `sg` can be 2, which is out of range
+        lanes::fill(&mut acc[sg], 0.0);
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+2]]:12: index `sg` can be 2, which is out of range
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:22: index `sg` can be 2, which is out of range
+        acc[sg] = acc[sg] + sa[sg] @ sb[sg];
+        // CHECK: Error[E8003] at {{.*}}.vx:[[@LINE+1]]:30: index `sg` can be 2, which is out of range
+        lanes::copy(out, &acc[sg], [0, sg * 8]);
+        // CHECK: Error[E6033] at {{.*}}.vx:[[@LINE-6]]:26: this use of `acc` needs it in memory
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

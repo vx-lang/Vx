@@ -228,8 +228,8 @@ impl crate::hir::TypeChecker<'_> {
                 env: self.env,
                 instances: &self.mono.functions,
                 callees: None,
-                lane_sizes: self.lane_reductions.clone(),
-                lane_copies_out: self.lane_copies_out.clone(),
+                lane_sizes: self.lane_state.lane_reductions.clone(),
+                lane_copies_out: self.lane_state.lane_copies_out.clone(),
                 lane_calls: Vec::new(),
                 lane_matmuls: HashSet::new(),
                 read_only,
@@ -242,7 +242,7 @@ impl crate::hir::TypeChecker<'_> {
             walk.lane_reductions(body);
             (walk.errors, std::mem::take(&mut walk.register_tiles))
         };
-        self.block_register_tiles = register_tiles;
+        self.lane_state.block_register_tiles = register_tiles;
         // The proof of an outer loop also walks the inner loops, so one place can come twice.
         let mut seen = HashSet::new();
         errors.retain(|(_, at)| seen.insert((at.line, at.column)));
@@ -749,19 +749,11 @@ impl<'g, 'p> Walk<'g, 'p> {
             Expr::If(i) => {
                 self.expr(&i.cond, ctx);
                 if Self::stretch_level(ctx) {
-                    let branches = || std::iter::once(&i.then_block).chain(&i.else_block);
-                    let around = branches().flatten().any(across_lanes::holds_across);
-                    // An `if` that cannot jump lets every lane get to the barrier.
-                    let mut jumps = false;
-                    for b in branches() {
-                        across_lanes::visit_stmts(b, &mut |s| {
-                            jumps |= matches!(
-                                s,
-                                Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
-                            );
-                        });
+                    let mut branches: Vec<&[Statement]> = vec![&i.then_block];
+                    if let Some(b) = &i.else_block {
+                        branches.push(b);
                     }
-                    if around || (ctx.strict_ifs && jumps) {
+                    if across_lanes::branch_needs_uniform(&branches, ctx.strict_ifs) {
                         self.uniform_around(&i.cond, "this condition", ctx);
                     }
                 }
@@ -773,6 +765,13 @@ impl<'g, 'p> Walk<'g, 'p> {
             }
             Expr::Match(m) => {
                 self.expr(&m.expr, ctx);
+                if Self::stretch_level(ctx) && m.arms.len() > 1 {
+                    let branches: Vec<&[Statement]> =
+                        m.arms.iter().map(|a| a.body.as_slice()).collect();
+                    if across_lanes::branch_needs_uniform(&branches, ctx.strict_ifs) {
+                        self.uniform_around(&m.expr, "the value of this `match`", ctx);
+                    }
+                }
                 let inner = Self::inner(ctx);
                 // A name of a pattern is a name of the region. L8: it is uniform only when the
                 // value that the `match` reads is uniform, as for a `let`.

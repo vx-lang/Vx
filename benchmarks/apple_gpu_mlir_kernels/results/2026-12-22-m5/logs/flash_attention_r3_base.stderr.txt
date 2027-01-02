@@ -1,0 +1,12 @@
+Warning[W1029] at /tmp/m5_verify/base/flash_attention.vx:345:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is a run-time extent
+Warning[W1029] at /tmp/m5_verify/base/flash_attention.vx:346:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is a run-time extent
+Warning[W1029] at /tmp/m5_verify/base/flash_attention.vx:355:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning[W1029] at /tmp/m5_verify/base/flash_attention.vx:356:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The CPU can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.

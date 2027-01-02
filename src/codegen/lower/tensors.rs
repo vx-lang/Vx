@@ -677,7 +677,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             // The lane element and the row of the subgroup name loop indices of this function.
             let saved_lane = gen.across_map.as_mut().and_then(|m| m.lane_element.take());
             let saved_row = gen.across_map.as_mut().and_then(|m| {
-                (m.subgroup_row).take_if(|row| matches!(row, super::across::SubgroupRow::Index(_)))
+                let row = m.subgroup_row;
+                m.subgroup_row =
+                    row.and_then(crate::hir::check::across_lanes::SubgroupRow::without_local);
+                row
             });
             let body_locals = u32::try_from(body_fn.locals.len()).expect("fewer than 2^32 locals");
             gen.next_local = gen.next_local.max(body_locals);
@@ -720,9 +723,7 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             gen.assert_facts.truncate(saved_facts);
             if let Some(map) = gen.across_map.as_mut() {
                 map.lane_element = saved_lane;
-                if saved_row.is_some() {
-                    map.subgroup_row = saved_row;
-                }
+                map.subgroup_row = saved_row;
             }
         }
 

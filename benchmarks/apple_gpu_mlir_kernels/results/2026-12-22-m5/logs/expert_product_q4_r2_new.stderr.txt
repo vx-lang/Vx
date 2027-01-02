@@ -1,0 +1,18 @@
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:275:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is a run-time extent
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:280:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is not a compile-time constant
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:287:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 1 is the runtime value 'cols'
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:292:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:298:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is not a compile-time constant
+Warning[W1029] at benchmarks/apple_gpu_mlir_kernels/expert_product_q4.vx:299:3: capacity of 'HBM' not verified — transferred tensor has a dynamic shape
+  note: dimension 0 is the runtime value 'n'
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The device can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
+Warning: Warning in function `main`: this transfer copies the tensor. The CPU can read it in place only when it is a `&` parameter of this function or reached through one, or a view of memory from a `*const` pointer.
