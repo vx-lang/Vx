@@ -1,0 +1,90 @@
+//===- calls_that_get_a_cell_of_numbers_and_a_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Code can change an `AtomicI64`, a `Mutex<i64>` or a `Mutex<Vec<i64>>` through a `&`, but none of
+// them can hold a reference. So a call that gets one of them and a reference to an element of a
+// `Vec` does not keep the `Vec` borrowed.
+
+import core::cell;
+import core::marker;
+import core::sync::atomic;
+import std::sync::mutex;
+import std::vec;
+
+fn vec_of(n : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(n);
+  return v;
+}
+
+// Two tasks can share the value of a `Shared`, but no code can change it.
+struct Shared<T> {
+  value : *const T,
+  shares : PhantomData<T>,
+}
+
+struct Counted {
+  count : AtomicI64,
+  data : &i64,
+}
+
+fn count(n : &AtomicI64, v : &i64) -> void {
+  n.fetch_add(*v, AtomicOrdering::Relaxed);
+}
+
+fn add(m : &Mutex<i64>, v : &i64) -> void {
+  let mut g = m.lock();
+  let total = *g.get() + *v;
+  *g.get() = total;
+}
+
+fn append(m : &Mutex<Vec<i64>>, v : &i64) -> void {
+  let mut g = m.lock();
+  g.get().push(*v);
+}
+
+fn first(s : &Shared<&Vec<i64>>, v : &i64) -> i64 {
+  return unsafe { (**s.value)[0] } + *v;
+}
+
+fn count_in(c : &Counted, v : &i64) -> void {
+  c.count.fetch_add(*v, AtomicOrdering::Relaxed);
+}
+
+fn main() -> i32 {
+  let n = AtomicI64::new(0);
+  let sum = Mutex<i64>::new(0);
+  let list = Mutex<Vec<i64>>::new(Vec<i64>::new());
+  let v = vec_of(5);
+  let pv = &v;
+  let shared = Shared<&Vec<i64>> {
+    value : &pv as *const &Vec<i64>,
+    shares : PhantomData<&Vec<i64>> {}
+  };
+  let one = 1i64;
+  let counted = Counted { count : AtomicI64::new(0), data : &one };
+  let b = vec_of(7);
+  count(&n, b.get_ref(0));
+  add(&sum, b.get_ref(0));
+  append(&list, b.get_ref(0));
+  let f = first(&shared, b.get_ref(0));
+  count_in(&counted, b.get_ref(0));
+  drop(b);
+  if f > 0 {
+    let x = 3i64;
+    count(&n, &x);
+    add(&sum, &x);
+    append(&list, &x);
+    count_in(&counted, &x);
+  }
+  let counts = n.load(AtomicOrdering::Relaxed) + counted.count.load(AtomicOrdering::Relaxed);
+  // CHECK: values: 20 10 2 12 1{{$}}
+  println!("values: {} {} {} {} {}", counts, sum.into_inner(), list.into_inner().len(), f, *counted.data);
+  return 0;
+}

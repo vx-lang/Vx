@@ -479,7 +479,8 @@ impl<'a> TypeChecker<'a> {
                         .unwrap_or_default();
                     let held = self.ref_provenance_of(expr);
                     let target = self.store_target_of(expr);
-                    self.report_write_conflict(None, held, target, &span);
+                    let ty = self.check_expr_type_probe(expr);
+                    self.report_write_conflict(None, Some(&ty), held, target, &span);
                 }
                 return;
             }
@@ -508,12 +509,18 @@ impl<'a> TypeChecker<'a> {
         let parameters = self.parameter_types_of_call(expr);
         let shared = |i: usize| {
             (i == 0 && closure_keeps_nothing)
-                || matches!(
-                    parameters.as_ref().and_then(|p| p.get(i)),
-                    Some(Type::Borrow { is_mut: false, .. })
-                )
+                || match parameters.as_ref().and_then(|p| p.get(i)) {
+                    Some(ty @ Type::Borrow { is_mut: false, .. }) => {
+                        !self.type_can_interior_write_reference(ty)
+                            && !self.type_can_interior_write_reference(
+                                &self.check_expr_type_probe(all[i]),
+                            )
+                    }
+                    _ => false,
+                }
         };
-        self.hold_borrows_a_call_may_store(&all, receiver.is_some(), &kept, &shared);
+        let shared: Vec<bool> = (0..all.len()).map(shared).collect();
+        self.hold_borrows_a_call_may_store(&all, receiver.is_some(), &kept, &|i| shared[i]);
         // A method call may carry no position of its own; its receiver or first argument
         // does.
         let span = if span == crate::syntax::Span::default() {
@@ -589,7 +596,7 @@ impl<'a> TypeChecker<'a> {
     /// holds one to something that can hold a reference. See `BorrowCx::store_targets`.
     pub(crate) fn store_target_of(&self, expr: &Expr) -> Option<RefProvenance> {
         match expr {
-            Expr::Borrow(b) if b.is_mut => {
+            Expr::Borrow(b) if self.borrow_can_write_reference(b) => {
                 if !self.type_can_hold_reference(&self.check_expr_type_probe(&b.expr)) {
                     return None;
                 }
@@ -815,12 +822,14 @@ impl<'a> TypeChecker<'a> {
         let Some(root) = root else { return };
         let held = self.binding_ref_provenance_of_use(root);
         let target = self.binding_store_target_of_use(root);
-        self.report_write_conflict(Some(&root.name), held, target, span);
+        let ty = self.type_of_local(root).cloned();
+        self.report_write_conflict(Some(&root.name), ty.as_ref(), held, target, span);
     }
 
     fn report_write_conflict(
         &mut self,
         root: Option<&crate::symbol::Symbol>,
+        ty: Option<&Type>,
         held: Option<RefProvenance>,
         target: Option<RefProvenance>,
         span: &crate::syntax::Span,
@@ -832,15 +841,20 @@ impl<'a> TypeChecker<'a> {
             Some(r) => format!("`{r}`"),
             None => "this value".to_string(),
         };
+        let (holds, through) = if ty.is_none_or(|ty| self.type_holds_a_mut_reference(ty)) {
+            ("`&mut` to", "`&mut`")
+        } else {
+            ("`&` to a `SharedCell` in", "`&`")
+        };
         let message = match target {
             RefProvenance::External => format!(
-                "{what} holds a `&mut` to memory the caller owns and a reference to a variable \
-                 of this function. A write through the `&mut` can store that reference where it \
-                 outlives the function"
+                "{what} holds a {holds} memory the caller owns and a reference to a variable \
+                 of this function. A write through the {through} can store that reference where \
+                 it outlives the function"
             ),
             RefProvenance::Local(t) if depth > t => format!(
-                "{what} holds a `&mut` to a variable of an outer block and a reference to a \
-                 variable of an inner block. A write through the `&mut` can store that \
+                "{what} holds a {holds} a variable of an outer block and a reference to a \
+                 variable of an inner block. A write through the {through} can store that \
                  reference where it outlives its block. Declare both variables in the same block"
             ),
             RefProvenance::Local(_) => return,
@@ -850,6 +864,62 @@ impl<'a> TypeChecker<'a> {
             message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
+    }
+
+    /// Whether code can store a reference in a value of type `ty` behind a `&`: the value holds a
+    /// `SharedCell<U>`, and a `U` can hold a reference. A struct with a `SharedCell<&i64>` does. One
+    /// with a `SharedCell<i64>` and a `&i64` does not. A `PhantomData<T>` counts as a `T`, because a
+    /// handle such as `Arc<T>` reaches its value through a raw pointer.
+    pub(crate) fn type_can_interior_write_reference(&self, ty: &Type) -> bool {
+        self.type_can_interior_write_reference_in(ty, &mut std::collections::HashSet::new())
+    }
+
+    fn type_can_interior_write_reference_in(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        let (name, args): (_, &[Type]) = match ty {
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => {
+                return self.type_can_interior_write_reference_in(inner, seen)
+            }
+            Type::Struct(name, _) | Type::Enum(name, _) => (name, &[]),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => (name, args),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        match name.rsplit("::").next() {
+            Some("SharedCell") => args.iter().any(|t| self.type_can_hold_reference(t)),
+            Some("PhantomData") => {
+                (args.iter()).any(|t| self.type_can_interior_write_reference_in(t, seen))
+            }
+            _ => {
+                seen.insert(format!("{name}<{args:?}>"))
+                    && (self.declared_part_types(name, args).iter())
+                        .any(|t| self.type_can_interior_write_reference_in(t, seen))
+            }
+        }
+    }
+
+    /// Whether code can store a reference through the borrow `b`: a `&mut`, or a `&` to a value
+    /// that `type_can_interior_write_reference` accepts.
+    fn borrow_can_write_reference(&self, b: &BorrowExpr) -> bool {
+        b.is_mut || self.type_can_interior_write_reference(&self.check_expr_type_probe(&b.expr))
+    }
+
+    /// The same, for the type of the variable `local`.
+    fn local_can_interior_write_reference(&self, local: Option<crate::syntax::LocalId>) -> bool {
+        local
+            .and_then(|local| self.local_types.get(&local))
+            .is_some_and(|ty| self.type_can_interior_write_reference(ty))
     }
 
     /// Can a value of this type write a reference somewhere: does it hold a `&mut` to
@@ -870,8 +940,8 @@ impl<'a> TypeChecker<'a> {
                 is_mut: true,
                 ..
             } => self.type_can_hold_reference(inner),
-            // Nothing can be written through a shared reference.
-            Type::Borrow { .. } => false,
+            // Through a shared reference, only a `SharedCell` can be written.
+            Type::Borrow { inner, .. } => self.type_can_interior_write_reference(inner),
             Type::Pinned(inner, _)
             | Type::Verified(inner)
             | Type::Distinct(inner)
@@ -1006,7 +1076,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        let mut holders: Vec<(usize, bool, StoreHolder)> = Vec::new();
+        let mut holders: Vec<(usize, bool, Option<_>, StoreHolder)> = Vec::new();
         for dest in destinations {
             let (i, arg, target, is_direct) =
                 (dest.arg_index, dest.expr, dest.target, dest.is_direct);
@@ -1026,7 +1096,13 @@ impl<'a> TypeChecker<'a> {
             // A call that gets `&mut c` can store through a field `h : &mut Holder` of `c`. So
             // the store lands in `h` too, as for a reference read from `c`.
             let writes_through_a_field = self.type_can_write_reference(&target);
+            // `g` after `let mut g = m.lock()`. The guard `g` writes to `m` through a raw pointer, so
+            // its type does not say that it can. A store through `g` lands in `m`.
+            let guard = (self.holders_through_mut_reference(root).iter().skip(1))
+                .any(|h| self.local_can_interior_write_reference(h.local))
+                .then(|| self.holder_of_use(root));
             if !through_deref
+                && guard.is_none()
                 && !reads_a_reference
                 && !writes_through_a_field
                 && (borrows_the_variable || !self.is_reference_use(root))
@@ -1034,6 +1110,7 @@ impl<'a> TypeChecker<'a> {
                 holders.push((
                     i,
                     is_direct,
+                    None,
                     StoreHolder {
                         for_caller: false,
                         ..self.store_holder_of_use(root)
@@ -1044,12 +1121,13 @@ impl<'a> TypeChecker<'a> {
             holders.extend(
                 self.holders_through_mut_reference(root)
                     .into_iter()
-                    .map(|holder| (i, is_direct, holder)),
+                    .map(|holder| (i, is_direct, guard.clone(), holder)),
             );
         }
         for (
             i,
             is_direct,
+            guard,
             StoreHolder {
                 name: holder,
                 local,
@@ -1070,10 +1148,13 @@ impl<'a> TypeChecker<'a> {
                 carried_from: None,
                 through_reference: false,
             };
-            let is_the_holder = |name: &str, var: Option<crate::syntax::LocalId>| {
-                name == holder.as_ref() && var == local
-            };
             for (j, other) in all.iter().enumerate() {
+                // `g.get().push(r)` stores `r` in `m`, and not the `&mut g` of its receiver.
+                let guard = guard.as_ref().filter(|_| j == i);
+                let is_the_holder = |name: &str, var: Option<crate::syntax::LocalId>| {
+                    (name == holder.as_ref() && var == local)
+                        || guard.is_some_and(|g| g.name == name && g.local == var)
+                };
                 if (j == i && is_direct) || !kept(j) {
                     continue;
                 }
@@ -1301,10 +1382,11 @@ impl<'a> TypeChecker<'a> {
         let mut pending = vec![start.clone()];
         while let Some(holder) = pending.pop() {
             if !reached.contains(&holder) {
-                pending.extend(
-                    self.borrow
-                        .mut_borrowed_by(&holder, |var| self.store_holder_of_use(&var.as_use())),
-                );
+                pending.extend(self.borrow.mut_borrowed_by(
+                    &holder,
+                    |var| self.store_holder_of_use(&var.as_use()),
+                    |var| self.local_can_interior_write_reference(var.local),
+                ));
                 reached.push(holder);
             }
         }
@@ -1418,9 +1500,19 @@ impl<'a> TypeChecker<'a> {
             Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
             Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
-            Expr::Borrow(b) if b.is_mut => vec![&*b.expr],
+            Expr::Borrow(b) if self.borrow_can_write_reference(b) => vec![&*b.expr],
             Expr::Dereference(d) => vec![&*d.expr],
             Expr::FunctionCall(c) if gives_mut() => c.args.iter().collect(),
+            // `m.lock()` gives a guard that can store a reference in `m`.
+            Expr::FunctionCall(c)
+                if self.type_can_hold_reference(&self.check_expr_type_probe(expr)) =>
+            {
+                let is_a_cell = |a: &&Expr| {
+                    matches!(self.check_expr_type_probe(a), Type::Borrow { inner, .. }
+                        if self.type_can_interior_write_reference(&inner))
+                };
+                c.args.iter().filter(is_a_cell).collect()
+            }
             Expr::MethodCall(c) if gives_mut() => {
                 std::iter::once(&*c.base).chain(c.args.iter()).collect()
             }
@@ -1475,11 +1567,8 @@ impl<'a> TypeChecker<'a> {
     /// to be one, since the method may borrow it mutably.
     fn mutable_reference_target(&self, arg: &Expr, is_receiver: bool) -> Option<Type> {
         if let Expr::Borrow(b) = arg {
-            return if b.is_mut {
-                Some(self.check_expr_type_probe(&b.expr))
-            } else {
-                None
-            };
+            return (self.borrow_can_write_reference(b))
+                .then(|| self.check_expr_type_probe(&b.expr));
         }
         let ty = self.check_expr_type_probe(arg);
         match &ty {
@@ -1489,6 +1578,9 @@ impl<'a> TypeChecker<'a> {
                 ..
             }
             | Type::Pointer(inner, _, true) => Some((**inner).clone()),
+            Type::Borrow { inner, .. } if self.type_can_interior_write_reference(inner) => {
+                Some((**inner).clone())
+            }
             Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..) => None,
             _ if is_receiver => Some(ty),
             _ => None,
