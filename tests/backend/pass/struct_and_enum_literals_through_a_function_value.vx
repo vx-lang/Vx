@@ -1,0 +1,281 @@
+//===- struct_and_enum_literals_through_a_function_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call through a function value or a closure passes its arguments as a direct call does.
+// The compiler used to pass the address of a struct literal or an enum literal, so the
+// function read wrong numbers. It also passed a number as it is where the function takes a
+// tensor with no dimensions.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR # flat-codegen
+
+import core::ops;
+import core::option;
+import std::vec;
+
+struct Small {
+  a : i8,
+}
+
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+struct Mixed {
+  a : i8,
+  b : f64,
+  c : i64,
+  d : i32,
+  e : i64,
+}
+
+struct Ticket {
+  id : i64,
+}
+
+impl Drop for Ticket {
+  fn drop(self : &mut Ticket) -> void {
+    println!("free ticket {}", self.id);
+  }
+}
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+struct Samples {
+  values : Tensor<i32, [4]>,
+  scale : i32,
+}
+
+enum Shape {
+  Nothing,
+  Side(i64),
+  Sides(i64, i64),
+}
+
+struct Handlers {
+  on_point : fn(Point) -> i64,
+  on_shape : fn(Shape) -> i64,
+}
+
+fn small_value(s : Small) -> i8 {
+  return s.a;
+}
+
+fn point_value(p : Point) -> i64 {
+  return p.x * 10 + p.y;
+}
+
+fn point_value_by_reference(p : &Point) -> i64 {
+  return p.x * 10 + p.y;
+}
+
+fn show_mixed(m : Mixed) -> void {
+  println!("mixed fields {} {} {} {} {}", m.a, m.b, m.c, m.d, m.e);
+}
+
+fn ticket_value(t : Ticket) -> i64 {
+  return t.id;
+}
+
+fn bag_sum(b : Bag) -> i64 {
+  return b.items[0] + b.items[1];
+}
+
+fn samples_value(s : Samples) -> i32 {
+  return (s.values[0] + s.values[3]) * s.scale;
+}
+
+fn shape_value(s : Shape) -> i64 {
+  match s {
+    Shape::Nothing => {
+      return 100;
+    }
+    Shape::Side(a) => {
+      return a;
+    }
+    Shape::Sides(a, b) => {
+      return a * 10 + b;
+    }
+  }
+}
+
+fn option_value(o : Option<i64>) -> i64 {
+  match o {
+    Option::Some(x) => {
+      return x;
+    }
+    Option::None => {
+      return -1;
+    }
+  }
+}
+
+fn call_with_point(f : fn(Point) -> i64) -> i64 {
+  return f(Point { x : 3, y : 1 });
+}
+
+fn call_with_shape(f : fn(Shape) -> i64) -> i64 {
+  return f(Shape::Side(32));
+}
+
+fn call_closure_with_point(f : |Point| -> i64) -> i64 {
+  return f(Point { x : 4, y : 1 });
+}
+
+fn call_closure_with_shape(f : |Shape| -> i64) -> i64 {
+  return f(Shape::Sides(4, 2));
+}
+
+fn call_with_5(c : Closure1<i64, i64>) -> i64 {
+  let g = c.func;
+  return g(c.env, 5);
+}
+
+fn is_4(t : Tensor<i32, []>) -> bool {
+  return t == 4;
+}
+
+fn first_and_last(t : Tensor<f32, [?]>) -> f32 {
+  return t[0] + t[3];
+}
+
+fn first_and_last_by_reference(t : &Tensor<f32, [?]>) -> f32 {
+  return t[0] + t[3];
+}
+
+fn call_closure_with_number(f : |i32, Tensor<i32, []>| -> bool) -> bool {
+  return f(1, 4);
+}
+
+fn call_closure_with_tensor(f : |Tensor<f32, [?]>| -> f32) -> f32 {
+  let t : Tensor<f32, [4]> = [1.0, 2.0, 3.0, 7.0];
+  return f(t);
+}
+
+fn main() -> i32 {
+  // CHECK: {{^}}small struct 5{{$}}
+  let small = small_value;
+  println!("small struct {}", small(Small { a : 5 }));
+  // CHECK-NEXT: {{^}}two fields 12{{$}}
+  let point = point_value;
+  println!("two fields {}", point(Point { x : 1, y : 2 }));
+  // CHECK-NEXT: {{^}}unsafe literal 14{{$}}
+  let one = 1i64;
+  let raw = &one as *const i64;
+  println!("unsafe literal {}", point(unsafe { Point { x : *raw, y : 4 } }));
+  // CHECK-NEXT: {{^}}mixed fields 1 0.5 2 3 4{{$}}
+  let mixed = show_mixed;
+  mixed(Mixed { a : 1, b : 0.5, c : 2, d : 3, e : 4 });
+  // CHECK-NEXT: {{^}}reference 13{{$}}
+  let by_reference = point_value_by_reference;
+  println!("reference {}", by_reference(&Point { x : 1, y : 3 }));
+
+  // The called function drops the struct once.
+  // CHECK-NEXT: {{^}}free ticket 7{{$}}
+  // CHECK-NEXT: {{^}}ticket 7{{$}}
+  let ticket = ticket_value;
+  println!("ticket {}", ticket(Ticket { id : 7 }));
+
+  // Structs with a Vec or tensor field arrive with their values intact.
+  // CHECK-NEXT: {{^}}vec field 30{{$}}
+  let mut items = Vec<i64>::new();
+  items.push(10);
+  items.push(20);
+  let bag = bag_sum;
+  println!("vec field {}", bag(Bag { items : items }));
+  // CHECK-NEXT: {{^}}tensor field 15{{$}}
+  let samples = samples_value;
+  println!("tensor field {}", samples(Samples { values : [1, 2, 3, 4], scale : 3 }));
+
+  // CHECK-NEXT: {{^}}no payload 100{{$}}
+  // CHECK-NEXT: {{^}}one payload 8{{$}}
+  // CHECK-NEXT: {{^}}two payloads 89{{$}}
+  // CHECK-NEXT: {{^}}option some 42{{$}}
+  // CHECK-NEXT: {{^}}option none -1{{$}}
+  let shape = shape_value;
+  println!("no payload {}", shape(Shape::Nothing));
+  println!("one payload {}", shape(Shape::Side(8)));
+  println!("two payloads {}", shape(Shape::Sides(8, 9)));
+  let option = option_value;
+  println!("option some {}", option(Option<i64>::Some(42)));
+  println!("option none {}", option(Option<i64>::None));
+
+  // CHECK-NEXT: {{^}}field in a variable 21{{$}}
+  // CHECK-NEXT: {{^}}field with a struct 22{{$}}
+  // CHECK-NEXT: {{^}}field with an enum 23{{$}}
+  let handlers = Handlers {
+    on_point : point_value,
+    on_shape : shape_value
+  };
+  let on_point = handlers.on_point;
+  println!("field in a variable {}", on_point(Point { x : 2, y : 1 }));
+  println!("field with a struct {}", (handlers.on_point)(Point { x : 2, y : 2 }));
+  println!("field with an enum {}", (handlers.on_shape)(Shape::Side(23)));
+
+  // CHECK-NEXT: {{^}}parameter with a struct 31{{$}}
+  // CHECK-NEXT: {{^}}parameter with an enum 32{{$}}
+  println!("parameter with a struct {}", call_with_point(point_value));
+  println!("parameter with an enum {}", call_with_shape(shape_value));
+
+  // CHECK-NEXT: {{^}}closure with a struct 1041{{$}}
+  // CHECK-NEXT: {{^}}closure with an enum 1042{{$}}
+  let k = 1000i64;
+  println!("closure with a struct {}", call_closure_with_point(|p : Point| -> i64 {
+    return p.x * 10 + p.y + k;
+  }));
+  println!("closure with an enum {}", call_closure_with_shape(|s : Shape| -> i64 {
+    return shape_value(s) + k;
+  }));
+
+  // A closure literal passed to a function value whose parameter is `Closure1`.
+  // CHECK-NEXT: {{^}}closure1 argument 1005{{$}}
+  let with_5 = call_with_5;
+  println!("closure1 argument {}", with_5(|x : i64| -> i64 {
+    return x + k;
+  }));
+
+  // A number passed where the parameter is a rank-0 tensor goes into an owned buffer.
+  // CHECK-NEXT: {{^}}number for a tensor true{{$}}
+  // CHECK-NEXT: {{^}}closure with a number for a tensor true{{$}}
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 0>} : (memref<i32>) -> i1
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 2>} : (!llvm.ptr, i32, memref<i32>) -> i1
+  let four = is_4;
+  println!("number for a tensor {}", four(4));
+  let three = 3;
+  println!("closure with a number for a tensor {}", call_closure_with_number(|x : i32, t : Tensor<i32, []>| -> bool {
+    return t == three + x;
+  }));
+
+  // A `[4]` tensor goes to a `[?]` parameter. The MLIR shows that the call uses the type of
+  // the parameter.
+  // CHECK-NEXT: {{^}}open size 6{{$}}
+  // CHECK-NEXT: {{^}}open size temporary 10{{$}}
+  // CHECK-NEXT: {{^}}open size by reference 7{{$}}
+  // CHECK-NEXT: {{^}}closure with an open size 18{{$}}
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 0>} : (memref<?xf32>) -> f32
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 0>} : (memref<?xf32>) -> f32
+  // MLIR-DAG: call_indirect {{%[a-z0-9_]+\(%[a-z0-9_]+\)}} : (memref<?xf32>) -> f32
+  // MLIR-DAG: call_indirect {{.*}} {vx.owned_args = array<i32: 1>} : (!llvm.ptr, memref<?xf32>) -> f32
+  let owned = first_and_last;
+  let a : Tensor<f32, [4]> = [1.0, 2.0, 3.0, 5.0];
+  println!("open size {}", owned(a));
+  println!("open size temporary {}", owned([1.0, 2.0, 3.0, 9.0]));
+  let borrowed = first_and_last_by_reference;
+  let b : Tensor<f32, [4]> = [1.0, 2.0, 3.0, 6.0];
+  println!("open size by reference {}", borrowed(&b));
+  let ten = 10.0f32;
+  println!("closure with an open size {}", call_closure_with_tensor(|t : Tensor<f32, [?]>| -> f32 {
+    return t[0] + t[3] + ten;
+  }));
+  // CHECK-NEXT: {{^}}end{{$}}
+  println!("end");
+  return 0;
+}
