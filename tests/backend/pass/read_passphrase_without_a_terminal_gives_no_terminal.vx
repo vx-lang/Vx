@@ -1,0 +1,70 @@
+//===- read_passphrase_without_a_terminal_gives_no_terminal.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Sources: POSIX.1-2024 section 10.1 (/dev/tty) and chapter 11 (General Terminal Interface).
+//
+// `read_passphrase` returns `PassphraseError::NoTerminal` when the program has no controlling
+// terminal, at the smallest accepted `max` (1), a typical `max` (64), and the largest accepted
+// `max` (65536). `setsid -w` runs the program in a new session with no controlling terminal.
+// `tests/integration_test/read_passphrase_on_a_pseudo_terminal.rs` types into a program that has
+// a terminal. The Rust unit tests in `stdlib/rust_core/src/io/terminal.rs` check each key and the
+// restore of the terminal settings on a pseudo-terminal.
+//
+// parity: posix:dev-tty-without-a-terminal
+// parity: posix:termios-special-chars
+//
+// REQUIRES: linux
+// NO_EXEC
+// RUN: setsid -w vxc %s 2>&1 | FileCheck %s
+// RUN: setsid -w vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK: {{^}}NoTerminal{{$}}
+// CHECK-NEXT: {{^}}NoTerminal{{$}}
+// CHECK-NEXT: {{^}}NoTerminal{{$}}
+
+import core::result;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::string;
+import std::terminal;
+import std::vec;
+
+fn report_read(stdin : &mut Stdin, prompt : &String, max : i32) -> void {
+  match read_passphrase(stdin, prompt, max) {
+    Result<SecretBytes, PassphraseError>::Ok(secret) => {
+      println!("Ok {}", secret.len());
+    },
+    Result<SecretBytes, PassphraseError>::Err(err) => {
+      match err {
+        PassphraseError::NoTerminal => {
+          println!("NoTerminal");
+        },
+        PassphraseError::Cancelled => {
+          println!("Cancelled");
+        },
+        PassphraseError::EndOfInput => {
+          println!("EndOfInput");
+        },
+        PassphraseError::TooLong => {
+          println!("TooLong");
+        },
+        PassphraseError::Os(code) => {
+          println!("Os({})", code);
+        }
+      }
+    }
+  }
+}
+
+fn main(root : Root) -> i32 {
+  let mut stdin = root.stdin;
+  let prompt = String::from_literal("Passphrase: ");
+  report_read(&mut stdin, &prompt, 1);
+  report_read(&mut stdin, &prompt, 64);
+  report_read(&mut stdin, &prompt, 65536);
+  return 0;
+}

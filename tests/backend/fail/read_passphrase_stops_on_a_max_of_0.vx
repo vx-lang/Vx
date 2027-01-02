@@ -1,0 +1,37 @@
+//===- read_passphrase_stops_on_a_max_of_0.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Sources: std::terminal::read_passphrase specification.
+//
+// `read_passphrase` stops the program when `max` is 0, or with any argument when `max` is 65537,
+// above the largest `max`. `setsid -w` gives the program no terminal, so a wrong check gives
+// `NoTerminal` and prints `not printed`, and does not wait for a key.
+//
+// REQUIRES: linux
+// RUN: not setsid -w vxc %s 2>&1 | FileCheck %s
+// RUN: not setsid -w vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: not setsid -w vxc %s -- 65537 2>&1 | FileCheck %s
+// RUN: not setsid -w vxc --legacy-codegen %s -- 65537 2>&1 | FileCheck %s
+// CHECK: {{^}}panic: read_passphrase: max must be between 1 and 65536{{$}}
+// CHECK-NOT: not printed
+
+import std::root;
+import std::string;
+import std::terminal;
+import std::vec;
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let mut stdin = root.stdin;
+  let prompt = String::from_literal("Passphrase: ");
+  let mut max = 0;
+  if args.len() > 1 {
+    max = 65537;
+  }
+  let _res = read_passphrase(&mut stdin, &prompt, max);
+  println!("not printed");
+  return 0;
+}

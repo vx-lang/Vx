@@ -300,6 +300,12 @@ When `vxc program.vx` runs a program, the program reads the standard input of vx
 Ctrl-D to end the input. vxc shows what the program prints only when the program ends
 ([Vx#3458](https://github.com/vx-lang/Vx/issues/3458)).
 
+`read_passphrase(&mut input, &prompt, max)` of `std::terminal` asks for a passphrase. It shows
+the prompt on the terminal of the program (`/dev/tty`), turns the echo off, and reads one line of
+at most `max` bytes. It gives the line as `SecretBytes`, which sets its bytes to 0 when the
+program frees it. Ctrl-C gives `PassphraseError::Cancelled`. On every path, the terminal gets
+its settings back. A program with no terminal, such as one in a pipe, gets `NoTerminal`.
+
 ## Time
 
 `std::time` measures time. `Instant::now()` reads a clock that never goes back. `elapsed()` gives
