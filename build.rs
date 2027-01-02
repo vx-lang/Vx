@@ -160,6 +160,7 @@ fn main() {
 
     // Ensure llvm-config is in PATH because the `melior` and `tblgen` dependencies require it.
     let llvm_configs = [
+        "llvm-config-23",
         "llvm-config-22",
         "llvm-config-21",
         "llvm-config-20",
@@ -183,7 +184,7 @@ fn main() {
             "cargo:warning=⚠️  LLVM is not in PATH! `melior` and `tblgen` will fail to build."
         );
         println!("cargo:warning=On macOS with Homebrew, run: export PATH=\"/opt/homebrew/opt/llvm/bin:$PATH\"");
-        println!("cargo:warning=On Ubuntu, run: sudo apt-get install llvm-22 llvm-22-dev");
+        println!("cargo:warning=On Ubuntu, run: sudo apt-get install llvm-23 llvm-23-dev");
         panic!("llvm-config not found in PATH. Make sure LLVM 15+ is installed.");
     }
 

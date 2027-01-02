@@ -63,7 +63,7 @@ Would the generic form help? No. All four changes also break the generic form:
 
 The generic form keeps the syntax the same for all ops. It does not keep an op's name, attributes or operands the same.
 
-Vx copes in two ways today. First, it uses one fixed LLVM release, LLVM 22. Second, the MLIR parser reads every block, so a change usually shows up as a clear error at compile time, not as wrong code. But each LLVM upgrade can still force library authors to edit their code. And if other people's libraries contain `mlir!` blocks, a compiler upgrade can break code that the Vx project does not control.
+Vx copes in two ways today. First, it uses one fixed LLVM release, LLVM 23. Second, the MLIR parser reads every block, so a change usually shows up as a clear error at compile time, not as wrong code. But each LLVM upgrade can still force library authors to edit their code. And if other people's libraries contain `mlir!` blocks, a compiler upgrade can break code that the Vx project does not control.
 
 ## What other tools promise
 

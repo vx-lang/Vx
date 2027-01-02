@@ -20,7 +20,7 @@
 // The arrival: lane 0 adds to the count between two fences and stores in shared memory whether
 // the pass was last. After a barrier, every lane loads that and the last pass runs the lane loop.
 // PTX: .entry vx_npu_kernel_0(
-// PTX-SAME: fence.acq_rel.gpu{{.*}}atom.global.add.u32{{.*}}fence.acq_rel.gpu{{.*}}st.shared.b32{{.*}}bar.sync{{.*}}ld.shared.b32{{.*}}setp.ne.b32
+// PTX-SAME: fence.acq_rel.gpu{{.*}}atom.relaxed.gpu.global.add.u32{{.*}}fence.acq_rel.gpu{{.*}}st.shared.b32{{.*}}bar.sync{{.*}}ld.shared.b32{{.*}}setp.ne.b32
 
 fn main() -> i32 {
   let mut partial = transfer(Tensor<i32, [256]>::fill(0), Memory::HBM);

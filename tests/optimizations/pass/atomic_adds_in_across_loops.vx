@@ -19,8 +19,8 @@
 // CHECK-NEXT: olds 8128 counter 128
 // CHECK-NEXT: total 64
 // CHECK-NEXT: direct 128
-// PTX: atom.global.add.u32
-// PTX: atom.global.add.f32
+// PTX: atom.relaxed.sys.global.add.u32
+// PTX: atom.relaxed.sys.global.add.f32
 
 fn add_i32(t : &Tensor<i32, [?], Memory::HBM>, i : i32, v : i32) on Topology::Device -> i32
 ensures atomic(t)

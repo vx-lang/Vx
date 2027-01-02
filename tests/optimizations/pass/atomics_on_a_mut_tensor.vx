@@ -16,7 +16,7 @@
 // RUN: vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --check-prefix=PTX
 // CHECK: {{^}}counts 32 32 32 32{{$}}
 // CHECK-NEXT: {{^}}old 0 1, now 2{{$}}
-// PTX: atom.global.add.u32
+// PTX: atom.relaxed.sys.global.add.u32
 import core::sync::atomic;
 
 fn histogram(counts : &mut Tensor<u32, [?], Memory::HBM>) -> void {

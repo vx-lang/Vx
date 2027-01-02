@@ -19,8 +19,8 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-# LLVM/MLIR version, pinned by mlir-sys in Cargo.toml (220.x means LLVM 22).
-LLVM_VERSION="${LLVM_VERSION:-22}"
+# LLVM/MLIR version, pinned by mlir-sys in Cargo.toml (230.x means LLVM 23).
+LLVM_VERSION="${LLVM_VERSION:-23}"
 
 echo "=== [1/3] build dependencies ==="
 # z3 is the *binary*, not just libz3-dev. The proof tests shell out to it

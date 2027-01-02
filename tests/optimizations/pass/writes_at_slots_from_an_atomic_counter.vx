@@ -17,7 +17,7 @@
 // RUN: vxc %s --host default --machine fleet/h100-sxm.vx --action emit-llvm -o /dev/null 2>&1 | FileCheck %s --check-prefix=PTX
 // CHECK: {{^}}count 43 sum 2709{{$}}
 // CHECK-NEXT: {{^}}pairs 86 sum 5418{{$}}
-// PTX: atom.global.add.u32
+// PTX: atom.relaxed.sys.global.add.u32
 import core::sync::atomic;
 
 fn main() -> i32 {

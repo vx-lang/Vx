@@ -88,7 +88,7 @@ These keep commands clean and avoid unnecessary permission prompts:
 - Never use all the cores. Leave 2 cores idle. For example if there are 10 cores available, use 8 cores at most.
 - The LLVM build tools are found by `./setup.sh`, which locates them and writes their
   location into `config.local`. Source that rather than hardcoding a path: it is
-  `/opt/homebrew/opt/llvm/bin` on a Homebrew macOS machine and `/usr/lib/llvm-22/bin` on
+  `/opt/homebrew/opt/llvm/bin` on a Homebrew macOS machine and `/usr/lib/llvm-23/bin` on
   Ubuntu, and nothing you need -- not `llvm-config`, not `mlir-translate`, not even
   `cargo` -- is on PATH in a non-login shell until it is sourced.
 - Create a build log in the respective build directory.

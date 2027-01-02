@@ -22,7 +22,7 @@
 // PTX: .entry vx_npu_kernel_0(
 // PTX-SAME: bar.sync
 // PTX-SAME: fence.acq_rel.gpu
-// PTX-SAME: atom.global.add.u32
+// PTX-SAME: atom.relaxed.gpu.global.add.u32
 // PTX-SAME: fence.acq_rel.gpu
 
 fn main() -> i32 {

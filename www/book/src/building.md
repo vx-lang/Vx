@@ -9,7 +9,7 @@ Everything below has been run on the platform it documents.
 
 | Requirement | Why |
 | --- | --- |
-| **LLVM/MLIR 22** | Pinned by `mlir-sys` in `Cargo.toml`. A different major version fails to link with undefined MLIR C-API symbols. |
+| **LLVM/MLIR 23** | Pinned by `mlir-sys` in `Cargo.toml`. A different major version fails to link with undefined MLIR C-API symbols. |
 | **Rust (stable)** | The compiler is written in Rust. |
 | **z3** — the binary | Seam verification executes it. The library alone is not enough. |
 | **libffi** | The dispatch runtime calls outlined kernels through their MLIR C interface. |
@@ -32,11 +32,11 @@ rustup-init -y --default-toolchain stable
 Check that Homebrew's LLVM is the pinned major version:
 
 ```bash
-$(brew --prefix llvm)/bin/llvm-config --version    # expect 22.x
+$(brew --prefix llvm)/bin/llvm-config --version    # expect 23.x
 ```
 
-If Homebrew has moved on, install the pinned one with `brew install llvm@22` and run
-`LLVM_VERSION=22 ./setup.sh`.
+If Homebrew has moved on, install the pinned one with `brew install llvm@23` and run
+`LLVM_VERSION=23 ./setup.sh`.
 
 ## Linux x86_64 (Ubuntu 24.04)
 
@@ -48,10 +48,10 @@ If Homebrew has moved on, install the pinned one with `brew install llvm@22` and
 
 It installs build tooling (`build-essential`, `ninja-build`, `cmake`, `pkg-config`), libraries
 (`libffi-dev`, `libz3-dev`, `z3`, `zlib1g-dev`, `libzstd-dev`, `libedit-dev`, `libxml2-dev`), and
-LLVM 22 from `apt.llvm.org` — Ubuntu's own repositories lag the pinned version.
+LLVM 23 from `apt.llvm.org` — Ubuntu's own repositories lag the pinned version.
 
-**`libmlir-22-dev` is the package people miss.** It ships the MLIR C API that the Rust bindings link
-against, and it is not pulled in by `llvm-22-dev`.
+**`libmlir-23-dev` is the package people miss.** It ships the MLIR C API that the Rust bindings link
+against, and it is not pulled in by `llvm-23-dev`.
 
 Rust is installed separately by the script, via rustup.
 
@@ -103,9 +103,9 @@ The build succeeds without any of these; each unlocks one path.
 **Autodiff (Enzyme)** — needed for the autodiff tests and for `grad`/`jvp`/`vjp` lowering:
 
 ```bash
-# The argument is your LLVM 22's bin directory; on macOS, Homebrew's.
-./scripts/provision/build_enzyme.sh /opt/homebrew/opt/llvm@22/bin .cargo/enzyme
-export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-22.dylib"   # .so on Linux
+# The argument is your LLVM 23's bin directory; on macOS, Homebrew's.
+./scripts/provision/build_enzyme.sh "$(brew --prefix llvm@23)/bin" .cargo/enzyme
+export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-23.dylib"   # .so on Linux
 ```
 
 **Apple neural engine primitives (macOS only)** — `build.rs` compiles CoreML primitive models, and

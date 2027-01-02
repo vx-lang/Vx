@@ -144,12 +144,15 @@ pub fn mark_libm_for_enzyme<'c>(context: &'c Context, module: &mut Module<'c>) {
             continue;
         };
         assert!(
-            op.attribute("passthrough").is_err(),
+            op.attribute("llvm.passthrough").is_err(),
             "{} already has LLVM attributes",
             name.value()
         );
         let attr = format!("[[\"enzyme_math\", \"{c_name}\"]]");
-        op.set_attribute("passthrough", Attribute::parse(context, &attr).unwrap());
+        op.set_attribute(
+            "llvm.passthrough",
+            Attribute::parse(context, &attr).unwrap(),
+        );
     }
 }
 

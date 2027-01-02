@@ -33,7 +33,7 @@ fi
 
 # Detect LLVM version
 LLVM_CONFIG=""
-for cmd in llvm-config llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15; do
+for cmd in llvm-config llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15; do
     if command -v $cmd >/dev/null 2>&1; then
         LLVM_CONFIG=$cmd
         break

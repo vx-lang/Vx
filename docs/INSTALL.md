@@ -18,7 +18,7 @@ Four things matter on both platforms. The first is the one that goes wrong.
 
 | Requirement | Why |
 | --- | --- |
-| **LLVM/MLIR 22** | Pinned by `mlir-sys = "220.0.2"` in `Cargo.toml` — `220.x` means LLVM 22. A different major version fails to link, with undefined MLIR C-API symbols. |
+| **LLVM/MLIR 23** | Pinned by `mlir-sys = "230.0.2"` in `Cargo.toml` — `230.x` means LLVM 23. A different major version fails to link, with undefined MLIR C-API symbols. |
 | **Rust** (stable) | The compiler is Rust. |
 | **`z3` — the binary, not just the library** | Seam verification shells out to it (`Command::new("z3")` in `src/hir/seam.rs`) to discharge `relaxed` transfer obligations in QF_BV. Without it four suites fail in ways that read as compiler regressions rather than as a missing tool. |
 | **libffi** | The dispatch runtime calls outlined kernels through their MLIR C-interface (`runtime/host_dispatch.cpp`). |
@@ -49,11 +49,11 @@ rustup-init -y --default-toolchain stable
 Confirm Homebrew's LLVM is the pinned major version:
 
 ```bash
-$(brew --prefix llvm)/bin/llvm-config --version    # expect 22.x
+$(brew --prefix llvm)/bin/llvm-config --version    # expect 23.x
 ```
 
-If Homebrew has moved to a later major, install the pinned one with `brew install llvm@22` and run
-`LLVM_VERSION=22 ./setup.sh`.
+If Homebrew has moved to a later major, install the pinned one with `brew install llvm@23` and run
+`LLVM_VERSION=23 ./setup.sh`.
 
 Then [configure and build](#configure-and-build).
 
@@ -81,13 +81,13 @@ build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg
 # Libraries
 libffi-dev libz3-dev z3 zlib1g-dev libzstd-dev libedit-dev libxml2-dev
 
-# LLVM/MLIR 22, from apt.llvm.org — Ubuntu's own repositories lag the pinned version
-llvm-22 llvm-22-dev llvm-22-tools clang-22 lld-22
-libmlir-22-dev mlir-22-tools libpolly-22-dev
+# LLVM/MLIR 23, from apt.llvm.org — Ubuntu's own repositories lag the pinned version
+llvm-23 llvm-23-dev llvm-23-tools clang-23 lld-23
+libmlir-23-dev mlir-23-tools libpolly-23-dev
 ```
 
-`libmlir-22-dev` is the one people miss: it ships the MLIR C API that `melior` links against, and
-it is not pulled in by `llvm-22-dev`.
+`libmlir-23-dev` is the one people miss: it ships the MLIR C API that `melior` links against, and
+it is not pulled in by `llvm-23-dev`.
 
 Rust is installed separately by the script via `rustup` (stable, minimal profile).
 
@@ -98,7 +98,7 @@ Rust is installed separately by the script via `rustup` (stable, minimal profile
 Override the LLVM major version if the pin ever moves:
 
 ```bash
-LLVM_VERSION=23 ./scripts/provision/setup_linux.sh
+LLVM_VERSION=24 ./scripts/provision/setup_linux.sh
 ```
 
 ### Getting the source onto a box you cannot clone to
@@ -197,7 +197,7 @@ Needed only for the autodiff tests and `grad`/`jvp`/`vjp` lowering.
 
 ```bash
 ./scripts/provision/install_enzyme.sh
-export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-22.dylib"   # .so on Linux
+export ENZYME_LIB="$(pwd)/.cargo/enzyme/LLVMEnzyme-23.dylib"   # .so on Linux
 ```
 
 ### Apple ANE primitives (macOS only)
@@ -234,12 +234,12 @@ ______________________________________________________________________
 
 ## Building with Docker
 
-A `vx-build` image provides the pinned toolchain (LLVM/MLIR 22, z3, Rust) without
+A `vx-build` image provides the pinned toolchain (LLVM/MLIR 23, z3, Rust) without
 requiring a manual `setup.sh` run on the host. Mount a checkout and build against it:
 
 ```bash
-docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
-docker run --rm -v "$(pwd)":/workspace -w /workspace vx-build:llvm22 \
+docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=23 -t vx-build:llvm23 .
+docker run --rm -v "$(pwd)":/workspace -w /workspace vx-build:llvm23 \
   bash -c "./setup.sh && . ./config.local && cargo build --release && cargo build --release -p vx_std_core"
 ```
 
@@ -248,7 +248,7 @@ to `docker build`.
 
 ### Using vxc in another project's CI
 
-Each release publishes `ghcr.io/vx-lang/vx:<version>`, an image with the Vx toolchain and LLVM 22
+Each release publishes `ghcr.io/vx-lang/vx:<version>`, an image with the Vx toolchain and LLVM 23
 installed. `ghcr.io/vx-lang/vx:latest` is the newest release. Use a fixed version so that a new
 release does not change your build. In GitHub Actions, run the job inside the image:
 
@@ -289,10 +289,10 @@ The tree has been tested but never built — a test build does not emit the shar
 `cargo build --release`. See [Configure and build](#configure-and-build).
 
 **Undefined MLIR C-API symbols at link time**
-The LLVM on `PATH` is not version 22, or `libmlir-22-dev` is missing. Check with
+The LLVM on `PATH` is not version 23, or `libmlir-23-dev` is missing. Check with
 `llvm-config --version` *after* sourcing `config.local`.
 
-**`setup.sh`: "Could not automatically locate LLVM 22"**
+**`setup.sh`: "Could not automatically locate LLVM 23"**
 macOS: `brew install llvm`. Linux: `./scripts/provision/setup_linux.sh`. If LLVM is installed somewhere
 unusual, set `LLVM_VERSION` or write `config.local` by hand from `config.template`.
 

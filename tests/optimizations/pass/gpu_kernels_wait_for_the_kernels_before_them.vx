@@ -9,9 +9,10 @@
 // (`griddepcontrol.wait`). A launch can then start it while the kernel before it still runs.
 //
 // - `normalize`: all its reads and writes of global memory are in lane loops. Each pass of the block
-//   loop starts at the wait: the jump into the loop and the jump back both go to it. No read or
-//   write of global memory comes before the jump into the loop. `launch_dependents` follows the
-//   wait. A second wait comes before `ret`, for a block with no rows.
+//   loop starts at the wait. The jump into the loop goes to it. The wait is also the next line after
+//   the jump out of the loop, which ends each pass. No read or write of global memory comes before
+//   the jump into the loop. `launch_dependents` follows the wait. A second wait comes before `ret`,
+//   for a block with no rows.
 // - `reversed_sums`: the fill of a shared tile comes before the wait, and the read in the call to
 //   `first` comes after it.
 // - `add_firsts`: `x[0]` and `z[0]` load after the wait with `ld.global`, not `ld.global.nc`. So
@@ -39,13 +40,14 @@
 // PTX-LABEL: .entry normalize(
 // PTX-NOT: {{(ld|st)\.global}}
 // PTX: bra.uni $L__BB0_[[BODY:[0-9]+]];
-// PTX: bra $L__BB0_[[BODY]];
-// PTX: $L__BB0_[[BODY]]:
+// PTX: @!%p{{[0-9]+}} bra $L__BB0_[[END:[0-9]+]];
+// PTX-NEXT: $L__BB0_[[BODY]]:
 // PTX-NEXT: // begin inline asm
 // PTX-NEXT: griddepcontrol.wait;
 // PTX-NEXT: // end inline asm
 // PTX-NEXT: // begin inline asm
 // PTX-NEXT: griddepcontrol.launch_dependents;
+// PTX: $L__BB0_[[END]]:
 // PTX: griddepcontrol.wait;
 // PTX-NEXT: // end inline asm
 // PTX-NEXT: ret;

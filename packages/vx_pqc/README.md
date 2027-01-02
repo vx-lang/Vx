@@ -166,7 +166,7 @@ Nothing above checks these parts. A bug in one of them can let wrong code pass a
 - The translation of contracts into queries for the solver, in `src/hir/prover.rs`. A wrong
   translation gets a valid proof of the wrong fact.
 - The secret check of vxc, and the code of `core::ct`, `std::ct_bytes` and `core::reset`.
-- The code generation of vxc: MLIR and LLVM 22. Valgrind checks only the build of ML-KEM for
+- The code generation of vxc: MLIR and LLVM 23. Valgrind checks only the build of ML-KEM for
   x86-64.
 - The trusted code of `core` and `std`, such as `unsafe` blocks and `extern` functions.
   `vxc --audit` counts it, and `vxc --audit-library` lists it.

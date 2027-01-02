@@ -14,7 +14,7 @@
 //
 // The compiler writes these two forms as calls of LLVM intrinsics, so LLVM prints the operands on
 // the lines after the instruction. NVFP4 tiles with an `f8e8m0` scale for 16 values use
-// `kind::mxf4nvf4` with 4 `ue8m0` scales. LLVM 22 has no intrinsic for that form, so it stays
+// `kind::mxf4nvf4` with 4 `ue8m0` scales. LLVM 22 had no intrinsic for that form, so it is
 // inline PTX, with its operands on the same line.
 //
 // RUN: env VX_GPU_CHIP=sm_120a vxc %s --host default --machine fleet/b200.vx --emit-ptx -o %t.ptx
