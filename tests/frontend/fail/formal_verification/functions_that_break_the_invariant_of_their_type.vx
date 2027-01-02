@@ -14,6 +14,8 @@
 // - `returned_local`: a returned variable whose `n` passes `cap`.
 // - `break_held`: a field of a field of a `&mut` parameter.
 // - `n_of`: a `return` of a `&mut` borrow of `n`, which ends the facts about `n`.
+// - `swapped`: a struct literal whose `n` and `cap` come from the old `self`, swapped.
+// - `from_a_counter`: a struct literal whose nested `counter.n` can be less than `k`.
 // The other functions check that facts end where they must:
 // - `broken_before_a_loop`: the invariant does not hold where the loop starts, so the loop does
 //   not keep it, and `needs_a_count` cannot get `c.n >= 0`. The call of `bump` also gets E8019.
@@ -135,17 +137,17 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E8019] at {{.*}}.vx:39:10: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for this struct literal
-// CHECK: Error[E8019] at {{.*}}.vx:44:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:47:4: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:54:3: {{.*}} of `Counter` for `d` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:57:4: {{.*}} of `Counter` for `h.counter` at this `return`
-// CHECK: Error[E8006] at {{.*}}.vx:75:5: this call to 'needs_a_count' may not meet its precondition
-// CHECK: Error[E8019] at {{.*}}.vx:76:5: {{.*}} of `Counter` for `c` before this call to `bump`
-// CHECK: Error[E8019] at {{.*}}.vx:72:4: {{.*}} of `Counter` for `c` at this `return`
-// CHECK: Error[E8001] at {{.*}}.vx:89:3: Function 'a_write_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8001] at {{.*}}.vx:97:3: Function 'a_call_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8001] at {{.*}}.vx:106:3: Function 'a_borrow_behind_a_field' cannot prove postcondition
-// CHECK: Error[E8019] at {{.*}}.vx:110:3: {{.*}} of `Counter` for `c` at this `return`
-// CHECK: Error[E8019] at {{.*}}.vx:131:10: {{.*}} of `CounterAtLeast` for this struct literal
-// CHECK: Error[E8019] at {{.*}}.vx:117:12: {{.*}} of `Counter` for this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:41:10: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:46:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:49:4: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:56:3: {{.*}} of `Counter` for `d` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:59:4: {{.*}} of `Counter` for `h.counter` at this `return`
+// CHECK: Error[E8006] at {{.*}}.vx:77:5: this call to 'needs_a_count' may not meet its precondition
+// CHECK: Error[E8019] at {{.*}}.vx:78:5: {{.*}} of `Counter` for `c` before this call to `bump`
+// CHECK: Error[E8019] at {{.*}}.vx:74:4: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8001] at {{.*}}.vx:91:3: Function 'a_write_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:99:3: Function 'a_call_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:108:3: Function 'a_borrow_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8019] at {{.*}}.vx:112:3: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8019] at {{.*}}.vx:133:10: {{.*}} of `CounterAtLeast` for this struct literal
+// CHECK: Error[E8019] at {{.*}}.vx:119:12: {{.*}} of `Counter` for this struct literal

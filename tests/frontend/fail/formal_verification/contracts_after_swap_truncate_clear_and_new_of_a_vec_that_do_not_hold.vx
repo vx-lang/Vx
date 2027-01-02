@@ -13,10 +13,10 @@
 // CHECK: Error[E8001] {{.*}} Function '_get_ref_of_another_element' cannot prove postcondition
 // CHECK: Error[E8001] {{.*}} Function '_get_ref_before_a_swap_gives_the_new_element' cannot prove postcondition
 //
-// `v.swap(i, j)`, `v.truncate(n)`, `v.clear()` and `Vec::new()` change or give the elements and
-// the length as `contracts_after_swap_truncate_clear_and_new_of_a_vec.vx` says. Each `ensures`
-// below asks for an old value, or a length that the call does not give, so the prover refuses
-// it.
+// `v.swap(i, j)`, `v.pop()`, `v.truncate(n)`, `v.clear()` and `Vec::new()` change or give the
+// elements and the length as `contracts_after_swap_truncate_clear_and_new_of_a_vec.vx` says. Each
+// `ensures` below asks for an old value, or a length that the call does not give, so the prover
+// refuses it.
 
 import std::vec;
 
