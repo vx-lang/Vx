@@ -1,0 +1,41 @@
+//===- a_field_of_a_reference_behind_a_raw_pointer.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `p[0]` with `p : *mut &mut Pair` is a reference. So `p[0].x = 5` changes the `Pair` that the
+// reference points to, and not the reference.
+// `q[0]` with `q : *mut *mut f64` is a pointer to `f64`, so a view of it reads `f64` numbers.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5 5 7{{$}}
+// CHECK-NEXT: {{^}}1.5 2.5{{$}}
+
+struct Pair {
+  x : i64,
+  y : i64,
+}
+
+fn view_of_an_element() -> void {
+  let mut numbers = [1.5f64, 2.5f64];
+  let mut p = numbers.as_mut_ptr();
+  let q = &mut p as *mut *mut f64;
+  let t = unsafe { tensor_view_1d(q[0], 2) };
+  println!("{} {}", t[0], t[1]);
+  return;
+}
+
+fn main() -> i32 {
+  let mut a = Pair { x : 42, y : 7 };
+  let mut r : &mut Pair = &mut a;
+  let p = &mut r as *mut &mut Pair;
+  unsafe { p[0].x = 5; }
+  let seen = unsafe { p[0].x };
+  println!("{} {} {}", seen, a.x, a.y);
+  view_of_an_element();
+  return 0;
+}

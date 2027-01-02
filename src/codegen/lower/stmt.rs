@@ -685,33 +685,31 @@ fn struct_address_through_pointer<'c>(
     LowerError,
 > {
     use syntax::Type as T;
-    // The expression that gives the pointer, and the type of the struct it points at.
-    let (ptr_expr, pointee) = match place {
-        Expr::Dereference(d) => match gen.infer_ast_type(&d.expr) {
+    // The expression that gives the pointer, the type of the struct it points at, and whether
+    // the pointer is the address of the expression and not its value.
+    let (ptr_expr, pointee, by_address) = match (place, super::expr::type_of_place(gen, place)) {
+        (Expr::Identifier(_), _) => return Ok(None),
+        // `place` is itself a pointer: `m.r`, or `*p` with `p : &mut &mut S`.
+        (_, Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. })) => {
+            (place, *inner, false)
+        }
+        (Expr::Dereference(d), _) => match gen.infer_ast_type(&d.expr) {
             Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. }) => {
-                (d.expr.as_ref(), *inner)
+                (d.expr.as_ref(), *inner, false)
             }
             _ => return Ok(None),
         },
-        Expr::MemberAccess(m) => match gen.infer_ast_type(place) {
-            Some(T::Pointer(inner, _, _) | T::Ref(inner, _) | T::Borrow { inner, .. }) => {
-                (place, *inner)
-            }
-            // `(*p).inner`: a struct field of a struct behind a pointer.
-            Some(_) => {
-                let Some((ptr, parent, block)) =
-                    struct_address_through_pointer(gen, block, &m.base)?
-                else {
-                    return Ok(None);
-                };
-                return Ok(field_address(gen, &block, ptr, &parent, &m.member)?
-                    .map(|(field_ptr, field)| (field_ptr, field, block)));
-            }
-            None => return Ok(None),
-        },
-        // `p[i]` is lowered as a place below, which gives the address of the element.
-        Expr::IndexAccess(ix) => match gen.infer_ast_type(&ix.base) {
-            Some(T::Pointer(inner, _, _)) => (place, *inner),
+        // `(*p).inner`: a struct field of a struct behind a pointer.
+        (Expr::MemberAccess(m), Some(_)) => {
+            let Some((ptr, parent, block)) = struct_address_through_pointer(gen, block, &m.base)?
+            else {
+                return Ok(None);
+            };
+            return Ok(field_address(gen, &block, ptr, &parent, &m.member)?
+                .map(|(field_ptr, field)| (field_ptr, field, block)));
+        }
+        (Expr::IndexAccess(ix), _) => match gen.infer_ast_type(&ix.base) {
+            Some(T::Pointer(inner, _, _)) => (place, *inner, true),
             _ => return Ok(None),
         },
         _ => return Ok(None),
@@ -720,7 +718,7 @@ fn struct_address_through_pointer<'c>(
         return Ok(None);
     }
     let prev_lvalue = gen.is_lvalue_context;
-    gen.is_lvalue_context = prev_lvalue || matches!(place, Expr::IndexAccess(_));
+    gen.is_lvalue_context = by_address;
     let lowered = gen.generate_expr(ptr_expr, block);
     gen.is_lvalue_context = prev_lvalue;
     let (ptr_val, ptr_ty, block) = lowered?;

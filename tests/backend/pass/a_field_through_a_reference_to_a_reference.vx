@@ -1,0 +1,137 @@
+//===- a_field_through_a_reference_to_a_reference.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `(*p).x` with `p : &&Pair` is the field of the `Pair` at the end of the two references. A write
+// changes that `Pair`, and not the reference between them.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}call 42 7{{$}}
+// CHECK-NEXT: {{^}}three references 42{{$}}
+// CHECK-NEXT: {{^}}field 42{{$}}
+// CHECK-NEXT: {{^}}borrow 42{{$}}
+// CHECK-NEXT: {{^}}method 3{{$}}
+// CHECK-NEXT: {{^}}vec 42{{$}}
+// CHECK-NEXT: {{^}}one reference 42{{$}}
+// CHECK-NEXT: {{^}}write 5 5{{$}}
+// CHECK-NEXT: {{^}}add 6 6{{$}}
+// CHECK-NEXT: {{^}}write through a borrow 8 8{{$}}
+// CHECK-NEXT: {{^}}write through a local 9 9{{$}}
+// CHECK-NEXT: {{^}}write to an element 10{{$}}
+// CHECK-NEXT: {{^}}write through one reference 11{{$}}
+
+import std::vec;
+
+struct Pair {
+  x : i64,
+  y : i64,
+}
+
+struct Total {
+  n : i64,
+}
+
+impl Total {
+  fn sum(self : &Total) -> i64 {
+    return self.n + 1;
+  }
+}
+
+struct Outer {
+  v : Total,
+}
+
+struct Holder {
+  pp : &&Pair,
+}
+
+fn id<T>(p : &&T) -> &&T {
+  return p;
+}
+
+fn id_mut(p : &mut &mut Pair) -> &mut &mut Pair {
+  return p;
+}
+
+fn id3(p : &&&Pair) -> &&&Pair {
+  return p;
+}
+
+fn set(target : &mut i64, value : i64) -> void {
+  *target = value;
+  return;
+}
+
+fn read(p : &Pair) -> i64 {
+  return (*p).x;
+}
+
+fn write(p : &mut Pair, value : i64) -> void {
+  (*p).x = value;
+  return;
+}
+
+fn reads() -> void {
+  let a = Pair { x : 42, y : 7 };
+  let r = &a;
+  println!("call {} {}", (*id(&r)).x, (*id(&r)).y);
+  let rr = &r;
+  println!("three references {}", (**id3(&rr)).x);
+  let h = Holder { pp : &r };
+  println!("field {}", (*h.pp).x);
+  let x = &(*id(&r)).x;
+  println!("borrow {}", *x);
+  let o = Outer { v : Total { n : 2 } };
+  let ro = &o;
+  println!("method {}", (*id(&ro)).v.sum());
+  let mut v = Vec<&Pair>::new();
+  v.push(&a);
+  println!("vec {}", (*v.get_ref(0)).x);
+  println!("one reference {}", read(&a));
+  return;
+}
+
+fn writes() -> void {
+  let mut a = Pair { x : 42, y : 7 };
+  let mut r : &mut Pair = &mut a;
+  (*id_mut(&mut r)).x = 5;
+  let seen = r.x;
+  println!("write {} {}", seen, a.x);
+
+  let mut r2 : &mut Pair = &mut a;
+  (*id_mut(&mut r2)).x += 1;
+  let seen2 = r2.x;
+  println!("add {} {}", seen2, a.x);
+
+  let mut r3 : &mut Pair = &mut a;
+  set(&mut (*id_mut(&mut r3)).x, 8);
+  let seen3 = r3.x;
+  println!("write through a borrow {} {}", seen3, a.x);
+
+  let mut r4 : &mut Pair = &mut a;
+  let p = &mut r4;
+  (*p).x = 9;
+  let seen4 = r4.x;
+  println!("write through a local {} {}", seen4, a.x);
+
+  let mut v = Vec<&mut Pair>::new();
+  v.push(&mut a);
+  v[0].x = 10;
+  println!("write to an element {}", v[0].x);
+  drop(v);
+
+  write(&mut a, 11);
+  println!("write through one reference {}", a.x);
+  return;
+}
+
+fn main() -> i32 {
+  reads();
+  writes();
+  return 0;
+}
