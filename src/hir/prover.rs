@@ -1858,11 +1858,22 @@ pub(crate) fn substitute_vars(e: &Expr, vars: &[(Var, Expr)]) -> Expr {
 
 /// `e` with `with(id)` in place of each name `id` for which it gives an expression.
 fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Expr {
-    let sub = |x: &Expr| Box::new(substitute_by(x, with));
+    substitute_expr(e, &|e| match e {
+        Expr::Identifier(id) => with(id),
+        _ => None,
+    })
+}
+
+/// `e` with `with(x)` in place of each part `x` for which it gives an expression. A replaced part
+/// is not searched again.
+pub(crate) fn substitute_expr(e: &Expr, with: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    if let Some(replaced) = with(e) {
+        return replaced;
+    }
+    let sub = |x: &Expr| Box::new(substitute_expr(x, with));
     // Each expression is built from its new parts. A clone of the expression first would copy
     // its whole subtree at every level.
     match e {
-        Expr::Identifier(id) => with(id).unwrap_or_else(|| e.clone()),
         Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
             lhs: sub(&b.lhs),
             op: b.op.clone(),
@@ -1931,7 +1942,36 @@ fn substitute_by(e: &Expr, with: &dyn Fn(&IdentifierExpr) -> Option<Expr>) -> Ex
             ty: d.ty.clone(),
             span: d.span,
         }),
-        _ => e.clone(),
+        // These have no parts, or parts that this does not search. There is no `_` arm, so a new
+        // kind of expression does not compile until someone puts it in one of the two groups.
+        Expr::Identifier(_)
+        | Expr::EnumVariant(_)
+        | Expr::Number(_)
+        | Expr::StringLiteral(_)
+        | Expr::Transfer(_)
+        | Expr::TransferPredicate(_)
+        | Expr::IndirectCall(_)
+        | Expr::Array(_)
+        | Expr::UnsafeBlock(_)
+        | Expr::ComptimeBlock(_)
+        | Expr::StructInit(_)
+        | Expr::MemorySpace(_)
+        | Expr::Topology(_)
+        | Expr::If(_)
+        | Expr::Range(_)
+        | Expr::Match(_)
+        | Expr::Grad(_)
+        | Expr::Vjp(_)
+        | Expr::Jvp(_)
+        | Expr::SpawnOn(_)
+        | Expr::TaskBlock(_)
+        | Expr::VecMacro(_)
+        | Expr::Closure(_)
+        | Expr::MacroCall(_)
+        | Expr::Print(_)
+        | Expr::Println(_)
+        | Expr::SizeOf(_)
+        | Expr::InlineMlir(_) => e.clone(),
     }
 }
 

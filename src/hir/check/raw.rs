@@ -1472,8 +1472,9 @@ impl<'a> TypeChecker<'a> {
     /// Before an assignment of `value` to an integer field such as `c.n`: as `name_the_old_value`
     /// does for a variable, gives the old value of the field a new name in each fact. A fact about
     /// another field, such as `c.cap`, stays true. A fact that names `c` in another way ends.
-    /// Returns the fact `c.n == value`, with the old value on the right, or `None` inside when the
-    /// prover cannot model `value`. `None` when the write must end each fact about `c`.
+    /// Returns `c.n == value` with the old value on the right. Returns `None` inside when the
+    /// prover cannot model `value`, or when `value` still reads `c` as `f(&c)` does. Returns
+    /// `None` when the write must end each fact about `c`.
     pub(crate) fn name_the_old_value_of_a_field(
         &mut self,
         place: &Expr,
@@ -1501,21 +1502,26 @@ impl<'a> TypeChecker<'a> {
                 return None;
             }
             let renamed = Fact::new(substitute_field(c, &root, &path, &old));
+            // A fact that reads another field in a call or an index ends here. `c.p` can point to
+            // `c.n`, so the write to `c.n` can change `c.p[0]`.
             Some(match names_more_than_other_fields(&renamed, &root, &path) {
                 true => Fact::new(no_fact()),
                 false => renamed,
             })
         });
         self.pointer_facts.forget_var(&root);
-        let fact = crate::hir::prover::is_modelled(value).then(|| {
-            Expr::RelationalOp(RelationalOpExpr {
-                lhs: Box::new(place.clone()),
-                op: RelationalOp::Eq,
-                rhs: Box::new(substitute_field(value, &root, &path, &old)),
-                span: Span::default(),
-                operand_ty: None,
-            })
-        });
+        let fact = crate::hir::prover::is_modelled(value)
+            .then(|| substitute_field(value, &root, &path, &old))
+            .filter(|value| !names_more_than_other_fields_in(value, &root, &path, true))
+            .map(|value| {
+                Expr::RelationalOp(RelationalOpExpr {
+                    lhs: Box::new(place.clone()),
+                    op: RelationalOp::Eq,
+                    rhs: Box::new(value),
+                    span: Span::default(),
+                    operand_ty: None,
+                })
+            });
         Some(fact)
     }
 
@@ -2564,55 +2570,25 @@ pub(crate) fn substitute_field(
     path: &[crate::symbol::Symbol],
     with: &Expr,
 ) -> Expr {
-    // An argument of a call reads the field too, as in `c.n = inc(c.n)`.
-    if let Expr::FunctionCall(call) = e {
-        let mut call = call.clone();
-        for arg in &mut call.args {
-            *arg = substitute_field(arg, root, path, with);
-        }
-        return Expr::FunctionCall(call);
-    }
-    if let Expr::MemberAccess(_) = e {
-        if field_var_path(e).is_some_and(|(r, p)| root.is(&r) && p == path) {
-            return with.clone();
-        }
-    }
-    let sub = |x: &Expr| Box::new(substitute_field(x, root, path, with));
-    // Built from the new parts, as `substitute_names` does.
-    match e {
-        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
-            lhs: sub(&b.lhs),
-            op: b.op.clone(),
-            rhs: sub(&b.rhs),
-            span: b.span,
-            operand_ty: b.operand_ty.clone(),
-        }),
-        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
-            lhs: sub(&r.lhs),
-            op: r.op.clone(),
-            rhs: sub(&r.rhs),
-            span: r.span,
-            operand_ty: r.operand_ty.clone(),
-        }),
-        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
-            lhs: sub(&l.lhs),
-            op: l.op.clone(),
-            rhs: sub(&l.rhs),
-            span: l.span,
-        }),
-        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
-            op: u.op.clone(),
-            expr: sub(&u.expr),
-            span: u.span,
-        }),
-        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
-            expr: sub(&c.expr),
-            target_ty: c.target_ty.clone(),
-            source_ty: c.source_ty.clone(),
-            span: c.span,
-        }),
-        _ => e.clone(),
-    }
+    substitute_fields(e, root, &[(path, with)])
+}
+
+/// `e` with the paired expression in place of each read of a field of `root` that `fields` names.
+/// It replaces all the fields in one pass, so it does not search the new expressions.
+pub(crate) fn substitute_fields(
+    e: &Expr,
+    root: &crate::hir::prover::Var,
+    fields: &[(&[crate::symbol::Symbol], &Expr)],
+) -> Expr {
+    crate::hir::prover::substitute_expr(e, &|e| {
+        let Expr::MemberAccess(_) = e else {
+            return None;
+        };
+        let (_, path) = field_var_path(e).filter(|(r, _)| root.is(r))?;
+        (fields.iter())
+            .find(|(field, _)| *field == path)
+            .map(|(_, with)| (*with).clone())
+    })
 }
 
 /// Whether `e` names `root` other than through a field that does not overlap the field `path`.
@@ -2623,14 +2599,27 @@ fn names_more_than_other_fields(
     root: &crate::hir::prover::Var,
     path: &[crate::symbol::Symbol],
 ) -> bool {
-    let more = |x: &Expr| names_more_than_other_fields(x, root, path);
+    names_more_than_other_fields_in(e, root, path, false)
+}
+
+/// As `names_more_than_other_fields`. With `in_assigned_value`, it also looks for the other fields
+/// inside a call, a borrow and an index, as in `inc(c.m)`, `&c.m` and `a[c.m]`. Without it, each
+/// name of `root` in one of these counts.
+fn names_more_than_other_fields_in(
+    e: &Expr,
+    root: &crate::hir::prover::Var,
+    path: &[crate::symbol::Symbol],
+    in_assigned_value: bool,
+) -> bool {
+    let more = |x: &Expr| names_more_than_other_fields_in(x, root, path, in_assigned_value);
     match e {
-        Expr::MemberAccess(_) => match field_var_path(e) {
+        Expr::MemberAccess(m) => match field_var_path(e) {
             Some((r, p)) if root.is(&r) => {
                 let n = p.len().min(path.len());
                 p[..n] == path[..n]
             }
             Some(_) => false,
+            None if in_assigned_value => more(&m.base),
             None => expr_mentions_var(e, root),
         },
         Expr::BinaryOp(b) => more(&b.lhs) || more(&b.rhs),
@@ -2638,6 +2627,9 @@ fn names_more_than_other_fields(
         Expr::LogicalOp(l) => more(&l.lhs) || more(&l.rhs),
         Expr::UnaryOp(u) => more(&u.expr),
         Expr::AsCast(c) => more(&c.expr),
+        Expr::FunctionCall(c) if in_assigned_value => c.args.iter().any(more),
+        Expr::Borrow(b) if in_assigned_value => more(&b.expr),
+        Expr::IndexAccess(i) if in_assigned_value => more(&i.base) || more(&i.index),
         _ => expr_mentions_var(e, root),
     }
 }
@@ -3410,6 +3402,123 @@ mod loop_write_tests {
         let mut f = prog.functions.into_iter().next().expect("expected one fn");
         crate::syntax::locals::number_locals(&mut f);
         f
+    }
+
+    fn parse_expr(src: &str) -> Expr {
+        let tokens = crate::lexer::Lexer::new(src).tokenize();
+        crate::parser::Parser::new(&tokens, src)
+            .parse_expr()
+            .unwrap_or_else(|_| panic!("`{src}` does not parse"))
+    }
+
+    fn var(name: &str) -> Var {
+        Var {
+            name: name.into(),
+            local: None,
+        }
+    }
+
+    /// Each kind of expression that can read `c.n` gets the old value in place of `c.n`. The type
+    /// check removes some kinds, such as `*r`, before an assignment, so only this test sees them.
+    #[test]
+    fn substitute_field_replaces_the_field_in_each_kind_of_expression() {
+        let c = var("c");
+        let old = parse_expr("old");
+        for src in [
+            "1 + c.n",
+            "c.n + 1",
+            "1 < c.n",
+            "c.n < 1",
+            "x && c.n",
+            "c.n && x",
+            "-c.n",
+            "c.n as i32",
+            "f(1, c.n)",
+            "a[c.n]",
+            "c.n[0]",
+            "a[c.n].x",
+            "&c.n",
+            "*c.n",
+            "c.n.next()",
+            "a.get(1, c.n)",
+        ] {
+            let after = substitute_field(&parse_expr(src), &c, &["n".into()], &old);
+            assert!(
+                !expr_mentions(&after, "c"),
+                "`{src}` keeps `c.n`: {after:?}"
+            );
+            assert!(
+                expr_mentions(&after, "old"),
+                "`{src}` has no `old`: {after:?}"
+            );
+        }
+        let after = substitute_field(&parse_expr("a[c.m]"), &c, &["n".into()], &old);
+        assert!(
+            !expr_mentions(&after, "old"),
+            "`c.m` is another field: {after:?}"
+        );
+        let inner_n = ["inner".into(), "n".into()];
+        let after = substitute_field(&parse_expr("a[o.inner.n]"), &var("o"), &inner_n, &old);
+        assert!(
+            !expr_mentions(&after, "o") && expr_mentions(&after, "old"),
+            "`o.inner.n` is the field: {after:?}"
+        );
+        for src in ["a[o.n]", "a[o.inner]", "a[o.other.n]", "a[o.inner.n2]"] {
+            let after = substitute_field(&parse_expr(src), &var("o"), &inner_n, &old);
+            assert!(
+                !expr_mentions(&after, "old"),
+                "`{src}` does not read `o.inner.n`: {after:?}"
+            );
+        }
+    }
+
+    /// Whether a write to `c.n` or `o.inner.n` can change each expression. The first answer is the
+    /// one for a value of an assignment, and the second is the one for a fact.
+    #[test]
+    fn names_more_than_other_fields_finds_each_read_of_the_written_field() {
+        let n: &[crate::symbol::Symbol] = &["n".into()];
+        let inner_n: &[crate::symbol::Symbol] = &["inner".into(), "n".into()];
+        for (src, root, path, in_a_value, in_a_fact) in [
+            // Another field of `c`, in each kind of expression that can hold one.
+            ("c.m", "c", n, false, false),
+            ("f(c.m)", "c", n, false, true),
+            ("read(&c.m)", "c", n, false, true),
+            ("a[c.m]", "c", n, false, true),
+            ("a[c.m][0]", "c", n, false, true),
+            ("a[c.m].x", "c", n, false, true),
+            ("c.a[0]", "c", n, false, true),
+            // The written field, or all of `c`.
+            ("c.n", "c", n, true, true),
+            ("c.n.x", "c", n, true, true),
+            ("f(c.n)", "c", n, true, true),
+            ("read(&c.n)", "c", n, true, true),
+            ("a[c.n]", "c", n, true, true),
+            ("a[c.n][0]", "c", n, true, true),
+            ("a[c.n].x", "c", n, true, true),
+            ("c.n[0]", "c", n, true, true),
+            ("read_cursor(&c)", "c", n, true, true),
+            // A field of a field.
+            ("o.inner.n", "o", inner_n, true, true),
+            ("o.inner", "o", inner_n, true, true),
+            ("o.other.n", "o", inner_n, false, false),
+            ("a[o.other.n]", "o", inner_n, false, true),
+            // Each name in any other kind of expression counts, and so does a closure.
+            ("*c.m", "c", n, true, true),
+            ("(*c).m", "c", n, true, true),
+            ("*r", "c", n, false, false),
+            ("|x : i64| -> i64 { return x; }", "c", n, true, true),
+            // An expression with no `c`.
+            ("a[d.n]", "c", n, false, false),
+        ] {
+            let e = parse_expr(src);
+            for (in_assigned_value, expected) in [(true, in_a_value), (false, in_a_fact)] {
+                assert_eq!(
+                    names_more_than_other_fields_in(&e, &var(root), path, in_assigned_value),
+                    expected,
+                    "`{src}` with in_assigned_value = {in_assigned_value}"
+                );
+            }
+        }
     }
 
     /// The loop `for i` and the `i` that a block of its body declares are two variables.

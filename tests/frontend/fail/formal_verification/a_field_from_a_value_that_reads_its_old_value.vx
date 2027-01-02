@@ -1,0 +1,181 @@
+//===- a_field_from_a_value_that_reads_its_old_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// In `c.n = a[c.n]`, the `c.n` in the index is the old value of the field. The prover must not
+// read it as the new value. The same holds for a method call, a borrow and a reference. An older
+// fact about `a[c.n]` is also about the old value. Each test function below has an `ensures` that
+// can be false, so the compiler must refuse it.
+
+struct Cursor {
+  n : i32,
+}
+
+struct Outer {
+  inner : Cursor,
+}
+
+struct Pointer {
+  n : i32,
+  p : *mut i32,
+}
+
+struct Helper {
+  k : i32,
+}
+
+fn read_plus_one(x : &i32) -> i32
+ensures return == *x + 1 {
+  return *x + 1;
+}
+
+fn read_cursor(c : &Cursor) -> i32
+ensures return == c.n + 1 {
+  return c.n + 1;
+}
+
+impl Cursor {
+  fn next(self : &Cursor) -> i32
+  ensures return == self.n + 1 {
+    return self.n + 1;
+  }
+}
+
+impl Helper {
+  fn plus_one(self : &Helper, x : &i32) -> i32
+  ensures return == *x + 1 {
+    return *x + 1;
+  }
+}
+
+// These functions return `a[0]`, which is 1.
+fn index() -> i32
+ensures return != 1 {
+  let mut a : Tensor<i32, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  a[1] = 5;
+  let mut c = Cursor { n : 0 };
+  c.n = a[c.n];
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'index' cannot prove postcondition
+  return c.n;
+}
+
+fn index_through_a_mut_reference() -> i32
+ensures return != 1 {
+  let mut a : Tensor<i32, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  a[1] = 5;
+  let mut c = Cursor { n : 0 };
+  let r = &mut c.n;
+  *r = a[*r];
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'index_through_a_mut_reference' cannot prove postcondition
+  return c.n;
+}
+
+fn index_with_a_field_of_a_field() -> i32
+ensures return != 1 {
+  let mut a : Tensor<i32, [4]> = [0, 0, 0, 0];
+  a[0] = 1;
+  a[1] = 5;
+  let mut o = Outer { inner : Cursor { n : 0 } };
+  o.inner.n = a[o.inner.n];
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'index_with_a_field_of_a_field' cannot prove postcondition
+  return o.inner.n;
+}
+
+// These functions add 1 to the old value, which is 0. They return 1, not 100.
+fn method_call() -> i32
+ensures return == 100 {
+  let mut c = Cursor { n : 0 };
+  c.n = c.next();
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'method_call' cannot prove postcondition
+  return c.n;
+}
+
+fn method_call_with_a_borrow_of_the_field() -> i32
+ensures return == 100 {
+  let h = Helper { k : 0 };
+  let mut c = Cursor { n : 0 };
+  c.n = h.plus_one(&c.n);
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'method_call_with_a_borrow_of_the_field' cannot prove postcondition
+  return c.n;
+}
+
+fn borrow_of_the_field() -> i32
+ensures return == 100 {
+  let mut c = Cursor { n : 0 };
+  c.n = read_plus_one(&c.n);
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'borrow_of_the_field' cannot prove postcondition
+  return c.n;
+}
+
+fn borrow_of_the_struct() -> i32
+ensures return == 100 {
+  let mut c = Cursor { n : 0 };
+  c.n = read_cursor(&c);
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'borrow_of_the_struct' cannot prove postcondition
+  return c.n;
+}
+
+fn borrow_of_a_nested_struct() -> i32
+ensures return == 100 {
+  let mut o = Outer { inner : Cursor { n : 0 } };
+  o.inner.n = read_cursor(&o.inner);
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'borrow_of_a_nested_struct' cannot prove postcondition
+  return o.inner.n;
+}
+
+fn borrow_through_a_reference() -> i32
+ensures return == 100 {
+  let mut c = Cursor { n : 0 };
+  let r = &c.n;
+  c.n = read_plus_one(&(*r));
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'borrow_through_a_reference' cannot prove postcondition
+  return c.n;
+}
+
+// The `requires` is about the element at the old `c.n`. The function returns `a[1]`, which can
+// have another value.
+fn _fact_about_the_old_index(c : &mut Cursor, a : &Tensor<i32, [4]>) -> i32
+requires 0 <= c.n && c.n < 4 && a[c.n] == 5
+ensures return == 5 {
+  c.n = 1;
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function '_fact_about_the_old_index' cannot prove postcondition
+  return a[c.n];
+}
+
+// `c.p` can point to `c.n`. Then the assignment also changes `c.p[0]`, and the function returns 1.
+fn _fact_about_an_element_behind_a_pointer(c : &mut Pointer) -> i32
+requires c.p[0] == 5
+ensures return == 5 {
+  c.n = 1;
+  let x = unsafe { c.p[0] };
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function '_fact_about_an_element_behind_a_pointer' cannot prove postcondition
+  return x;
+}
+
+// `p` is a local copy of `c.p`, which can point to `c.n`. Then `saved` is 0 and `current` is 1.
+fn _fact_about_a_local_copy_of_a_pointer_field(c : &mut Pointer) -> i32
+requires c.n == 0
+ensures return == 0 {
+  let p = c.p;
+  let saved = unsafe { p[c.n] };
+  c.n = 1;
+  let current = unsafe { p[0] };
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function '_fact_about_a_local_copy_of_a_pointer_field' cannot prove postcondition
+  return current - saved;
+}
+
+fn main() -> i32 {
+  println!("{} {}", index(), index_through_a_mut_reference());
+  println!("{} {}", index_with_a_field_of_a_field(), method_call());
+  println!("{} {}", method_call_with_a_borrow_of_the_field(), borrow_of_the_field());
+  println!("{} {}", borrow_of_the_struct(), borrow_of_a_nested_struct());
+  println!("{}", borrow_through_a_reference());
+  return 0;
+}
