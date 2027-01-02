@@ -14,7 +14,8 @@
 //   an array in a reference copies nothing, when nothing else shares the array.
 // - A read of a cell whose value was taken, and not put back, stops the program. Lean's code
 //   always puts the value back first.
-// - An `StRef` stays in one task: a task cannot move it or share it. #4517 adds the form of `IO.Ref` that tasks share.
+// - An `StRef` stays in one task: a task cannot move it or share it. A later change adds the form
+//   of `IO.Ref` that tasks share.
 //===----------------------------------------------------------------------===//
 import core::clone;
 import core::marker;

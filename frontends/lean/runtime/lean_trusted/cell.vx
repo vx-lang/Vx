@@ -11,8 +11,8 @@
 // Why the writes are safe:
 // - No function gives a reference to the value. `get` gives a clone, and the others move a value
 //   in or out. So no reference to the value is alive when a write changes it.
-// - `SharedCell` is never `Sync`, so two tasks cannot share a `LeanCell`. #4517 adds the form of
-//   `IO.Ref` that tasks share.
+// - `SharedCell` is never `Sync`, so two tasks cannot share a `LeanCell`. A later change adds the
+//   form of `IO.Ref` that tasks share.
 // - `get` moves the value out of the cell while it calls `clone`. So a `clone` that writes this
 //   cell writes an empty cell, and `get` then stops the program.
 //===----------------------------------------------------------------------===//
