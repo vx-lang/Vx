@@ -1,0 +1,254 @@
+//===- a_writable_dir_changes_only_the_files_inside_its_directory.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Sources: POSIX.1-2024 (`openat`, `mkdirat`, `unlinkat`, `renameat`, `O_NOFOLLOW`,
+// `O_DIRECTORY`, `O_EXCL`, `O_CLOEXEC`).
+//
+// `main` narrows its file right to a `WritableDir` and passes only it to `work`. `work` makes
+// files and directories, renames a file and removes a file and a directory inside `box`. Names
+// that lead out of `box` give `NotInDir`, and `outside.txt` does not change.
+//
+// parity: posix:openat-o-nofollow
+//
+// NO_EXEC
+// RUN: rm -rf %t && mkdir -p %t/box %t/outside_dir && printf outside > %t/outside.txt && ln -s ../outside.txt %t/box/link_file && ln -s ../outside_dir %t/box/link_dir
+// RUN: vxc %s -- %t/box %t/outside.txt %t/missing_root 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: test "$(cat %t/box/moved.txt)" = "hello"
+// RUN: test "$(cat %t/box/sub/nested.txt)" = "nested"
+// RUN: test ! -e %t/box/temp.txt
+// RUN: test ! -e %t/box/empty_dir
+// RUN: test ! -L %t/box/link_file
+// RUN: test "$(cat %t/outside.txt)" = "outside"
+// RUN: test ! -e %t/made-outside
+// RUN: test ! -e %t/outside_dir/escaped.txt
+// RUN: test -d %t/outside_dir
+// RUN: rm -rf %t && mkdir -p %t/box %t/outside_dir && printf outside > %t/outside.txt && ln -s ../outside.txt %t/box/link_file && ln -s ../outside_dir %t/box/link_dir
+// RUN: vxc %s --legacy-codegen -- %t/box %t/outside.txt %t/missing_root 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: test "$(cat %t/box/moved.txt)" = "hello"
+// RUN: test "$(cat %t/box/sub/nested.txt)" = "nested"
+// RUN: test ! -e %t/box/temp.txt
+// RUN: test ! -e %t/box/empty_dir
+// RUN: test ! -L %t/box/link_file
+// RUN: test "$(cat %t/outside.txt)" = "outside"
+// RUN: test ! -e %t/made-outside
+// RUN: test ! -e %t/outside_dir/escaped.txt
+// RUN: test -d %t/outside_dir
+// RUN: rm -rf %t
+// CHECK: {{^}}open missing root: NotFound{{$}}
+// CHECK-NEXT: {{^}}create hello.txt: 5 bytes{{$}}
+// CHECK-NEXT: {{^}}create hello.txt again: AlreadyExists{{$}}
+// CHECK-NEXT: {{^}}read hello.txt: 5 bytes{{$}}
+// CHECK-NEXT: {{^}}create_dir sub: ok 0{{$}}
+// CHECK-NEXT: {{^}}create_dir sub again: AlreadyExists{{$}}
+// CHECK-NEXT: {{^}}create sub/nested.txt: 6 bytes{{$}}
+// CHECK-NEXT: {{^}}rename hello.txt to moved.txt: ok 0{{$}}
+// CHECK-NEXT: {{^}}rename missing.txt: NotFound{{$}}
+// CHECK-NEXT: {{^}}remove_file temp.txt: ok 0{{$}}
+// CHECK-NEXT: {{^}}remove_dir empty_dir: ok 0{{$}}
+// CHECK-NEXT: {{^}}remove_dir sub (not empty): Os{{$}}
+// CHECK-NEXT: {{^}}create_file ../made-outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_with ../made-outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}remove_file ../made-outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}create_file abs outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_with abs outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}remove_file abs outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}create_file link_dir/escaped.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_with link_dir/escaped.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}remove_file link_dir/escaped.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_with link_file: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_file link_file: NotInDir{{$}}
+// CHECK-NEXT: {{^}}create_file link_file: AlreadyExists{{$}}
+// CHECK-NEXT: {{^}}remove_file link_file: ok 0{{$}}
+// CHECK-NEXT: {{^}}create_dir ../made-outside: NotInDir{{$}}
+// CHECK-NEXT: {{^}}remove_dir ../outside_dir: NotInDir{{$}}
+// CHECK-NEXT: {{^}}rename from ../outside.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}rename to ../made-outside: NotInDir{{$}}
+
+import core::result;
+import std::fs;
+import std::root;
+import std::string;
+import std::vec;
+
+fn error_name(e : FileError) -> *const i8 {
+  match e {
+    FileError::BadPath => {
+      return "BadPath";
+    }
+    FileError::NotFound => {
+      return "NotFound";
+    }
+    FileError::PermissionDenied => {
+      return "PermissionDenied";
+    }
+    FileError::AlreadyExists => {
+      return "AlreadyExists";
+    }
+    FileError::NotInDir => {
+      return "NotInDir";
+    }
+    FileError::InvalidInput => {
+      return "InvalidInput";
+    }
+    FileError::Os(_) => {
+      return "Os";
+    }
+  }
+}
+
+fn report_unit(label : *const i8, r : Result<i32, FileError>) -> void {
+  match r {
+    Result<i32, FileError>::Ok(v) => {
+      println!("{}: ok {}", label, v);
+    }
+    Result<i32, FileError>::Err(e) => {
+      println!("{}: {}", label, error_name(e));
+    }
+  }
+}
+
+fn report_file(label : *const i8, r : Result<File, FileError>) -> void {
+  match r {
+    Result<File, FileError>::Ok(_f) => {
+      println!("{}: opened", label);
+    }
+    Result<File, FileError>::Err(e) => {
+      println!("{}: {}", label, error_name(e));
+    }
+  }
+}
+
+fn write_new(directory : &WritableDir, label : *const i8, name : &String, body : &String) -> void {
+  match directory.create_file(name) {
+    Result<File, FileError>::Ok(f) => {
+      let mut file = f;
+      let bytes = body.to_bytes();
+      match file.write(&bytes) {
+        Result<u64, FileError>::Ok(n) => {
+          println!("{}: {} bytes", label, n);
+        }
+        Result<u64, FileError>::Err(e) => {
+          println!("{}: {}", label, error_name(e));
+        }
+      }
+    }
+    Result<File, FileError>::Err(e) => {
+      println!("{}: {}", label, error_name(e));
+    }
+  }
+}
+
+fn read_len(directory : &WritableDir, name : &String) -> Result<u64, FileError> {
+  let mut f = directory.open_file(name)?;
+  let mut buf = Vec<u8>::new();
+  for _i in 0..32 {
+    buf.push(0u8);
+  }
+  return f.read(&mut buf);
+}
+
+// `work` receives no `&Files`, so it can change only files inside `box_dir`.
+fn work(box_dir : &WritableDir, outside_path : &String) -> void {
+  let hello_name = String::from_literal("hello.txt");
+  write_new(box_dir, "create hello.txt", &hello_name, &String::from_literal("hello"));
+  report_file("create hello.txt again", box_dir.create_file(&hello_name));
+
+  match read_len(box_dir, &hello_name) {
+    Result<u64, FileError>::Ok(n) => {
+      println!("read hello.txt: {} bytes", n);
+    }
+    Result<u64, FileError>::Err(e) => {
+      println!("read hello.txt: {}", error_name(e));
+    }
+  }
+
+  let sub_name = String::from_literal("sub");
+  report_unit("create_dir sub", box_dir.create_dir(&sub_name));
+  report_unit("create_dir sub again", box_dir.create_dir(&sub_name));
+  write_new(box_dir, "create sub/nested.txt", &String::from_literal("sub/nested.txt"),
+    &String::from_literal("nested"));
+
+  let moved_name = String::from_literal("moved.txt");
+  report_unit("rename hello.txt to moved.txt", box_dir.rename(&hello_name, &moved_name));
+  report_unit("rename missing.txt", box_dir.rename(&String::from_literal("missing.txt"),
+    &moved_name));
+
+  let temp_name = String::from_literal("temp.txt");
+  match box_dir.create_file(&temp_name) {
+    Result<File, FileError>::Ok(_f) => {}
+    Result<File, FileError>::Err(e) => {
+      println!("setup temp.txt: {}", error_name(e));
+    }
+  }
+  report_unit("remove_file temp.txt", box_dir.remove_file(&temp_name));
+
+  let empty_name = String::from_literal("empty_dir");
+  match box_dir.create_dir(&empty_name) {
+    Result<i32, FileError>::Ok(_) => {}
+    Result<i32, FileError>::Err(e) => {
+      println!("setup empty_dir: {}", error_name(e));
+    }
+  }
+  report_unit("remove_dir empty_dir", box_dir.remove_dir(&empty_name));
+  report_unit("remove_dir sub (not empty)", box_dir.remove_dir(&sub_name));
+
+  let write_trunc = OpenOptions::new().write(true).truncate(true);
+  let write_create = OpenOptions::new().write(true).create(true).truncate(true);
+
+  let dotdot = String::from_literal("../made-outside");
+  report_file("create_file ../made-outside", box_dir.create_file(&dotdot));
+  report_file("open_with ../made-outside", box_dir.open_with(&dotdot, &write_create));
+  report_unit("remove_file ../made-outside", box_dir.remove_file(&dotdot));
+
+  report_file("create_file abs outside", box_dir.create_file(outside_path));
+  report_file("open_with abs outside", box_dir.open_with(outside_path, &write_trunc));
+  report_unit("remove_file abs outside", box_dir.remove_file(outside_path));
+
+  let link_escaped = String::from_literal("link_dir/escaped.txt");
+  report_file("create_file link_dir/escaped.txt", box_dir.create_file(&link_escaped));
+  report_file("open_with link_dir/escaped.txt", box_dir.open_with(&link_escaped, &write_create));
+  report_unit("remove_file link_dir/escaped.txt", box_dir.remove_file(&link_escaped));
+
+  let link_file = String::from_literal("link_file");
+  report_file("open_with link_file", box_dir.open_with(&link_file, &write_trunc));
+  report_file("open_file link_file", box_dir.open_file(&link_file));
+  report_file("create_file link_file", box_dir.create_file(&link_file));
+  report_unit("remove_file link_file", box_dir.remove_file(&link_file));
+
+  report_unit("create_dir ../made-outside", box_dir.create_dir(&dotdot));
+  report_unit("remove_dir ../outside_dir",
+    box_dir.remove_dir(&String::from_literal("../outside_dir")));
+  report_unit("rename from ../outside.txt",
+    box_dir.rename(&String::from_literal("../outside.txt"), &moved_name));
+  report_unit("rename to ../made-outside", box_dir.rename(&moved_name, &dotdot));
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() < 4 {
+    return 1;
+  }
+  let box_path = args.get_ref(1);
+  let outside_path = args.get_ref(2);
+  let missing_path = args.get_ref(3);
+  match WritableDir::open(&root.files, missing_path) {
+    Result<WritableDir, FileError>::Ok(_d) => {
+      println!("open missing root: opened");
+    }
+    Result<WritableDir, FileError>::Err(e) => {
+      println!("open missing root: {}", error_name(e));
+    }
+  }
+  match WritableDir::open(&root.files, box_path) {
+    Result<WritableDir, FileError>::Ok(box_dir) => {
+      work(&box_dir, outside_path);
+    }
+    Result<WritableDir, FileError>::Err(e) => {
+      println!("open box: {}", error_name(e));
+    }
+  }
+  return 0;
+}

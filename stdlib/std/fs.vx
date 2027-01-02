@@ -60,6 +60,17 @@ extern {
   /// name a file inside the directory.
   pub fn vx_folder_open_file(dir : *const i8, c_name : *const i8, want_dir : i32,
     out : *mut *mut i8, native_code : *mut i32) -> i32;
+  // The Rust core behind `WritableDir`. No `pub`, so only this file can call them.
+  fn vx_folder_open_with(dir : *const i8, c_name : *const i8, options : i32,
+    out : *mut *mut i8, native_code : *mut i32) -> i32;
+  fn vx_folder_create_folder(dir : *const i8, c_name : *const i8,
+    native_code : *mut i32) -> i32;
+  fn vx_folder_remove(dir : *const i8, c_name : *const i8, is_dir : i32,
+    native_code : *mut i32) -> i32;
+  fn vx_folder_rename(dir : *const i8, c_from : *const i8, c_to : *const i8,
+    native_code : *mut i32) -> i32;
+  fn vx_folder_duplicate(dir : *const i8, out : *mut *mut i8,
+    native_code : *mut i32) -> i32;
   /// The Rust core behind `File::seek`.
   pub fn vx_file_seek(ptr : *mut i8, offset : i64, whence : i32) -> i64;
   /// The Rust core behind dropping a `File`.
@@ -520,6 +531,8 @@ pub struct Dir {
 unsafe impl Send for Dir {}
 unsafe impl Sync for Dir {}
 
+impl HostOnly for Dir {}
+
 impl Dir {
   /// Open the directory at `path`. The caller needs the file right, a `&Files`.
   pub fn open(_files : &Files, path : &String) -> Result<Dir, FileError> {
@@ -548,8 +561,8 @@ impl Dir {
     return Result<Dir, FileError>::Ok(Dir { dir : dir });
   }
 
-  /// The handle of the Rust core for `name`, a file or, with `want_dir` 1, a directory.
-  pub fn open_below(self : &Dir, name : &String, want_dir : i32) -> Result<*mut i8, FileError> {
+  // The handle of the Rust core for `name`, a file or, with `want_dir` 1, a directory.
+  fn open_below(self : &Dir, name : &String, want_dir : i32) -> Result<*mut i8, FileError> {
     let c_name = CPath::of(name)?;
     let mut out : *mut i8 = unsafe { 0 as *mut i8 };
     let mut native_code : i32 = 0;
@@ -567,6 +580,175 @@ impl Dir {
 impl Drop for Dir {
   /// Close the directory. The Rust core holds an open directory as a file.
   fn drop(self : &mut Dir) -> void {
+    unsafe { vx_file_drop(self.dir) };
+  }
+}
+
+/// The right to read and change the files of one directory, and of the directories inside it. A
+/// function that gets a `&WritableDir` can change those files and no others, because a name that
+/// leads out of the directory gives `NotInDir`. A program narrows its `Files` to a `WritableDir`
+/// with `WritableDir::open`.
+///
+/// The Rust core holds the open directory, so a rename of the directory does not change which
+/// files it reaches. This right does not stop access through a hard link inside the directory to a
+/// file outside it, or through a file system mounted inside the directory. Each directory on the
+/// way to a name needs read permission, as for a `Dir`. Its field is private, so only this file
+/// can make a `WritableDir` or change it.
+pub struct WritableDir {
+  dir : *mut i8,
+}
+
+// A `WritableDir` may move to another task, and tasks may share it: each call opens a new
+// descriptor or acts on a path inside the open directory.
+unsafe impl Send for WritableDir {}
+unsafe impl Sync for WritableDir {}
+
+impl HostOnly for WritableDir {}
+
+impl WritableDir {
+  /// Open the directory at `path`. The caller needs the file right, a `&Files`.
+  pub fn open(_files : &Files, path : &String) -> Result<WritableDir, FileError> {
+    let c_path = CPath::of(path)?;
+    let mut dir : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_open(c_path.ptr, (&mut dir) as *mut *mut i8, (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<WritableDir, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<WritableDir, FileError>::Ok(WritableDir { dir : dir });
+  }
+
+  /// Open the file `name` of this directory for reading. `name` is a path inside the directory,
+  /// such as `"out.txt"` or `"a/b/out.txt"`.
+  pub fn open_file(self : &WritableDir, name : &String) -> Result<File, FileError> {
+    let ptr = self.open_below(name, 0)?;
+    return Result<File, FileError>::Ok(File { ptr : ptr });
+  }
+
+  /// Open the file `name` of this directory with the choices of `options`. Options that do not go
+  /// together give `InvalidInput`. A name that ends with `/` names a directory, so it gives the
+  /// error of the system `EISDIR`, and nothing opens.
+  pub fn open_with(self : &WritableDir, name : &String, options : &OpenOptions)
+  -> Result<File, FileError> {
+    let c_name = CPath::of(name)?;
+    let mut out : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_open_with(self.dir, c_name.ptr, options.flags, (&mut out) as *mut *mut i8,
+        (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<File, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<File, FileError>::Ok(File { ptr : out });
+  }
+
+  /// Create a new file `name` inside this directory for writing. An existing file or symbolic link
+  /// gives `AlreadyExists`, and a name that ends with `/` gives `EISDIR`.
+  pub fn create_file(self : &WritableDir, name : &String) -> Result<File, FileError> {
+    let options = OpenOptions::new().write(true).create_new(true);
+    return self.open_with(name, &options);
+  }
+
+  /// Create one directory `name` inside this directory, with mode 0o750 before the umask. The
+  /// directories above it must exist. An existing name gives `AlreadyExists`.
+  pub fn create_dir(self : &WritableDir, name : &String) -> Result<i32, FileError> {
+    let c_name = CPath::of(name)?;
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_create_folder(self.dir, c_name.ptr, (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<i32, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<i32, FileError>::Ok(0);
+  }
+
+  /// Remove the file `name` inside this directory. When `name` is a symbolic link, this removes the
+  /// link itself and not its target. That is safe because the link lives inside the directory. A
+  /// name that ends with `/` gives the error of the system `ENOTDIR`, and nothing changes.
+  pub fn remove_file(self : &WritableDir, name : &String) -> Result<i32, FileError> {
+    return self.remove_entry(name, 0);
+  }
+
+  /// Remove the empty directory `name` inside this directory. A directory that is not empty gives
+  /// the error of the system.
+  pub fn remove_dir(self : &WritableDir, name : &String) -> Result<i32, FileError> {
+    return self.remove_entry(name, 1);
+  }
+
+  /// Move `from` to `to` inside this directory. When `to` exists, the system replaces it, as
+  /// `rename(2)` does. When `from` is a symbolic link, this moves the link itself and not its
+  /// target. That is safe because the link lives inside the directory. A name that ends with `/`
+  /// gives the error of the system `ENOTDIR`, also for a directory.
+  pub fn rename(self : &WritableDir, from : &String, to : &String) -> Result<i32, FileError> {
+    let c_from = CPath::of(from)?;
+    let c_to = CPath::of(to)?;
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_rename(self.dir, c_from.ptr, c_to.ptr, (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<i32, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<i32, FileError>::Ok(0);
+  }
+
+  /// Open the directory `name` inside this directory: a narrower writable right.
+  pub fn open_dir(self : &WritableDir, name : &String) -> Result<WritableDir, FileError> {
+    let dir = self.open_below(name, 1)?;
+    return Result<WritableDir, FileError>::Ok(WritableDir { dir : dir });
+  }
+
+  /// A read-only `Dir` for the same directory. Dropping either handle leaves the other open.
+  pub fn read_only(self : &WritableDir) -> Result<Dir, FileError> {
+    let mut dir : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_duplicate(self.dir, (&mut dir) as *mut *mut i8, (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<Dir, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<Dir, FileError>::Ok(Dir { dir : dir });
+  }
+
+  // Open `name` inside this directory as a file or, with `want_dir` 1, as a directory.
+  fn open_below(self : &WritableDir, name : &String, want_dir : i32)
+  -> Result<*mut i8, FileError> {
+    let c_name = CPath::of(name)?;
+    let mut out : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_open_file(self.dir, c_name.ptr, want_dir, (&mut out) as *mut *mut i8,
+        (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<*mut i8, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<*mut i8, FileError>::Ok(out);
+  }
+
+  // Remove `name` inside this directory as a file or, with `is_dir` 1, as an empty directory.
+  fn remove_entry(self : &WritableDir, name : &String, is_dir : i32)
+  -> Result<i32, FileError> {
+    let c_name = CPath::of(name)?;
+    let mut native_code : i32 = 0;
+    let status = unsafe {
+      vx_folder_remove(self.dir, c_name.ptr, is_dir, (&mut native_code) as *mut i32)
+    };
+    if status != 0 {
+      return Result<i32, FileError>::Err(file_error(status, native_code));
+    }
+    return Result<i32, FileError>::Ok(0);
+  }
+}
+
+impl Drop for WritableDir {
+  /// Close the directory. The Rust core holds an open directory as a file.
+  fn drop(self : &mut WritableDir) -> void {
     unsafe { vx_file_drop(self.dir) };
   }
 }

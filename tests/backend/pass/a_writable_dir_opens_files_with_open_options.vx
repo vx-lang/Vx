@@ -1,0 +1,231 @@
+//===- a_writable_dir_opens_files_with_open_options.vx -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Sources: Rust `std::fs::OpenOptions` on Unix (`_vx_file_open_options` in `ffi/macros.rs`)
+// and POSIX.1-2024 (`openat`, `O_APPEND`, `O_CREAT`, `O_TRUNC`, `O_EXCL`, `O_DIRECTORY`).
+//
+// `WritableDir::open_with` handles append, truncate, create, create_new and invalid option
+// sets. `read_only` gives a `Dir` that reads the files, and `open_dir` gives a narrower
+// `WritableDir` whose `..` gives `NotInDir`.
+//
+// parity: rust-std:open-options-unix
+//
+// NO_EXEC
+// RUN: rm -rf %t && mkdir -p %t/box/sub && printf ab > %t/box/append.txt && printf hello > %t/box/trunc.txt
+// RUN: vxc %s -- %t/box 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: test "$(cat %t/box/append.txt)" = "abcd"
+// RUN: test "$(cat %t/box/trunc.txt)" = "z"
+// RUN: test "$(cat %t/box/fresh.txt)" = "new"
+// RUN: test "$(cat %t/box/unique.txt)" = "only"
+// RUN: test "$(cat %t/box/sub/in_sub.txt)" = "sub"
+// RUN: rm -rf %t && mkdir -p %t/box/sub && printf ab > %t/box/append.txt && printf hello > %t/box/trunc.txt
+// RUN: vxc %s --legacy-codegen -- %t/box 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: test "$(cat %t/box/append.txt)" = "abcd"
+// RUN: test "$(cat %t/box/trunc.txt)" = "z"
+// RUN: test "$(cat %t/box/fresh.txt)" = "new"
+// RUN: test "$(cat %t/box/unique.txt)" = "only"
+// RUN: test "$(cat %t/box/sub/in_sub.txt)" = "sub"
+// RUN: rm -rf %t
+// CHECK: {{^}}append append.txt: 2 written, 4 bytes total{{$}}
+// CHECK-NEXT: {{^}}truncate trunc.txt: 1 written, 1 bytes total{{$}}
+// CHECK-NEXT: {{^}}create fresh.txt: 3 written, 3 bytes total{{$}}
+// CHECK-NEXT: {{^}}create_new fresh.txt: AlreadyExists{{$}}
+// CHECK-NEXT: {{^}}create_new unique.txt: 4 written{{$}}
+// CHECK-NEXT: {{^}}invalid none: InvalidInput{{$}}
+// CHECK-NEXT: {{^}}invalid read+create: InvalidInput{{$}}
+// CHECK-NEXT: {{^}}invalid append+truncate: InvalidInput{{$}}
+// CHECK-NEXT: {{^}}read_only fresh.txt: 3 bytes{{$}}
+// CHECK-NEXT: {{^}}read_only ../append.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}open_dir regular file: Os{{$}}
+// CHECK-NEXT: {{^}}sub create in_sub.txt: 3 written{{$}}
+// CHECK-NEXT: {{^}}sub ../append.txt: NotInDir{{$}}
+
+import core::result;
+import std::fs;
+import std::root;
+import std::string;
+import std::vec;
+
+fn error_name(e : FileError) -> *const i8 {
+  match e {
+    FileError::BadPath => {
+      return "BadPath";
+    }
+    FileError::NotFound => {
+      return "NotFound";
+    }
+    FileError::PermissionDenied => {
+      return "PermissionDenied";
+    }
+    FileError::AlreadyExists => {
+      return "AlreadyExists";
+    }
+    FileError::NotInDir => {
+      return "NotInDir";
+    }
+    FileError::InvalidInput => {
+      return "InvalidInput";
+    }
+    FileError::Os(_) => {
+      return "Os";
+    }
+  }
+}
+
+fn read_bytes_ro(directory : &Dir, name : &String) -> Result<u64, FileError> {
+  let mut f = directory.open_file(name)?;
+  let mut buf = Vec<u8>::new();
+  for _i in 0..32 {
+    buf.push(0u8);
+  }
+  return f.read(&mut buf);
+}
+
+fn read_bytes_rw(directory : &WritableDir, name : &String) -> Result<u64, FileError> {
+  let mut f = directory.open_file(name)?;
+  let mut buf = Vec<u8>::new();
+  for _i in 0..32 {
+    buf.push(0u8);
+  }
+  return f.read(&mut buf);
+}
+
+fn write_and_report(directory : &WritableDir, label : *const i8, name : &String,
+  options : &OpenOptions, data : &String, show_total : bool) -> void {
+  match directory.open_with(name, options) {
+    Result<File, FileError>::Ok(f) => {
+      let mut file = f;
+      let bytes = data.to_bytes();
+      match file.write(&bytes) {
+        Result<u64, FileError>::Ok(w) => {
+          if show_total {
+            match read_bytes_rw(directory, name) {
+              Result<u64, FileError>::Ok(total) => {
+                println!("{}: {} written, {} bytes total", label, w, total);
+              }
+              Result<u64, FileError>::Err(e) => {
+                println!("{}: {}", label, error_name(e));
+              }
+            }
+          } else {
+            println!("{}: {} written", label, w);
+          }
+        }
+        Result<u64, FileError>::Err(e) => {
+          println!("{}: {}", label, error_name(e));
+        }
+      }
+    }
+    Result<File, FileError>::Err(e) => {
+      println!("{}: {}", label, error_name(e));
+    }
+  }
+}
+
+fn report_open(label : *const i8, r : Result<File, FileError>) -> void {
+  match r {
+    Result<File, FileError>::Ok(_f) => {
+      println!("{}: opened", label);
+    }
+    Result<File, FileError>::Err(e) => {
+      println!("{}: {}", label, error_name(e));
+    }
+  }
+}
+
+fn test_options(box_dir : &WritableDir) -> void {
+  let append_name = String::from_literal("append.txt");
+  let trunc_name = String::from_literal("trunc.txt");
+  let fresh_name = String::from_literal("fresh.txt");
+  let unique_name = String::from_literal("unique.txt");
+
+  let append_opts = OpenOptions::new().append(true);
+  write_and_report(box_dir, "append append.txt", &append_name, &append_opts,
+    &String::from_literal("cd"), true);
+
+  let trunc_opts = OpenOptions::new().write(true).truncate(true);
+  write_and_report(box_dir, "truncate trunc.txt", &trunc_name, &trunc_opts,
+    &String::from_literal("z"), true);
+
+  let create_opts = OpenOptions::new().write(true).create(true);
+  write_and_report(box_dir, "create fresh.txt", &fresh_name, &create_opts,
+    &String::from_literal("new"), true);
+
+  let create_new_opts = OpenOptions::new().write(true).create_new(true);
+  report_open("create_new fresh.txt", box_dir.open_with(&fresh_name, &create_new_opts));
+  write_and_report(box_dir, "create_new unique.txt", &unique_name, &create_new_opts,
+    &String::from_literal("only"), false);
+
+  let none_opts = OpenOptions::new();
+  report_open("invalid none", box_dir.open_with(&append_name, &none_opts));
+
+  let read_create = OpenOptions::new().read(true).create(true);
+  report_open("invalid read+create", box_dir.open_with(&append_name, &read_create));
+
+  let append_trunc = OpenOptions::new().append(true).truncate(true);
+  report_open("invalid append+truncate", box_dir.open_with(&append_name, &append_trunc));
+
+  match box_dir.read_only() {
+    Result<Dir, FileError>::Ok(ro) => {
+      match read_bytes_ro(&ro, &fresh_name) {
+        Result<u64, FileError>::Ok(n) => {
+          println!("read_only fresh.txt: {} bytes", n);
+        }
+        Result<u64, FileError>::Err(e) => {
+          println!("read_only fresh.txt: {}", error_name(e));
+        }
+      }
+      match read_bytes_ro(&ro, &String::from_literal("../append.txt")) {
+        Result<u64, FileError>::Ok(n) => {
+          println!("read_only ../append.txt: {} bytes", n);
+        }
+        Result<u64, FileError>::Err(e) => {
+          println!("read_only ../append.txt: {}", error_name(e));
+        }
+      }
+    }
+    Result<Dir, FileError>::Err(e) => {
+      println!("read_only: {}", error_name(e));
+    }
+  }
+
+  match box_dir.open_dir(&fresh_name) {
+    Result<WritableDir, FileError>::Ok(_d) => {
+      println!("open_dir regular file: opened");
+    }
+    Result<WritableDir, FileError>::Err(e) => {
+      println!("open_dir regular file: {}", error_name(e));
+    }
+  }
+
+  match box_dir.open_dir(&String::from_literal("sub")) {
+    Result<WritableDir, FileError>::Ok(sub) => {
+      write_and_report(&sub, "sub create in_sub.txt", &String::from_literal("in_sub.txt"),
+        &create_new_opts, &String::from_literal("sub"), false);
+      report_open("sub ../append.txt", sub.open_file(&String::from_literal("../append.txt")));
+    }
+    Result<WritableDir, FileError>::Err(e) => {
+      println!("open_dir sub: {}", error_name(e));
+    }
+  }
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() < 2 {
+    return 1;
+  }
+  let box_path = args.get_ref(1);
+  match WritableDir::open(&root.files, box_path) {
+    Result<WritableDir, FileError>::Ok(box_dir) => {
+      test_options(&box_dir);
+    }
+    Result<WritableDir, FileError>::Err(e) => {
+      println!("open box: {}", error_name(e));
+    }
+  }
+  return 0;
+}
