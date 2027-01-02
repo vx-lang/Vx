@@ -1,0 +1,32 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-check-integer-division,vx-check-tensor-sizes)" | FileCheck %s --implicit-check-not=vx.sizes_checked
+
+// The check of an integer division reads each element of both operands in a
+// loop before the division. So the sizes of the operands are compared before
+// that loop, and `vx-check-tensor-sizes` does not compare them a second time.
+module {
+  // CHECK-LABEL: func.func @quotient(
+  // CHECK: vx.check_same_size
+  // CHECK: scf.for
+  // CHECK: cf.assert {{.*}}, "attempt to divide by zero"
+  // CHECK-NOT: vx.check_same_size
+  // CHECK: linalg.generic
+  func.func @quotient(%a: memref<?xi32>, %b: memref<?xi32>, %out: memref<?xi32>) {
+    linalg.div ins(%a, %b : memref<?xi32>, memref<?xi32>) outs(%out : memref<?xi32>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @remainder(
+  // CHECK: vx.check_same_size
+  // CHECK: scf.for
+  // CHECK: cf.assert {{.*}}, "attempt to calculate the remainder with a divisor of zero"
+  // CHECK-NOT: vx.check_same_size
+  // CHECK: linalg.generic
+  func.func @remainder(%a: memref<?xi32>, %b: memref<?xi32>, %out: memref<?xi32>) {
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%a, %b : memref<?xi32>, memref<?xi32>) outs(%out : memref<?xi32>) {
+    ^bb0(%x: i32, %y: i32, %o: i32):
+      %r = arith.remsi %x, %y : i32
+      linalg.yield %r : i32
+    }
+    return
+  }
+}
