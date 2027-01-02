@@ -221,6 +221,14 @@ directory, and no others. For example, a model server can give the code that loa
 `Dir`, and give the code that reads requests no right at all
 (`a_dir_right_reads_only_the_files_inside_its_directory.vx`).
 
+A `WritableDir` is the right to change the files of one directory, and no others.
+`WritableDir::open(files, path)` opens it. `create_file(name)` makes a new file, and
+`open_with(name, options)` opens a file with `OpenOptions`. `create_dir(name)` makes a directory,
+`rename(from, to)` moves a file, and `remove_file(name)` and `remove_dir(name)` remove one. A name
+that leads out of the directory gives `NotInDir`, as with a `Dir`, and the last part of a name is
+never followed when it is a symbolic link. `read_only()` gives a `Dir` for the same directory
+(`a_writable_dir_changes_only_the_files_inside_its_directory.vx`).
+
 A `PendingFile` is narrower still: the right to open one path in one mode, later.
 `PendingFile::new(files, path, mode)` opens nothing, and `pending.open()` opens the path once. So
 a program can make or empty an output file only when the first byte arrives, and the code that
