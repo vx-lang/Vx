@@ -1692,6 +1692,12 @@ impl<'a> TypeChecker<'a> {
         inner_ty: Type,
         span: &Span,
     ) -> Type {
+        // `-&t` and `!&t` read the tensor that `&t` points at and give a new tensor, as `&a + &b`
+        // does. So the operand rules and the result are those of the tensor.
+        let inner_ty = match inner_ty {
+            Type::Borrow { inner, .. } if matches!(*inner, Type::Tensor(..)) => *inner,
+            other => other,
+        };
         // Both would leave `usize`'s range: `-x` is below zero for any `x` but 0, and
         // `!x` sets the top bit. A tensor of `usize` too, elementwise.
         let usize_operand = match &inner_ty {

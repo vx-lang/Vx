@@ -1999,7 +1999,9 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let syntax::UnaryOpExpr { op, expr, span: _ } = self;
-        let (val, ty, block) = gen.generate_expr(expr, block)?;
+        let (val, mut ty, block) = gen.generate_expr(expr, block)?;
+        // `&t` of a tensor is a cell that holds the tensor. `-&t` and `!&t` work on the tensor.
+        let val = load_tensor_slot(gen, &block, val, &mut ty)?;
         match op {
             syntax::UnaryOp::Try => unreachable!("the checker turns `?` into a match"),
             syntax::UnaryOp::Not if gen.is_memref(&ty) => lower_tensor_not(gen, block, val, ty),
