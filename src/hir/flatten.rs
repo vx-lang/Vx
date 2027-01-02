@@ -1148,6 +1148,18 @@ impl<'r> Lowerer<'r> {
         Ok(buf)
     }
 
+    /// `wrap_scalar_in_rank0` for a field or a payload of type `ty`: the struct or the enum owns
+    /// the new buffer, and its drop frees it.
+    fn wrap_scalar_for_field(&mut self, v: Val, ty: Option<&Type>) -> Lowered<Val> {
+        match ty {
+            Some(t @ Type::Tensor(..)) => {
+                let want = lowered_ty(t, self.registry);
+                self.wrap_scalar_in_rank0(v, want.as_ref())
+            }
+            _ => Ok(v),
+        }
+    }
+
     /// A rank-0 tensor in scalar position reads as its element: `let t : Tensor<el, [?, ?]> = v`
     /// wraps a scalar, and arithmetic/comparisons operate on the value (Vx#396).
     fn read_rank0(&mut self, v: Val) -> Val {
@@ -5663,6 +5675,7 @@ impl<'r> Lowerer<'r> {
                 if crate::syntax::is_void_ty(payload_type) {
                     continue;
                 }
+                v = self.wrap_scalar_for_field(v, Some(payload_type))?;
                 // A struct built in place is its slot's address; the payload takes its value,
                 // as a struct literal's field does.
                 if construction_tail(pexpr) && matches!(v.ty, LoweredTy::Aggregate(_)) {
@@ -6751,6 +6764,7 @@ impl<'r> Lowerer<'r> {
                 Some(t) => self.lower_expr_for(init_expr, t)?,
                 None => self.lower_expr(init_expr)?,
             };
+            v = self.wrap_scalar_for_field(v, field_ty.as_ref())?;
             // A by-value nested-aggregate field (`Outer { inner : Inner { .. } }`): the initializer
             // yields the inner construction *slot* (a pointer), but the field must hold the struct
             // *value*. Load it so the `FieldStore` stores the value, not the address (#277) — the same
@@ -8400,6 +8414,8 @@ impl<'r> Lowerer<'r> {
             }
             let converted = self.converts_closure_for(lhs, rhs);
             let mut v = self.lower_value_for(lhs, rhs)?;
+            let field_ty = self.infer_ast_type(lhs);
+            v = self.wrap_scalar_for_field(v, field_ty.as_ref())?;
             // A struct or enum built in place yields its slot; the field holds the value.
             if !converted
                 && nested

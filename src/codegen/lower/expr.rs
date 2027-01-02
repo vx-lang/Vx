@@ -5942,6 +5942,12 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
             let slots = enum_payload_slots(struct_ty);
+            let declared = gen
+                .enums
+                .get(enum_name)
+                .and_then(|def| def.iter().find(|v| *v.0 == **variant_name))
+                .and_then(|v| v.1.clone())
+                .unwrap_or_default();
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let inferred_ty = gen.infer_ast_type(payload_expr);
                 let rank = inferred_ty.as_ref().and_then(|ty| {
@@ -5949,6 +5955,11 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         Some(syntax::Type::Tensor(_, dims, _)) => Some(dims.len()),
                         _ => None,
                     }
+                });
+                // A number for a rank-0 tensor payload has the rank of the declared type.
+                let rank = rank.or(match declared.get(i) {
+                    Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() => Some(0),
+                    _ => None,
                 });
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
@@ -7195,6 +7206,15 @@ pub(crate) fn tensor_into_field<'c>(
     // descriptor itself.
     let mut val = load_tensor_slot(gen, block, val, &mut val_ty)?;
     let mut field_ty = field_ty;
+    // A number for a rank-0 tensor goes into a new buffer of one value, as in a `let`. The
+    // struct or the enum owns the buffer. An enum payload gives the number's type as `field_ty`.
+    if rank == 0 && (val_ty.is_integer() || is_float_arith(val_ty)) {
+        let number_ty = val_ty;
+        (val, val_ty) = in_rank_zero_tensor(gen, block, val)?;
+        if field_ty == number_ty {
+            field_ty = val_ty;
+        }
+    }
     load_tensor_slot_ty(&mut field_ty);
     if MemRefType::try_from(val_ty).is_ok_and(|m| m.layout().is_strided_layout()) {
         let plain_ty = contiguous_view_as_plain(val_ty)
