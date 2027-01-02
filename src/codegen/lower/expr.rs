@@ -7742,7 +7742,7 @@ fn lower_tensor_not<'c>(
         .add_results(&[el_ty])
         .add_attributes(&[(
             Identifier::new(gen.context, "value"),
-            IntegerAttribute::new(el_ty, -1).into(),
+            super::integer_constant(gen.context, el_ty, "-1"),
         )])
         .build()?;
     let ones: Value = body.append_operation(ones).result(0)?.into();
