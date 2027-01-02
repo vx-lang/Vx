@@ -115,7 +115,7 @@ pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v27";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v28";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -1714,6 +1714,37 @@ mod tests {
             Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
             "old enum field-load instructions must not be interpreted as ordinary field loads"
         );
+    }
+
+    #[test]
+    fn library_without_borrowed_field_flag_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v27").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "a v27 library lacks FIELD_BORROWED_FLAG on FieldStore and must be rebuilt"
+        );
+    }
+
+    #[test]
+    fn borrowed_field_store_flag_round_trips() {
+        let instruction = HirInstruction::new(
+            Opcode::FieldStore,
+            Register(5),
+            Register(2),
+            TypeIdx(3),
+            crate::bytecode::encode_field_index(1) | crate::bytecode::FIELD_BORROWED_FLAG,
+        );
+        let mut writer = Writer::new();
+        write_hir_instruction(&mut writer, &instruction);
+        let restored = read_hir_instruction(&mut Reader::new(&writer.buf)).unwrap();
+        assert_eq!(restored, instruction);
+        assert_eq!(crate::bytecode::decode_field_index(restored.imm), 1);
+        assert!(crate::bytecode::field_is_borrowed(restored.imm));
     }
 
     #[test]

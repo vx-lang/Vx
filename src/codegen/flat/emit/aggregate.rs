@@ -49,7 +49,22 @@ impl FnEmit<'_> {
         // An enum's payload slot uses integer storage, so a tensor goes in as the descriptor of its
         // own rank.
         let mut descriptor = None;
-        let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {
+        let mut tensor = self.mem_of.get(ins.operand2.0 as usize).cloned().flatten();
+        let mut val = val;
+        // A sum of two rows is a vector. The field needs a buffer, which its owner frees.
+        if let Some(vecty) = self.tensor_in_a_vector(ins.operand2.0 as usize) {
+            // Nothing frees the buffer of a field that borrows. That field must also refer to
+            // the variable, not to a copy of it.
+            if crate::bytecode::field_is_borrowed(ins.imm) {
+                return Err(Decline::TypeNotModelled {
+                    what: "a reference to a sum of two rows in a field",
+                });
+            }
+            let (buf, memty) = self.store_vector_in_new_buffer(&idx.to_string(), &val, &vecty)?;
+            val = buf;
+            tensor = Some(memty);
+        }
+        let val = match tensor {
             Some(memty) => {
                 let rank = memty.rank();
                 let fty = match fty {
@@ -95,12 +110,7 @@ impl FnEmit<'_> {
             .map(|a| a.struct_ty.to_string());
         // A tensor goes in as its descriptor, which is a struct too, so only a value that is
         // not a tensor takes its own scalar type in a struct-shaped slot.
-        let is_tensor = self
-            .mem_of
-            .get(ins.operand2.0 as usize)
-            .cloned()
-            .flatten()
-            .is_some();
+        let is_tensor = descriptor.is_some();
         let vector = self.vec_of.get(ins.operand2.0 as usize).cloned().flatten();
         let store_ty = if let Some(d) = descriptor {
             d.to_string()

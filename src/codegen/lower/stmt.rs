@@ -807,7 +807,7 @@ fn has_a_tensor_operand(gen: &MeliorGenerator, e: &Expr) -> bool {
 }
 
 /// A new buffer `memref<Nxf32>` that holds the `vector<Nxf32>` `val` of type `ty`.
-fn store_vector_in_a_new_buffer<'c>(
+pub(super) fn store_vector_in_a_new_buffer<'c>(
     gen: &MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
     val: Value<'c, 'c>,

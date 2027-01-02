@@ -1,0 +1,275 @@
+//===- a_struct_or_enum_holds_a_sum_of_two_rows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A tensor field of a struct or an enum can hold the sum of two rows of a tensor. Such a program
+// used to crash. The struct or the enum owns the new tensor.
+//
+// The FREES lines check both code generators. `make` allocates one tensor and returns it, so its
+// caller `returned` frees it. `size_not_in_the_type` and each enum function allocate one tensor
+// and free it once. `in_an_enum_from_a_variable` has two `free` calls: one in the `match`, and one
+// after a test that the `match` did not take the tensor. The FLAT lines check only the default
+// code generator, because the legacy one keeps those small tensors on the stack.
+//
+// The MLIR lines check that the store of 4 numbers states its alignment, 16 bytes. The store of
+// 3 numbers does not, because 12 bytes is not a multiple of 16.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s --check-prefixes=FREES,FLAT # flat-codegen
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=FREES
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=MLIR # flat-codegen
+// CHECK: {{^}}direct 11 33{{$}}
+// CHECK-NEXT: {{^}}from a variable 33{{$}}
+// CHECK-NEXT: {{^}}from a variable with a type 33{{$}}
+// CHECK-NEXT: {{^}}returned 33{{$}}
+// CHECK-NEXT: {{^}}enum 33{{$}}
+// CHECK-NEXT: {{^}}enum from a variable 33{{$}}
+// CHECK-NEXT: {{^}}enum that nothing reads{{$}}
+// CHECK-NEXT: {{^}}enum size not in the type 44{{$}}
+// CHECK-NEXT: {{^}}new value 27{{$}}
+// CHECK-NEXT: {{^}}through a pointer 27{{$}}
+// CHECK-NEXT: {{^}}size not in the type 44{{$}}
+// CHECK-NEXT: {{^}}three numbers 33{{$}}
+// CHECK-NEXT: {{^}}generic 33{{$}}
+//
+// FLAT-LABEL: llvm.func internal @three_numbers(
+// FLAT-NOT: llvm.call @free
+// FLAT: llvm.call @malloc
+// FLAT-NOT: llvm.call @malloc
+// FLAT: llvm.call @free
+// FLAT-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @size_not_in_the_type(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @returned(
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @make(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @{{malloc|free}}
+// Reassigning a tensor field does not free the old buffer yet, so @new_value only ends @make.
+// FREES-LABEL: llvm.func internal @new_value(
+// FREES-LABEL: llvm.func internal @in_an_enum_that_nothing_reads(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @in_an_enum_from_a_variable(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES: llvm.cond_br
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @in_an_enum(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @in_a_dynamic_enum(
+// FREES-NOT: llvm.call @free
+// FREES: llvm.call @malloc
+// FREES-NOT: llvm.call @malloc
+// FREES: llvm.call @free
+// FREES-NOT: llvm.call @{{malloc|free}}
+// FREES-LABEL: llvm.func internal @generic(
+// FLAT-NOT: llvm.call @free
+// FLAT: llvm.call @malloc
+// FLAT-NOT: llvm.call @malloc
+// FLAT: llvm.call @free
+// FLAT-NOT: llvm.call @{{malloc|free}}
+// FLAT-LABEL: llvm.func internal @from_a_variable_with_a_type(
+// FLAT-NOT: llvm.call @free
+// FLAT: llvm.call @malloc
+// FLAT-NOT: llvm.call @malloc
+// FLAT: llvm.call @free
+// FLAT-NOT: llvm.call @{{malloc|free}}
+// FLAT-LABEL: llvm.func internal @from_a_variable(
+// FLAT-NOT: llvm.call @free
+// FLAT: llvm.call @malloc
+// FLAT-NOT: llvm.call @malloc
+// FLAT: llvm.call @free
+// FLAT-NOT: llvm.call @{{malloc|free}}
+// FLAT-LABEL: llvm.func internal @direct(
+// FLAT-NOT: llvm.call @free
+// FLAT: llvm.call @malloc
+// FLAT-NOT: llvm.call @malloc
+// FLAT: llvm.call @free
+// FLAT-NOT: llvm.call @{{malloc|free}}
+//
+// MLIR-LABEL: func.func @three_numbers(
+// MLIR: %[[THREE:.*]] = memref.alloc() : memref<3xf32>
+// MLIR: vector.store %{{.*}}, %[[THREE]][%{{.*}}] : memref<3xf32>
+// MLIR-LABEL: func.func @direct(
+// MLIR: %[[FOUR:.*]] = memref.alloc() : memref<4xf32>
+// MLIR: vector.store %{{.*}}, %[[FOUR]][%{{.*}}] {alignment = 16 : i64} : memref<4xf32>
+
+struct Holder {
+  t : Tensor<f32, [4]>,
+}
+
+struct AnySize {
+  t : Tensor<f32, [?]>,
+}
+
+struct Three {
+  t : Tensor<f32, [3]>,
+}
+
+struct Wrap<T> {
+  value : T,
+}
+
+enum Maybe {
+  One(Tensor<f32, [4]>),
+  Nothing,
+}
+
+enum AnyMaybe {
+  One(Tensor<f32, [?]>),
+  Nothing,
+}
+
+fn direct(m : &Tensor<f32, [2, 4]>) -> void {
+  let h = Holder { t : m[0] + m[1] };
+  println!("direct {} {}", h.t[0], h.t[2]);
+  return;
+}
+
+fn from_a_variable(m : &Tensor<f32, [2, 4]>) -> void {
+  let s = m[0] + m[1];
+  let h = Holder { t : s };
+  println!("from a variable {}", h.t[2]);
+  return;
+}
+
+fn from_a_variable_with_a_type(m : &Tensor<f32, [2, 4]>) -> void {
+  let s : Tensor<f32, [4]> = m[0] + m[1];
+  let h = Holder { t : s };
+  println!("from a variable with a type {}", h.t[2]);
+  return;
+}
+
+fn make(m : &Tensor<f32, [2, 4]>) -> Holder {
+  return Holder { t : m[0] + m[1] };
+}
+
+fn returned(m : &Tensor<f32, [2, 4]>) -> void {
+  let h = make(m);
+  println!("returned {}", h.t[2]);
+  return;
+}
+
+fn in_an_enum(m : &Tensor<f32, [2, 4]>) -> void {
+  match Maybe::One(m[0] + m[1]) {
+    Maybe::One(t) => {
+      println!("enum {}", t[2]);
+    }
+    Maybe::Nothing => {
+      println!("nothing");
+    }
+  }
+  return;
+}
+
+fn in_an_enum_from_a_variable(m : &Tensor<f32, [2, 4]>) -> void {
+  let s = m[0] + m[1];
+  let e = Maybe::One(s);
+  match e {
+    Maybe::One(t) => {
+      println!("enum from a variable {}", t[2]);
+    }
+    Maybe::Nothing => {
+      println!("nothing");
+    }
+  }
+  return;
+}
+
+fn in_an_enum_that_nothing_reads(m : &Tensor<f32, [2, 4]>) -> void {
+  let _e = Maybe::One(m[0] + m[1]);
+  println!("enum that nothing reads");
+  return;
+}
+
+fn in_a_dynamic_enum(m : &Tensor<f32, [2, 4]>) -> void {
+  match AnyMaybe::One(m[0] + m[1]) {
+    AnyMaybe::One(t) => {
+      println!("enum size not in the type {}", t[3]);
+    }
+    AnyMaybe::Nothing => {
+      println!("nothing");
+    }
+  }
+  return;
+}
+
+fn new_value(m : &Tensor<f32, [2, 4]>) -> void {
+  let mut h = Holder { t : m[0] + m[1] };
+  h.t = m[1] - m[0];
+  println!("new value {}", h.t[2]);
+  return;
+}
+
+fn set_through_pointer(p : *mut Holder, m : &Tensor<f32, [2, 4]>) -> void {
+  unsafe { p[0].t = m[1] - m[0]; }
+  return;
+}
+
+fn through_a_pointer(m : &Tensor<f32, [2, 4]>) -> void {
+  let mut h = Holder { t : m[0] + m[1] };
+  set_through_pointer(&mut h as *mut Holder, m);
+  println!("through a pointer {}", h.t[2]);
+  return;
+}
+
+fn size_not_in_the_type(m : &Tensor<f32, [2, 4]>) -> void {
+  let a = AnySize { t : m[0] + m[1] };
+  println!("size not in the type {}", a.t[3]);
+  return;
+}
+
+fn three_numbers(m : &Tensor<f32, [2, 3]>) -> void {
+  let h = Three { t : m[0] + m[1] };
+  println!("three numbers {}", h.t[2]);
+  return;
+}
+
+fn generic(m : &Tensor<f32, [2, 4]>) -> void {
+  let w = Wrap<Tensor<f32, [4]>> { value : m[0] + m[1] };
+  println!("generic {}", w.value[2]);
+  return;
+}
+
+fn main() -> i32 {
+  let m : Tensor<f32, [2, 4]> = [[1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]];
+  let small : Tensor<f32, [2, 3]> = [[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]];
+  direct(&m);
+  from_a_variable(&m);
+  from_a_variable_with_a_type(&m);
+  returned(&m);
+  in_an_enum(&m);
+  in_an_enum_from_a_variable(&m);
+  in_an_enum_that_nothing_reads(&m);
+  in_a_dynamic_enum(&m);
+  new_value(&m);
+  through_a_pointer(&m);
+  size_not_in_the_type(&m);
+  three_numbers(&small);
+  generic(&m);
+  return 0;
+}

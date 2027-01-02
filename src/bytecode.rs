@@ -420,6 +420,10 @@ pub const FIELD_INDEX_FLAG: u64 = 1 << 63;
 /// the body of a closure moves out of the closure.
 pub const FIELD_TAKEN_FLAG: u64 = 1 << 62;
 
+/// Mark a store to a field that borrows its tensor, such as `r : &Tensor<f32, [4]>`, or that may
+/// borrow it. The struct never frees a borrowed tensor.
+pub const FIELD_BORROWED_FLAG: u64 = 1 << 61;
+
 /// Field identity belongs in the immediate, never in a register operand.
 pub fn encode_field_index(index: usize) -> u64 {
     FIELD_INDEX_FLAG | u64::from(u32::try_from(index).expect("a field index must fit in u32"))
@@ -432,13 +436,18 @@ pub fn decode_field_index(imm: u64) -> usize {
         0,
         "a field instruction must carry FIELD_INDEX_FLAG"
     );
-    usize::try_from(imm & !(FIELD_INDEX_FLAG | FIELD_TAKEN_FLAG))
+    usize::try_from(imm & !(FIELD_INDEX_FLAG | FIELD_TAKEN_FLAG | FIELD_BORROWED_FLAG))
         .expect("a field index must fit in usize")
 }
 
 /// Whether a field read takes the value it reads (`FIELD_TAKEN_FLAG`).
 pub fn field_is_taken(imm: u64) -> bool {
     imm & FIELD_TAKEN_FLAG != 0
+}
+
+/// Whether a field store writes to a field that borrows its tensor (`FIELD_BORROWED_FLAG`).
+pub fn field_is_borrowed(imm: u64) -> bool {
+    imm & FIELD_BORROWED_FLAG != 0
 }
 
 impl EnumPayloadIndex {

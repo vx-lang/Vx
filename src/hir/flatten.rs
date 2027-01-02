@@ -185,6 +185,18 @@ pub(crate) fn has_tasks_exit(stmts: &[Statement], ret: Option<&Expr>) -> bool {
     found
 }
 
+/// `FIELD_BORROWED_FLAG` for a store to a field or a payload of type `ty` that borrows its
+/// tensor, such as `&Tensor<f32, [4]>`. A field of an unknown type may borrow, so it gets the
+/// flag too.
+fn borrowed_field_flag(ty: Option<&Type>) -> u64 {
+    use crate::codegen::generator::{owned_tensor, tensor_field_rank};
+    if ty.is_none_or(|ty| tensor_field_rank(ty).is_some() && owned_tensor(ty).is_none()) {
+        crate::bytecode::FIELD_BORROWED_FLAG
+    } else {
+        0
+    }
+}
+
 /// Whether an expression's value is a construction's slot: a struct or enum construction, or
 /// an `unsafe`/`comptime` block whose trailing value is one.
 fn construction_tail(e: &Expr) -> bool {
@@ -5657,7 +5669,7 @@ impl<'r> Lowerer<'r> {
                     Opcode::FieldStore,
                     slot.reg,
                     v.reg,
-                    self.enum_payload_field(gid, field)?,
+                    self.enum_payload_field(gid, field)? | borrowed_field_flag(Some(payload_type)),
                 );
                 field += 1;
             }
@@ -5786,24 +5798,8 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    /// The declared type of field `member` of the struct `name`, as written in the declaration.
-    fn declared_struct_field_ty(&self, name: &Symbol, member: &Symbol) -> Option<Type> {
-        crate::syntax::types::assert_no_type_args_in_name(name);
-        let base = Type::Struct(name.clone(), None);
-        let (_, declaration) = self
-            .registry
-            .aggregate_identities()
-            .resolve_base((&base).into())?;
-        self.registry
-            .structs
-            .get(&declaration)?
-            .fields
-            .iter()
-            .find(|(n, _)| n == member)
-            .map(|(_, ty)| ty.clone())
-    }
-
-    fn declared_field_ty(&mut self, gid: &TypeId, member: &str) -> Option<LoweredTy> {
+    /// The declared type of field `member` of the struct `gid`.
+    fn declared_field_ast_ty(&self, gid: &TypeId, member: &str) -> Option<Type> {
         // A generic instance, `SendError<Tensor<..>>`, has its declaration's fields with its
         // type arguments put in.
         let (declaration, args) = match self.registry.structs.get(gid) {
@@ -5815,12 +5811,12 @@ impl<'r> Lowerer<'r> {
         };
         let decl = self.registry.structs.get(&declaration)?;
         let mapping: HashMap<_, _> = decl.generics.iter().cloned().zip(args).collect();
-        let ty = decl
-            .fields
-            .iter()
-            .find(|(n, _)| n.as_ref() == member)?
-            .1
-            .substitute(&mapping);
+        let (_, ty) = decl.fields.iter().find(|(n, _)| n.as_ref() == member)?;
+        Some(ty.substitute(&mapping))
+    }
+
+    fn declared_field_ty(&mut self, gid: &TypeId, member: &str) -> Option<LoweredTy> {
+        let ty = self.declared_field_ast_ty(gid, member)?;
         self.lower_ty_synth(&ty)
     }
 
@@ -6728,7 +6724,7 @@ impl<'r> Lowerer<'r> {
                 .ok_or(not_in_layout.clone())?;
             // The initializer already carries the field's declared type — the checker infers a literal
             // to the field type and rejects a genuine mismatch (no implicit conversion, #240).
-            let field_ty = self.declared_struct_field_ty(&si.name, name);
+            let field_ty = self.declared_field_ast_ty(&gid, name.as_ref());
             let converted = field_ty
                 .as_ref()
                 .is_some_and(|t| self.converts_closure(init_expr, t));
@@ -6745,7 +6741,8 @@ impl<'r> Lowerer<'r> {
             {
                 v = self.emit_typed(Opcode::SlotLoad, v.reg, Register(0), v.ty.clone(), 0);
             }
-            self.emit_effect(Opcode::FieldStore, slot.reg, v.reg, access);
+            let borrowed = borrowed_field_flag(field_ty.as_ref());
+            self.emit_effect(Opcode::FieldStore, slot.reg, v.reg, access | borrowed);
         }
         Ok(slot)
     }
@@ -8395,7 +8392,11 @@ impl<'r> Lowerer<'r> {
             }
             self.run_value_drops()?;
             let pos = self.code.len();
-            self.emit_effect(Opcode::FieldStore, base_reg, v.reg, access);
+            let field_ty = self
+                .declared_field_ast_ty(&gid, m.member.as_ref())
+                .or_else(|| self.infer_ast_type(lhs));
+            let borrowed = borrowed_field_flag(field_ty.as_ref());
+            self.emit_effect(Opcode::FieldStore, base_reg, v.reg, access | borrowed);
             // A place-write field store (`*r = v` through a `&mut o.field` place): record it for
             // alias-scope metadata. A direct `p.x = v` leaves `pending_place_write` unset. (#275, §5.4)
             if let Some((root, path)) = self.pending_place_write.take() {

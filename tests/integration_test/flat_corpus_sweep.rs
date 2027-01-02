@@ -19,8 +19,13 @@ use rayon::prelude::*;
 /// Programs the flat path declines today, relative to `tests/backend/pass/`.
 /// A worklist, not an exemption list: shrinking it is Vx#383.
 const KNOWN_DECLINES: &[&str] = &[
-    // Empty: the flat path takes every program in the corpus. The tests of the fallback set
-    // VX_FLAT_DECLINE in their RUN lines to make it decline a function.
+    // The tests of the fallback set VX_FLAT_DECLINE in their RUN lines to make the flat path
+    // decline a function, so they are not in this list.
+    //
+    // The flat path keeps a sum of two rows in a register, so a field cannot refer to it.
+    "backend/pass/a_field_gets_a_reference_to_a_sum_of_two_rows.vx",
+    "backend/pass/a_struct_borrows_a_sum_of_two_rows.vx",
+    "backend/pass/an_enum_borrows_a_sum_of_two_rows.vx",
 ];
 
 /// Every `.vx` file under `dir`, recursively, sorted for a stable report.

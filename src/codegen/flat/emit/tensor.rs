@@ -1938,10 +1938,7 @@ impl FnEmit<'_> {
                     .get(ins.operand1.0 as usize)
                     .copied()
                     .unwrap_or(true);
-                let al = vector_align_attr(&vecty, off);
-                self.body += &format!("  {c0} = arith.constant 0 : index\n");
-                self.body +=
-                    &format!("  vector.store {vecname}, {dst}[{c0}]{al} : {rowty}, {vecty}\n");
+                self.emit_vector_store(&c0, &vecname, &vecty, &dst, &rowty, off);
             } else if let Some(srcty) = self
                 .mem_of
                 .get(ins.operand2.0 as usize)

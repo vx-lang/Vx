@@ -125,7 +125,6 @@ impl FnEmit<'_> {
                 // `?`-shaped return, where the caller could not have sized it).
                 let memty = tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?;
                 // The caller makes a new buffer for the result, so it starts at a multiple of 16.
-                let al = vector_align_attr(&vecty, false);
                 let rc = format!("%rc{idx}");
                 let rt = match &slot {
                     Some((s, _)) => s.clone(),
@@ -135,8 +134,7 @@ impl FnEmit<'_> {
                         rt
                     }
                 };
-                self.body += &format!("  {rc} = arith.constant 0 : index\n");
-                self.body += &format!("  vector.store {a}, {rt}[{rc}]{al} : {memty}, {vecty}\n");
+                self.emit_vector_store(&rc, &a, &vecty, &rt, &memty, false);
                 match &slot {
                     Some(_) => self.body += "  func.return\n",
                     None => self.body += &format!("  func.return {rt} : {memty}\n"),
