@@ -3609,7 +3609,7 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         let (local, ..) = self.local_with_depth(root)?;
-        Some((local, std::rc::Rc::clone(&self.borrow.moved_vars)))
+        Some((local, self.borrow.moved_vars.clone()))
     }
 
     /// Whether a move of the place `moved` takes the place `receiver` that a call runs on: the
@@ -3641,7 +3641,7 @@ impl<'a> TypeChecker<'a> {
         let whole = Self::field_place(root, path);
         let now = &self.borrow.moved_vars;
         // The same set: the arguments moved nothing.
-        if std::rc::Rc::ptr_eq(now, &was) {
+        if now.ptr_eq(&was) {
             return;
         }
         let Some(moved) = now

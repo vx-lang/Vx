@@ -12,6 +12,7 @@
 //! the parallel pipeline's phase-3 isolation invariant.
 
 use crate::hir::env::{BorrowRecord, Holder, RefProvenance, Use};
+use crate::hir::shared::SharedSet;
 use crate::symbol::Symbol;
 use crate::syntax::{LocalId, Type};
 use std::collections::{HashMap, HashSet};
@@ -84,10 +85,10 @@ pub(crate) struct BorrowCx {
     pub(crate) scrutinee_binds_nothing: bool,
     /// The variables that the current function declares `mut`, by variable ID. The checker
     /// refuses a change to any other variable.
-    pub(crate) mutable_vars: Rc<HashSet<LocalId>>,
+    pub(crate) mutable_vars: SharedSet<LocalId>,
     /// The variables, by variable ID, that a `match` on a reference bound to a part of the value
     /// behind it. They do not own their values.
-    pub(crate) bound_behind_ref: Rc<HashSet<LocalId>>,
+    pub(crate) bound_behind_ref: SharedSet<LocalId>,
     /// Provenance of each variable that can hold a reference, and of each reference
     /// parameter that an assignment gave a new value, by variable ID: does it root in caller
     /// memory (`External`) or a function-local slot (`Local`)?
@@ -430,26 +431,7 @@ impl BlockUses {
 /// The moved variables and fields, each as the ID of its variable and the place as written:
 /// `p` or `p.a.c`. A move of a variable that a later `let` hides keeps its mark. The copies that
 /// a loop check or an exit keeps share the set, and a change makes it its own first.
-pub(crate) type MovedMarks = Rc<HashSet<(LocalId, String)>>;
-
-/// Adds `item` to a set that copies of the checker state can share. The set is made unshared
-/// only when it changes.
-pub(crate) fn insert_shared<T: Eq + std::hash::Hash + Clone>(set: &mut Rc<HashSet<T>>, item: T) {
-    if !set.contains(&item) {
-        Rc::make_mut(set).insert(item);
-    }
-}
-
-/// Keeps only the items of a shared set that `keep` accepts. The set is made unshared only when
-/// it changes.
-pub(crate) fn retain_shared<T: Eq + std::hash::Hash + Clone>(
-    set: &mut Rc<HashSet<T>>,
-    keep: impl Fn(&T) -> bool,
-) {
-    if !set.iter().all(&keep) {
-        Rc::make_mut(set).retain(|item| keep(item));
-    }
-}
+pub(crate) type MovedMarks = SharedSet<(LocalId, String)>;
 
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
@@ -466,7 +448,7 @@ pub(crate) struct LoopExits {
     pub(crate) at_continue: Option<MovedMarks>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
-    pub(crate) changed_before: Rc<HashSet<crate::syntax::LocalId>>,
+    pub(crate) changed_before: SharedSet<LocalId>,
     /// The count of passes when it is known at compile time: a `for` over a constant range.
     pub(crate) passes: Option<u64>,
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later

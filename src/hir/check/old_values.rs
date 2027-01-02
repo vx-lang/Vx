@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::raw::{field_var_path, substitute_field};
+use crate::hir::checker_snapshot::ListSnapshot;
 use crate::hir::prover::{substitute_vars, Var};
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, Expr, IdentifierExpr, Span};
@@ -41,49 +42,17 @@ struct OldValue {
 #[derive(Default, Clone)]
 pub(crate) struct OldValues(Vec<OldValue>);
 
-/// The saved state of [`OldValues`]: a length `base`, and for a snapshot after the first check
-/// of a loop body, the entries that check added past `base`.
+/// The saved state of [`OldValues`].
 #[derive(Clone)]
-pub(crate) struct OldValuesSnapshot {
-    base: usize,
-    added: Vec<OldValue>,
-}
+pub(crate) struct OldValuesSnapshot(ListSnapshot<OldValue>);
 
 impl OldValues {
     pub(crate) fn snapshot(&self, before: Option<&OldValuesSnapshot>) -> OldValuesSnapshot {
-        match before {
-            None => OldValuesSnapshot {
-                base: self.0.len(),
-                added: Vec::new(),
-            },
-            Some(before) => {
-                assert!(
-                    before.added.is_empty(),
-                    "a before-loop old-values snapshot must not hold added entries"
-                );
-                assert!(
-                    self.0.len() >= before.base,
-                    "old_values shrank from {} to {} during a loop check",
-                    before.base,
-                    self.0.len()
-                );
-                OldValuesSnapshot {
-                    base: before.base,
-                    added: self.0[before.base..].to_vec(),
-                }
-            }
-        }
+        OldValuesSnapshot(ListSnapshot::capture(&self.0, before.map(|b| &b.0)))
     }
 
     pub(crate) fn restore(&mut self, snapshot: OldValuesSnapshot) {
-        assert!(
-            self.0.len() >= snapshot.base,
-            "old_values shrank from {} to {} before restore",
-            snapshot.base,
-            self.0.len()
-        );
-        self.0.truncate(snapshot.base);
-        self.0.extend(snapshot.added);
+        snapshot.0.restore(&mut self.0);
     }
 
     /// A new name `$old_N` for the value of `place` before an assignment.

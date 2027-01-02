@@ -25,7 +25,6 @@ use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
 use crate::syntax::expr::visit_expr;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// What running a `comptime` block produced.
 enum ComptimeFold {
@@ -1438,9 +1437,7 @@ impl<'a> TypeChecker<'a> {
             let local = binder
                 .local
                 .expect("the numbering pass gives each binder an ID");
-            if !self.borrow.bound_behind_ref.contains(&local) {
-                Rc::make_mut(&mut self.borrow.bound_behind_ref).insert(local);
-            }
+            self.borrow.bound_behind_ref.insert(local);
         }
     }
 

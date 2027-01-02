@@ -32,6 +32,7 @@ pub mod prover;
 pub mod purity;
 pub mod scope_values;
 pub mod seam;
+pub mod shared;
 pub mod smt_check;
 pub mod solver;
 pub mod stmt;
