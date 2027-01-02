@@ -1987,7 +1987,7 @@ impl<'a> TypeChecker<'a> {
             && match &**iterable {
                 Expr::Identifier(id) => matches!(
                     self.lookup_local(id).map(|(t, _)| t),
-                    Some(Type::GenericInstance(..)) | Some(Type::Struct(..))
+                    Some(Type::GenericInstance(..) | Type::Struct(..) | Type::Enum(..))
                 ),
                 _ => false,
             };
@@ -2064,10 +2064,12 @@ impl<'a> TypeChecker<'a> {
         // If it's Tensor, we extract the ElementType
         let mut iter_ty = Type::Scalar(ElementType::I64); // fallback
 
-        // Check if it's a generic iterator by synthesizing a `.next()` call
-        if matches!(iterable_ty, Type::GenericInstance(..))
-            || matches!(iterable_ty, Type::Struct(..))
-        {
+        // Check if it's a generic iterator by synthesizing a `.next()` call. An enum with a
+        // `next` method is an iterator too.
+        if matches!(
+            iterable_ty,
+            Type::GenericInstance(..) | Type::Struct(..) | Type::Enum(..)
+        ) {
             use syntax::expr::{Expr, MethodCallExpr};
             use syntax::Span;
             let mut next_call = Expr::MethodCall(MethodCallExpr {

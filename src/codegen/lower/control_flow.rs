@@ -943,6 +943,11 @@ fn lower_for_loop<'c>(
             _ => None,
         };
         let ptr_val = match in_place {
+            // The slot of a number, such as an enum with no payloads, is a `memref`. `next` takes
+            // a pointer to the same number.
+            Some(slot) if gen.is_scalar_memref(&slot.r#type()) => {
+                gen.coerce_type(&block, slot, slot.r#type(), ptr_ty)?
+            }
             Some(slot) => slot,
             None => {
                 let c1_op_alloc = block.append_operation(
