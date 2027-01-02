@@ -1,0 +1,118 @@
+//===- terminal.vx - Vx Standard Library -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Read a passphrase from the controlling terminal with the echo off.
+// Sources: POSIX.1-2024 General Terminal Interface (chapter 11) and section 10.1 (/dev/tty),
+// Linux man page termios(3).
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::result;
+import std::ct_bytes;
+import std::io;
+import std::string;
+import std::vec;
+
+const TERMINAL_MAX_PASSPHRASE : i32 = 65536;
+const TERMINAL_MAX_PROMPT : i32 = 4096;
+
+extern {
+  /// The Rust core behind `read_passphrase`.
+  pkg fn vx_terminal_read_passphrase(
+    prompt : *const u8,
+    prompt_len : u64,
+    out : *mut Secret<u8>,
+    capacity : u64,
+    count : *mut u64,
+    native_code : *mut i32
+  ) -> i32;
+}
+
+/// Why `read_passphrase` gave no passphrase.
+pub enum PassphraseError {
+  // The program has no terminal: it runs in a pipe, a service or a test.
+  NoTerminal,
+  // The user pressed Ctrl-C, or the key that quits or suspends a program (Ctrl-\ or Ctrl-Z).
+  Cancelled,
+  // The user pressed Ctrl-D with nothing typed, or the terminal closed.
+  EndOfInput,
+  // The line had more than `max` bytes.
+  TooLong,
+  // Another error, with the error number of the system.
+  Os(i32),
+}
+
+impl Copy for PassphraseError {}
+
+fn passphrase_error(status : i32, native_code : i32) -> PassphraseError {
+  match status {
+    1 => {
+      return PassphraseError::NoTerminal;
+    },
+    2 => {
+      return PassphraseError::Cancelled;
+    },
+    3 => {
+      return PassphraseError::EndOfInput;
+    },
+    4 => {
+      return PassphraseError::TooLong;
+    },
+    5 => {
+      return PassphraseError::Os(native_code);
+    },
+    _ => {
+      panic("read_passphrase: unexpected status from terminal reader");
+    }
+  }
+}
+
+/// Shows `prompt` on the controlling terminal, turns the echo off, reads one line of at most
+/// `max` bytes, and restores the terminal settings.
+///
+/// The passphrase stays in `SecretBytes`, which wipes all `max` bytes when dropped. A program
+/// that another signal (such as `SIGTERM`) stops while it waits leaves the echo off. A program
+/// in the background stops with `SIGTTOU` until it is in the foreground, as other programs that
+/// set the terminal do.
+///
+/// # Panics
+///
+/// When `max` is below 1 or above 65536, or when `prompt` is longer than 4096 bytes.
+pub fn read_passphrase(
+  _stdin : &mut Stdin,
+  prompt : &String,
+  max : i32
+) -> Result<SecretBytes, PassphraseError> {
+  if max < 1 || max > TERMINAL_MAX_PASSPHRASE {
+    panic("read_passphrase: max must be between 1 and 65536");
+  }
+  if prompt.len() > TERMINAL_MAX_PROMPT {
+    panic("read_passphrase: the prompt is longer than 4096 bytes");
+  }
+  let mut buffer = Vec<Secret<u8>>::with_capacity(max);
+  for _i in 0..max {
+    buffer.push(secret(0u8));
+  }
+  let mut count : u64 = 0;
+  let mut native_code : i32 = 0;
+  let status = unsafe {
+    vx_terminal_read_passphrase(
+      prompt.as_bytes(),
+      prompt.len() as u64,
+      buffer.as_mut_ptr(),
+      max as u64,
+      (&mut count) as *mut u64,
+      (&mut native_code) as *mut i32
+    )
+  };
+  if status == 0 {
+    buffer.truncate(count as i32);
+    return Result<SecretBytes, PassphraseError>::Ok(SecretBytes::from_vec(buffer));
+  }
+  buffer.wipe();
+  return Result<SecretBytes, PassphraseError>::Err(passphrase_error(status, native_code));
+}

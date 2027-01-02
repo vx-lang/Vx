@@ -76,6 +76,9 @@ mod integration_test {
     mod payload_test;
     mod pipeline_scale_test;
     mod prover_uses_the_vx_solver;
+    // It makes a pseudo-terminal the terminal of a program, with Linux's TIOCSCTTY.
+    #[cfg(target_os = "linux")]
+    mod read_passphrase_on_a_pseudo_terminal;
     mod registry_test;
     mod remote_client_test;
     mod remote_kernel_output_test;
