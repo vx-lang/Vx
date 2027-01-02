@@ -1,0 +1,25 @@
+//===- a_compound_assignment_to_a_row_with_a_call_index_in_legacy_codegen.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `m[row_of(1)] += 4` works on the default code generator. The legacy code generator
+// (`--legacy-codegen`) makes `m[i] += v` on a row into `m[i] = m[i] + v`, which reads the index
+// twice. So it takes only an index that is a number or a variable, and it stops with an error
+// message for a call.
+//
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: the legacy code generator (`--legacy-codegen`) takes `m[i] op= v` on a row only when `m` and each index are numbers or variables
+
+fn row_of(i : i64) -> i64 {
+  return i;
+}
+
+fn main() -> i32 {
+  let mut m = Tensor<i32, [2, 3]>::fill(1);
+  m[row_of(1)] += 4;
+  println!("{}", m[1][0]);
+  return 0;
+}

@@ -854,6 +854,21 @@ fn runs_no_code(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` is a row of a tensor: `m[i]`, with fewer indices than `m` has dimensions.
+fn is_a_row(gen: &MeliorGenerator<'_>, e: &Expr) -> bool {
+    let mut base = e;
+    let mut indices = 0;
+    while let Expr::IndexAccess(ix) = base {
+        base = &ix.base;
+        indices += 1;
+    }
+    indices > 0
+        && matches!(
+            gen.infer_ast_type(base),
+            Some(syntax::Type::Tensor(_, dims, _)) if dims.len() > indices
+        )
+}
+
 /// The tensor that `t[i][j]` indexes: `t`.
 fn index_base(mut e: &Expr) -> &Expr {
     while let Expr::IndexAccess(ix) = e {
@@ -964,19 +979,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
 
         // A row copied into a row: `p[0] = q[1]`. Both sides are views, and the elements are
         // copied from one into the other.
-        let lhs_is_a_row = {
-            let mut base = lhs;
-            let mut indices = 0;
-            while let Expr::IndexAccess(ix) = base {
-                base = &ix.base;
-                indices += 1;
-            }
-            indices > 0
-                && matches!(
-                    gen.infer_ast_type(base),
-                    Some(syntax::Type::Tensor(_, dims, _)) if dims.len() > indices
-                )
-        };
+        let lhs_is_a_row = is_a_row(gen, lhs);
         // Only a tensor variable or a row on the right: an expression such as `a[i] + b[i]` is
         // lowered further down, into a store of its result.
         if lhs_is_a_row && matches!(rhs, Expr::Identifier(_) | Expr::IndexAccess(_)) {
@@ -1602,10 +1605,29 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
         // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
         let whole_tensor = matches!(lhs, Expr::Identifier(_))
             && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
+        // `m[i] += v` on a row of `m` is `m[i] = m[i] + v` too. That reads each index twice, so
+        // each one must be a number or a variable.
+        let row = is_a_row(gen, lhs);
+        if row {
+            let mut place = lhs;
+            let mut plain = true;
+            while let Expr::IndexAccess(ix) = place {
+                plain &= matches!(*ix.index, Expr::Number(_)) || runs_no_code(&ix.index);
+                place = &ix.base;
+            }
+            if !plain || !runs_no_code(place) {
+                return Err(LowerError::from(
+                    "the legacy code generator (`--legacy-codegen`) takes `m[i] op= v` on a row \
+                     only when `m` and each index are numbers or variables"
+                        .to_string(),
+                ));
+            }
+        }
         if place_address.is_none()
             && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
                 || through_raw_pointer
-                || whole_tensor)
+                || whole_tensor
+                || row)
         {
             let assign = AssignStmt {
                 lhs: lhs.clone(),
