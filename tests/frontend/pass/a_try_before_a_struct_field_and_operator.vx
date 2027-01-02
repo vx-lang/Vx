@@ -53,8 +53,10 @@ fn failed_value() -> Result<i32, i32> {
   return Result<i32, i32>::Ok(get_base(30, true).make()?.id + 1);
 }
 
-// CHECK: drop 10{{$}}
-// CHECK-NEXT: drop 20{{$}}
+// The `let` drops the two values of `?` at its end, after it reads their fields. The later
+// value drops first, as in Rust.
+// CHECK: drop 20{{$}}
+// CHECK-NEXT: drop 10{{$}}
 // CHECK-NEXT: 32{{$}}
 // CHECK-NEXT: drop 30{{$}}
 // CHECK-NEXT: 30{{$}}
