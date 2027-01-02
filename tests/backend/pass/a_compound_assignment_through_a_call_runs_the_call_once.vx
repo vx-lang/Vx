@@ -1,0 +1,70 @@
+//===- a_compound_assignment_through_a_call_runs_the_call_once.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `*f() op= x` calls `f` once. It reads and writes the value that the reference from `f` points
+// at. The call runs before `x`. Each function prints its name, so a second call prints a second
+// line. The default code generator and `--legacy-codegen` agree.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s | FileCheck %s
+// RUN: vxc %s --legacy-codegen | FileCheck %s
+// CHECK: same
+// CHECK-NEXT: same
+// CHECK-NEXT: three
+// CHECK-NEXT: n = 6
+// CHECK-NEXT: quarter
+// CHECK-NEXT: x = 2.5
+// CHECK-NEXT: lanes
+// CHECK-NEXT: v = 3
+// CHECK-NEXT: counts 6 9
+
+import std::hash_map;
+
+fn same(x : &mut i32) -> &mut i32 {
+  println!("same");
+  return x;
+}
+
+fn three() -> i32 {
+  println!("three");
+  return 3;
+}
+
+fn quarter(x : &mut f64) -> &mut f64 {
+  println!("quarter");
+  return x;
+}
+
+fn lanes(v : &mut <4 x i32>) -> &mut <4 x i32> {
+  println!("lanes");
+  return v;
+}
+
+fn main() -> i32 {
+  let mut n = 1;
+  *same(&mut n) += 1;
+  *same(&mut n) *= three();
+  println!("n = {}", n);
+
+  let mut x : f64 = 10.0;
+  *quarter(&mut x) /= 4.0;
+  println!("x = {}", x);
+
+  let mut v : <4 x i32> = splat(1);
+  let w : <4 x i32> = splat(2);
+  *lanes(&mut v) += w;
+  println!("v = {}", v[3]);
+
+  // Count in a map, as in Rust.
+  let mut m = HashMap<i32, i32>::new();
+  for i in 0..6 {
+    *m.get_or_insert(i % 2, 0) += i;
+  }
+  let even = *m.get_or_insert(0, 0);
+  let odd = *m.get_or_insert(1, 0);
+  println!("counts {} {}", even, odd);
+  return 0;
+}

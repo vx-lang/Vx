@@ -722,6 +722,12 @@ impl<'a> GlobalAstEnv<'a> {
                 for stmt in &func.body {
                     collect_comptime_seeds(stmt, &mut pending);
                 }
+                // The checker runs `"a" == "b"` while compiling, as a call of the text compare.
+                crate::syntax::visit_exprs(&func.body, &mut |e| {
+                    if crate::hir::check::operators::compares_two_literals(e) {
+                        pending.push(crate::hir::check::operators::TEXT_EQUALS.to_string());
+                    }
+                });
                 // A comptime function runs only while compiling, wherever it is called from.
                 if TypeChecker::is_comptime_fn(func) {
                     pending.push(func.name.to_string());
@@ -1916,6 +1922,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn with_local_ids(&self, mut e: Expr) -> Expr {
         self.give_local_ids(&mut e, &[]);
         self.read_through_references(&mut e);
+        self.read_through_raw_pointers(&mut e);
         e
     }
 
@@ -1945,6 +1952,7 @@ impl<'a> TypeChecker<'a> {
     /// Adds one fact for the prover.
     pub(crate) fn add_fact(&mut self, fact: Expr) {
         let fact = self.with_local_ids(fact);
+        let fact = self.without_reads_through_raw_pointers(&fact);
         self.consteval
             .constraints
             .push(crate::hir::check_state::Fact::new(fact));

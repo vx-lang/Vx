@@ -1,0 +1,72 @@
+//===- two_objects_that_use_the_same_standard_library_link.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each object from `--action emit-obj` has its own copy of each function of `core` and `std` that
+// it uses. It also has the functions that the compiler makes, such as the body of a task and the
+// function of an `mlir!` block, and each compile numbers these from 0. All of them get internal
+// linkage, as a private function does. So two objects that use the same functions link into one
+// program, and C can have a function with the name of one of them, such as `alloc`. `llvm-nm`
+// prints a symbol with internal linkage with a small `t`. A normal compile, a parallel compile
+// (`-j`) and `--legacy-codegen` agree.
+//
+// RUN: vxc %s -O0 --action emit-obj -o %t.o
+// RUN: llvm-nm --defined-only %t.o | FileCheck %s
+// RUN: llvm-nm --defined-only --extern-only %t.o | FileCheck %s --check-prefix=GLOBAL --implicit-check-not='{{ [A-Z] }}'
+// RUN: vxc %s -O0 -j 2 --action emit-obj -o %t.parallel.o
+// RUN: llvm-nm --defined-only %t.parallel.o | FileCheck %s
+// RUN: llvm-nm --defined-only --extern-only %t.parallel.o | FileCheck %s --check-prefix=GLOBAL --implicit-check-not='{{ [A-Z] }}'
+// RUN: vxc %s -O0 --legacy-codegen --action emit-obj -o %t.legacy.o
+// RUN: llvm-nm --defined-only %t.legacy.o | FileCheck %s
+// RUN: llvm-nm --defined-only --extern-only %t.legacy.o | FileCheck %s --check-prefix=GLOBAL --implicit-check-not='{{ [A-Z] }}'
+// On Linux, `llvm-nm` prints `t alloc`. On macOS, it prints `t _alloc`.
+// CHECK-DAG: t {{_?}}alloc{{$}}
+// CHECK-DAG: t {{_?}}i64::From$i32$from{{$}}
+// CHECK-DAG: t {{_?}}Option$i32$unwrap_or$i32{{$}}
+// CHECK-DAG: t {{_?}}vx_task_0{{$}}
+// CHECK-DAG: t {{_?}}vx_{{(flat|macro)}}_mlir_{{.+$}}
+// GLOBAL: T {{_?}}first_sum{{$}}
+// GLOBAL: T {{_?}}main{{$}}
+// GLOBAL: T {{_?}}sum_in_a_task{{$}}
+//
+// Two objects from the first function of this file, and a C program with its own `alloc`:
+// RUN: mkdir -p %t.d
+// RUN: sed -e '/^\/\/ The rest of this file/,$d' %s > %t.d/one.vx
+// RUN: sed -e 's/first_sum/second_sum/' %t.d/one.vx > %t.d/two.vx
+// RUN: vxc %t.d/one.vx -O0 --action emit-obj -o %t.d/one.o
+// RUN: vxc %t.d/two.vx -O0 --action emit-obj -o %t.d/two.o
+// RUN: printf '#include <stdio.h>\nlong first_sum(int x);\nlong second_sum(int x);\nint alloc(void) { return 40; }\nint main(void) {\n  printf("%%ld %%ld %%d\\n", first_sum(1), second_sum(2), alloc());\n  return 0;\n}\n' > %t.d/main.c
+// RUN: clang %t.d/main.c %t.d/one.o %t.d/two.o -o %t.d/both
+// RUN: %t.d/both | FileCheck %s --check-prefix=LINKED
+// LINKED: 2 3 40
+
+import core::convert;
+import core::option;
+import std::alloc;
+
+pub fn first_sum(x : i32) -> i64 {
+  let p = alloc(8, 8);
+  let kept = Option<i32>::Some(x).unwrap_or(0);
+  unsafe { dealloc(p, 8) };
+  return i64::from(kept) + 1;
+}
+
+// The rest of this file needs the runtime library of Vx, so the two objects leave it out.
+
+pub fn sum_in_a_task(x : i32) -> i64 {
+  let mut sum : i64 = 0;
+  tasks {
+    spawn {
+      sum = first_sum(x);
+    };
+  };
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("{}", sum_in_a_task(1));
+  return 0;
+}

@@ -1,0 +1,65 @@
+//===- a_void_payload_next_to_a_value_in_an_enum.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `void` payload has no storage, wherever it is. In `Either<void>`, one variant holds an `i64`
+// and the other variant holds `void` in the same position. In `After<void>`, the `void` comes
+// after an `i32`, and a match through a reference reads the variant. Both code generators run.
+// The AST code generator used to refuse `Either<void>`: it tried to fit `void` in the slot of the
+// `i64`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}value 5000000000{{$}}
+// CHECK-NEXT: {{^}}nothing{{$}}
+// CHECK-NEXT: {{^}}pair 9{{$}}
+// CHECK-NEXT: {{^}}empty{{$}}
+
+enum Either<T> {
+  Value(i64),
+  Nothing(T),
+}
+
+enum After<T> {
+  Pair(i32, T),
+  Empty,
+}
+
+fn nothing() -> void {
+}
+
+fn show_either(e : Either<void>) -> void {
+  match e {
+    Either<void>::Value(v) => {
+      println!("value {}", v);
+    }
+    Either<void>::Nothing(n) => {
+      let _same = n;
+      println!("nothing");
+    }
+  }
+}
+
+fn show_after(a : &After<void>) -> void {
+  match a {
+    After<void>::Pair(n, empty) => {
+      let _same = empty;
+      println!("pair {}", n);
+    }
+    After<void>::Empty => {
+      println!("empty");
+    }
+  }
+}
+
+fn main() -> i32 {
+  show_either(Either<void>::Value(5000000000));
+  show_either(Either<void>::Nothing(nothing()));
+  let a = After<void>::Pair(9, nothing());
+  show_after(&a);
+  show_after(&After<void>::Empty);
+  return 0;
+}

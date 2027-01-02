@@ -10,9 +10,8 @@
 // Sources:
 // - fiat-crypto at commit 88d4884b1206 (MIT OR Apache-2.0 OR BSD-1-Clause, Copyright
 //   the Fiat Cryptography authors), `fiat-c/src/curve25519_32.c`.
-// - Go standard library at commit d8a24c1c9c55 (BSD-3-Clause, Copyright The Go Authors),
-//   `crypto/internal/fips140/edwards25519/field/fe.go` and `fe_generic.go`.
-// - draft-irtf-cfrg-ristretto255-decaf448-00, section 4.3 (SqrtRatio).
+// - RFC 8032, section 5.1.3 (square root candidate and sqrt(-1)).
+// - draft-irtf-cfrg-ristretto255-decaf448-00, section 4.2 (SQRT_RATIO_M1).
 //
 // An element represents:
 //   l0 + (l1 << 26) + (l2 << 51) + (l3 << 77) + (l4 << 102)
@@ -429,9 +428,20 @@ pub fn fe_to_bytes(a : Fe) -> Vec<Secret<u8>> {
   return out;
 }
 
-// fiat_25519_from_bytes (with Go SetBytes masking of the top bit)
+// Loads 8 little-endian secret bytes starting at `offset` into one `Secret<u64>`.
+fn load_le64(b : &Slice<Secret<u8>>, offset : i32) -> Secret<u64> {
+  return b[offset].to_u64()
+  | b[offset + 1].to_u64().shift_left(8u32)
+  | b[offset + 2].to_u64().shift_left(16u32)
+  | b[offset + 3].to_u64().shift_left(24u32)
+  | b[offset + 4].to_u64().shift_left(32u32)
+  | b[offset + 5].to_u64().shift_left(40u32)
+  | b[offset + 6].to_u64().shift_left(48u32)
+  | b[offset + 7].to_u64().shift_left(56u32);
+}
+
 /// Decodes 32 little-endian secret bytes into a tight field element.
-/// Ignores bit 255 and accepts non-canonical values in [p, 2^255 - 1].
+/// Ignores bit 255 and accepts values from p to 2^255 - 1 modulo p.
 /// Panics when `b.len() != 32`.
 pub fn fe_from_bytes(b : &Slice<Secret<u8>>) -> Fe {
   if b.len() != 32 {
@@ -439,36 +449,23 @@ pub fn fe_from_bytes(b : &Slice<Secret<u8>>) -> Fe {
   }
   let m26 = secret(FE25519_MASK26);
   let m25 = secret(FE25519_MASK25);
-  let t0 = b[0].to_u64() + b[1].to_u64().shift_left(8u32) + b[2].to_u64().shift_left(16u32) + b[3].to_u64().shift_left(24u32);
-  let l0 = t0 & m26;
-  let t1 = t0.shift_right(26u32) + b[4].to_u64().shift_left(6u32) + b[5].to_u64().shift_left(14u32) + b[6].to_u64().shift_left(22u32);
-  let l1 = t1 & m25;
-  let t2 = t1.shift_right(25u32) + b[7].to_u64().shift_left(5u32) + b[8].to_u64().shift_left(13u32) + b[9].to_u64().shift_left(21u32);
-  let l2 = t2 & m26;
-  let t3 = t2.shift_right(26u32) + b[10].to_u64().shift_left(3u32) + b[11].to_u64().shift_left(11u32) + b[12].to_u64().shift_left(19u32);
-  let l3 = t3 & m25;
-  let l4 = t3.shift_right(25u32) + b[13].to_u64().shift_left(2u32) + b[14].to_u64().shift_left(10u32) + b[15].to_u64().shift_left(18u32);
-  let t5 = b[16].to_u64() + b[17].to_u64().shift_left(8u32) + b[18].to_u64().shift_left(16u32) + b[19].to_u64().shift_left(24u32);
-  let l5 = t5 & m25;
-  let t6 = t5.shift_right(25u32) + b[20].to_u64().shift_left(7u32) + b[21].to_u64().shift_left(15u32) + b[22].to_u64().shift_left(23u32);
-  let l6 = t6 & m26;
-  let t7 = t6.shift_right(26u32) + b[23].to_u64().shift_left(5u32) + b[24].to_u64().shift_left(13u32) + b[25].to_u64().shift_left(21u32);
-  let l7 = t7 & m25;
-  let t8 = t7.shift_right(25u32) + b[26].to_u64().shift_left(4u32) + b[27].to_u64().shift_left(12u32) + b[28].to_u64().shift_left(20u32);
-  let l8 = t8 & m26;
-  let b31 = b[31].to_u64() & secret(0x7fu64);
-  let l9 = t8.shift_right(26u32) + b[29].to_u64().shift_left(2u32) + b[30].to_u64().shift_left(10u32) + b31.shift_left(18u32);
+  let w0 = load_le64(b, 0);
+  let w1 = load_le64(b, 8);
+  let w2 = load_le64(b, 16);
+  let w3 = load_le64(b, 24);
+  // Split the low 255 bits across the 26-bit and 25-bit limbs.
+  // The final 25-bit mask clears bit 255.
   return Fe {
-    l0 : l0,
-    l1 : l1,
-    l2 : l2,
-    l3 : l3,
-    l4 : l4,
-    l5 : l5,
-    l6 : l6,
-    l7 : l7,
-    l8 : l8,
-    l9 : l9
+    l0 : w0 & m26,
+    l1 : w0.shift_right(26u32) & m25,
+    l2 : (w0.shift_right(51u32) | w1.shift_left(13u32)) & m26,
+    l3 : w1.shift_right(13u32) & m25,
+    l4 : w1.shift_right(38u32) & m26,
+    l5 : w2 & m25,
+    l6 : w2.shift_right(25u32) & m26,
+    l7 : (w2.shift_right(51u32) | w3.shift_left(13u32)) & m25,
+    l8 : w3.shift_right(12u32) & m26,
+    l9 : w3.shift_right(38u32) & m25,
   };
 }
 
@@ -487,8 +484,7 @@ pub fn fe_neg(a : Fe) -> Fe {
   return fe_carry(fe_opp(a));
 }
 
-// Go field/fe.go: Swap
-/// Swaps `a` and `b` when `c` is true, else leaves them unchanged, in constant time.
+/// Swaps `a` and `b` when `c` is true, in constant time.
 pub fn fe_swap(c : Choice, a : &mut Fe, b : &mut Fe) -> void {
   let old_a = *a;
   let old_b = *b;
@@ -496,7 +492,6 @@ pub fn fe_swap(c : Choice, a : &mut Fe, b : &mut Fe) -> void {
   *b = fe_select(c, old_a, old_b);
 }
 
-// Go field/fe.go: Zero
 /// Returns the field element 0.
 pub fn fe_zero() -> Fe {
   let z = secret(0u64);
@@ -510,11 +505,10 @@ pub fn fe_zero() -> Fe {
     l6 : z,
     l7 : z,
     l8 : z,
-    l9 : z
+    l9 : z,
   };
 }
 
-// Go field/fe.go: One
 /// Returns the field element 1.
 pub fn fe_one() -> Fe {
   let z = secret(0u64);
@@ -528,99 +522,90 @@ pub fn fe_one() -> Fe {
     l6 : z,
     l7 : z,
     l8 : z,
-    l9 : z
+    l9 : z,
   };
 }
 
-// Go field/fe.go: SquareN
-/// Computes `a^(2^n)` in GF(2^255 - 19). Panics when `n < 0`.
+/// Computes `a^(2^n)` by repeated squaring.
+/// Panics when `n < 0`.
 pub fn fe_square_n(a : Fe, n : i32) -> Fe {
   if n < 0 {
     panic("fe_square_n: negative exponent");
   }
-  let mut r = a;
+  let mut x = a;
   for _i in 0..n {
-    r = fe_square(r);
+    x = fe_square(x);
   }
-  return r;
+  return x;
 }
 
-// Go field/fe.go: Invert
-/// Computes `z^(p - 2)` in GF(2^255 - 19), which is `1 / z` for `z != 0` and `0` for `z == 0`.
+// Extends a run of `w` one-bits in the exponent to `5 * w` one-bits.
+// Input `x` holds `z^(2^w - 1)` and the output holds `z^(2^(5*w) - 1)`.
+// Steps on exponents:
+//   e2 = (e << w) + e = 2^(2*w) - 1
+//   e4 = (e2 << (2*w)) + e2 = 2^(4*w) - 1
+//   e5 = (e4 << w) + e = 2^(5*w) - 1
+fn fe_repeat_5(x : Fe, w : i32) -> Fe {
+  let x2 = fe_mul(fe_square_n(x, w), x);
+  let x4 = fe_mul(fe_square_n(x2, 2 * w), x2);
+  return fe_mul(fe_square_n(x4, w), x);
+}
+
+// Raises a 5-bit run `r5 = z^(2^5 - 1)` to `z^(2^250 - 1)` via 250 = 2 * 5 * 5 * 5.
+// Steps on exponents:
+//   r25  = fe_repeat_5(r5, 5)   -> 2^25 - 1
+//   r125 = fe_repeat_5(r25, 25) -> 2^125 - 1
+//   r250 = (r125 << 125) + r125 -> 2^250 - 1
+fn fe_pow_2_250_minus_1_from_r5(r5 : Fe) -> Fe {
+  let r25 = fe_repeat_5(r5, 5);
+  let r125 = fe_repeat_5(r25, 25);
+  return fe_mul(fe_square_n(r125, 125), r125);
+}
+
+/// Computes `z^(p - 2)` in GF(p).
+/// Returns `1 / z` for non-zero `z`, and 0 for `z = 0`.
+// Fermat's little theorem gives z^(p - 2) = z^(2^255 - 21) = 1 / z for z != 0.
+// Addition chain for p - 2 = (2^250 - 1) * 2^5 + 11 (254 squarings, 11 multiplications):
+//   z2   = 1 * 2 = 2
+//   z4   = 2 * 2 = 4
+//   z5   = 4 + 1 = 5
+//   z10  = 5 * 2 = 10
+//   z11  = 10 + 1 = 11
+//   z20  = 10 * 2 = 20
+//   r5   = 20 + 11 = 31 = 2^5 - 1
+//   r25  = fe_repeat_5(r5, 5) = 2^25 - 1
+//   r125 = fe_repeat_5(r25, 25) = 2^125 - 1
+//   r250 = (r125 << 125) + r125 = 2^250 - 1
+//   out  = (r250 << 5) + 11 = 2^255 - 21 = p - 2
 pub fn fe_invert(z : Fe) -> Fe {
-  let mut t1 = fe_square(z);        // 2
-  let mut t = fe_square(t1);        // 4
-  t = fe_square(t);                 // 8
-  let mut t2 = fe_mul(t, z);        // 9
-  let z11 = fe_mul(t2, t1);         // 11
-  t = fe_square(z11);               // 22
-  let mut t0 = fe_mul(t, t2);       // 31 = 2^5 - 2^0
-
-  t = fe_square_n(t0, 5);           // 2^10 - 2^5
-  t2 = fe_mul(t, t0);               // 2^10 - 1
-
-  t = fe_square_n(t2, 5);           // 2^15 - 2^5
-  t0 = fe_mul(t, t0);               // 2^15 - 1
-
-  t = fe_square_n(t0, 15);          // 2^30 - 2^15
-  t1 = fe_mul(t, t0);               // 2^30 - 1
-
-  t = fe_square_n(t1, 30);          // 2^60 - 2^30
-  t0 = fe_mul(t, t1);               // 2^60 - 1
-
-  t = fe_square_n(t0, 60);          // 2^120 - 2^60
-  t1 = fe_mul(t, t0);               // 2^120 - 1
-
-  t = fe_square_n(t1, 120);         // 2^240 - 2^120
-  t = fe_mul(t, t1);                // 2^240 - 1
-
-  t = fe_square_n(t, 10);           // 2^250 - 2^10
-  t = fe_mul(t, t2);                // 2^250 - 1
-
-  t = fe_square_n(t, 5);            // 2^255 - 2^5
-
-  return fe_mul(t, z11);            // 2^255 - 21
+  let z2 = fe_square(z);
+  let z4 = fe_square(z2);
+  let z5 = fe_mul(z4, z);
+  let z10 = fe_square(z5);
+  let z11 = fe_mul(z10, z);
+  let z20 = fe_square(z10);
+  let r5 = fe_mul(z20, z11);
+  let r250 = fe_pow_2_250_minus_1_from_r5(r5);
+  return fe_mul(fe_square_n(r250, 5), z11);
 }
 
-// Go field/fe.go: Pow22523
-/// Computes `z^((p - 5) / 8) = z^(2^252 - 3)` in GF(2^255 - 19).
+/// Computes `z^((p - 5) / 8) = z^(2^252 - 3)` in GF(p).
+// Addition chain for (p - 5) / 8 = (2^250 - 1) * 2^2 + 1 (251 squarings, 11 multiplications):
+//   r2   = (1 << 1) + 1 = 2^2 - 1
+//   r4   = (r2 << 2) + r2 = 2^4 - 1
+//   r5   = (r4 << 1) + 1 = 2^5 - 1
+//   r25  = fe_repeat_5(r5, 5) = 2^25 - 1
+//   r125 = fe_repeat_5(r25, 25) = 2^125 - 1
+//   r250 = (r125 << 125) + r125 = 2^250 - 1
+//   out  = (r250 << 2) + 1 = 2^252 - 3 = (p - 5) / 8
 pub fn fe_pow22523(z : Fe) -> Fe {
-  let mut t0 = fe_square(z);        // z^2
-  let mut t1 = fe_mul(z, t0);       // z^3
-  t0 = fe_square(t1);               // z^6
-  t0 = fe_square(t0);               // z^12
-  t0 = fe_mul(t1, t0);              // z^15
-  t0 = fe_square(t0);               // z^30
-  t0 = fe_mul(z, t0);               // z^31 = 2^5 - 1
-
-  t1 = fe_square_n(t0, 5);          // 2^10 - 2^5
-  t1 = fe_mul(t1, t0);              // 2^10 - 1
-
-  let mut t2 = fe_square_n(t1, 5);  // 2^15 - 2^5
-  t0 = fe_mul(t2, t0);              // 2^15 - 1
-
-  t2 = fe_square_n(t0, 15);         // 2^30 - 2^15
-  t2 = fe_mul(t2, t0);              // 2^30 - 1
-
-  t0 = fe_square_n(t2, 30);         // 2^60 - 2^30
-  t0 = fe_mul(t0, t2);              // 2^60 - 1
-
-  t2 = fe_square_n(t0, 60);         // 2^120 - 2^60
-  t2 = fe_mul(t2, t0);              // 2^120 - 1
-
-  t0 = fe_square_n(t2, 120);        // 2^240 - 2^120
-  t0 = fe_mul(t0, t2);              // 2^240 - 1
-
-  t0 = fe_square_n(t0, 10);         // 2^250 - 2^10
-  t0 = fe_mul(t0, t1);              // 2^250 - 1
-
-  t0 = fe_square_n(t0, 2);          // 2^252 - 4
-  return fe_mul(t0, z);             // 2^252 - 3
+  let r5 = fe_repeat_5(z, 1);
+  let r250 = fe_pow_2_250_minus_1_from_r5(r5);
+  return fe_mul(fe_square_n(r250, 2), z);
 }
 
-// Go field/fe.go: sqrtM1 = 2^((p - 1) / 4) mod p
-/// Returns sqrt(-1) in GF(2^255 - 19):
-/// 19681161376707505956807079304988542015446066515923890162744021073123829784752.
+/// Returns `sqrt(-1) = 2^((p - 1) / 4) mod p` in GF(p) (RFC 8032, section 5.1.3).
+// Value: 19681161376707505956807079304988542015446066515923890162744021073123829784752.
 pub fn fe_sqrt_m1() -> Fe {
   return Fe {
     l0 : secret(0x20ea0b0u64),
@@ -636,58 +621,67 @@ pub fn fe_sqrt_m1() -> Fe {
   };
 }
 
-// Go field/fe.go: Equal
-/// Compares two field elements in constant time via their canonical representation.
+/// Returns true when the canonical encodings of `a` and `b` match, in constant time.
 pub fn fe_equal(a : Fe, b : Fe) -> Choice {
-  // Canonical 26/25-bit limbs in [0, p - 1] are a bijection with canonical 32-byte encodings.
   let ca = fe_reduce_canonical(a);
   let cb = fe_reduce_canonical(b);
-  let diff = (ca.l0 ^ cb.l0) | (ca.l1 ^ cb.l1) | (ca.l2 ^ cb.l2) | (ca.l3 ^ cb.l3) | (ca.l4 ^ cb.l4) | (ca.l5 ^ cb.l5) | (ca.l6 ^ cb.l6) | (ca.l7 ^ cb.l7) | (ca.l8 ^ cb.l8) | (ca.l9 ^ cb.l9);
+  let diff = (ca.l0 ^ cb.l0)
+  | (ca.l1 ^ cb.l1)
+  | (ca.l2 ^ cb.l2)
+  | (ca.l3 ^ cb.l3)
+  | (ca.l4 ^ cb.l4)
+  | (ca.l5 ^ cb.l5)
+  | (ca.l6 ^ cb.l6)
+  | (ca.l7 ^ cb.l7)
+  | (ca.l8 ^ cb.l8)
+  | (ca.l9 ^ cb.l9);
   return diff.ct_eq(secret(0u64));
 }
 
-// Go field/fe.go: IsNegative
-/// Returns true when the canonical representation of `a` is odd (bit 0 is 1).
+/// Returns true when the canonical value of `a` is odd, in constant time.
 pub fn fe_is_negative(a : Fe) -> Choice {
   let c = fe_reduce_canonical(a);
   return (c.l0 & secret(1u64)).ct_eq(secret(1u64));
 }
 
-// Go field/fe.go: Absolute
-/// Returns the non-negative representative `|a|` in constant time.
+/// Returns `a` or `-a`, whichever has an even canonical value, in constant time.
 pub fn fe_abs(a : Fe) -> Fe {
-  return fe_select(fe_is_negative(a), fe_neg(a), a);
+  return fe_cond_negate(a, fe_is_negative(a));
 }
 
-// Go field/fe.go: CondNeg
-/// Negates `a` when `c` is true, else returns `a`, in constant time.
+/// Returns `-a` when `c` is true, else `a`, in constant time.
 pub fn fe_cond_negate(a : Fe, c : Choice) -> Fe {
   return fe_select(c, fe_neg(a), a);
 }
 
-// Go field/fe.go: SqrtRatio (draft-irtf-cfrg-ristretto255-decaf448-00, section 4.3)
-/// Computes the non-negative square root of `u / v` when it exists.
-/// When `u / v` is not square, returns `r` per section 4.3 of the Ristretto draft and false.
+/// Computes the non-negative square root of `u / v` in constant time.
+/// When `u / v` is not a square, returns the non-negative square root of `sqrt(-1) * u / v`.
+/// Follows RFC 8032 section 5.1.3 and draft-irtf-cfrg-ristretto255-decaf448-00 section 4.2.
 pub fn fe_sqrt_ratio(u : Fe, v : Fe) -> FeSqrt {
-  let v2 = fe_square(v);
-  let uv3 = fe_mul(u, fe_mul(v2, v));
-  let uv7 = fe_mul(uv3, fe_square(v2));
-  let rr = fe_mul(uv3, fe_pow22523(uv7));
+  // Candidate root: r = u * v^3 * (u * v^7)^((p - 5) / 8) = (u / v)^((p + 3) / 8).
+  let v3 = fe_mul(fe_square(v), v);
+  let v7 = fe_mul(fe_square(v3), v);
+  let uv3 = fe_mul(u, v3);
+  let uv7 = fe_mul(u, v7);
+  let mut r = fe_mul(uv3, fe_pow22523(uv7));
 
-  let check = fe_mul(v, fe_square(rr));
+  let check = fe_mul(v, fe_square(r));
+  let i = fe_sqrt_m1();
+  let neg_u = fe_neg(u);
+  let neg_u_i = fe_mul(neg_u, i);
 
-  let u_neg = fe_neg(u);
-  let sqrt_m1 = fe_sqrt_m1();
-  let correct_sign_sqrt = fe_equal(check, u);
-  let flipped_sign_sqrt = fe_equal(check, u_neg);
-  let flipped_sign_sqrt_i = fe_equal(check, fe_mul(u_neg, sqrt_m1));
+  // Check v * r^2 against u, -u and -u * sqrt(-1) to classify the candidate root.
+  let correct_sign = fe_equal(check, u);
+  let flipped_sign = fe_equal(check, neg_u);
+  let flipped_sign_i = fe_equal(check, neg_u_i);
 
-  let r_prime = fe_mul(rr, sqrt_m1);
-  let chosen = fe_select(flipped_sign_sqrt | flipped_sign_sqrt_i, r_prime, rr);
+  let r_i = fe_mul(r, i);
+  r = fe_select(flipped_sign | flipped_sign_i, r_i, r);
+  r = fe_abs(r);
 
   return FeSqrt {
-    r : fe_abs(chosen),
-    was_square : correct_sign_sqrt | flipped_sign_sqrt,
+    r : r,
+    was_square : correct_sign | flipped_sign,
   };
 }
 

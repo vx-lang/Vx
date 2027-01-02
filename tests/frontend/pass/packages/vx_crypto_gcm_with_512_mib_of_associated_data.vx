@@ -1,0 +1,103 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=FAIL
+//
+// Sources: NIST SP 800-38D, section 7.1 (the last GHASH block holds len(A) and len(C) in bits,
+// each as 64 bits big-endian).
+//
+// The associated data has 2^29 + 7 zero bytes, so len(A) in bits is 2^32 + 56. Byte 4 of that
+// length is 1. With an i32 length, this is the highest byte of the length that can be set. The
+// other vector tests use at most 65,541 bytes, so only this test sees a wrong byte 4.
+//
+// The expected output is from OpenSSL 3.5.5 through the Python package `cryptography`:
+//   AESGCM(bytes(range(1, 17))).encrypt(bytes(range(0x20, 0x2c)), b"hello", bytes(2**29 + 7))
+//
+// CHECK: seal: right
+// CHECK: open: right
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::string;
+import std::vec;
+import vx_crypto::gcm;
+
+const GCM_BIG_AD_BYTES : i32 = 536870919;
+
+fn gcm_big_ad_expected() -> Vec<u8> {
+  let hex = String::from_literal("eb96717baf256e7ca0424a9f23ff0ad334b6acafa3");
+  let mut out = Vec<u8>::with_capacity(21);
+  for i in 0..21 {
+    out.push(gcm_big_ad_hex_byte(hex.byte(2 * i), hex.byte(2 * i + 1)));
+  }
+  return out;
+}
+
+fn gcm_big_ad_hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  return c - 48u8;
+}
+
+fn gcm_big_ad_hex_byte(hi : u8, lo : u8) -> u8 {
+  return gcm_big_ad_hex_digit(hi) * 16u8 + gcm_big_ad_hex_digit(lo);
+}
+
+fn gcm_big_ad_same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn main() -> i32 {
+  let mut key = Vec<Secret<u8>>::with_capacity(16);
+  for i in 0..16 {
+    key.push(secret((i + 1) as u8));
+  }
+  let mut nonce = Vec<u8>::with_capacity(12);
+  for i in 0..12 {
+    nonce.push((32 + i) as u8);
+  }
+  let mut ad = Vec<u8>::with_capacity(GCM_BIG_AD_BYTES);
+  for _i in 0..GCM_BIG_AD_BYTES {
+    ad.push(0u8);
+  }
+  let mut pt = Vec<u8>::with_capacity(5);
+  pt.push(104u8);
+  pt.push(101u8);
+  pt.push(108u8);
+  pt.push(108u8);
+  pt.push(111u8);
+  let g = AesGcm::new(&key.slice(0, 16)).unwrap();
+  let sealed = g.seal(&nonce.slice(0, 12), &pt.slice(0, 5), &ad.slice(0, GCM_BIG_AD_BYTES)).unwrap();
+  let seal_ok = gcm_big_ad_same(&sealed, &gcm_big_ad_expected());
+  if seal_ok {
+    println!("seal: right");
+  } else {
+    println!("FAIL: seal gave another ciphertext or tag");
+  }
+  let opened = g.open(&nonce.slice(0, 12), &sealed.slice(0, sealed.len()), &ad.slice(0, GCM_BIG_AD_BYTES));
+  let open_ok = match opened {
+    Result<Vec<u8>, GcmError>::Ok(p) => {
+      gcm_big_ad_same(&p, &pt)
+    }
+    Result<Vec<u8>, GcmError>::Err(_e) => {
+      false
+    }
+  };
+  if open_ok {
+    println!("open: right");
+  } else {
+    println!("FAIL: open did not give the plaintext back");
+  }
+  if seal_ok && open_ok {
+    return 0;
+  }
+  return 1;
+}

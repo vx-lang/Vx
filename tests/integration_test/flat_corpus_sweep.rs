@@ -177,7 +177,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/for_loop_range_bound_shadowed_by_loop_variable_unrolls.vx", // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
+        "optimizations/pass/a_tile_of_shared_memory_gets_a_new_value.vx",     // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine
+        "optimizations/pass/a_gpu_kernel_negates_an_i16_without_neg_s16.vx", // needs --machine
         "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
         "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine
         "optimizations/pass/atomic_adds_in_across_loops.vx",                  // needs --machine
@@ -285,6 +287,12 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_crypto_aead.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_aes.vx",         // needs --package
+        "frontend/pass/packages/vx_crypto_aes_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_aes_gcm_secrets_are_wiped.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_bech32.vx",      // needs --package
+        "frontend/pass/packages/vx_crypto_bech32_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_bech32_secret_buffers_never_grow_and_are_wiped.vx", // needs --package
         "frontend/pass/packages/vx_crypto_blake2.vx",      // needs --package
         "frontend/pass/packages/vx_crypto_blake2_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx", // needs --package
@@ -297,8 +305,12 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_edwards25519.vx", // needs --package
         "frontend/pass/packages/vx_crypto_edwards25519_stays_constant_time.vx", // needs --package
         "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
+        "frontend/pass/packages/vx_crypto_gcm.vx",         // needs --package
+        "frontend/pass/packages/vx_crypto_gcm_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_gcm_with_512_mib_of_associated_data.vx", // needs --package
         "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx", // needs --package
         "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_scalar25519.vx", // needs --package
@@ -354,6 +366,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
         // needs --machine
+        "optimizations/pass/apple_gpu_kernel_that_makes_a_struct_or_a_tuple.vx",
+        // needs --machine
         "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file
         "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
@@ -366,6 +380,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_bulk_hash_table_search_wraps_around_the_end_of_the_table.vx",
         // needs --machine
         "optimizations/pass/the_cpu_workers_share_the_blocks_of_an_across_loop.vx",
+        // needs --machine
+        "optimizations/pass/vx_host_order_sets_the_order_of_the_blocks.vx",
         // needs --machine
         "optimizations/pass/the_cpu_copy_of_an_apple_gpu_kernel_flushes_subnormals.vx",
         // needs --machine

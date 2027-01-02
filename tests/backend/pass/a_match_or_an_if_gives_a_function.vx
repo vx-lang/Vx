@@ -1,0 +1,67 @@
+//===- a_match_or_an_if_gives_a_function.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each arm of a `match`, or each branch of an `if`, gives a function, and the program calls the
+// result. The default code generator finds the type of the result from the function: it used to
+// refuse the program, which then went to the AST code generator. `VX_NO_AST_FALLBACK=1` makes
+// such a refusal an error. The functions take an `i64` larger than any `i32`, so a call with the
+// wrong type would print a wrong value. The inner `f` has the type of `twice`, not that of the
+// outer `f`, which is `small`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}match arm 0: 10000000000{{$}}
+// CHECK-NEXT: {{^}}match arm 1: 2500000000{{$}}
+// CHECK-NEXT: {{^}}if: 3500000000{{$}}
+// CHECK-NEXT: {{^}}outer: 2{{$}}
+// CHECK-NEXT: {{^}}inner: 6000000000{{$}}
+
+fn twice(x : i64) -> i64 {
+  return x * 2;
+}
+
+fn half(x : i64) -> i64 {
+  return x / 2;
+}
+
+fn small(x : i32) -> i32 {
+  return x + 1;
+}
+
+fn pick(k : i32) -> i64 {
+  let f = match k {
+    0 => {
+      twice
+    }
+    _ => {
+      half
+    }
+  };
+  return f(5000000000);
+}
+
+fn main() -> i32 {
+  println!("match arm 0: {}", pick(0));
+  println!("match arm 1: {}", pick(1));
+  let big = pick(0) > 0;
+  let g = if big { half } else { twice };
+  println!("if: {}", g(7000000000));
+  let f = small;
+  println!("outer: {}", f(1));
+  if big {
+    let f = match 0 {
+      0 => {
+        twice
+      }
+      _ => {
+        half
+      }
+    };
+    println!("inner: {}", f(3000000000));
+  }
+  return 0;
+}

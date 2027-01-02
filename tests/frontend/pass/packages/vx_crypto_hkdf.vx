@@ -1,39 +1,22 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/hkdf.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
-// Tests `vx_crypto::hkdf` (HKDF with SHA-224, SHA-256, SHA-384 and SHA-512) against outside
-// vectors.
-// Sources: RFC 5869 Appendix A.1 to A.3, golang.org/x/crypto at commit 9fdfd382df7f
-// (BSD-3-Clause, Copyright The Go Authors) hkdf/hkdf_test.go, and Wycheproof at commit
-// cb2308fa39a7 (Apache-2.0), hkdf_sha256_test.json and hkdf_sha512_test.json.
+// Tests `vx_crypto::hkdf` (HKDF with SHA-224, SHA-256, SHA-384 and SHA-512) against RFC 5869,
+// Wycheproof, and vectors of this project. The program reads `hkdf.txt` from standard input.
+// `hkdf.py` made that file: SHAKE-256 gives the IKM, the salt and the info of each vector of this
+// project, and OpenSSL gives the output.
 //
-// packages/vx_crypto/tests/vectors/hkdf.py builds hkdf.txt from those sources and checks every
-// vector against OpenSSL and Python's standard library HMAC.
+// For each valid vector, the program checks `hkdf_extract`, `hkdf`, `hkdf_expand`,
+// `HkdfReader::new` and `HkdfReader::from_prk`. It reads the output in one call and in pieces of
+// many sizes. For each invalid vector, every function must give `HkdfError::TooLong`.
 //
-// parity: rfc5869:A.1
-// parity: rfc5869:A.2
-// parity: rfc5869:A.3
-// RFC 5869 Appendix A.4 to A.7 use SHA-1, which `vx_pqc` does not have, so this test runs A.1 to
-// A.3 (SHA-256) and checks both PRK and OKM.
-// parity: go:hkdf/TestHKDF
-// Go's TestHKDF has 8 vectors: 4 for SHA-256 and 4 for SHA-1. `vx_pqc` has no SHA-1, so this test
-// runs the 4 SHA-256 vectors (entries 1 to 4 of source G) and checks `hkdf_extract`, `hkdf`,
-// `hkdf_expand`, `HkdfReader::new` and `HkdfReader::from_prk`.
-// parity: go:hkdf/TestHKDFMultiRead
-// Reads every Go SHA-256 vector (and all vectors up to 512 bytes) 1 byte at a time through
-// `HkdfReader::new`, and reads all valid vectors in mixed chunk sizes across block boundaries.
-// The 4 SHA-1 vectors of Go are skipped because `vx_pqc` has no SHA-1.
-// parity: go:hkdf/TestHKDFLimit
-// Go's TestHKDFLimit uses SHA-1 to test the 255-block limit. `vx_pqc` has no SHA-1, so
-// `check_limit` runs the same property with SHA-256 (and also SHA-224, SHA-384 and SHA-512).
-// parity: wycheproof:hkdf_sha256_test
-// All 86 test cases of Wycheproof hkdf_sha256_test.json (83 valid, 3 invalid SizeTooLarge).
-// parity: wycheproof:hkdf_sha512_test
-// All 83 test cases of Wycheproof hkdf_sha512_test.json (80 valid, 3 invalid SizeTooLarge).
+// Sources:
+// - RFC 5869, Appendix A.1 to A.3. Appendix A.4 to A.7 use SHA-1, which `vx_pqc` does not have.
+// - Wycheproof at commit cb2308fa39a7 (Apache-2.0), hkdf_sha256_test.json and
+//   hkdf_sha512_test.json.
 //
 // CHECK: RFC 5869: 3 vectors, 3 valid and 0 invalid, 3 right and 0 wrong.
-// CHECK: Go: 4 vectors, 4 valid and 0 invalid, 4 right and 0 wrong.
 // CHECK: Wycheproof SHA-256: 86 vectors, 83 valid and 3 invalid, 86 right and 0 wrong.
 // CHECK: Wycheproof SHA-512: 83 vectors, 80 valid and 3 invalid, 83 right and 0 wrong.
-// CHECK: Extra: 28 vectors, 26 valid and 2 invalid, 28 right and 0 wrong.
+// CHECK: This project: 28 vectors, 26 valid and 2 invalid, 28 right and 0 wrong.
 // CHECK: PASS: max_output_bytes of the four hashes
 // CHECK: PASS: 255-block limit for one-shot and reader
 // CHECK: PASS: empty salt matches hash-length zero bytes
@@ -180,13 +163,42 @@ fn kind_of(bits : i32) -> HashKind {
   return HashKind::Sha512;
 }
 
-// Reads `total` bytes from `reader` in chunks of `step` bytes (plus an empty read in the middle)
-// and checks `remaining` after each read.
+fn push_unique(list : &mut Vec<i32>, value : i32) -> void {
+  for i in 0..list.len() {
+    if list[i] == value {
+      return;
+    }
+  }
+  list.push(value);
+}
+
+// Returns the piece sizes for streaming reads: small sizes, block edges, and each side of out_len.
+fn piece_sizes(out_len : i32) -> Vec<i32> {
+  let mut steps = Vec<i32>::new();
+  steps.push(1);
+  steps.push(2);
+  steps.push(5);
+  steps.push(31);
+  steps.push(32);
+  steps.push(33);
+  steps.push(63);
+  steps.push(64);
+  steps.push(65);
+  steps.push(127);
+  push_unique(&mut steps, out_len - 1);
+  push_unique(&mut steps, out_len);
+  push_unique(&mut steps, out_len + 1);
+  return steps;
+}
+
+// Reads `total` bytes from `reader` in chunks of `step` bytes, checks one zero-length read, and
+// verifies `remaining` after each read.
 fn read_in_steps(reader : &mut HkdfReader, total : i32, step : i32) -> (Vec<u8>, bool) {
   let mut out = Vec<u8>::with_capacity(total);
   let mut expected_rem = reader.remaining();
   let mut rem_ok = true;
   let mut at = 0;
+  let mut did_zero = false;
   while at < total {
     let mut chunk = step;
     if at + chunk > total {
@@ -208,6 +220,19 @@ fn read_in_steps(reader : &mut HkdfReader, total : i32, step : i32) -> (Vec<u8>,
       rem_ok = false;
     }
     at = at + chunk;
+    if !did_zero && at < total {
+      let z = reader.read(0);
+      if z.is_err() || z.unwrap().len() != 0 || reader.remaining() != expected_rem {
+        rem_ok = false;
+      }
+      did_zero = true;
+    }
+  }
+  if !did_zero {
+    let z = reader.read(0);
+    if z.is_err() || z.unwrap().len() != 0 || reader.remaining() != expected_rem {
+      rem_ok = false;
+    }
   }
   return (out, rem_ok);
 }
@@ -278,47 +303,49 @@ fn check_vector(source : u8, number : i32, bits : i32, ikm : &Vec<u8>, salt : &V
     bad = bad + 1;
   }
 
-  // Multi-read byte-by-byte (Go's TestHKDFMultiRead) for all vectors up to 512 bytes.
-  if size <= 512 {
-    let mut r_byte = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
-    let (got_byte, rem_ok) = read_in_steps(&mut r_byte, size, 1);
-    if !rem_ok || !same(&got_byte, expected_okm) {
-      println!("FAIL: vector {} of source {}: byte-by-byte read mismatch", number, source);
-      bad = bad + 1;
+  // Read every valid vector in pieces of many sizes, alternating `new` and `from_prk`.
+  let steps = piece_sizes(out_len);
+  for i in 0..steps.len() {
+    let step = steps[i];
+    if i % 2 == 0 {
+      let mut reader = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
+      let (got, rem_ok) = read_in_steps(&mut reader, size, step);
+      if !rem_ok || !same(&got, expected_okm) {
+        println!("FAIL: vector {} of source {}: step {} read mismatch via new", number, source, step);
+        bad = bad + 1;
+      }
+    } else {
+      let mut reader = HkdfReader::from_prk(kind, &prk_slice, &info_slice);
+      let (got, rem_ok) = read_in_steps(&mut reader, size, step);
+      if !rem_ok || !same(&got, expected_okm) {
+        println!("FAIL: vector {} of source {}: step {} read mismatch via from_prk", number, source, step);
+        bad = bad + 1;
+      }
     }
-  }
-
-  // Multi-read in pieces that cross block boundaries on every valid vector.
-  let mut r_step1 = HkdfReader::new(kind, &salt_slice, &ikm_slice, &info_slice);
-  let (got_s1, ok_s1) = read_in_steps(&mut r_step1, size, out_len - 1);
-  if !ok_s1 || !same(&got_s1, expected_okm) {
-    println!("FAIL: vector {} of source {}: (out_len - 1) step read mismatch", number, source);
-    bad = bad + 1;
-  }
-
-  let mut r_step2 = HkdfReader::from_prk(kind, &prk_slice, &info_slice);
-  let (got_s2, ok_s2) = read_in_steps(&mut r_step2, size, out_len + 1);
-  if !ok_s2 || !same(&got_s2, expected_okm) {
-    println!("FAIL: vector {} of source {}: (out_len + 1) step read mismatch", number, source);
-    bad = bad + 1;
   }
 
   return bad;
 }
 
-// Ports Go's TestHKDFLimit to SHA-256 and also runs it on SHA-224, SHA-384 and SHA-512.
+// `n` bytes that depend on `seed`.
+fn pattern(n : i32, seed : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..n {
+    out.push((29 * i + seed) as u8);
+  }
+  return out;
+}
+
+// Checks the 255-block limit of `hkdf` and of `HkdfReader`.
 fn check_limit_for(kind : HashKind) -> bool {
   let limit = 255 * output_bytes(kind);
-  let mut master = Vec<u8>::new();
-  master.push(0u8);
-  master.push(1u8);
-  master.push(2u8);
-  master.push(3u8);
-  let empty = Vec<u8>::new();
+  let master = pattern(13, 7);
+  let salt = pattern(10, 91);
+  let info = pattern(10, 200);
   let ikm = secret_bytes(&master);
   let ikm_slice = ikm.slice(0, ikm.len());
-  let salt_slice = all(&empty);
-  let info_slice = all(&empty);
+  let salt_slice = all(&salt);
+  let info_slice = all(&info);
 
   // One-shot at limit and at limit + 1.
   let full_res = hkdf(kind, &salt_slice, &ikm_slice, &info_slice, limit);
@@ -541,11 +568,11 @@ fn main(root : Root) -> i32 {
   let mut r = Records { text : text, at : 0 };
   let mut failed = 0;
 
-  // Index 0 is RFC 5869, 1 is Go, 2 is Wycheproof SHA-256, 3 is Wycheproof SHA-512, 4 is Extra.
+  // Index 0 is RFC 5869, 1 is Wycheproof SHA-256, 2 is Wycheproof SHA-512, 3 is This project.
   let mut total = Vec<i32>::new();
   let mut valid_count = Vec<i32>::new();
   let mut right = Vec<i32>::new();
-  for _i in 0..5 {
+  for _i in 0..4 {
     total.push(0);
     valid_count.push(0);
     right.push(0);
@@ -568,38 +595,42 @@ fn main(root : Root) -> i32 {
       let result = r.letter();
       r.next_line();
 
-      let mut which = 0;
-      if source == 71u8 {
+      let mut which = -1;
+      if source == 82u8 {
+        which = 0;
+      } else if source == 65u8 {
         which = 1;
-      }
-      if source == 65u8 {
+      } else if source == 66u8 {
         which = 2;
-      }
-      if source == 66u8 {
+      } else if source == 88u8 {
         which = 3;
       }
-      if source == 88u8 {
-        which = 4;
-      }
-      let valid = result == 118u8;
-      total[which] = total[which] + 1;
-      if valid {
-        valid_count[which] = valid_count[which] + 1;
-      }
-      let bad = check_vector(source, number, bits, &ikm, &salt, &info, size, &expected_prk, &expected_okm, valid);
-      if bad == 0 {
-        right[which] = right[which] + 1;
-      } else {
+      if which < 0 {
+        println!("FAIL: unknown source {}", source);
         failed = failed + 1;
+      } else if result != 118u8 && result != 105u8 {
+        println!("FAIL: unknown result {} for vector {} of source {}", result, number, source);
+        failed = failed + 1;
+      } else {
+        let valid = result == 118u8;
+        total[which] = total[which] + 1;
+        if valid {
+          valid_count[which] = valid_count[which] + 1;
+        }
+        let bad = check_vector(source, number, bits, &ikm, &salt, &info, size, &expected_prk, &expected_okm, valid);
+        if bad == 0 {
+          right[which] = right[which] + 1;
+        } else {
+          failed = failed + 1;
+        }
       }
     }
   }
 
   println!("RFC 5869: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[0], valid_count[0], total[0] - valid_count[0], right[0], total[0] - right[0]);
-  println!("Go: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
-  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
-  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
-  println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
+  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
+  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
+  println!("This project: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
 
   if HKDF_MAX_BLOCKS == 255 && max_output_bytes(HashKind::Sha224) == 7140 && max_output_bytes(HashKind::Sha256) == 8160 && max_output_bytes(HashKind::Sha384) == 12240 && max_output_bytes(HashKind::Sha512) == 16320 {
     println!("PASS: max_output_bytes of the four hashes");

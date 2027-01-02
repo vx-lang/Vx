@@ -5,28 +5,30 @@
 """Writes the test vectors of HMAC as the text records that
 tests/frontend/pass/packages/vx_crypto_hmac.vx reads.
 
-Usage: hmac.py <rfc4231.txt> <go-std folder> <wycheproof folder> > hmac.txt
+Usage: python3 -I hmac.py <rfc4231.txt> <wycheproof folder> > hmac.txt
 
 - rfc4231.txt is RFC 4231, from https://www.rfc-editor.org/rfc/rfc4231.txt. The script reads its
   test cases 1 to 7 (sections 4.2 to 4.8) for HMAC-SHA-224, -256, -384 and -512.
-- The Go folder is golang/go at the commit in its COMMIT file (BSD-3-Clause, Copyright The Go
-  Authors). The script reads crypto/hmac/hmac_test.go in it. It keeps the vectors of SHA-224,
-  SHA-256, SHA-384 and SHA-512, and skips the ones of SHA-1 and MD5, which vx_pqc does not have.
 - The Wycheproof folder is the one at commit cb2308fa39a7 (Apache-2.0). The script reads
   hmac_sha256_test.json and hmac_sha512_test.json in it.
+
+The script needs the Python package `cryptography`, which computes HMAC with OpenSSL.
 
 Each record is one line. Bytes are hex, and "-" is no bytes:
 
   V <source> <number> <hash> <key> <message> <tag> <result>
 
-The source is R for RFC 4231, G for Go, A for Wycheproof HMAC-SHA-256, B for Wycheproof
-HMAC-SHA-512 and X for a vector that this project added. The hash is 224, 256, 384 or 512. The
-result is v when the tag is the start of the right HMAC (a whole tag, or a tag cut short), and i
-when it is not.
+The source is R for RFC 4231, A for Wycheproof HMAC-SHA-256, B for Wycheproof HMAC-SHA-512 and X
+for a vector of this project. The hash is 224, 256, 384 or 512. The result is v when the tag is
+the start of the right HMAC (a whole tag, or a tag cut short), and i when it is not.
 
-The script computes each tag again with the HMAC of the Python standard library, which calls
-OpenSSL. A vector that disagrees stops the script. So a mistake in the parser, or in a vector,
-cannot reach the file. The vectors of RFC 4231 and of Go are also checked against each other.
+SHAKE-256 of a label gives the key and the message of each vector of this project. The keys and
+the messages have lengths on each side of the block size of the hash, and of the last length
+that fits in one padded block.
+
+The script computes each tag with OpenSSL and with the plain HMAC below, which uses only the
+SHA-2 of hashlib. It stops when the two differ, or when a vector disagrees with them. So a mistake
+in the parser or in a vector cannot reach the file.
 """
 import hashlib
 import json
@@ -34,30 +36,55 @@ import os
 import re
 import sys
 
-# This file is called hmac.py, so Python would find it before the standard library module hmac.
-# Take the folder of this file out of the search path first.
+# This file is called hmac.py, so without -I Python would find it before the standard library
+# module hmac, which other modules can import. Take the folder of this file out of the search path.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
-import hmac as py_hmac  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
+from cryptography.hazmat.primitives import hmac as openssl_hmac  # noqa: E402
 
 HASHES = {224: "sha224", 256: "sha256", 384: "sha384", 512: "sha512"}
+OPENSSL_HASHES = {224: hashes.SHA224, 256: hashes.SHA256, 384: hashes.SHA384, 512: hashes.SHA512}
 BLOCK = {224: 64, 256: 64, 384: 128, 512: 128}
+# The bytes that SHA-2 adds after the message in the last block: 0x80 and the length in 8 bytes
+# (SHA-224, SHA-256) or 16 bytes (SHA-384, SHA-512).
+PADDING = {224: 9, 256: 9, 384: 17, 512: 17}
 
 HEADER = """# Test vectors for HMAC. packages/vx_crypto/tests/vectors/hmac.py made this file.
 # Source R: RFC 4231 sections 4.2 to 4.8 (test cases 1 to 7), for SHA-224, SHA-256, SHA-384, SHA-512.
-# Source G: golang/go crypto/hmac/hmac_test.go (BSD-3-Clause, Copyright The Go Authors), the vectors
-#   of SHA-224, SHA-256, SHA-384 and SHA-512 ("Tests from RFC 4231", "Tests from NIST", and the
-#   empty key). Its %d vectors for SHA-1 and MD5 are not here: vx_pqc has no SHA-1 or MD5.
-# Source A: Wycheproof hmac_sha256_test.json (Apache-2.0).
-# Source B: Wycheproof hmac_sha512_test.json (Apache-2.0).
-# Source X: vectors that this project added: key lengths and message lengths around the block
-#   size of each hash. The HMAC of the Python standard library (OpenSSL) gave the tags.
+# Source A: Wycheproof hmac_sha256_test.json at cb2308fa39a7 (Apache-2.0).
+# Source B: Wycheproof hmac_sha512_test.json at cb2308fa39a7 (Apache-2.0).
+# Source X: vectors of this project. SHAKE-256 gave the keys and the messages, and OpenSSL gave
+#   the tags. The lengths are on each side of the block size of each hash.
 # Format: V <source> <number> <hash> <key> <message> <tag> <result>. Bytes are hex, "-" is no
 # bytes. The result v means that the tag is the start of the right HMAC. The result i means not."""
 
 
+def plain_mac(hash_bits, key, msg):
+    """HMAC as RFC 2104 says it, on top of the SHA-2 of hashlib."""
+    block = BLOCK[hash_bits]
+    if len(key) > block:
+        key = hashlib.new(HASHES[hash_bits], key).digest()
+    key = key + bytes(block - len(key))
+    inner = hashlib.new(HASHES[hash_bits], bytes(b ^ 0x36 for b in key) + msg).digest()
+    return hashlib.new(HASHES[hash_bits], bytes(b ^ 0x5C for b in key) + inner).digest()
+
+
+def openssl_mac(hash_bits, key, msg):
+    h = openssl_hmac.HMAC(key, OPENSSL_HASHES[hash_bits]())
+    h.update(msg)
+    return h.finalize()
+
+
 def mac(hash_bits, key, msg):
-    return py_hmac.new(key, msg, getattr(hashlib, HASHES[hash_bits])).digest()
+    """The HMAC from OpenSSL. The plain HMAC must give the same tag."""
+    tag = openssl_mac(hash_bits, key, msg)
+    assert plain_mac(hash_bits, key, msg) == tag, (hash_bits, key.hex(), msg.hex())
+    return tag
+
+
+def shake(label, n):
+    return hashlib.shake_256(("vx_crypto hmac " + label).encode()).digest(n)
 
 
 def hexs(b):
@@ -65,7 +92,7 @@ def hexs(b):
 
 
 def record(source, number, hash_bits, key, msg, tag, result):
-    """One line. It checks the vector with the Python HMAC first."""
+    """One line. It checks the vector with OpenSSL and the plain HMAC first."""
     right = mac(hash_bits, key, msg)
     is_prefix = right[:len(tag)] == tag and 0 < len(tag) <= len(right)
     assert is_prefix == (result == "v"), (source, number, hash_bits, tag.hex(), right.hex())
@@ -133,58 +160,6 @@ def rfc_records(text):
     return out
 
 
-# ---------------------------------------------------------------- Go --------------------------
-
-BYTES_BRACE = re.compile(r"\[\]byte\{([^}]*)\}\s*,\s*")
-BYTES_STRING = re.compile(r"\[\]byte\(((?:\s*\"[^\"]*\"\s*\+?)+)\s*\)\s*,\s*")
-STRINGS = re.compile(r"((?:\s*\"[^\"]*\"\s*\+?)+)\s*,\s*")
-START = re.compile(r"\s*\{\s*(\w+)\.(New\w*),\s*")
-END = re.compile(r"\s*[\w.]+,\s*[\w.]+,\s*\},?")
-
-
-def go_string(expr):
-    return "".join(re.findall(r"\"([^\"]*)\"", expr))
-
-
-def go_bytes(body, pos):
-    m = BYTES_BRACE.match(body, pos)
-    if m:
-        return bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", m.group(1))), m.end()
-    m = BYTES_STRING.match(body, pos)
-    assert m, body[pos:pos + 80]
-    return go_string(m.group(1)).encode(), m.end()
-
-
-def go_records(text):
-    """The Go vectors as (hash, key, message, tag) for SHA-2, and the count of the others."""
-    start = text.index("var hmacTests = []hmacTest{") + len("var hmacTests = []hmacTest{")
-    body = text[start:text.index("\n}\n\nfunc TestHMAC")]
-    body = re.sub(r"(?m)^\s*//.*$", "", body)
-    names = {("sha256", "New224"): 224, ("sha256", "New"): 256, ("sha512", "New384"): 384,
-             ("sha512", "New"): 512}
-    pos = 0
-    out = []
-    skipped = 0
-    while body[pos:].strip():
-        m = START.match(body, pos)
-        assert m, body[pos:pos + 80]
-        which = (m.group(1), m.group(2))
-        key, pos = go_bytes(body, m.end())
-        msg, pos = go_bytes(body, pos)
-        m = STRINGS.match(body, pos)
-        assert m, body[pos:pos + 80]
-        tag = bytes.fromhex(go_string(m.group(1)))
-        m = END.match(body, m.end())
-        assert m, body[pos:pos + 80]
-        pos = m.end()
-        if which in names:
-            out.append((names[which], key, msg, tag))
-        else:
-            assert which[0] in ("sha1", "md5"), which
-            skipped += 1
-    return out, skipped
-
-
 # ---------------------------------------------------------------- Wycheproof ------------------
 
 def wycheproof_records(folder, name, source, bits):
@@ -200,47 +175,41 @@ def wycheproof_records(folder, name, source, bits):
     return out
 
 
-# ---------------------------------------------------------------- Extra -----------------------
+# ---------------------------------------------------------------- This project ----------------
 
-def extra_records():
-    """Keys and messages around the block size. The bytes are a fixed pattern."""
+def project_records():
+    """Keys and messages with lengths on each side of the edges of each hash.
+
+    A key longer than the block is hashed first. The inner hash reads the key block and then the
+    message. A message of (block - padding) bytes is the longest that ends in one padded block,
+    and one more byte needs another block.
+    """
     out = []
     number = 0
     for bits in (224, 256, 384, 512):
         b = BLOCK[bits]
+        fits = b - PADDING[bits]
         for key_len in (0, 1, b - 1, b, b + 1, 2 * b):
-            for msg_len in (0, b - 1, b + 1, 3 * b + 7):
-                key = bytes((7 * i + 3) & 255 for i in range(key_len))
-                msg = bytes((13 * i + 5) & 255 for i in range(msg_len))
+            for msg_len in (0, 1, fits, fits + 1, b - 1, b, b + 1, 3 * b + 7):
                 number += 1
+                key = shake("key %d" % number, key_len)
+                msg = shake("message %d" % number, msg_len)
                 out.append((number, bits, key, msg, mac(bits, key, msg)))
     return out
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 3:
         sys.exit(__doc__)
     rfc_text = open(sys.argv[1], encoding="ascii").read()
-    go_text = open(sys.argv[2] + "/crypto/hmac/hmac_test.go").read()
     rfc = rfc_records(rfc_text)
-    go, skipped = go_records(go_text)
-    # The Go test has the cases 1, 2, 3, 4, 6 and 7 of RFC 4231 for SHA-256. They must agree.
-    rfc_256 = {(k, m): t for (_n, bits, k, m, t) in rfc if bits == 256}
-    agreed = 0
-    for bits, key, msg, tag in go:
-        if bits == 256 and (key, msg) in rfc_256:
-            assert rfc_256[(key, msg)] == tag
-            agreed += 1
-    assert agreed == 6, agreed
-    print(HEADER % skipped)
+    print(HEADER)
     for number, bits, key, msg, tag in rfc:
         print(record("R", number, bits, key, msg, tag, "v"))
-    for number, (bits, key, msg, tag) in enumerate(go, 1):
-        print(record("G", number, bits, key, msg, tag, "v"))
     for source, name, bits in (("A", "hmac_sha256_test", 256), ("B", "hmac_sha512_test", 512)):
-        for (s, number, b, key, msg, tag, result) in wycheproof_records(sys.argv[3], name, source, bits):
+        for (s, number, b, key, msg, tag, result) in wycheproof_records(sys.argv[2], name, source, bits):
             print(record(s, number, b, key, msg, tag, result))
-    for number, bits, key, msg, tag in extra_records():
+    for number, bits, key, msg, tag in project_records():
         print(record("X", number, bits, key, msg, tag, "v"))
 
 

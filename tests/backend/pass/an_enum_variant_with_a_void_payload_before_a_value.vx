@@ -6,11 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 // An enum variant can hold a `void` payload before an `i32` payload. A `void` payload has no
-// storage, so the `i32` must be stored and read back in the same place.
-// Only the default code generator runs this: the legacy one fails MLIR verification on it.
-// REQUIRES: flat-codegen
+// storage, so the `i32` must be stored and read back in the same place. Both code generators run.
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}both 7{{$}}
 // CHECK-NEXT: {{^}}neither{{$}}
 

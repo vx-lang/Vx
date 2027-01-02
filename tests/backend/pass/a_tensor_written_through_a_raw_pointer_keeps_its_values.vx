@@ -1,0 +1,104 @@
+//===- a_tensor_written_through_a_raw_pointer_keeps_its_values.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `*p = t` with `p : *mut Tensor<..>` moves the tensor `t` into the memory that `p` points at,
+// as `p[0] = t` does. So the program must not free `t` after the write. `read` gives the
+// tensor back. Each function makes a second tensor of the same size after the write. If `t`
+// were freed, the second tensor could get its memory, and `read` would give the values of the
+// second tensor.
+//
+// - `fixed`: a tensor of 4 elements.
+// - `any_length`: a tensor of type `Tensor<f32, [?]>`. A write through a reference copies
+//   the elements and needs the two shapes to be the same, but this write only moves the tensor.
+// - `with_write`: `core::ptr::write`, which does `*p = v`.
+// - `in_gpu_memory`: a tensor in the GPU memory `W`, which the runtime frees.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}fixed 3 3, other 8{{$}}
+// CHECK: {{^}}any_length 0.5 4.5, other 4.5{{$}}
+// CHECK: {{^}}with_write 7 7, other 8{{$}}
+// CHECK: {{^}}in_gpu_memory 2 2, other 8{{$}}
+//===----------------------------------------------------------------------===//
+
+import core::ptr;
+import std::alloc;
+
+Memory CPU_DRAM {}
+Memory W {
+  within: Memory::CPU_DRAM, capacity: 4 MiB, managed: explicit, scope: device
+}
+Topology Dev {
+  arch: nvptx64,
+  memory: Memory::W,
+  visible: [Memory::W],
+  transfer Memory::CPU_DRAM -> Memory::W : 10,
+  transfer Memory::W -> Memory::CPU_DRAM : 10
+}
+
+fn fixed() -> void {
+  let p : *mut Tensor<f32, [4]> = alloc(sizeof<Tensor<f32, [4]>>(), 16);
+  let q : *const Tensor<f32, [4]> = p;
+  let t = Tensor<f32, [4]>::fill(3.0);
+  unsafe { *p = t; }
+  let other = Tensor<f32, [4]>::fill(8.0);
+  let back = unsafe { read(q) };
+  println!("fixed {} {}, other {}", back[0], back[3], other[0]);
+  unsafe { dealloc(p, 16); }
+  return;
+}
+
+fn ramp(n : i64) -> Tensor<f32, [?]> {
+  let mut t : Tensor<f32, [?]> = unsafe { Tensor<f32, [?]>::uninit([n]) };
+  for i in 0..n {
+    t[i] = (i as f32) + 0.5;
+  }
+  return t;
+}
+
+fn any_length() -> void {
+  let p : *mut Tensor<f32, [?]> = alloc(sizeof<Tensor<f32, [?]>>(), 16);
+  let q : *const Tensor<f32, [?]> = p;
+  unsafe { *p = ramp(5); }
+  let other = ramp(5);
+  let back = unsafe { read(q) };
+  println!("any_length {} {}, other {}", back[0], back[4], other[4]);
+  unsafe { dealloc(p, 16); }
+  return;
+}
+
+fn with_write() -> void {
+  let p : *mut Tensor<f32, [4]> = alloc(sizeof<Tensor<f32, [4]>>(), 16);
+  let q : *const Tensor<f32, [4]> = p;
+  unsafe { write(p, Tensor<f32, [4]>::fill(7.0)); }
+  let other = Tensor<f32, [4]>::fill(8.0);
+  let back = unsafe { read(q) };
+  println!("with_write {} {}, other {}", back[0], back[3], other[0]);
+  unsafe { dealloc(p, 16); }
+  return;
+}
+
+fn in_gpu_memory() -> void {
+  let p : *mut Tensor<f32, [4], Memory::W> = alloc(sizeof<Tensor<f32, [4], Memory::W>>(), 16);
+  let q : *const Tensor<f32, [4], Memory::W> = p;
+  let t = transfer(Tensor<f32, [4]>::fill(2.0), Memory::W);
+  unsafe { *p = t; }
+  let other = transfer(Tensor<f32, [4]>::fill(8.0), Memory::W);
+  let back = transfer(unsafe { read(q) }, Memory::CPU_DRAM);
+  let other_back = transfer(other, Memory::CPU_DRAM);
+  println!("in_gpu_memory {} {}, other {}", back[0], back[3], other_back[0]);
+  unsafe { dealloc(p, 16); }
+  return;
+}
+
+fn main() -> i32 {
+  fixed();
+  any_length();
+  with_write();
+  in_gpu_memory();
+  return 0;
+}

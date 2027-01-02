@@ -1,0 +1,597 @@
+//===- bech32.vx - Vx Crypto ----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Bech32 (BIP-173) and Bech32m (BIP-350) encoding and decoding, with age's case and length rules
+// and constant-time secret-key encoding and decoding.
+//
+// Sources:
+// - BIP-173, "Base32 address format for native v0-16 witness outputs", by Pieter Wuille and Greg
+//   Maxwell (bitcoin/bips at commit 242abfcffd4c15bba17513ef707931063954bebb, BSD-2-Clause),
+//   section "Bech32" and section "Segwit address format" (8-to-5 and 5-to-8 bit padding rules).
+// - BIP-350, "Bech32m format for v1+ witness addresses", by Pieter Wuille (bitcoin/bips at commit
+//   242abfcffd4c15bba17513ef707931063954bebb, BSD-2-Clause), section "Bech32m".
+// - age format rules: caller-supplied length limit on `bech32_decode` (no built-in 90-character
+//   cap), and output case follows the human-readable part (HRP) case while the checksum always
+//   uses the lowercase HRP.
+//
+// Secret-key operations (`bech32_encode_secret` and `bech32_decode_secret`) keep secret data,
+// characters, 5-bit words, bit accumulators, and checksum state in `Secret<T>` and `Choice` so
+// vxc rejects any secret-dependent branch, index, or shift (E8101). `bech32_encode_secret` calls
+// no `declassify`. `bech32_decode_secret` calls `declassify` once, on the final validity `Choice`,
+// and wipes its output buffer before returning `Err(Bech32Error::Invalid)`.
+//===----------------------------------------------------------------------===//
+
+import core::ct;
+import core::marker;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::string;
+import std::vec;
+
+/// The BIP-173 maximum length of a Bech32 or Bech32m string, in bytes.
+pub const BECH32_MAX_LEN : i32 = 90;
+
+/// Checksum variant: Bech32 (BIP-173) or Bech32m (BIP-350).
+pub enum Bech32Variant {
+  Bech32,
+  Bech32m,
+}
+
+impl Copy for Bech32Variant {}
+
+/// Errors returned by Bech32 and Bech32m operations.
+pub enum Bech32Error {
+  TooLong,
+  TooShort,
+  MixedCase,
+  NoSeparator,
+  EmptyHrp,
+  BadHrpChar(i32),
+  BadChar(i32),
+  BadChecksum,
+  BadWord(i32),
+  BadPadding,
+  Invalid,
+}
+
+impl Copy for Bech32Error {}
+
+/// Result of `bech32_decode`: lowercase HRP, payload 5-bit words (without checksum), and variant.
+pub struct Bech32Decoded {
+  pub hrp : String,
+  pub words : Vec<u8>,
+  pub variant : Bech32Variant,
+}
+
+// Checksum constants from BIP-173 (1) and BIP-350 (0x2bc830a3).
+const BECH32_CONST : u32 = 1u32;
+const BECH32M_CONST : u32 = 0x2bc830a3u32;
+const BECH32_CHECKSUM_LEN : i32 = 6;
+const BECH32_SEPARATOR : u8 = 49u8;
+const BECH32_HRP_MIN : u8 = 33u8;
+const BECH32_HRP_MAX : u8 = 126u8;
+const BECH32_INVALID_CHAR : u8 = 255u8;
+
+// BCH generator polynomial coefficients from BIP-173 section "Bech32".
+const BECH32_GEN0 : u32 = 0x3b6a57b2u32;
+const BECH32_GEN1 : u32 = 0x26508e6du32;
+const BECH32_GEN2 : u32 = 0x1ea119fau32;
+const BECH32_GEN3 : u32 = 0x3d4233ddu32;
+const BECH32_GEN4 : u32 = 0x2a1462b3u32;
+
+// Lowercase 32-character Bech32 alphabet: "qpzry9x8gf2tvdw0s3jn54khce6mua7l".
+const BECH32_CHARSET_LOWER : Tensor<u8, [32]> = [
+  113u8, 112u8, 122u8, 114u8, 121u8, 57u8, 120u8, 56u8,
+  103u8, 102u8, 50u8, 116u8, 118u8, 100u8, 119u8, 48u8,
+  115u8, 51u8, 106u8, 110u8, 53u8, 52u8, 107u8, 104u8,
+  99u8, 101u8, 54u8, 109u8, 117u8, 97u8, 55u8, 108u8
+];
+
+// Uppercase 32-character Bech32 alphabet: "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L".
+const BECH32_CHARSET_UPPER : Tensor<u8, [32]> = [
+  81u8, 80u8, 90u8, 82u8, 89u8, 57u8, 88u8, 56u8,
+  71u8, 70u8, 50u8, 84u8, 86u8, 68u8, 87u8, 48u8,
+  83u8, 51u8, 74u8, 78u8, 53u8, 52u8, 75u8, 72u8,
+  67u8, 69u8, 54u8, 77u8, 85u8, 65u8, 55u8, 76u8
+];
+
+// Reverse lookup table for lowercase ASCII bytes 0..128. Invalid entries hold 255.
+const BECH32_CHARSET_REV : Tensor<u8, [128]> = [
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  15u8,  255u8, 10u8,  17u8,  21u8,  20u8,  26u8,  30u8,
+  7u8,   5u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 29u8,  255u8, 24u8,  13u8,  25u8,  9u8,   8u8,
+  23u8,  255u8, 18u8,  22u8,  31u8,  27u8,  19u8,  255u8,
+  1u8,   0u8,   3u8,   16u8,  11u8,  28u8,  12u8,  14u8,
+  6u8,   4u8,   2u8,   255u8, 255u8, 255u8, 255u8, 255u8
+];
+
+// Constant-time decoded character result for `bech32_decode_secret`.
+struct Bech32SecretChar {
+  word : Secret<u8>,
+  valid : Choice,
+  is_lower : Choice,
+  is_upper : Choice,
+}
+
+fn bech32_variant_const(variant : Bech32Variant) -> u32 {
+  match variant {
+    Bech32Variant::Bech32 => {
+      return BECH32_CONST;
+    },
+    Bech32Variant::Bech32m => {
+      return BECH32M_CONST;
+    },
+  }
+}
+
+fn bech32_is_upper(b : u8) -> bool {
+  return b >= 65u8 && b <= 90u8;
+}
+
+fn bech32_is_lower(b : u8) -> bool {
+  return b >= 97u8 && b <= 122u8;
+}
+
+fn bech32_to_lower(b : u8) -> u8 {
+  if bech32_is_upper(b) {
+    return b + 32u8;
+  }
+  return b;
+}
+
+// Validates a public HRP: length >= 1, all bytes in 33..=126, and not mixed case.
+// Returns `true` when the HRP contains uppercase letters, and `false` otherwise.
+fn bech32_validate_hrp(hrp : &String) -> Result<bool, Bech32Error> {
+  let n = hrp.len();
+  if n == 0 {
+    return Result<bool, Bech32Error>::Err(Bech32Error::EmptyHrp);
+  }
+  let mut has_upper = false;
+  let mut has_lower = false;
+  for i in 0..n {
+    let b = hrp.byte(i);
+    if b < BECH32_HRP_MIN || b > BECH32_HRP_MAX {
+      return Result<bool, Bech32Error>::Err(Bech32Error::BadHrpChar(i));
+    }
+    if bech32_is_upper(b) {
+      has_upper = true;
+    }
+    if bech32_is_lower(b) {
+      has_lower = true;
+    }
+  }
+  if has_upper && has_lower {
+    return Result<bool, Bech32Error>::Err(Bech32Error::MixedCase);
+  }
+  return Result<bool, Bech32Error>::Ok(has_upper);
+}
+
+// One step of the BIP-173 polymod BCH checksum on public data.
+fn bech32_polymod_step(chk : u32, v : u32) -> u32 {
+  let b = chk >> 25u32;
+  let mut c = ((chk & 0x1ffffffu32) << 5u32) ^ v;
+  if (b & 1u32) != 0u32 {
+    c = c ^ BECH32_GEN0;
+  }
+  if (b & 2u32) != 0u32 {
+    c = c ^ BECH32_GEN1;
+  }
+  if (b & 4u32) != 0u32 {
+    c = c ^ BECH32_GEN2;
+  }
+  if (b & 8u32) != 0u32 {
+    c = c ^ BECH32_GEN3;
+  }
+  if (b & 16u32) != 0u32 {
+    c = c ^ BECH32_GEN4;
+  }
+  return c;
+}
+
+// Polymod state after absorbing `bech32_hrp_expand(lowercase(hrp))`.
+fn bech32_hrp_polymod(hrp : &String) -> u32 {
+  let n = hrp.len();
+  let mut chk = 1u32;
+  for i in 0..n {
+    let b = bech32_to_lower(hrp.byte(i));
+    chk = bech32_polymod_step(chk, (b >> 5u8) as u32);
+  }
+  chk = bech32_polymod_step(chk, 0u32);
+  for i in 0..n {
+    let b = bech32_to_lower(hrp.byte(i));
+    chk = bech32_polymod_step(chk, (b & 31u8) as u32);
+  }
+  return chk;
+}
+
+fn bech32_encode_word(w : u8, uppercase : bool) -> u8 {
+  let idx = w as i32;
+  if uppercase {
+    return BECH32_CHARSET_UPPER[idx];
+  }
+  return BECH32_CHARSET_LOWER[idx];
+}
+
+fn bech32_decode_char(b : u8) -> u8 {
+  if b >= 128u8 {
+    return BECH32_INVALID_CHAR;
+  }
+  return BECH32_CHARSET_REV[b as i32];
+}
+
+/// Encodes `hrp` and 5-bit `words` as a Bech32 or Bech32m string in the case of `hrp`.
+/// No length limit is enforced.
+pub fn bech32_encode(variant : Bech32Variant, hrp : &String, words : &Slice<u8>)
+-> Result<String, Bech32Error> {
+  let uppercase = bech32_validate_hrp(hrp)?;
+  let word_len = words.len();
+  for i in 0..word_len {
+    if words[i] >= 32u8 {
+      return Result<String, Bech32Error>::Err(Bech32Error::BadWord(i));
+    }
+  }
+  let mut chk = bech32_hrp_polymod(hrp);
+  for i in 0..word_len {
+    chk = bech32_polymod_step(chk, words[i] as u32);
+  }
+  for _ in 0..BECH32_CHECKSUM_LEN {
+    chk = bech32_polymod_step(chk, 0u32);
+  }
+  chk = chk ^ bech32_variant_const(variant);
+
+  let mut out = String::new();
+  for i in 0..hrp.len() {
+    out.push_ascii(hrp.byte(i));
+  }
+  out.push_ascii(BECH32_SEPARATOR);
+  for i in 0..word_len {
+    out.push_ascii(bech32_encode_word(words[i], uppercase));
+  }
+  for k in 0..BECH32_CHECKSUM_LEN {
+    let cw = ((chk >> ((5 * (5 - k)) as u32)) & 31u32) as u8;
+    out.push_ascii(bech32_encode_word(cw, uppercase));
+  }
+  return Result<String, Bech32Error>::Ok(out);
+}
+
+/// Decodes a Bech32 or Bech32m string of length at most `max_len`.
+/// Returns the lowercase HRP, payload 5-bit words (without checksum), and detected variant.
+pub fn bech32_decode(text : &String, max_len : i32) -> Result<Bech32Decoded, Bech32Error> {
+  let n = text.len();
+  if n > max_len {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::TooLong);
+  }
+
+  let mut has_upper = false;
+  let mut has_lower = false;
+  for i in 0..n {
+    let b = text.byte(i);
+    if bech32_is_upper(b) {
+      has_upper = true;
+    }
+    if bech32_is_lower(b) {
+      has_lower = true;
+    }
+  }
+  if has_upper && has_lower {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::MixedCase);
+  }
+
+  let mut sep = -1;
+  for i in 0..n {
+    if text.byte(i) == BECH32_SEPARATOR {
+      sep = i;
+    }
+  }
+  if sep < 0 {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::NoSeparator);
+  }
+  if sep == 0 {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::EmptyHrp);
+  }
+
+  let mut hrp_lower = String::new();
+  for i in 0..sep {
+    let b = text.byte(i);
+    if b < BECH32_HRP_MIN || b > BECH32_HRP_MAX {
+      return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::BadHrpChar(i));
+    }
+    hrp_lower.push_ascii(bech32_to_lower(b));
+  }
+
+  let data_start = sep + 1;
+  let data_len = n - data_start;
+  if data_len < BECH32_CHECKSUM_LEN {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::TooShort);
+  }
+
+  let mut all_words = Vec<u8>::with_capacity(data_len);
+  for i in data_start..n {
+    let b = bech32_to_lower(text.byte(i));
+    let w = bech32_decode_char(b);
+    if w >= 32u8 {
+      return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::BadChar(i));
+    }
+    all_words.push(w);
+  }
+
+  let mut chk = bech32_hrp_polymod(&hrp_lower);
+  for i in 0..data_len {
+    chk = bech32_polymod_step(chk, all_words[i] as u32);
+  }
+  let mut variant = Bech32Variant::Bech32;
+  if chk == BECH32_CONST {
+    variant = Bech32Variant::Bech32;
+  } else if chk == BECH32M_CONST {
+    variant = Bech32Variant::Bech32m;
+  } else {
+    return Result<Bech32Decoded, Bech32Error>::Err(Bech32Error::BadChecksum);
+  }
+
+  for _ in 0..BECH32_CHECKSUM_LEN {
+    let _dropped = all_words.pop();
+  }
+  return Result<Bech32Decoded, Bech32Error>::Ok(Bech32Decoded {
+    hrp : hrp_lower,
+    words : all_words,
+    variant : variant,
+  });
+}
+
+/// Converts 8-bit `bytes` to 5-bit words, MSB first, padding the final group with zero bits.
+pub fn bech32_bytes_to_words(bytes : &Slice<u8>) -> Vec<u8> {
+  let n = bytes.len();
+  let mut out = Vec<u8>::new();
+  let mut acc = 0u32;
+  let mut bits = 0;
+  for i in 0..n {
+    acc = ((acc << 8u32) | (bytes[i] as u32)) & 0xfffu32;
+    bits = bits + 8;
+    while bits >= 5 {
+      bits = bits - 5;
+      out.push(((acc >> (bits as u32)) & 31u32) as u8);
+    }
+  }
+  if bits > 0 {
+    out.push(((acc << ((5 - bits) as u32)) & 31u32) as u8);
+  }
+  return out;
+}
+
+/// Converts 5-bit `words` to 8-bit bytes, MSB first.
+/// Refuses any word >= 32 (`BadWord`), more than 4 trailing pad bits, or any non-zero pad bit.
+pub fn bech32_words_to_bytes(words : &Slice<u8>) -> Result<Vec<u8>, Bech32Error> {
+  let n = words.len();
+  let mut out = Vec<u8>::new();
+  let mut acc = 0u32;
+  let mut bits = 0;
+  for i in 0..n {
+    let w = words[i];
+    if w >= 32u8 {
+      return Result<Vec<u8>, Bech32Error>::Err(Bech32Error::BadWord(i));
+    }
+    acc = ((acc << 5u32) | (w as u32)) & 0xfffu32;
+    bits = bits + 5;
+    if bits >= 8 {
+      bits = bits - 8;
+      out.push(((acc >> (bits as u32)) & 255u32) as u8);
+    }
+  }
+  if bits >= 5 {
+    return Result<Vec<u8>, Bech32Error>::Err(Bech32Error::BadPadding);
+  }
+  if bits > 0 {
+    let mask = (1u32 << (bits as u32)) - 1u32;
+    if (acc & mask) != 0u32 {
+      return Result<Vec<u8>, Bech32Error>::Err(Bech32Error::BadPadding);
+    }
+  }
+  return Result<Vec<u8>, Bech32Error>::Ok(out);
+}
+
+// One step of the BIP-173 polymod checksum on secret state and a secret 5-bit word.
+fn bech32_polymod_step_secret(chk : Secret<u32>, v : Secret<u32>) -> Secret<u32> {
+  let b = chk.shift_right(25u32);
+  let mut c = (chk & secret(0x1ffffffu32)).shift_left(5u32) ^ v;
+  let zero = secret(0u32);
+  let one = secret(1u32);
+  let m0 = zero - (b & one);
+  let m1 = zero - (b.shift_right(1u32) & one);
+  let m2 = zero - (b.shift_right(2u32) & one);
+  let m3 = zero - (b.shift_right(3u32) & one);
+  let m4 = zero - (b.shift_right(4u32) & one);
+  c = c ^ (secret(BECH32_GEN0) & m0);
+  c = c ^ (secret(BECH32_GEN1) & m1);
+  c = c ^ (secret(BECH32_GEN2) & m2);
+  c = c ^ (secret(BECH32_GEN3) & m3);
+  c = c ^ (secret(BECH32_GEN4) & m4);
+  return c;
+}
+
+// Maps a secret 5-bit word (0..31) to its ASCII character by scanning all 32 alphabet entries.
+fn bech32_encode_word_secret(w : Secret<u8>, uppercase : bool) -> Secret<u8> {
+  let mut out = secret(0u8);
+  for i in 0..32 {
+    let ch : u8 = if uppercase { BECH32_CHARSET_UPPER[i] } else { BECH32_CHARSET_LOWER[i] };
+    let eq = w.ct_eq(secret(i as u8));
+    out = eq.select(secret(ch), out);
+  }
+  return out;
+}
+
+// Maps a secret ASCII character to its 5-bit word, validity, and letter case with no secret branch.
+fn bech32_decode_char_secret(c : Secret<u8>) -> Bech32SecretChar {
+  let mut word = secret(0u8);
+  let mut found = Choice::from_bool(false);
+  let mut is_lower = Choice::from_bool(false);
+  let mut is_upper = Choice::from_bool(false);
+  for i in 0..32 {
+    let lo = BECH32_CHARSET_LOWER[i];
+    let hi = BECH32_CHARSET_UPPER[i];
+    let eq_lo = c.ct_eq(secret(lo));
+    if lo != hi {
+      let eq_hi = c.ct_eq(secret(hi));
+      let matched = eq_lo | eq_hi;
+      word = matched.select(secret(i as u8), word);
+      found = found | matched;
+      is_lower = is_lower | eq_lo;
+      is_upper = is_upper | eq_hi;
+    } else {
+      word = eq_lo.select(secret(i as u8), word);
+      found = found | eq_lo;
+    }
+  }
+  return Bech32SecretChar {
+    word : word,
+    valid : found,
+    is_lower : is_lower,
+    is_upper : is_upper,
+  };
+}
+
+/// Encodes secret `data` bytes with public `hrp` and `variant` in constant time.
+/// Output bytes follow the case of `hrp`. Calls no `declassify`.
+pub fn bech32_encode_secret(
+  variant : Bech32Variant,
+  hrp : &String,
+  data : &Slice<Secret<u8>>
+) -> Result<SecretBytes, Bech32Error> {
+  let uppercase = bech32_validate_hrp(hrp)?;
+  let data_len = data.len();
+  let word_count = (((data_len as i64) * 8i64 + 4i64) / 5i64) as i32;
+  let total_len = hrp.len() + 1 + word_count + BECH32_CHECKSUM_LEN;
+  let mut out = Vec<Secret<u8>>::with_capacity(total_len);
+
+  for i in 0..hrp.len() {
+    out.push(secret(hrp.byte(i)));
+  }
+  out.push(secret(BECH32_SEPARATOR));
+
+  let mut chk = secret(bech32_hrp_polymod(hrp));
+  let mut acc = secret(0u32);
+  let mut bits = 0;
+  for i in 0..data_len {
+    acc = (acc.shift_left(8u32) | data[i].to_u32()) & secret(0xfffu32);
+    bits = bits + 8;
+    while bits >= 5 {
+      bits = bits - 5;
+      let w = acc.shift_right(bits as u32) & secret(31u32);
+      chk = bech32_polymod_step_secret(chk, w);
+      out.push(bech32_encode_word_secret(w.to_u8(), uppercase));
+    }
+  }
+  if bits > 0 {
+    let w = acc.shift_left((5 - bits) as u32) & secret(31u32);
+    chk = bech32_polymod_step_secret(chk, w);
+    out.push(bech32_encode_word_secret(w.to_u8(), uppercase));
+  }
+
+  for _ in 0..BECH32_CHECKSUM_LEN {
+    chk = bech32_polymod_step_secret(chk, secret(0u32));
+  }
+  chk = chk ^ secret(bech32_variant_const(variant));
+  for k in 0..BECH32_CHECKSUM_LEN {
+    let cw = chk.shift_right((5 * (5 - k)) as u32) & secret(31u32);
+    out.push(bech32_encode_word_secret(cw.to_u8(), uppercase));
+  }
+  if out.len() != total_len {
+    panic("bech32: secret encode length mismatch");
+  }
+  return Result<SecretBytes, Bech32Error>::Ok(SecretBytes::from_vec(out));
+}
+
+/// Decodes a secret Bech32 or Bech32m string with expected public `hrp` (either case) and `variant`
+/// in constant time. Gives `TooShort` when `text` is shorter than `hrp` + separator + checksum,
+/// and `Invalid` for any other failure after a single `declassify` on the combined validity flag.
+pub fn bech32_decode_secret(
+  variant : Bech32Variant,
+  hrp : &String,
+  text : &Slice<Secret<u8>>
+) -> Result<SecretBytes, Bech32Error> {
+  let _uppercase = bech32_validate_hrp(hrp)?;
+  let hrp_len = hrp.len();
+  let min_len = hrp_len + 1 + BECH32_CHECKSUM_LEN;
+  if text.len() < min_len {
+    return Result<SecretBytes, Bech32Error>::Err(Bech32Error::TooShort);
+  }
+
+  let mut valid = Choice::from_bool(true);
+  let mut seen_lower = Choice::from_bool(false);
+  let mut seen_upper = Choice::from_bool(false);
+  for i in 0..hrp_len {
+    let lo = bech32_to_lower(hrp.byte(i));
+    let tb = text[i];
+    if bech32_is_lower(lo) {
+      let hi = lo - 32u8;
+      let is_lo = tb.ct_eq(secret(lo));
+      let is_hi = tb.ct_eq(secret(hi));
+      valid = valid & (is_lo | is_hi);
+      seen_lower = seen_lower | is_lo;
+      seen_upper = seen_upper | is_hi;
+    } else {
+      valid = valid & tb.ct_eq(secret(lo));
+    }
+  }
+  valid = valid & text[hrp_len].ct_eq(secret(BECH32_SEPARATOR));
+
+  let data_len = text.len() - hrp_len - 1;
+  let payload_words = data_len - BECH32_CHECKSUM_LEN;
+  let out_cap = (((payload_words as i64) * 5i64) / 8i64) as i32;
+  let mut out = Vec<Secret<u8>>::with_capacity(out_cap);
+
+  let mut chk = secret(bech32_hrp_polymod(hrp));
+  let mut acc = secret(0u32);
+  let mut bits = 0;
+  for j in 0..data_len {
+    let dec = bech32_decode_char_secret(text[hrp_len + 1 + j]);
+    valid = valid & dec.valid;
+    seen_lower = seen_lower | dec.is_lower;
+    seen_upper = seen_upper | dec.is_upper;
+    chk = bech32_polymod_step_secret(chk, dec.word.to_u32());
+    if j < payload_words {
+      acc = (acc.shift_left(5u32) | dec.word.to_u32()) & secret(0xfffu32);
+      bits = bits + 5;
+      if bits >= 8 {
+        bits = bits - 8;
+        let b = (acc.shift_right(bits as u32) & secret(255u32)).to_u8();
+        out.push(b);
+      }
+    }
+  }
+
+  let mixed = seen_lower & seen_upper;
+  valid = valid & (!mixed);
+  valid = valid & chk.ct_eq(secret(bech32_variant_const(variant)));
+  if bits >= 5 {
+    valid = valid & Choice::from_bool(false);
+  } else if bits > 0 {
+    let pad_mask = (1u32 << (bits as u32)) - 1u32;
+    let pad_bits = acc & secret(pad_mask);
+    valid = valid & pad_bits.ct_eq(secret(0u32));
+  }
+
+  if out.len() != out_cap {
+    out.wipe();
+    panic("bech32: secret decode length mismatch");
+  }
+  if !valid.declassify() {
+    out.wipe();
+    return Result<SecretBytes, Bech32Error>::Err(Bech32Error::Invalid);
+  }
+  return Result<SecretBytes, Bech32Error>::Ok(SecretBytes::from_vec(out));
+}

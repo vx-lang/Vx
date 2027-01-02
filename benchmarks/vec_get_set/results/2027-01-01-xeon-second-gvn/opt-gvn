@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs opt with `function(gvn)` right after `default<O2>` or `default<O3>`.
+for a; do
+  shift
+  case "$a" in
+    -passes=default\<O[23]\>*) a=$(printf '%s' "$a" | sed 's/^\(-passes=default<O[23]>\)/\1,function(gvn)/') ;;
+  esac
+  set -- "$@" "$a"
+done
+exec "${REAL_OPT:-opt}" "$@"

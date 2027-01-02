@@ -1,0 +1,21 @@
+//===- usize_rank0_left_shift_compound_traps.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+//
+// A `<<=` on a rank-0 tensor of `usize` stops the program when the result leaves the range, on
+// both code generators. `1 << 63` is one past the largest `usize`.
+
+// CHECK: {{^}}usize left shift overflowed{{$}}
+// CHECK-NOT: wrong answer
+fn main() -> i32 {
+  let mut k : Tensor<usize, []> = 1usize;
+  k <<= 63usize;
+  println!("{} wrong answer", k);
+  return 0;
+}

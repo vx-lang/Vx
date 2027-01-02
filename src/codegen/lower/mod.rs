@@ -998,10 +998,10 @@ pub(crate) fn lower_usize_checked<'c>(
     Ok(Some(result.result(0)?.into()))
 }
 
-/// Before `a + b`, `a - b` or `a * b` on two tensors of `usize` of rank `rank`, trap through
-/// `cf.assert` unless every element of the result fits. A `linalg.generic` of its own reduces
-/// the check of each element to one bit, so the loop of the operation keeps a body with no side
-/// effects.
+/// Before `a + b`, `a - b` or `a * b` on two tensors of `usize` of rank `rank`, or on such a
+/// tensor and a number, trap through `cf.assert` unless every element of the result fits. A
+/// `linalg.generic` of its own reduces the check of each element to one bit, so the loop of the
+/// operation keeps a body with no side effects.
 pub(crate) fn check_usize_elements<'c>(
     gen: &MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
@@ -1010,6 +1010,10 @@ pub(crate) fn check_usize_elements<'c>(
     b: melior::ir::Value<'c, 'c>,
     rank: usize,
 ) -> Result<(), LowerError> {
+    assert!(
+        *op != BinaryOp::Shl,
+        "usize left shift on elements needs its count masked modulo 64"
+    );
     let ctx = gen.context;
     let loc = gen.loc();
     let (i1_ty, i64_ty) = (gen.i1_ty, gen.i64_ty);
@@ -1072,6 +1076,13 @@ pub(crate) fn check_usize_elements<'c>(
             .ok_or_else(|| LowerError::from(format!("an affine map of rank {rank} did not parse")))
     };
     let (whole, one) = (map(&dims)?, map("")?);
+    let map_of = |v: melior::ir::Value<'c, 'c>| {
+        if crate::codegen::generator::is_any_memref(v.r#type()) {
+            whole
+        } else {
+            one
+        }
+    };
     let reduction = Attribute::parse(ctx, "#linalg.iterator_type<reduction>")
         .ok_or_else(|| LowerError::from("the iterator type did not parse".to_string()))?;
     block.append_operation(
@@ -1084,7 +1095,7 @@ pub(crate) fn check_usize_elements<'c>(
                 ),
                 (
                     Identifier::new(ctx, "indexing_maps"),
-                    ArrayAttribute::new(ctx, &[whole, whole, one]).into(),
+                    ArrayAttribute::new(ctx, &[map_of(a), map_of(b), one]).into(),
                 ),
                 (
                     Identifier::new(ctx, "iterator_types"),
@@ -1144,6 +1155,7 @@ pub fn generate_match_chain<'c>(
     match_val: melior::ir::Value<'c, 'c>,
     _match_ty: melior::ir::Type<'c>,
     matched_reference: Option<&MatchedReference<'c>>,
+    scrutinee_address: Option<melior::ir::Value<'c, 'c>>,
     scrutinee_ty: Option<&syntax::Type>,
     block: melior::ir::BlockRef<'c, 'c>,
     merge_block: melior::ir::BlockRef<'c, 'c>,
@@ -1191,9 +1203,18 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
+    // Through a reference, the name is the reference, as in Rust, not the value it points at.
     if let Pattern::Identifier(name, local) = &arm.pattern {
         let local = gen.declare(name, *local);
-        gen.env.insert(local, (match_val, _match_ty));
+        match (scrutinee_address, scrutinee_ty) {
+            (Some(address), Some(ty @ syntax::Type::Borrow { .. })) => {
+                gen.env.insert(local, (address, gen.ptr_ty));
+                gen.ast_env.insert(local, ty.clone());
+            }
+            _ => {
+                gen.env.insert(local, (match_val, _match_ty));
+            }
+        }
         lower_match_arm_body(gen, &arm.body, block, merge_block, value_ty)?;
         gen.close_blocks_to(depth);
         return Ok(block);
@@ -1509,6 +1530,7 @@ pub fn generate_match_chain<'c>(
         match_val,
         _match_ty,
         matched_reference,
+        scrutinee_address,
         scrutinee_ty,
         else_block,
         merge_block,

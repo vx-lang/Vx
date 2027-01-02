@@ -1629,7 +1629,8 @@ impl<'a> TypeChecker<'a> {
     /// was read before the change.
     pub(crate) fn keep_ensures_about_changed_arguments(&mut self, call: &Expr) {
         use crate::hir::check::raw::expr_mentions;
-        let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(call) else {
+        let call_expr = crate::syntax::bare_unsafe_value(call);
+        let Expr::FunctionCall(call) = call_expr else {
             return;
         };
         let Some((params, return_type, ensures)) = self.declared_callee(call) else {
@@ -1658,11 +1659,14 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         // A parameter whose argument gives no fact: not a place, or read before the change.
+        let written_through_a_pointer =
+            self.arguments_a_raw_pointer_write_can_change(call_expr, params, &call.args);
         let unusable: Vec<&crate::symbol::Symbol> = params
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
                 places[i].is_none()
+                    || written_through_a_pointer.contains(&&params[i].0)
                     || (!through_mut(i)
                         && changed
                             .iter()
@@ -1755,6 +1759,8 @@ impl<'a> TypeChecker<'a> {
         );
         names.insert("return".into(), place.clone());
         let param_names: Vec<_> = params.iter().map(|(p, _)| p.clone()).collect();
+        let written_through_a_pointer =
+            self.arguments_a_raw_pointer_write_can_change(value, params, &call.args);
         let facts: Vec<_> = ensures
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
@@ -1765,6 +1771,11 @@ impl<'a> TypeChecker<'a> {
                     return_type,
                     crate::hir::check::range_quantifiers::ClauseUse::Fact,
                 );
+                if (written_through_a_pointer.iter())
+                    .any(|p| crate::hir::check::raw::expr_mentions(&typed, p))
+                {
+                    return None;
+                }
                 let typed = self.with_the_old_values_of_the_call(&typed, call, params)?;
                 let typed = crate::hir::check::reference_places::read_through_borrowed_arguments(
                     &typed,
@@ -3682,9 +3693,11 @@ impl<'a> TypeChecker<'a> {
         // defaulting and mismatching (#240).
         // `*t = v` with `t : &mut Tensor<..>` copies `v`'s elements into the tensor `t` refers
         // to, so it reads `v` rather than moving it. The copy needs the shapes to match, which a
-        // `?` extent does not promise.
-        let copies_into_tensor =
-            matches!(lhs, Expr::Dereference(_)) && matches!(lhs_ty, Type::Tensor(..));
+        // `?` extent does not promise. `*p = v` through a raw pointer stores `v` itself, as
+        // `p[0] = v` does, so it moves `v`.
+        let copies_into_tensor = derefs_borrow
+            && matches!(lhs, Expr::Dereference(_))
+            && matches!(lhs_ty, Type::Tensor(..));
         if let (true, Type::Tensor(_, dims, _)) = (copies_into_tensor, &lhs_ty) {
             if dims.iter().any(|d| d.as_static().is_none()) && !self.speculating {
                 self.errors.error_with_code(
