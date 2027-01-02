@@ -1,0 +1,61 @@
+//===- base64_encoded_len_stops_on_a_length_that_does_not_fit.vx --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Base64::encoded_len stops the program with a message naming the function when
+// given a negative length or the smallest length whose encoded size overflows i32.
+// Sources: RFC 4648 sections 4 and 5.
+//
+// RUN: vxc %s --action emit-exe -o %t
+// RUN: not --crash %t standard_overflow 2>&1 | FileCheck %s --check-prefix=STD_OVERFLOW
+// RUN: not --crash %t url_overflow 2>&1 | FileCheck %s --check-prefix=URL_OVERFLOW
+// RUN: not --crash %t standard_unpadded_overflow 2>&1 | FileCheck %s --check-prefix=STD_UNPAD_OVERFLOW
+// RUN: not --crash %t url_unpadded_overflow 2>&1 | FileCheck %s --check-prefix=URL_UNPAD_OVERFLOW
+// RUN: not --crash %t negative 2>&1 | FileCheck %s --check-prefix=NEG
+//
+// STD_OVERFLOW: Base64::encoded_len: encoded length does not fit in an i32
+// STD_OVERFLOW-NOT: unreachable
+// URL_OVERFLOW: Base64::encoded_len: encoded length does not fit in an i32
+// URL_OVERFLOW-NOT: unreachable
+// STD_UNPAD_OVERFLOW: Base64::encoded_len: encoded length does not fit in an i32
+// STD_UNPAD_OVERFLOW-NOT: unreachable
+// URL_UNPAD_OVERFLOW: Base64::encoded_len: encoded length does not fit in an i32
+// URL_UNPAD_OVERFLOW-NOT: unreachable
+// NEG: Base64::encoded_len: input length is negative
+// NEG-NOT: unreachable
+
+import std::base64;
+import std::root;
+import std::string;
+import std::vec;
+
+fn run(case_name : &String, n : i32) -> void {
+  let zero = if n < 0 { 1 } else { 0 };
+  if case_name.eq(&String::from_literal("standard_overflow")) {
+    println!("{}", Base64::standard().encoded_len(1610612734 + zero));
+  } else if case_name.eq(&String::from_literal("url_overflow")) {
+    println!("{}", Base64::url().encoded_len(1610612734 + zero));
+  } else if case_name.eq(&String::from_literal("standard_unpadded_overflow")) {
+    println!("{}", Base64::standard_unpadded().encoded_len(1610612736 + zero));
+  } else if case_name.eq(&String::from_literal("url_unpadded_overflow")) {
+    println!("{}", Base64::url_unpadded().encoded_len(1610612736 + zero));
+  } else if case_name.eq(&String::from_literal("negative")) {
+    println!("{}", Base64::standard().encoded_len(-1 + zero));
+  } else {
+    println!("unknown case");
+    return;
+  }
+  println!("unreachable");
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  if args.len() < 2 {
+    println!("missing case");
+    return 0;
+  }
+  run(args.get_ref(1), args.len());
+  return 0;
+}
