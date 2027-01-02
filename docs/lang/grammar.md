@@ -71,14 +71,17 @@ param_list ::= ( identifier ":" type ","? )*
 // case for a hop between nested spaces. The trailing markers compose in any order --
 // `relaxed`/`sync` is the consistency grade (default `sync`), and `copy_engine` declares
 // that a hardware engine (a DMA, Ampere's `cp.async`) can drive this hop, which is what
-// makes `raw::async_copy` legal in a lowering for it.
+// makes `raw::async_copy` legal in a lowering for it. `latency` is a fixed time that each
+// transfer adds to its cost. It needs a cost in time: a `/s` rate, `shared`, or a cost that the
+// memories give in time.
 topology_decl ::= "Topology" identifier "{" ( topology_field ","? )* "}"
 topology_field ::=
     | "memory" ":" memory_space
     | "visible" ":" "[" ( memory_space ","? )* "]"
     | "arch" ":" identifier
     | "transfer" memory_space "->" memory_space ( ":" edge_cost )? transfer_marker*
-transfer_marker ::= "relaxed" | "sync" | "copy_engine"
+transfer_marker ::= "relaxed" | "sync" | "copy_engine" | "latency" ":" latency_literal
+latency_literal ::= number ( "ns" | "us" | "ms" )
 edge_cost ::= number | rate_literal | "shared"  // a unitless relative cost, a link bandwidth,
                                                 // or a memory that both sides address
 

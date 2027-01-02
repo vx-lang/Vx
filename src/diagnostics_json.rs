@@ -55,7 +55,8 @@ use crate::report::{FnProgramGraph, GraphNode, ResidentSet, SpawnRegionTraffic, 
 ///                                       // unitless, size-independent, and 1 for an edge that
 ///                                       // declares no cost. Harvest `derived_cost` instead.
 ///       "bytes": 16384,                 // what moved; null for a dynamic shape
-///       "derived_cost": 128,            // bandwidth roofline, null when not computable
+///       "derived_cost": 128,            // bandwidth roofline plus the `latency:` of the edge;
+///                                       // null when not computable
 ///       "derived_unit": "cyc",          // "cyc" | "ps"; null iff derived_cost is null
 ///       "cost_source": "containment",   // "link_rate" | "containment" | "shared"; null iff no cost
 ///       "composition": "sum",           // "sum" | "bottleneck"; null for a link-rate hop

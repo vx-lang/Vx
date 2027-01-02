@@ -1,0 +1,24 @@
+//===- transfer_latency_needs_a_bandwidth_in_seconds.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `latency:` is a time, so it cannot be added to a bandwidth in bytes per cycle. The error points
+// at the `latency:`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Error at {{.*}}.vx:[[# @LINE + 7]]:77: `latency:` is in time units and cannot be added to a `B/cyc` rate
+
+Memory CPU_DRAM {}
+Memory HBM {
+  capacity: 1 GiB, scope: device
+}
+Topology Gpu {
+  memory: Memory::HBM, transfer Memory::CPU_DRAM -> Memory::HBM : 128 B/cyc latency: 10 us
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -689,6 +689,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Fixed(7),
                 sync: true,
                 copy_engine: false,
+                latency_ps: None,
             }]
         );
     }
@@ -713,6 +714,7 @@ mod tests {
                 cost: crate::arch::EdgeCost::Derived,
                 sync: false,
                 copy_engine: true,
+                latency_ps: None,
             }]
         );
     }
@@ -758,6 +760,81 @@ mod tests {
         // `shared`: both sides address one memory, so the hop copies nothing.
         let e = edges("Topology T { memory: Memory::GPU_HBM, transfer Memory::GPU_HBM -> Memory::CPU_DRAM : shared }");
         assert_eq!(e[0].cost, EdgeCost::Shared);
+    }
+
+    /// The latency in picoseconds of each edge from `transfer Memory::CPU_DRAM -> Memory::GPU_HBM`
+    /// plus `rest`, or the error.
+    fn latencies(rest: &str) -> Result<Vec<Option<u64>>, String> {
+        let src = format!(
+            "Topology T {{ memory: Memory::GPU_HBM, \
+             transfer Memory::CPU_DRAM -> Memory::GPU_HBM {rest} }}"
+        );
+        let mut lexer = Lexer::new(&src);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(&tokens, &src);
+        parser
+            .parse_topology_decl()
+            .map(|t| {
+                t.descriptor
+                    .transfers
+                    .iter()
+                    .map(|e| e.latency_ps)
+                    .collect()
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn a_transfer_edge_can_have_a_latency() {
+        for (rest, latency) in [
+            (": 64 GB/s", None),
+            (": 64 GB/s latency: 10 us", Some(10_000_000)),
+            (": shared latency: 5 us", Some(5_000_000)),
+            ("latency: 20 ns", Some(20_000)),
+            ("latency: 0 ns", Some(0)),
+            // The markers come in any order.
+            (
+                ": 64 GB/s relaxed latency: 1.5 us copy_engine",
+                Some(1_500_000),
+            ),
+            (
+                ": 64 GB/s latency: 2 ms copy_engine relaxed",
+                Some(2_000_000_000),
+            ),
+        ] {
+            assert_eq!(latencies(rest), Ok(vec![latency]), "{rest}");
+        }
+        // The latency belongs to its own edge only.
+        assert_eq!(
+            latencies("latency: 1 ns, transfer Memory::GPU_HBM -> Memory::CPU_DRAM : shared"),
+            Ok(vec![Some(1_000), None])
+        );
+    }
+
+    #[test]
+    fn a_wrong_latency_is_an_error_that_says_why() {
+        for (rest, why) in [
+            ("latency: 1 ns latency: 2 ns", "duplicate `latency:`"),
+            ("latency 1 ns", "Expected ':' after 'latency'"),
+            ("latency: 1", "needs a time unit (ns/us/ms)"),
+            ("latency: 1 ps", "needs a time unit (ns/us/ms)"),
+            ("latency: 1 s", "needs a time unit (ns/us/ms)"),
+            ("latency: 1 US", "needs a time unit (ns/us/ms)"),
+            ("latency: 0.0001 ns", "not a whole number of picoseconds"),
+            (
+                "latency: 99999999999 ms",
+                "too large to represent in picoseconds",
+            ),
+            (": 300 latency: 1 ns", "not a unitless cost"),
+            (
+                ": 128 B/cyc latency: 1 ns",
+                "cannot be added to a `B/cyc` rate",
+            ),
+            (": 64 GB/s, latency: 1 ns", "before the comma"),
+        ] {
+            let error = latencies(rest).unwrap_err();
+            assert!(error.contains(why), "{rest}: {error}");
+        }
     }
 
     #[test]

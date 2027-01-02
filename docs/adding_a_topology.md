@@ -149,8 +149,22 @@ consistency grade (`relaxed` or `sync`, default `sync`), and an optional `copy_e
 legal in a lowering for that edge. Omitting the cost declares that the move is possible and leaves
 the number to be derived from the endpoints.
 
+A `transfer` clause can also declare a `latency:`, in `ns`, `us` or `ms`:
+
+```vx
+Topology Card {
+  memory: Memory::CARD_RAM,
+  transfer Memory::CPU_DRAM -> Memory::CARD_RAM : 25 GB/s latency: 10 us
+}
+```
+
+It is the fixed time that a transfer takes before the first byte arrives, and the default is 0. The
+reported cost of each transfer over the edge includes it. A `latency:` needs a cost in time, so it
+cannot follow a unitless cost or a `B/cyc` bandwidth. An edge from a memory to itself ignores it.
+The compiler still chooses a route by bandwidth alone, so a latency does not change the route.
+
 The cost `: shared` says that both sides address the same memory, as on a Mac with unified memory.
-The hop copies no bytes, so the cost model gives it a cost of 0 and the JSON report says
+The hop copies no bytes, so its cost is its `latency:`, or 0 without one. The JSON report says
 `"cost_source": "shared"`.
 
 A transfer of a `&` tensor parameter over a shared edge is still a copy for the type system. But
@@ -183,6 +197,7 @@ These are the errors a first attempt actually hits, in the order you are likely 
 | `E6016` | A topology named after a built-in tries to override fields the compiler hardcodes (like `arch:` or transfer edges), or two declared names collide on a dispatch id. |
 | `E6003` | A value is read on a device whose `visible:` list does not include the space it lives in. |
 | `E6009` | A tensor does not fit the declared `capacity`. This one is the point of the exercise. |
+| `E6047` | An edge with a `latency:` has no cost of its own, and the `bandwidth:` of its memories gives no cost, or a cost in cycles. |
 | `W1026` | The topology's memory has no transfer edge from the host, so nothing can reach it. |
 | `E6037` | A type places a tensor in the memory, and the memory has no `scope:`. |
 | `E6025` | A use names a device that the topology does not have, such as `X[2]` with `count: 2`, or a bare `X` with more than one device. Or it names the memory of a topology with more than one device, which does not say which device: write `Topology::X[i]`. |
