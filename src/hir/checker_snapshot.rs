@@ -405,7 +405,6 @@ pub(crate) struct CheckerSnapshot {
         crate::syntax::Span,
         crate::syntax::LocalId,
     )>,
-    proof_cache: Option<super::stmt::ProofCache>,
     declared_mut_vars: ListSnapshot<(
         crate::symbol::Symbol,
         crate::syntax::Span,
@@ -523,7 +522,8 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target,
             used_vars,
             declared_vars,
-            proof_cache,
+            // The proof cache stays with the checker. `restore` marks its types to check again.
+            proof_cache: _,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -619,7 +619,6 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target: current_assignment_target.clone(),
             used_vars: used_vars.snapshot(before.map(|b| &b.used_vars)),
             declared_vars: ListSnapshot::capture(declared_vars, before.map(|b| &b.declared_vars)),
-            proof_cache: proof_cache.clone(),
             declared_mut_vars: ListSnapshot::capture(
                 declared_mut_vars,
                 before.map(|b| &b.declared_mut_vars),
@@ -707,7 +706,6 @@ impl<'a> TypeChecker<'a> {
             current_assignment_target,
             used_vars,
             declared_vars,
-            proof_cache,
             declared_mut_vars,
             literal_typed_lets,
             string_literal_lets,
@@ -788,7 +786,6 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = current_assignment_target;
         self.used_vars.restore(used_vars);
         declared_vars.restore(&mut self.declared_vars);
-        self.proof_cache = proof_cache;
         declared_mut_vars.restore(&mut self.declared_mut_vars);
         self.literal_typed_lets = literal_typed_lets;
         self.string_literal_lets = string_literal_lets;
@@ -821,6 +818,11 @@ impl<'a> TypeChecker<'a> {
         self.block_register_tiles = block_register_tiles;
         self.across_register_indices = across_register_indices;
         self.seam.solver = solver;
+        // The scopes, the parameters and the old values may differ from those that the proof
+        // cache read.
+        if let Some(cache) = &mut self.proof_cache {
+            cache.mark_all_types_dirty();
+        }
     }
 }
 

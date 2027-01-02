@@ -33,27 +33,63 @@ enum Kind {
 pub(super) struct BitFacts {
     /// The sort of each name: `None` for a condition, or its integer type.
     names: BTreeMap<String, Option<ElementType>>,
+    /// Each name of `names`, in the order the facts added it, so that a rollback can remove it.
+    added_names: Vec<String>,
     assertions: Vec<String>,
     /// How many names of unknown values the facts have.
     undefined: usize,
 }
 
+/// The size of a `BitFacts` at one moment. `BitFacts::rollback` goes back to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BitCheckpoint {
+    assertions_len: usize,
+    added_names_len: usize,
+    undefined: usize,
+}
+
 impl BitFacts {
-    /// Adds the bit-vector form of the condition `e`, or says why it has none.
-    pub(super) fn add(&mut self, e: &Expr, type_of: IntTypeOf) -> Result<(), String> {
-        let mut lower = Lower {
-            names: self.names.clone(),
+    pub(super) fn checkpoint(&self) -> BitCheckpoint {
+        BitCheckpoint {
+            assertions_len: self.assertions.len(),
+            added_names_len: self.added_names.len(),
             undefined: self.undefined,
-            type_of,
-        };
-        let (text, kind) = lower.term(e, None, true)?;
-        if kind != Kind::Bool {
-            return Err("a number where a condition is expected".to_string());
         }
-        self.names = lower.names;
-        self.undefined = lower.undefined;
-        self.assertions.push(text);
-        Ok(())
+    }
+
+    /// Removes each assertion and name added after `cp`.
+    pub(super) fn rollback(&mut self, cp: BitCheckpoint) {
+        assert!(
+            cp.assertions_len <= self.assertions.len()
+                && cp.added_names_len <= self.added_names.len(),
+            "a rollback of the bit-vector facts to a later checkpoint"
+        );
+        self.assertions.truncate(cp.assertions_len);
+        for name in self.added_names.drain(cp.added_names_len..) {
+            self.names.remove(&name);
+        }
+        self.undefined = cp.undefined;
+    }
+
+    /// Adds the bit-vector form of the condition `e`, or says why it has none. The facts do not
+    /// change when `e` has no bit-vector form.
+    pub(super) fn add(&mut self, e: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        let cp = self.checkpoint();
+        let lowered = Lower {
+            facts: self,
+            type_of,
+        }
+        .term(e, None, true);
+        let why = match lowered {
+            Ok((text, Kind::Bool)) => {
+                self.assertions.push(text);
+                return Ok(());
+            }
+            Ok(_) => "a number where a condition is expected".to_string(),
+            Err(why) => why,
+        };
+        self.rollback(cp);
+        Err(why)
     }
 
     /// The declarations and the assertions of the query, with the numbered names numbered again,
@@ -129,10 +165,10 @@ fn place_name(e: &Expr) -> Option<String> {
     }
 }
 
-/// One lowering of a condition. It changes the facts only when the whole condition lowers.
+/// One lowering of a condition. It adds names to the facts as it goes. `BitFacts::add` removes
+/// them again when the whole condition does not lower.
 struct Lower<'a> {
-    names: BTreeMap<String, Option<ElementType>>,
-    undefined: usize,
+    facts: &'a mut BitFacts,
     type_of: IntTypeOf<'a>,
 }
 
@@ -143,10 +179,12 @@ impl Lower<'_> {
             Kind::Bool => None,
             Kind::Int(ty) => Some(ty),
         };
-        match self.names.get(&name) {
+        match self.facts.names.get(&name) {
             Some(old) if *old != sort => Err(format!("`{name}`, which has two types")),
-            _ => {
-                self.names.insert(name.clone(), sort);
+            Some(_) => Ok(name),
+            None => {
+                self.facts.names.insert(name.clone(), sort);
+                self.facts.added_names.push(name.clone());
                 Ok(name)
             }
         }
@@ -155,8 +193,8 @@ impl Lower<'_> {
     /// A new name for a value that this prover does not model. The value comes from an operation
     /// that stops the program, or from a shift by the width or more. It has no facts.
     fn undefined(&mut self, ty: &ElementType) -> Result<String, String> {
-        let name = format!("|bits.undefined.{}|", self.undefined);
-        self.undefined += 1;
+        let name = format!("|bits.undefined.{}|", self.facts.undefined);
+        self.facts.undefined += 1;
         self.name(name, Kind::Int(ty.clone()))
     }
 
@@ -185,6 +223,13 @@ impl Lower<'_> {
                         .or(expected)
                         .filter(is_integer)
                         .ok_or("a number whose integer type is not known")?;
+                let w = width(&ty);
+                if w <= 128 {
+                    if let Ok(v) = n.value.parse::<u128>() {
+                        let bits = if w == 128 { v } else { v & ((1u128 << w) - 1) };
+                        return Ok((format!("(_ bv{bits} {w})"), Kind::Int(ty)));
+                    }
+                }
                 let value: BigInt = n.value.parse().map_err(|_| "a float number".to_string())?;
                 Ok((constant(&value, &ty), Kind::Int(ty)))
             }
@@ -400,5 +445,127 @@ mod tests {
         assert_eq!(cast_fact(U8, I32), "(= ((_ zero_extend 24) |x|) |y|)");
         assert_eq!(cast_fact(I32, U8), "(= ((_ extract 7 0) |x|) |y|)");
         assert_eq!(cast_fact(I32, U32), "(= |x| |y|)");
+    }
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    fn binary(lhs: Expr, op: BinaryOp, rhs: Expr) -> Expr {
+        Expr::BinaryOp(BinaryOpExpr::new(
+            Box::new(lhs),
+            op,
+            Box::new(rhs),
+            Span::default(),
+        ))
+    }
+
+    fn compare(lhs: Expr, op: RelationalOp, rhs: Expr) -> Expr {
+        Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(lhs),
+            op,
+            Box::new(rhs),
+            Span::default(),
+        ))
+    }
+
+    fn i32_names(e: &Expr) -> Option<(ElementType, bool)> {
+        match e {
+            Expr::Identifier(_) => Some((ElementType::I32, true)),
+            _ => None,
+        }
+    }
+
+    /// Everything a `BitFacts` holds, to compare two of them.
+    fn state(facts: &BitFacts) -> (String, Vec<String>, usize) {
+        (facts.body(), facts.added_names.clone(), facts.undefined)
+    }
+
+    /// A condition that fails to lower after it names `a` and `b` and makes an unknown value
+    /// leaves the facts as they were.
+    #[test]
+    fn a_condition_with_no_bit_vector_form_changes_no_fact() {
+        let mut facts = BitFacts::default();
+        let shift = binary(name("x"), BinaryOp::Shl, name("y"));
+        facts
+            .add(&compare(shift, RelationalOp::Gt, name("z")), &i32_names)
+            .expect("a shift has a bit-vector form");
+        let before = state(&facts);
+
+        // `a << b` names `a` and `b` and makes an unknown value. Then `/` has no bit-vector form.
+        let shift = binary(name("a"), BinaryOp::Shl, name("b"));
+        let failing = binary(shift, BinaryOp::Div, name("c"));
+        let fact = compare(failing, RelationalOp::Eq, name("d"));
+        assert!(facts.add(&fact, &i32_names).is_err());
+        assert_eq!(state(&facts), before, "after a condition with no form");
+
+        // A number where a condition is expected also has no form.
+        let number = binary(name("e"), BinaryOp::BitOr, name("f"));
+        assert!(facts.add(&number, &i32_names).is_err());
+        assert_eq!(state(&facts), before, "after a number as a condition");
+    }
+
+    /// A rollback to a checkpoint gives back each name, assertion and count of unknown values.
+    #[test]
+    fn a_rollback_gives_back_the_facts_of_its_checkpoint() {
+        let mut facts = BitFacts::default();
+        let fact = |a: &str, b: &str, c: &str| {
+            let shift = binary(name(a), BinaryOp::Shl, name(b));
+            compare(shift, RelationalOp::Lt, name(c))
+        };
+        facts.add(&fact("x", "y", "z"), &i32_names).unwrap();
+        let cp = facts.checkpoint();
+        let before = state(&facts);
+
+        // A name the facts had before the checkpoint stays after the rollback.
+        facts.add(&fact("x", "p", "q"), &i32_names).unwrap();
+        facts.add(&fact("r", "y", "s"), &i32_names).unwrap();
+        assert_ne!(state(&facts), before);
+        facts.rollback(cp);
+        assert_eq!(state(&facts), before);
+        assert_eq!(facts.checkpoint(), cp);
+        assert!(facts.names.contains_key("|x|") && !facts.names.contains_key("|p|"));
+    }
+
+    /// Small and wide integer literals produce the same bit-vector constants as two's complement.
+    #[test]
+    fn numeric_literals_lower_to_two_complement_bit_vectors() {
+        let mut facts = BitFacts::default();
+        let num = |value: &str, ty: ElementType| {
+            Expr::Number(NumberExpr::new(value.into(), Some(ty), Span::default()))
+        };
+        let u8_eq = compare(name("x"), RelationalOp::Eq, num("257", ElementType::U8));
+        let type_of = |e: &Expr| match e {
+            Expr::Identifier(id) if id.name.as_ref() == "x" => Some((ElementType::U8, true)),
+            Expr::Identifier(id) if id.name.as_ref() == "y" => Some((ElementType::U128, true)),
+            Expr::Identifier(id) if id.name.as_ref() == "z" => Some((ElementType::U256, true)),
+            _ => None,
+        };
+        facts.add(&u8_eq, &type_of).unwrap();
+        assert_eq!(facts.assertions.last().unwrap(), "(= |x| (_ bv1 8))");
+
+        let u128_max = u128::MAX.to_string();
+        let u128_eq = compare(
+            name("y"),
+            RelationalOp::Eq,
+            num(&u128_max, ElementType::U128),
+        );
+        facts.add(&u128_eq, &type_of).unwrap();
+        assert_eq!(
+            facts.assertions.last().unwrap().as_str(),
+            format!("(= |y| (_ bv{u128_max} 128))")
+        );
+
+        let u256_big = "340282366920938463463374607431768211456"; // 2^128
+        let u256_eq = compare(
+            name("z"),
+            RelationalOp::Eq,
+            num(u256_big, ElementType::U256),
+        );
+        facts.add(&u256_eq, &type_of).unwrap();
+        assert_eq!(
+            facts.assertions.last().unwrap().as_str(),
+            format!("(= |z| (_ bv{u256_big} 256))")
+        );
     }
 }
