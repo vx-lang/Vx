@@ -1,0 +1,29 @@
+//===- an_elements_attribute_is_needed_to_index_a_container.vx ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A struct with a `data` pointer is not a container unless it names its elements.
+struct Cursor {
+  data : *mut i32,
+  len : i32,
+}
+
+impl Cursor {
+  fn get(self : &Cursor, i : i32) -> i32 {
+    return i;
+  }
+}
+
+fn read(c : &Cursor, i : i32) -> i32 {
+  // CHECK: Error[E3004] at {{.*}}an_elements_attribute_is_needed_to_index_a_container.vx:[[@LINE+1]]:11: Cannot index a value of type Cursor
+  return c[i];
+}
+
+fn main() -> i32 {
+  return 0;
+}
