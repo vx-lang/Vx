@@ -986,6 +986,16 @@ impl<'r> Lowerer<'r> {
         )
     }
 
+    /// After a `return` in a block, the block's last value never runs, but it cannot follow the
+    /// `return` in the same block. It goes in a new block that no branch goes to, as the code
+    /// after an `if` whose branches all return does.
+    fn start_unreachable_block(&mut self) {
+        if self.block_terminated() {
+            let b = self.new_block();
+            self.emit_effect(Opcode::BlockStart, Register(0), Register(0), b as u64);
+        }
+    }
+
     /// Whether a `return` (`loop_exit` false), or a `break` or `continue` of the innermost
     /// loop (true), here leaves a `tasks` block.
     fn leaving_tasks(&self, loop_exit: bool) -> bool {
@@ -2382,6 +2392,7 @@ impl<'r> Lowerer<'r> {
                 }
                 match u.ret.as_deref() {
                     Some(e) => {
+                        me.start_unreachable_block();
                         let v = me.lower_block_value(e)?;
                         me.run_queued_drops()?;
                         Ok(v)
@@ -4306,6 +4317,10 @@ impl<'r> Lowerer<'r> {
     fn lower_statements_into_slot(&mut self, stmts: &[Statement], slot: Register) -> Lowered<()> {
         let n = stmts.len();
         for (i, s) in stmts.iter().enumerate() {
+            // After a `return` in the branch, its last value never runs, and no value is stored.
+            if i + 1 == n && self.block_terminated() {
+                return Ok(());
+            }
             if i + 1 == n {
                 if let Statement::ExprStmt(es) = s {
                     if !es.has_semi {
