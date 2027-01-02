@@ -181,7 +181,7 @@ forge 24-byte-nonce messages under the same key.
 | --- | --- | --- |
 | `ED25519_SEED_BYTES` | `pub const ED25519_SEED_BYTES : i32 = 32` | Private key seed length in bytes |
 | `ED25519_PUBLIC_KEY_BYTES` | `pub const ED25519_PUBLIC_KEY_BYTES : i32 = 32` | Public key length in bytes |
-| `ED25519_PRIVATE_KEY_BYTES` | `pub const ED25519_PRIVATE_KEY_BYTES : i32 = 64` | Seed followed by the public key, as Go and libsodium store it |
+| `ED25519_PRIVATE_KEY_BYTES` | `pub const ED25519_PRIVATE_KEY_BYTES : i32 = 64` | Seed followed by the public key |
 | `ED25519_SIGNATURE_BYTES` | `pub const ED25519_SIGNATURE_BYTES : i32 = 64` | Signature length in bytes |
 | `ED25519_MAX_CONTEXT_BYTES` | `pub const ED25519_MAX_CONTEXT_BYTES : i32 = 255` | Longest Ed25519ctx or Ed25519ph context |
 | `ED25519PH_HASH_BYTES` | `pub const ED25519PH_HASH_BYTES : i32 = 64` | Length of the SHA-512 hash that Ed25519ph signs |
@@ -190,11 +190,11 @@ forge 24-byte-nonce messages under the same key.
 | `Ed25519PrivateKey::from_bytes` | `pub fn from_bytes(key : &Slice<Secret<u8>>) -> Result<Ed25519PrivateKey, Ed25519Error>` | Private key from 64 bytes. Gives `PrivateKeyMismatch` when the public half does not match the seed |
 | `Ed25519PrivateKey::seed`, `to_bytes`, `public_key` | `pub fn public_key(self : &Ed25519PrivateKey) -> Vec<u8>` | The seed and the 64-byte form as `SecretBytes`, and the public key |
 | `ed25519_sign` | `pub fn ed25519_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>) -> Vec<u8>` | 64-byte Ed25519 signature of `msg` |
-| `ed25519_verify` | `pub fn ed25519_verify(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>) -> Result<void, Ed25519Error>` | Checks a signature with Go's rules |
+| `ed25519_verify` | `pub fn ed25519_verify(public_key : &Slice<u8>, msg : &Slice<u8>, sig : &Slice<u8>) -> Result<void, Ed25519Error>` | Checks a signature with the rules below |
 | `ed25519ctx_sign`, `ed25519ctx_verify` | `pub fn ed25519ctx_sign(key : &Ed25519PrivateKey, msg : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error>` | Ed25519ctx with a context of 0 to 255 bytes |
 | `ed25519ph_sign`, `ed25519ph_verify` | `pub fn ed25519ph_sign(key : &Ed25519PrivateKey, hash : &Slice<u8>, context : &Slice<u8>) -> Result<Vec<u8>, Ed25519Error>` | Ed25519ph of a 64-byte SHA-512 hash, with a context of 0 to 255 bytes |
 
-Verification follows Go's `crypto/ed25519`: it checks `[S]B = R + [k]A` without the cofactor,
+Verification checks `[S]B = R + [k]A` without the cofactor. It
 refuses an `S` of L or more and an `R` that is not in canonical form, and accepts a public key whose
 encoding is not canonical. `k` is the hash of the signature and key bytes as given. Two
 implementations that differ on these rules accept different signatures, and the edge-case vectors
