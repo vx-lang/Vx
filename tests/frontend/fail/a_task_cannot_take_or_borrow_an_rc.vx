@@ -1,0 +1,42 @@
+//===- a_task_cannot_take_or_borrow_an_rc.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// An `Rc` shares a value inside one task. It holds a raw pointer, so the compiler derives neither
+// `Send` nor `Sync` for it. A task cannot take an `Rc`, and it cannot borrow one.
+
+import std::rc;
+
+fn hold(_r : Rc<i64>) -> void {
+}
+
+fn move_an_rc_into_a_task() -> void {
+  let r = Rc<i64>::new(1);
+  tasks {
+    // CHECK: Error[E3055] at {{.*}}a_task_cannot_take_or_borrow_an_rc.vx:[[@LINE+1]]:5: the task moves 'r' into itself, so its type 'Rc<i64>' must be `Send`: field 'count' of 'Rc<i64>' has type '*mut SharedCell<i64>', and '*mut SharedCell<i64>' is a raw pointer, which is not `Send`
+    spawn {
+      hold(r);
+    };
+  };
+}
+
+fn borrow_an_rc_in_a_task() -> void {
+  let r = Rc<i64>::new(1);
+  tasks {
+    // CHECK: Error[E3055] at {{.*}}a_task_cannot_take_or_borrow_an_rc.vx:[[@LINE+1]]:5: the task reads 'r', which the code around the task can read at the same time, so its type 'Rc<i64>' must be `Sync`: field 'count' of 'Rc<i64>' has type '*mut SharedCell<i64>', and '*mut SharedCell<i64>' is a raw pointer, which is not `Sync`
+    spawn {
+      let _n = *r.get();
+    };
+  };
+}
+
+fn main() -> i32 {
+  move_an_rc_into_a_task();
+  borrow_an_rc_in_a_task();
+  return 0;
+}
