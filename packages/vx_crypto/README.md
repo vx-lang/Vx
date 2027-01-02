@@ -422,13 +422,13 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `blake2b.vx`, `blake2s.vx` | RFC 7693 (Appendices A, B, and E), every BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs vector of the BLAKE2 reference KAT files (512 of each, keyed and unkeyed), `golang.org/x/crypto` (`hashes`, `hashes128`, `hashes2X`, the unknown-length XOF vectors, and `TestSelfTest`), 132 extra vectors from Python's `hashlib`, and 4 long BLAKE2X vectors past 256 pieces; each message in one call, in pieces, and through `update_secret` | `vx_crypto_blake2.vx` |
 | `blake2s.vx` (past 4 GiB) | 2 Python `hashlib.blake2s` vectors at 2^32 bytes (carry in `finish`) and 2^32 + 65 bytes (keyed, carry in `update` and `update_secret`) | `vx_crypto_blake2s_past_4_gib.vx` |
 | `blake2b.vx`, `blake2s.vx` | LLVM IR check that `Blake2b::drop`, `Blake2b::finish`, `Blake2s::drop`, and `Blake2s::finish` wipe `h` and `buf`, and `Blake2Xb::drop` and `Blake2Xs::drop` wipe `root` and `out_buf` | `vx_crypto_blake2_wipes_its_state.vx` |
-| `field25519.vx` | Go's `field` tests, every operation against Python integers on random and edge values, limbs at fiat-crypto's tight and loose bounds, and `sqrt_ratio` against the ristretto draft and by its properties | `vx_crypto_field25519.vx` |
-| `scalar25519.vx` | Go's scalar tests, Go's clamping and NAF vectors, and Python integers near 0, L, 2^252, 2^253, and 2^256 | `vx_crypto_scalar25519.vx` |
+| `field25519.vx` | Every operation against Python integers on SHAKE-256 and edge values (0, 1, p, and values up to 2^255 - 1), limbs at fiat-crypto's tight and loose bounds, each bit of `fe_equal`, and `fe_sqrt_ratio` against the ristretto draft (Appendix A.4) and Python | `vx_crypto_field25519.vx` |
+| `scalar25519.vx` | Python integers on SHAKE-256 and edge values near 0, L, 2^252, 2^253, and 2^256, inputs that need both final Barrett subtractions, every clamped bit, and the digit rules of radix-16 and of the NAF for w from 2 to 8 | `vx_crypto_scalar25519.vx` |
 | `scalar25519.vx` | LLVM IR check that `Scalar::drop` and the scalar arithmetic wipe their buffers | `vx_crypto_scalar25519_wipes_its_state.vx` |
 | `field25519.vx`, `scalar25519.vx` | Each check of a bad input stops the program with its own message | `vx_crypto_curve25519_parts_stop_on_bad_input.vx` |
-| `edwards25519.vx` | Go's edwards25519 tests (with the dalek vectors), torsion points, the low-order encodings of C2SP CCTV, and scalars up to 2^255 - 1, against Python | `vx_crypto_edwards25519.vx` |
+| `edwards25519.vx` | Python integers on SHAKE-256 points and scalars, every non-canonical encoding, the 8 points of small order, mixed-order points, and [k]P against k additions | `vx_crypto_edwards25519.vx` |
 | `edwards25519.vx` | LLVM IR check that the constant-time multiply calls no `declassify` and wipes its digits | `vx_crypto_edwards25519_stays_constant_time.vx` |
-| `ed25519.vx` | RFC 8032 (7.1 to 7.3), Go's `crypto/ed25519` tests and its 128 golden signatures, Wycheproof (210 cases), Go's 768 and C2SP's 914 edge-case vectors, contexts of 128 and 255 bytes, edge cases under ctx and ph, and each exact error | `vx_crypto_ed25519.vx` |
+| `ed25519.vx` | RFC 8032 (7.1 to 7.3), Wycheproof (210 cases), 128 pure, 28 ctx, and 28 ph signatures of this project (OpenSSL checks the pure ones), 888 edge cases of this project (small-order, mixed-order, and non-canonical A and R, S around L, cases that only the cofactored check accepts), contexts up to 255 bytes, one-byte changes, and each exact error | `vx_crypto_ed25519.vx` |
 | `ed25519.vx` | LLVM IR check that the private key and signing wipe their secrets | `vx_crypto_ed25519_wipes_its_state.vx` |
 | `field25519.vx`, `scalar25519.vx`, `edwards25519.vx`, `ed25519.vx` | The number of `declassify` calls that `vxc --audit` lists in each module: 0, 1, 1, and 6 | `vx_crypto_ed25519_declassify_count.vx` |
 | `scrypt.vx` (1 GiB limits) | 2 OpenSSL-generated 1 GiB limit vectors (`log_n = 1, r = 1, p = 2^23` and `log_n = 1, r = 2^22, p = 1`) | `vx_crypto_scrypt_at_its_memory_limit.vx` |
@@ -540,7 +540,7 @@ python3 -I packages/vx_crypto/tests/vectors/blake2.py --limits > packages/vx_cry
 python3 -I packages/vx_crypto/tests/vectors/field25519.py > packages/vx_crypto/tests/vectors/field25519.txt
 python3 -I packages/vx_crypto/tests/vectors/scalar25519.py > packages/vx_crypto/tests/vectors/scalar25519.txt
 python3 -I packages/vx_crypto/tests/vectors/edwards25519.py > packages/vx_crypto/tests/vectors/edwards25519.txt
-python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
+python3 -I packages/vx_crypto/tests/vectors/ed25519.py --inputs /path/to/inputs > packages/vx_crypto/tests/vectors/ed25519.txt
 ```
 
 `chacha20.py`, `poly1305.py`, `aead.py`, `hmac.py`, `hkdf.py` and `scrypt.py` need the Python
