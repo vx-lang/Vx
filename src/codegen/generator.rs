@@ -2127,10 +2127,16 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Attribute::unit(self.context),
             ));
         }
-        // That pass gives a function with `vx.private` internal linkage.
+        // That pass gives a function with `vx.private` or `vx.object_local` internal linkage.
         if is_file_private(func) {
             func_attributes.push((
                 melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
+        if is_object_local(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.object_local"),
                 melior::ir::Attribute::unit(self.context),
             ));
         }
@@ -4363,6 +4369,18 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
 /// object file can link to it. `main` has no level, and C can call an `extern fn`.
 pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
     func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
+}
+
+/// Whether `func` is a function of `core` or `std` that other files can call. Each object has
+/// its own copy of it, so the object keeps the symbol to itself: two objects that use it do not
+/// clash, and a C function can have its name.
+pub(crate) fn is_object_local(func: &syntax::Function) -> bool {
+    func.package
+        .as_ref()
+        .is_some_and(|p| matches!(p.as_ref(), "core" | "std"))
+        && !is_file_private(func)
         && !func.exported
         && func.name.as_ref() != "main"
 }

@@ -27,7 +27,7 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: env VX_TASK_RUNTIME=shared VX_TASK_WORKERS=1 vxc %s 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 //
-// WRAP-LABEL: llvm.func hidden @smaller_first.from_foreign(
+// WRAP-LABEL: llvm.func internal @smaller_first.from_foreign(
 // WRAP-NEXT: llvm.call @vx_callback_enter()
 // WRAP-NEXT: llvm.call @smaller_first(
 // WRAP-NEXT: llvm.call @vx_callback_exit()
@@ -37,7 +37,7 @@
 // MAIN-NOT: from_foreign
 // MAIN: llvm.call @smaller_first(
 //
-// TASK-LABEL: llvm.func hidden @vx_task_0(
+// TASK-LABEL: llvm.func internal @vx_task_0(
 // TASK: llvm.mlir.addressof @smaller_first.from_foreign :
 //
 // OUT: {{^}}direct -1{{$}}

@@ -498,6 +498,10 @@ message, `%`, `\` and each control character are `%` and two hex digits, so a ne
   no other object file can call it.
   The executable does not export it, so a program's `fn write` does not replace
   libc's `write` for the runtime library.
+- A function of `core` or `std` has internal linkage too, and so does a function that the
+  compiler makes, such as the body of a task or the function of an `mlir!` block. Each object
+  has its own copy of them. So two objects that use the same ones link into one program, and a
+  C function can have the name of one of them, such as `alloc`.
 - An `extern fn` keeps its name and is exported, so a shared library built from
   the program gives it to C. Only a top-level function that is not generic can be
   `extern`. An `extern fn write` replaces libc's `write`, as any exported C
