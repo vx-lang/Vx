@@ -22,7 +22,7 @@
 // CHECK: "path": ["HBM", "L2"]{{.*}}"derived_cost": 32000, "derived_unit": "ps", "cost_source": "containment"
 // CHECK: "path": ["HBM", "CPU_DRAM"]{{.*}}"derived_cost": 5000000, "derived_unit": "ps", "cost_source": "shared"
 //
-// The generated code gives the same costs.
+// The code from `--legacy-codegen` gives the same costs.
 // RUN: vxc %s --action emit-mlir --legacy-codegen 2>/dev/null | FileCheck %s --check-prefix=CODE
 // CODE: vx.transfer{{.*}}cost = 10062500
 // CODE: vx.transfer{{.*}}cost = 28000
