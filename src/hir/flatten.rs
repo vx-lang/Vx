@@ -956,6 +956,16 @@ impl<'r> Lowerer<'r> {
         self.emit_alloca(ty)
     }
 
+    /// Whether the slot `reg` of type `ty` is an `!llvm.ptr`. The slot of a number or a vector is
+    /// a `memref` unless `emit_slot_with_address` made it.
+    fn slot_is_an_address(&self, reg: Register, ty: &LoweredTy) -> bool {
+        if !matches!(ty, LoweredTy::Scalar(_) | LoweredTy::Vector { .. }) {
+            return true;
+        }
+        let alloc = &self.code[reg.0 as usize];
+        alloc.opcode == Opcode::Alloca && alloc.imm == crate::bytecode::IMM_ADDRESS_TAKEN
+    }
+
     /// The slot of a local struct or enum starts its lifetime, before the first store into it.
     /// The checker writes where it ends (`DropStmt::ends_lifetime`).
     fn start_lifetime(&mut self, slot: &Val) {
@@ -4793,9 +4803,11 @@ impl<'r> Lowerer<'r> {
 
         // A loop over a variable advances that variable, so what it has not handed out is
         // still there for its drop after the loop. Any other iterator gets a slot of its own.
+        // A struct's slot is its address. A number's slot, such as that of an enum with no
+        // payloads, is an address only when something borrows the variable.
         let in_place = match &*f.iterable {
             Expr::Identifier(id) => match self.binding_of(id) {
-                Some(Binding::Slot { reg, .. }) => Some(*reg),
+                Some(Binding::Slot { reg, ty }) if self.slot_is_an_address(*reg, ty) => Some(*reg),
                 _ => None,
             },
             _ => None,
@@ -4807,12 +4819,16 @@ impl<'r> Lowerer<'r> {
             },
             None => {
                 let iter_val = self.lower_expr(&f.iterable)?;
-                if !matches!(iter_val.ty, LoweredTy::Aggregate(_)) {
-                    return Err(Decline::TypeNotModelled {
-                        what: "a for-loop iterator that is not an aggregate",
-                    });
-                }
-                let it_slot = self.emit_alloca(iter_val.ty.clone());
+                // The loop moves the iterator, so it can advance a copy of a number.
+                let it_slot = match iter_val.ty {
+                    LoweredTy::Aggregate(_) => self.emit_alloca(iter_val.ty.clone()),
+                    LoweredTy::Scalar(_) => self.emit_slot_with_address(iter_val.ty.clone(), true),
+                    _ => {
+                        return Err(Decline::TypeNotModelled {
+                            what: "a for-loop iterator that is not a struct, an enum or a number",
+                        })
+                    }
+                };
                 self.emit_effect(Opcode::Store, it_slot.reg, iter_val.reg, 0);
                 it_slot
             }

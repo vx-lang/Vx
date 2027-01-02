@@ -1,0 +1,97 @@
+//===- a_for_loop_over_an_enum_with_a_next_method.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `for x in c` calls `c.next()` until it gives `None`, also when `c` is an enum. Each case
+// counts down from a `Countdown` and prints the numbers that it gave, as one number. The
+// iterator is a variable with a type, a variable with no type, a temporary, a variable that
+// gets a new value in an `if`, and a parameter. `x` has the type `i32` of the `Option<i32>`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}with a type 321{{$}}
+// CHECK: {{^}}no type 21{{$}}
+// CHECK: {{^}}temporary 32{{$}}
+// CHECK: {{^}}new value 321{{$}}
+// CHECK: {{^}}parameter 21{{$}}
+
+import core::option;
+
+enum Countdown {
+  Three,
+  Two,
+  One,
+  Done,
+}
+
+impl Countdown {
+  fn next(self : &mut Countdown) -> Option<i32> {
+    match *self {
+      Countdown::Three() => {
+        *self = Countdown::Two();
+        return Option<i32>::Some(3);
+      }
+      Countdown::Two() => {
+        *self = Countdown::One();
+        return Option<i32>::Some(2);
+      }
+      Countdown::One() => {
+        *self = Countdown::Done();
+        return Option<i32>::Some(1);
+      }
+      Countdown::Done() => {
+        return Option<i32>::None();
+      }
+    }
+    return Option<i32>::None();
+  }
+}
+
+fn sum_of(c : Countdown) -> i32 {
+  let mut total : i32 = 0;
+  for x in c {
+    total = total * 10 + x;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  let a : Countdown = Countdown::Three();
+  let mut seen : i32 = 0;
+  for x in a {
+    seen = seen * 10 + x;
+  }
+  println!("with a type {}", seen);
+
+  let b = Countdown::Two();
+  seen = 0;
+  for x in b {
+    seen = seen * 10 + x;
+  }
+  println!("no type {}", seen);
+
+  seen = 0;
+  for x in Countdown::Three() {
+    if x == 1 {
+      break;
+    }
+    seen = seen * 10 + x;
+  }
+  println!("temporary {}", seen);
+
+  let mut c = Countdown::Done();
+  if seen > 0 {
+    c = Countdown::Three();
+  }
+  seen = 0;
+  for x in c {
+    seen = seen * 10 + x;
+  }
+  println!("new value {}", seen);
+
+  println!("parameter {}", sum_of(Countdown::Two()));
+  return 0;
+}
