@@ -2886,6 +2886,11 @@ impl<'c> MeliorGenerator<'c> {
                     ty => ty,
                 };
                 let mut lowered = self.lower_type(&ty)?;
+                // A `void` payload holds nothing, so it claims no slot, and building the variant
+                // puts nothing there.
+                if lowered == self.none_ty {
+                    continue;
+                }
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
                 // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
                 // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
@@ -2931,6 +2936,10 @@ impl<'c> MeliorGenerator<'c> {
                 types.insert((variant.clone(), position), *ty);
             }
             drop(payloads);
+            // Only `void` payloads here: an empty struct keeps the later positions where they are.
+            if slot == self.none_ty {
+                slot = melior::dialect::llvm::r#type::r#struct(self.context, &[], false);
+            }
             if mixed {
                 slot = self.enum_byte_slot(&by_variant)?;
             } else if scalars.len() > 1 && scalars.iter().any(|t| t.is_float()) {

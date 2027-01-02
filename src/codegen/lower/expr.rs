@@ -5947,6 +5947,10 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
                 block = next;
+                // A `void` value holds nothing, and its slot takes nothing.
+                if payload_val_ty == gen.none_ty {
+                    continue;
+                }
                 // A memref that goes in a slot for a descriptor is a tensor whose type the
                 // expression does not show, such as `unsafe { Distinct(t) }`.
                 let rank = rank.or_else(|| {
