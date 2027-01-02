@@ -12,8 +12,9 @@
 // value must live longer than the `tasks` block, for example a value sent through a channel.
 //
 // The clones share one block on the heap: the count of `Arc`s in bytes 0 to 7, the count of `Weak`
-// pointers in bytes 8 to 15, and the value from byte 16. The count of `Weak` pointers starts at 1,
-// because each `Arc` counts as one implicit `Weak` pointer. `weak_count` does not count it.
+// pointers in bytes 8 to 15, and the value from byte 16. The count of `Weak` pointers starts at 1
+// for one implicit `Weak` reference shared by all `Arc`s. The last `Arc` releases this reference,
+// and `weak_count` does not include it.
 //
 // A clone adds 1 to the count of `Arc`s with `Relaxed`, because the new `Arc` comes from one that
 // already holds the value. A drop takes 1 away with `Release`. The drop that takes the count to 0

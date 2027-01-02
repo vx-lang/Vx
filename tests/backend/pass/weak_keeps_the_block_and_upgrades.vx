@@ -9,8 +9,8 @@
 // It can upgrade to an `Arc` while an `Arc` exists. Moving the value out with `try_unwrap` or
 // `into_inner` also leaves the block alive for the `Weak` pointers.
 //
-// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
 // CHECK: {{^}}start 1 0{{$}}
 // CHECK: {{^}}weak 1 2 true{{$}}
 // CHECK: {{^}}upgraded 7 2 2{{$}}
@@ -19,6 +19,8 @@
 // CHECK: {{^}}dropped 7{{$}}
 // CHECK: {{^}}after arc 0{{$}}
 // CHECK: {{^}}late upgrade none{{$}}
+// CHECK: {{^}}late upgrade still none{{$}}
+// CHECK: {{^}}after failed upgrades 0{{$}}
 // CHECK: {{^}}unwrapped 8 0{{$}}
 // CHECK: {{^}}dropped 8{{$}}
 // CHECK: {{^}}unwrapped upgrade none{{$}}
@@ -70,6 +72,18 @@ fn main() -> i32 {
       println!("late upgrade none");
     }
   }
+
+  // A failed upgrade must leave the strong count at 0. A second attempt must also fail.
+  match w.upgrade() {
+    Option<Arc<Noisy>>::Some(_up) => {
+      println!("late upgrade after failure");
+      return 7;
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("late upgrade still none");
+    }
+  }
+  println!("after failed upgrades {}", w.strong_count());
   drop(w);
 
   let b = Arc<Noisy>::new(Noisy { id : 8 });
