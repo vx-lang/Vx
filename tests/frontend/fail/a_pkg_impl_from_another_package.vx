@@ -26,7 +26,9 @@
 // CHECK: Error[E5009] at {{.*}}main.vx:16:17: `Plan::eq` is a method of `pkg impl PartialEq for Plan`
 // CHECK: Error[E5009] at {{.*}}main.vx:18:14: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
 // CHECK: Error[E5009] at {{.*}}main.vx:19:12: `Option::clone` needs `Plan : Clone`, which `pkg impl Clone for Plan`
-// CHECK: 8 error(s) emitted
+// CHECK: Error[E5009] at {{.*}}main.vx:21:13: `Scale::scaled` needs `Plan : Show`, which `pkg impl Show for Plan`
+// CHECK: Error[E5009] at {{.*}}main.vx:22:11: `Scale::scaled` needs `Plan : Show`, which `pkg impl Show for Plan`
+// CHECK: 10 error(s) emitted
 //
 // OUT: {{^}}inside 16 3{{$}}
 
@@ -102,7 +104,20 @@ fn main() -> i32 {
   let o = Option<Plan>::Some(q);
   let _f = o.clone();
   let _g = Option::clone(&o);
-  return (a + b + c + d + e) as i32;
+  let s = Scale { n : 2 };
+  let f = s.scaled(&p);
+  let g = Scale::scaled(&s, &p);
+  return (a + b + c + d + e + f + g) as i32;
+}
+
+struct Scale {
+  n : i64,
+}
+
+impl Scale {
+  fn scaled<T : Show>(self : &Scale, t : &T) -> i64 {
+    return t.show() * self.n;
+  }
 }
 
 //--- ok.vx

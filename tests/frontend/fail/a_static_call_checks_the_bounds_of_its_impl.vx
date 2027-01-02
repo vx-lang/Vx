@@ -1,0 +1,99 @@
+//===- a_static_call_checks_the_bounds_of_its_impl.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `impl<T : Key> Keyed<T>` has methods only for a `T` that is a `Key`. So a call such as
+// `Keyed::new(1i64)` is an error at the call. A call that breaks two bounds gives an error for
+// each one. An argument that has its own error gives no second error about a bound.
+
+import core::cell;
+import core::marker;
+import std::hash_map;
+import std::vec;
+
+trait Key {
+  fn key(self : &Self) -> i64;
+}
+
+struct Keyed<T> {
+  v : T,
+}
+
+impl<T : Key> Keyed<T> {
+  fn new(v : T) -> Keyed<T> {
+    return Keyed<T> { v : v };
+  }
+
+  fn size(_k : &Keyed<T>) -> i32 {
+    return 8;
+  }
+}
+
+struct Kept<T> {
+  v : T,
+}
+
+impl<T : Owned> Kept<T> {
+  fn owned(_v : &T) -> i32 {
+    return 1;
+  }
+}
+
+impl<T : Send> Kept<T> {
+  fn sent(_v : &T) -> i32 {
+    return 1;
+  }
+}
+
+impl<T : Sync> Kept<T> {
+  fn shared(_v : &T) -> i32 {
+    return 1;
+  }
+}
+
+impl<T : Copy> Kept<T> {
+  fn copied(_v : &T) -> i32 {
+    return 1;
+  }
+}
+
+struct Point {
+  x : i64,
+}
+
+// The failed call still gives an `i32`, as `size` declares, so the `return` is not an error.
+fn size_of(k : Keyed<i64>) -> i32 {
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'i64' does not implement trait 'Key' required by parameter 'T'
+  let n = Keyed::size(&k);
+  return n;
+}
+
+fn main() -> i32 {
+  let n = 1i64;
+  let p = &n as *const i64;
+  let cell = SharedCell<i64>::new(1);
+  let vec = Vec<i64>::new();
+  let keyed = Keyed<i64> { v : 1 };
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'i64' does not implement trait 'Key' required by parameter 'T'
+  let _a = Keyed::new(1i64);
+  let mut total = size_of(keyed);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type '&i64' does not implement trait 'Owned' required by parameter 'T'
+  total = total + Kept::owned(&&n);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type '*const i64' does not implement trait 'Send' required by parameter 'T'
+  total = total + Kept::sent(&p);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'SharedCell<i64>' does not implement trait 'Sync' required by parameter 'T'
+  total = total + Kept::shared(&cell);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'Vec<i64>' does not implement trait 'Copy' required by parameter 'T'
+  total = total + Kept::copied(&vec);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+2]]:3: Type 'Point' does not implement trait 'Hash' required by parameter 'K'
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'Point' does not implement trait 'Eq' required by parameter 'K'
+  let _m = HashMap<Point, i32>::new();
+  // CHECK: Error[E2001] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Undefined variable 'missing'
+  let _b = Keyed::new(missing);
+  return total;
+}

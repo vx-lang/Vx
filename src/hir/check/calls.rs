@@ -188,6 +188,16 @@ fn is_callable(ty: &Type) -> bool {
     }
 }
 
+/// The type of a call that failed: `ty`, the type that the function declares for its result, when
+/// that is a scalar, such as the `i32` of `fn f<T>(x : &T) -> i32`. With no type, later checks
+/// report errors about the value.
+fn declared_scalar(ty: &Type) -> Type {
+    match ty {
+        Type::Scalar(_) if !ty.has_generic_params() => ty.clone(),
+        _ => Type::Unknown,
+    }
+}
+
 /// The byte index of the first `::` in `name` that is outside angle brackets.
 pub(crate) fn top_level_path_sep(name: &str) -> Option<usize> {
     let mut depth = 0i32;
@@ -2206,13 +2216,7 @@ impl<'a> TypeChecker<'a> {
                             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                         );
                     }
-                    // A call that fails still returns a scalar that the function declares, such
-                    // as the `i32` of `fn f<T>(x : &T) -> i32`. With no type, later checks
-                    // report errors about the value.
-                    let declared_scalar = match &generic_func.return_type {
-                        ty @ Type::Scalar(_) if !ty.has_generic_params() => ty.clone(),
-                        _ => Type::Unknown,
-                    };
+                    let declared_scalar = declared_scalar(&generic_func.return_type);
                     let ret = self.instantiate_generic_function_call(
                         generic_func,
                         origin_hash,
@@ -2465,6 +2469,56 @@ impl<'a> TypeChecker<'a> {
     fn trait_has_a_pkg_impl(&self, name: &str) -> bool {
         (self.env.impls.get(name))
             .is_some_and(|all| all.iter().any(|ib| ib.visibility != Visibility::Public))
+    }
+
+    /// Whether the type that `mapping` gives each of `generics` meets all its bounds. Reports
+    /// each bound that fails in the call of `callee` at `span`, and E5009 for each one that a
+    /// `pkg impl` of another package meets.
+    fn check_generic_bounds(
+        &mut self,
+        generics: &[decl::GenericParam],
+        mapping: &HashMap<crate::symbol::Symbol, Type>,
+        callee: &str,
+        span: &crate::syntax::Span,
+    ) -> bool {
+        let mut success = true;
+        for param in generics {
+            let decl::GenericParam::Type { name, bounds } = param else {
+                continue;
+            };
+            let Some(ty) = mapping.get(name) else {
+                continue;
+            };
+            // Every bound has to hold, and every failing one is reported: told about
+            // only the first, a caller fixes it and is handed the next.
+            // A memory is not a type, so `Memory` is a kind rather than a trait to check.
+            for bound in bounds.iter().filter(|b| b.trait_name.as_ref() != "Memory") {
+                let bound = self.substitute_bound(bound, mapping);
+                if !self.bound_holds(&bound, ty) {
+                    success = false;
+                    // An unknown type comes from an earlier error, which is enough.
+                    let is_reported = *ty == Type::Unknown && !self.errors.is_empty();
+                    if self.speculating || is_reported {
+                        continue;
+                    }
+                    // For `Send` and `Sync`, say which field is the reason.
+                    let why = (self.env.thread_trait(&bound.trait_name))
+                        .and_then(|which| self.why_not_thread_trait(ty, which))
+                        .map(|why| format!(": {why}"))
+                        .unwrap_or_default();
+                    let bound = self.env.display_bound(&bound);
+                    self.errors.push(format!(
+                        "Type '{ty}' does not implement trait '{bound}' required by parameter \
+                         '{name}'{why}"
+                    ));
+                } else if self.trait_has_a_pkg_impl(&bound.trait_name) {
+                    if let Some(ib) = self.impl_for_bound(&bound, ty) {
+                        self.refuse_a_pkg_impl(ib, ty, ImplUse::Bound(callee), span);
+                    }
+                }
+            }
+        }
+        success
     }
 
     /// E5009 for each bound on the parameters of `ib` that a `pkg impl` meets for the code at
@@ -3586,8 +3640,8 @@ impl<'a> TypeChecker<'a> {
             ) {
                 return Type::Unknown;
             }
-            if let Some(ib) = chosen {
-                self.refuse_pkg_impls_for_impl_bounds(ib, &found_mapping, &shown, span);
+            if !self.check_generic_bounds(&found_generics, &found_mapping, &shown, span) {
+                return declared_scalar(&generic_func.return_type);
             }
 
             let mut modified_func = generic_func.clone();
@@ -3851,48 +3905,8 @@ impl<'a> TypeChecker<'a> {
         }
 
         if success {
-            for param in &generic_func.generics {
-                let g_name = param.name();
-                let bounds = match param {
-                    decl::GenericParam::Type { bounds, .. } => bounds.clone(),
-                    _ => Vec::new(),
-                };
-                // Every bound has to hold, and every failing one is reported: told about
-                // only the first, a caller fixes it and is handed the next.
-                // A memory is not a type, so `Memory` is a kind rather than a trait to check.
-                for bound in bounds
-                    .into_iter()
-                    .filter(|b| b.trait_name.as_ref() != "Memory")
-                {
-                    if let Some(concrete_ty) = mapping.get(g_name).cloned() {
-                        let bound = self.substitute_bound(&bound, &mapping);
-                        if !self.bound_holds(&bound, &concrete_ty) {
-                            if !self.speculating {
-                                // For `Send` and `Sync`, say which field is the reason.
-                                let why = self
-                                    .env
-                                    .thread_trait(&bound.trait_name)
-                                    .and_then(|which| {
-                                        self.why_not_thread_trait(&concrete_ty, which)
-                                    })
-                                    .map(|why| format!(": {why}"))
-                                    .unwrap_or_default();
-                                let bound_shown = self.env.display_bound(&bound);
-                                self.errors.push(format!(
-                                    "Type '{}' does not implement trait '{}' required by parameter '{}'{}",
-                                    concrete_ty, bound_shown, g_name, why
-                                ));
-                            }
-                            success = false;
-                        } else if self.trait_has_a_pkg_impl(&bound.trait_name) {
-                            if let Some(ib) = self.impl_for_bound(&bound, &concrete_ty) {
-                                let how = ImplUse::Bound(&generic_func.name);
-                                self.refuse_a_pkg_impl(ib, &concrete_ty, how, span);
-                            }
-                        }
-                    }
-                }
-            }
+            let callee = generic_func.name.as_ref();
+            success = self.check_generic_bounds(&generic_func.generics, &mapping, callee, span);
         }
 
         if success {
@@ -4972,6 +4986,19 @@ impl<'a> TypeChecker<'a> {
         // assigned to, as a generic function's is.
         if let Some(expected) = self.expected_type.clone() {
             self.unify_types(&generic_method.return_type, &expected, &mut mapping);
+        }
+        // The choice of the impl checked the bounds on the parameters of the impl.
+        let own: Vec<_> = (generic_method.generics.iter())
+            .filter(|g| !ib.generics.iter().any(|b| b.name() == g.name()))
+            .cloned()
+            .collect();
+        let shown = format!(
+            "{}::{}",
+            impl_type_name(&ib.target_type),
+            generic_method.name
+        );
+        if !self.check_generic_bounds(&own, &mapping, &shown, &span) {
+            return (declared_scalar(&generic_method.return_type), obj.clone());
         }
         let params: Vec<&Type> = generic_method.params.iter().map(|(_, t)| t).collect();
         self.resolve_projections_for(
