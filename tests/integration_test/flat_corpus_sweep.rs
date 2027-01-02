@@ -287,6 +287,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_crypto_aead.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_bech32.vx",      // needs --package
+        "frontend/pass/packages/vx_crypto_bech32_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_bech32_secret_buffers_never_grow_and_are_wiped.vx", // needs --package
         "frontend/pass/packages/vx_crypto_blake2.vx",      // needs --package
         "frontend/pass/packages/vx_crypto_blake2_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_blake2s_past_4_gib.vx", // needs --package
