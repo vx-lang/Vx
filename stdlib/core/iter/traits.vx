@@ -32,6 +32,13 @@ pub trait Iterator {
   /// iterator that would resume is not something this trait promises either way.
   fn next(self : &mut Self) -> Option<Self::Item>;
 
+  /// How many items are left, when the iterator knows the exact number without walking them.
+  ///
+  /// `None` when it does not know.
+  fn size_hint(self : &Self) -> Option<i64> {
+    return Option<i64>::None();
+  }
+
   /// How many items are left, consuming them all to find out.
   fn count(self : &mut Self) -> i64 {
     let mut n : i64 = 0;

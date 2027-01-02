@@ -38,6 +38,11 @@ impl<I : Iterator, U> Iterator for Map<I, Closure1<I::Item, U>> {
     let p = g.func;
     return Option<U>::Some(p(g.env, step.unwrap()));
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Map<I, Closure1<I::Item, U>>) -> Option<i64> {
+    return self.inner.size_hint();
+  }
 }
 
 impl<I : DoubleEndedIterator, U> DoubleEndedIterator for Map<I, Closure1<I::Item, U>> {
@@ -123,6 +128,22 @@ impl<I : Iterator> Iterator for Take<I> {
     self.left = self.left - 1i64;
     return self.inner.next();
   }
+
+  /// The inner iterator's count, up to `left`.
+  fn size_hint(self : &Take<I>) -> Option<i64> {
+    let hint = self.inner.size_hint();
+    if hint.is_none() {
+      return Option<i64>::None();
+    }
+    if self.left <= 0i64 {
+      return Option<i64>::Some(0i64);
+    }
+    let n = hint.unwrap();
+    if n < self.left {
+      return Option<i64>::Some(n);
+    }
+    return Option<i64>::Some(self.left);
+  }
 }
 
 impl<I : ExactSizeIterator> ExactSizeIterator for Take<I> {
@@ -179,6 +200,19 @@ impl<I : Iterator> Iterator for Skip<I> {
     }
     return Option<I::Item>::None();
   }
+
+  /// The inner iterator's count less the ones still to be skipped.
+  fn size_hint(self : &Skip<I>) -> Option<i64> {
+    let hint = self.inner.size_hint();
+    if hint.is_none() {
+      return Option<i64>::None();
+    }
+    let n = hint.unwrap();
+    if n <= self.drop {
+      return Option<i64>::Some(0i64);
+    }
+    return Option<i64>::Some(n - self.drop);
+  }
 }
 
 impl<I : ExactSizeIterator> ExactSizeIterator for Skip<I> {
@@ -220,6 +254,22 @@ impl<I : Iterator> Iterator for StepBy<I> {
       return self.inner.next();
     }
     return self.inner.nth(self.gap);
+  }
+
+  /// How many of the inner iterator's items land on a step.
+  fn size_hint(self : &StepBy<I>) -> Option<i64> {
+    let hint = self.inner.size_hint();
+    if hint.is_none() {
+      return Option<i64>::None();
+    }
+    let n = hint.unwrap();
+    if self.first {
+      if n == 0i64 {
+        return Option<i64>::Some(0i64);
+      }
+      return Option<i64>::Some(1i64 + (n - 1i64) / (self.gap + 1i64));
+    }
+    return Option<i64>::Some(n / (self.gap + 1i64));
   }
 }
 
@@ -272,6 +322,19 @@ impl<A : Iterator, B : Iterator> Iterator for Chain<A, B> {
       self.a_done = true;
     }
     return self.b.next();
+  }
+
+  /// The count from each iterator still left.
+  fn size_hint(self : &Chain<A, B>) -> Option<i64> {
+    let b = self.b.size_hint();
+    if self.a_done {
+      return b;
+    }
+    let a = self.a.size_hint();
+    if a.is_none() || b.is_none() {
+      return Option<i64>::None();
+    }
+    return Option<i64>::Some(a.unwrap() + b.unwrap());
   }
 }
 
@@ -391,6 +454,11 @@ impl<I : Iterator> Iterator for Inspect<I, Closure1<&I::Item, i32>> {
     p(g.env, &v);
     return Option<I::Item>::Some(v);
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Inspect<I, Closure1<&I::Item, i32>>) -> Option<i64> {
+    return self.inner.size_hint();
+  }
 }
 
 impl<I : DoubleEndedIterator> DoubleEndedIterator for Inspect<I, Closure1<&I::Item, i32>> {
@@ -458,6 +526,11 @@ impl<T : Copy, I : Iterator<Item = &T>> Iterator for Copied<I> {
     let r : &T = step.unwrap();
     return Option<T>::Some(*r);
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Copied<I>) -> Option<i64> {
+    return self.inner.size_hint();
+  }
 }
 
 /// An iterator over clones of the values another iterator's references point at. Built by
@@ -477,6 +550,11 @@ impl<T : Clone, I : Iterator<Item = &T>> Iterator for Cloned<I> {
     }
     let r : &T = step.unwrap();
     return Option<T>::Some(r.clone());
+  }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Cloned<I>) -> Option<i64> {
+    return self.inner.size_hint();
   }
 }
 
@@ -498,6 +576,14 @@ impl<I : Iterator> Iterator for Fuse<I> {
       self.done = true;
     }
     return step;
+  }
+
+  /// As many as the inner iterator has left, and none once it has run out.
+  fn size_hint(self : &Fuse<I>) -> Option<i64> {
+    if self.done {
+      return Option<i64>::Some(0i64);
+    }
+    return self.inner.size_hint();
   }
 }
 
@@ -531,6 +617,19 @@ impl<I : Iterator> Iterator for Peekable<I, I::Item> {
       return self.peeked;
     }
     return self.inner.next();
+  }
+
+  /// As many as the inner iterator has left, and the one `peek` holds.
+  fn size_hint(self : &Peekable<I, I::Item>) -> Option<i64> {
+    let hint = self.inner.size_hint();
+    if hint.is_none() {
+      return Option<i64>::None();
+    }
+    let n = hint.unwrap();
+    if self.has_peeked && self.peeked.is_some() {
+      return Option<i64>::Some(n + 1i64);
+    }
+    return Option<i64>::Some(n);
   }
 }
 
@@ -654,6 +753,11 @@ impl<I : DoubleEndedIterator> Iterator for Rev<I> {
   fn next(self : &mut Rev<I>) -> Option<I::Item> {
     return self.inner.next_back();
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Rev<I>) -> Option<i64> {
+    return self.inner.size_hint();
+  }
 }
 
 impl<I : DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
@@ -691,6 +795,21 @@ impl<A : Iterator, B : Iterator> Iterator for Zip<A, B> {
       return Option<(A::Item, B::Item)>::None();
     }
     return Option<(A::Item, B::Item)>::Some((x.unwrap(), y.unwrap()));
+  }
+
+  /// As many as the shorter of the two has left.
+  fn size_hint(self : &Zip<A, B>) -> Option<i64> {
+    let a = self.a.size_hint();
+    let b = self.b.size_hint();
+    if a.is_none() || b.is_none() {
+      return Option<i64>::None();
+    }
+    let n = a.unwrap();
+    let m = b.unwrap();
+    if n < m {
+      return Option<i64>::Some(n);
+    }
+    return Option<i64>::Some(m);
   }
 }
 
@@ -747,6 +866,11 @@ impl<I : Iterator> Iterator for Enumerate<I> {
     self.count = self.count + 1i64;
     return Option<(i64, I::Item)>::Some((at, step.unwrap()));
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &Enumerate<I>) -> Option<i64> {
+    return self.inner.size_hint();
+  }
 }
 
 impl<I : ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
@@ -797,5 +921,14 @@ impl<I : Iterator + Clone> Iterator for Cycle<I> {
     let first = fresh.next();
     self.cur = Option<I>::Some(fresh);
     return first;
+  }
+
+  /// Zero when the original iterator has no items. Otherwise it never runs out, so `None`.
+  fn size_hint(self : &Cycle<I>) -> Option<i64> {
+    let hint = self.orig.size_hint();
+    if hint.is_some() && hint.unwrap() == 0i64 {
+      return Option<i64>::Some(0i64);
+    }
+    return Option<i64>::None();
   }
 }

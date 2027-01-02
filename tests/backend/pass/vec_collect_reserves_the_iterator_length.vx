@@ -1,0 +1,44 @@
+//===- vec_collect_reserves_the_iterator_length.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `collect` makes room for every item before it starts to push them. It gets
+// that number from the iterator's size hint. `VecMap::collect` uses its own
+// length.
+//
+// RUN: vxc %s --action run-jit
+// RUN: vxc %s --action run-jit --legacy-codegen
+import core::iter;
+import std::vec;
+
+fn main() -> i32 {
+  let numbers : Vec<i64> = range(0i64, 10i64).collect();
+  assert(numbers.len() == 10 && numbers.capacity() == 10);
+
+  let mapped : Vec<i64> = range(0i64, 10i64).map(|x : i64| x + 1i64).collect();
+  assert(mapped.len() == 10 && mapped.capacity() == 10);
+
+  let part : Vec<i64> = range(0i64, 10i64).skip(3i64).take(5i64).collect();
+  assert(part.len() == 5 && part.capacity() == 5);
+
+  let none : Vec<i64> = range(0i64, 0i64).collect();
+  assert(none.len() == 0 && none.capacity() == 0);
+
+  let mut src = Vec<i32>::new();
+  src.push(1);
+  src.push(2);
+  src.push(3);
+  src.push(4);
+  src.push(5);
+  let mut m = src.iter().map(|x : &i32| *x + 1);
+  let out = m.collect();
+  assert(out.len() == 5 && out.capacity() == 5);
+
+  let again : Vec<i64> = numbers.into_iter().collect();
+  assert(again.len() == 10 && again.capacity() == 10);
+
+  return 0;
+}

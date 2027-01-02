@@ -593,9 +593,21 @@ impl<T : Hash> Hash for Vec<T> {
 }
 
 impl<T> FromIterator<T> for Vec<T> {
-  /// A new `Vec` holding every item `iter` has left, which the caller owns.
+  /// A new `Vec` holding every item `iter` has left, which the caller owns. It makes room for
+  /// all of them first when the iterator knows how many there are.
   fn from_iter<I : Iterator>(iter : I) -> Vec<T> {
+    let hint = iter.size_hint();
     let mut out = Vec<T>::new ();
+    if hint.is_some() {
+      let mut n = hint.unwrap();
+      if n < 0i64 {
+        n = 0i64;
+      }
+      if n > 2147483647i64 {
+        n = 2147483647i64;
+      }
+      out = Vec<T>::with_capacity(n as i32);
+    }
     let mut it = iter;
     loop {
       let step = it.next();
@@ -657,6 +669,11 @@ impl<T> Iterator for VecIntoIter<T> {
     }
     return ret;
   }
+
+  /// How many elements are left between the two ends.
+  fn size_hint(self : &VecIntoIter<T>) -> Option<i64> {
+    return Option<i64>::Some((self.back - self.current) as i64);
+  }
 }
 
 impl<T> DoubleEndedIterator for VecIntoIter<T> {
@@ -691,6 +708,11 @@ impl<T> Iterator for VecIter<T> {
       ret = Option<&T>::Some(r);
     }
     return ret;
+  }
+
+  /// How many elements are left between the two ends.
+  fn size_hint(self : &VecIter<T>) -> Option<i64> {
+    return Option<i64>::Some((self.back - self.current) as i64);
   }
 }
 
@@ -735,6 +757,11 @@ impl<T> Iterator for VecIterMut<T> {
     let r : &mut T = unsafe { &mut (*self.vec).data[self.current] };
     self.current = self.current + 1;
     return Option<&mut T>::Some(r);
+  }
+
+  /// How many elements are left between the two ends.
+  fn size_hint(self : &VecIterMut<T>) -> Option<i64> {
+    return Option<i64>::Some((self.back - self.current) as i64);
   }
 }
 
@@ -793,6 +820,11 @@ impl<T, NewItem> Iterator for VecMap<T, NewItem> {
     }
     return ret;
   }
+
+  /// As many as the inner iterator has left.
+  fn size_hint(self : &VecMap<T, NewItem>) -> Option<i64> {
+    return self.iter.size_hint();
+  }
 }
 
 impl<T, NewItem> ExactSizeIterator for VecMap<T, NewItem> {
@@ -804,9 +836,10 @@ impl<T, NewItem> ExactSizeIterator for VecMap<T, NewItem> {
 
 impl<T, NewItem>
 VecMap<T, NewItem> {
-  /// Drain the iterator into a fresh `Vec`, which the caller owns.
+  /// Drain the iterator into a fresh `Vec`, which the caller owns, with room for every item.
   pub fn collect(self : &mut VecMap<T, NewItem>) -> Vec<NewItem> {
-    let mut result = Vec<NewItem>::new ();
+    let n = self.len();
+    let mut result = Vec<NewItem>::with_capacity(n as i32);
     loop {
       let mut opt = self.next();
       if opt
