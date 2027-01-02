@@ -2663,9 +2663,10 @@ pub(crate) struct FnEmit<'a> {
     /// The tensor slots that a load read while their mark in `off_grid` was clear.
     pub(crate) slots_read_on_grid: HashSet<usize>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
-    /// name, an `index`-typed index SSA name, and the base memref type — everything the following
-    /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
-    pub(crate) place_of: Vec<Option<(String, String, MemrefTy)>>,
+    /// name, an `index`-typed index SSA name, the base memref type, and whether the checker proved
+    /// the index in range — everything the following `TensorStore` needs to emit
+    /// `memref.store %v, %base[%idx]`.
+    pub(crate) place_of: Vec<Option<(String, String, MemrefTy, bool)>>,
     /// For a raw-pointer element *place* register (a `PtrIndex` with `imm = 1`): the pointee
     /// element's MLIR type, so the following `PtrStore` prints
     /// `llvm.store %v, %place : {elem}, !llvm.ptr`. The place register itself already holds the

@@ -545,6 +545,9 @@ pub const LANE_OWN_WHOLE: u64 = 1 << 9;
 /// With `LANE_OWN_SUBGROUP` or `LANE_OWN_WHOLE`, the bits from here up to `LANE_ROW_SHIFT` give
 /// the lanes of the lane loop.
 pub const LANE_OWN_LANES_SHIFT: u64 = 16;
+/// `Opcode::TensorIndex` and `Opcode::TensorRange`: the checker proved the index in range, so
+/// code generation can omit the run-time bounds check.
+pub const TENSOR_BOUNDS_CHECKED: u64 = 1 << 7;
 
 /// `Opcode::LoopHint`: the loop was `across` a level of blocks.
 pub const LOOP_HINT_BLOCKS: u64 = 0;

@@ -421,7 +421,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn number_expr(v: i64) -> Expr {
+    pub fn number_expr(v: i64) -> Expr {
         Expr::Number(NumberExpr {
             written: None,
             value: v.to_string().into(),
