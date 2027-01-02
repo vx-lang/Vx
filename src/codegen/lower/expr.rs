@@ -7586,6 +7586,9 @@ fn lower_mixed_tensor_operation<'c>(
     };
     let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
         .ok_or_else(|| "an iterator type that does not parse".to_string())?;
+    if elem == Some(&syntax::ElementType::USize) {
+        crate::codegen::lower::check_usize_elements(gen, &block, op, lhs, rhs, rank)?;
+    }
     let generic = OperationBuilder::new("linalg.generic", gen.loc())
         .add_operands(&[lhs, rhs, out])
         .add_attributes(&[
