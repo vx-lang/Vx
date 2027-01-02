@@ -1,0 +1,45 @@
+//===- a_comparison_of_tensors_of_two_shapes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a == b` and `a < b` on two tensors compare the elements at each place, so the two tensors
+// need one shape, as for `a + b`. Tensors of two shapes are error E3005 at the comparison.
+//
+// These comparisons have no error:
+//
+// - `same_shape`: two tensors of shape `[3]`.
+// - `any_length`: a `?` extent beside `4`. The sizes are compared when the program runs.
+// - `one_value`: a tensor of rank 0 and a number.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn same_shape(a : &Tensor<i32, [3]>, b : &Tensor<i32, [3]>) -> Tensor<bool, [3]> {
+  return a == b;
+}
+
+fn any_length(a : &Tensor<i32, [?]>, b : &Tensor<i32, [4]>) -> Tensor<bool, [?]> {
+  return a < b;
+}
+
+fn equal(a : &Tensor<i32, [3]>, b : &Tensor<i32, [4]>) -> bool {
+  // CHECK: Error[E3005] at {{.*}}.vx:[[@LINE+1]]:12: `==` compares two tensors element by element, so they need one shape: &Tensor<i32, [3]> vs &Tensor<i32, [4]>
+  return a == b;
+}
+
+fn one_value(r : Tensor<i32, []>) -> bool {
+  return r == 5;
+}
+
+fn less(b : &Tensor<i32, [4]>, m : &Tensor<i32, [2, 2]>) -> bool {
+  // CHECK: Error[E3005] at {{.*}}.vx:[[@LINE+1]]:12: `<` compares two tensors element by element, so they need one shape: &Tensor<i32, [4]> vs &Tensor<i32, [2, 2]>
+  return b < m;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: 2 error(s) emitted

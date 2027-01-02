@@ -1558,6 +1558,19 @@ impl<'a> TypeChecker<'a> {
                         *operand_ty = Some(e);
                         return Type::Tensor(ElementType::Bool, dims, top);
                     }
+                    // Tensors of one element type and two shapes have no one element to compare
+                    // at each place. The check below looks only at the element types.
+                    if Self::scalar_elem(&rt).as_ref() == Some(&e) {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E3005,
+                            format!(
+                                "`{symbol}` compares two tensors element by element, so they need \
+                                 one shape: {lhs_ty} vs {rhs_ty}"
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                        return Type::Scalar(ElementType::Bool);
+                    }
                 }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
