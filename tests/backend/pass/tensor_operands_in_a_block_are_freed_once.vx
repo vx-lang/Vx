@@ -32,7 +32,8 @@ fn sum_in_spawn() -> f32 {
     let h = spawn {
       let a = Tensor<f32, [4]>::fill(1.0);
       let b = Tensor<f32, [4]>::fill(2.0);
-      // DROPS-DAG: drop in sum_in_spawn: a, after the operator it is moved into on line [[@LINE+1]]
+      // DROPS-DAG: drop in sum_in_spawn: a, after the operator it is moved into on line [[@LINE+2]]
+      // DROPS-DAG: drop in sum_in_spawn: b, after the operator it is moved into on line [[@LINE+1]]
       a + b
     };
     h.join()
@@ -69,11 +70,13 @@ fn moved_or_added(c : bool) -> f32 {
   let a = Tensor<f32, [4]>::fill(1.0);
   let b = Tensor<f32, [4]>::fill(2.0);
   let mut s = 0.0;
+  // DROPS-DAG: drop in moved_or_added: b if it was not moved, after the statement on line [[@LINE+2]]
   // DROPS-DAG: drop in moved_or_added: a if it was not moved, after the statement on line [[@LINE+1]]
   if c {
     s = take(a);
   } else {
-    // DROPS-DAG: drop in moved_or_added: a, after the operator it is moved into on line [[@LINE+1]]
+    // DROPS-DAG: drop in moved_or_added: a, after the operator it is moved into on line [[@LINE+2]]
+    // DROPS-DAG: drop in moved_or_added: b, after the operator it is moved into on line [[@LINE+1]]
     let r = a + b;
     s = r[1];
   }
@@ -84,10 +87,12 @@ fn sum_before_break(stop : i32) -> f32 {
   let a = Tensor<f32, [4]>::fill(1.0);
   let b = Tensor<f32, [4]>::fill(2.0);
   let mut s = 0.0;
+  // DROPS-DAG: drop in sum_before_break: b if it was not moved, after the statement on line [[@LINE+2]]
   // DROPS-DAG: drop in sum_before_break: a if it was not moved, after the statement on line [[@LINE+1]]
   for i in 0..4 {
     if i == stop {
-      // DROPS-DAG: drop in sum_before_break: a, after the operator it is moved into on line [[@LINE+1]]
+      // DROPS-DAG: drop in sum_before_break: a, after the operator it is moved into on line [[@LINE+2]]
+      // DROPS-DAG: drop in sum_before_break: b, after the operator it is moved into on line [[@LINE+1]]
       let r = a + b;
       s = r[0];
       break;
@@ -109,14 +114,16 @@ fn new_tensor_in_each_pass(n : i32) -> f32 {
   return s + a[1];
 }
 
-// The `let` in the `if` hides the outer `a`. The program frees the outer `a` and the inner `a`.
+// The `let` in the `if` hides the outer `a`. The program frees the outer `a`, `b` and the inner `a`.
 fn same_name_in_if(c : bool) -> f32 {
   let a = Tensor<f32, [4]>::fill(1.0);
   let b = Tensor<f32, [4]>::fill(2.0);
   let mut s = 0.0;
+  // DROPS-DAG: drop in same_name_in_if: b if it was not moved, after the statement on line [[@LINE+2]]
   // DROPS-DAG: drop in same_name_in_if: a if it was not moved, after the statement on line [[@LINE+1]]
   if c {
-    // DROPS-DAG: drop in same_name_in_if: a, after the operator it is moved into on line [[@LINE+1]]
+    // DROPS-DAG: drop in same_name_in_if: a, after the operator it is moved into on line [[@LINE+2]]
+    // DROPS-DAG: drop in same_name_in_if: b, after the operator it is moved into on line [[@LINE+1]]
     let a = a + b;
     // DROPS-DAG: drop in same_name_in_if: a, after the statement on line [[@LINE+1]]
     s = a[0];
