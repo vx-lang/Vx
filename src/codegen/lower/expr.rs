@@ -4233,7 +4233,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             (name.as_ref(), args.as_slice())
         {
             let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
-            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            // `x` is one lane. The expected type of `v = $lane_insert(..)` is the vector's, and an
+            // `if` or a `match` would give a whole vector with it.
+            let lane_ty = v_ty.is_vector().then(|| VectorType(v_ty).element());
+            let (x_val, _, block) = gen.generate_expr_with_expected_type(x, block, lane_ty)?;
             let lane =
                 lane.value.as_ref().parse::<i64>().map_err(|_| {
                     LowerError::from("a lane index that is not a number".to_string())

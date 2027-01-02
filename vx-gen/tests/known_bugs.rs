@@ -933,11 +933,11 @@ fn reports_a_match_that_gives_a_tensor() {
     assert_reported("match_that_gives_a_tensor", &p, "run ");
 }
 
-/// `v0[0] = if false { v1 } else { v1 };` on a vector: the AST code generator fails MLIR
-/// verification, and the flat one prints the right value.
+/// `v0[0] = if false { v1 } else { v1 };` on a vector: the AST code generator failed MLIR
+/// verification. Now both code generators must print the same value.
 #[test]
 #[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
-fn reports_a_lane_write_of_an_if() {
+fn a_lane_write_of_an_if_compiles_on_both_code_generators() {
     let pick = Expr::If(b(Expr::Bool(false)), b(Expr::Var(1)), b(Expr::Var(1)));
     let p = Program {
         main: vec![
@@ -959,7 +959,7 @@ fn reports_a_lane_write_of_an_if() {
         main_var_count: 2,
         ..Program::default()
     };
-    assert_reported("lane_write_of_an_if", &p, "codegen exit codes differ");
+    assert_not_reported("lane_write_of_an_if", &p);
 }
 
 /// `Tensor<i64, [4]>::fill(if false { 0 } else { 5 })`: the AST code generator failed MLIR
