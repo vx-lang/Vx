@@ -16581,6 +16581,13 @@ struct ReorderableReductionsPass
 // A divisor that is a constant which cannot fail is not checked. Neither is a
 // division in a GPU module, nor a vector or tensor division in a device
 // spawn or the `vx.kernel` it becomes.
+// The checks of `vx-check-tensor-sizes` for `op`, just before it.
+void checkOperandSizes(linalg::LinalgOp op);
+
+// Marks a linalg op whose sizes the division check compared, so that
+// `vx-check-tensor-sizes` does not compare them again.
+constexpr StringLiteral sizesCheckedAttr = "vx.sizes_checked";
+
 struct CheckIntegerDivisionPass
     : public PassWrapper<CheckIntegerDivisionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckIntegerDivisionPass)
@@ -16745,6 +16752,14 @@ struct CheckIntegerDivisionPass
     for (Operation *op : ordered)
       noteArguments(op);
     noteArguments(div);
+
+    // The loop nest reads each operand with the sizes of the first one. When
+    // the sizes of two operands differ, the size check stops the program
+    // before the loop nest reads past the end of one of them.
+    if (!generic->hasAttr(sizesCheckedAttr)) {
+      checkOperandSizes(generic);
+      generic->setAttr(sizesCheckedAttr, UnitAttr::get(generic.getContext()));
+    }
 
     OpBuilder b(generic);
     Location loc = div->getLoc();
@@ -16934,6 +16949,28 @@ struct CheckTensorSizesPass
     b.create<vx::CheckSameSizeOp>(loc, x, y, message);
   }
 
+  // Puts the checks of `op` just before it.
+  static void checkOp(linalg::LinalgOp op) {
+    // The first operand dimension that each loop indexes.
+    SmallVector<Size> firstOfLoop(op.getNumLoops());
+    for (OpOperand &operand : op->getOpOperands()) {
+      if (!isa<MemRefType>(operand.get().getType()))
+        continue;
+      AffineMap map = op.getMatchingIndexingMap(&operand);
+      for (auto [dim, index] : llvm::enumerate(map.getResults())) {
+        auto loop = dyn_cast<AffineDimExpr>(index);
+        if (!loop)
+          continue;
+        Size size{&operand, static_cast<int64_t>(dim)};
+        Size &first = firstOfLoop[loop.getPosition()];
+        if (first.operand)
+          check(op, first, size);
+        else
+          first = size;
+      }
+    }
+  }
+
   void runOnOperation() override {
     SmallVector<linalg::LinalgOp> ops;
     getOperation().walk([&](linalg::LinalgOp op) {
@@ -16942,27 +16979,17 @@ struct CheckTensorSizesPass
         ops.push_back(op);
     });
     for (linalg::LinalgOp op : ops) {
-      // The first operand dimension that each loop indexes.
-      SmallVector<Size> firstOfLoop(op.getNumLoops());
-      for (OpOperand &operand : op->getOpOperands()) {
-        if (!isa<MemRefType>(operand.get().getType()))
-          continue;
-        AffineMap map = op.getMatchingIndexingMap(&operand);
-        for (auto [dim, index] : llvm::enumerate(map.getResults())) {
-          auto loop = dyn_cast<AffineDimExpr>(index);
-          if (!loop)
-            continue;
-          Size size{&operand, static_cast<int64_t>(dim)};
-          Size &first = firstOfLoop[loop.getPosition()];
-          if (first.operand)
-            check(op, first, size);
-          else
-            first = size;
-        }
-      }
+      // The division check already checked the sizes, before its own loop.
+      if (op->removeAttr(sizesCheckedAttr))
+        continue;
+      checkOp(op);
     }
   }
 };
+
+void checkOperandSizes(linalg::LinalgOp op) {
+  CheckTensorSizesPass::checkOp(op);
+}
 
 // With `-fbounds-checks`, an index outside the shape of a tensor stops the
 // program. Each index of a `memref.load` and `memref.store` must be less than
