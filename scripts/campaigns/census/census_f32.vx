@@ -1,0 +1,274 @@
+//===- census_f32.vx - the bits of the f32 functions on a chip --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A kernel applies one operation to 2^20 f32 inputs at a time (a chunk). Chunk c holds the
+// inputs whose bits are c * 2^20 to c * 2^20 + 2^20 - 1, so the 4096 chunks hold every f32. The
+// host applies the same operation to the same inputs in host code, and compares the bits.
+//
+// With a GPU, the kernel runs on the GPU, so the compare is the GPU against the CPU. With no GPU,
+// the kernel runs as its CPU copy, and the compare is the CPU copy against host code.
+//
+// Usage: census_f32 [op | all] [first chunk] [chunks]. No arguments run every operation over
+// every chunk. `census_f32 list` prints the operations. run_census.sh builds and runs it.
+//
+// Each chunk prints a line `chunk <op> <c> hash <h> differ <n> nan_payload <p> ulp <u>`:
+// - h is FNV-1a over the 32-bit results in input order, so two runs agree on a chunk when their
+//   hashes agree.
+// - n counts the inputs whose bits differ, where both results are not NaN.
+// - p counts the inputs where both results are NaN with different bits.
+// - u is the largest distance in f32 units in the last place, or 2^32 when one result is NaN.
+// Up to 4 lines `differ <op> input <x> kernel <k> host <h>` before it give the differing bits.
+import core::convert;
+import core::num;
+import core::option;
+import core::result;
+import std::root;
+import std::string;
+import std::vec;
+
+const CHUNK : i32 = 1048576;
+const CHUNKS : i32 = 4096;
+const OPS : i32 = 16;
+// At most this many differing inputs are printed for each chunk.
+const SHOWN : i32 = 4;
+
+fn op_name(op : i32) -> *const i8 {
+  if op == 0 {
+    return "fast_exp";
+  }
+  if op == 1 {
+    return "fast_tanh";
+  }
+  if op == 2 {
+    return "exp";
+  }
+  if op == 3 {
+    return "exp2";
+  }
+  if op == 4 {
+    return "ln";
+  }
+  if op == 5 {
+    return "sin";
+  }
+  if op == 6 {
+    return "cos";
+  }
+  if op == 7 {
+    return "tanh";
+  }
+  if op == 8 {
+    return "sqrt";
+  }
+  if op == 9 {
+    return "rsqrt";
+  }
+  if op == 10 {
+    return "as_f16";
+  }
+  if op == 11 {
+    return "as_bf16";
+  }
+  if op == 12 {
+    return "as_f8e4m3";
+  }
+  if op == 13 {
+    return "as_f8e5m2";
+  }
+  if op == 14 {
+    return "as_f4e2m1";
+  }
+  return "as_f8e8m0";
+}
+
+// The bits of operation `op` on `x`. A conversion to a narrow type gives the bits of the narrow
+// value converted back to f32, which is exact.
+fn apply(op : i32, x : f32) on Topology::Any -> u32
+ensures writes_only()
+{
+  if op == 0 {
+    return x.fast_exp().to_bits();
+  }
+  if op == 1 {
+    return x.fast_tanh().to_bits();
+  }
+  if op == 2 {
+    return x.exp().to_bits();
+  }
+  if op == 3 {
+    return x.exp2().to_bits();
+  }
+  if op == 4 {
+    return x.ln().to_bits();
+  }
+  if op == 5 {
+    return x.sin().to_bits();
+  }
+  if op == 6 {
+    return x.cos().to_bits();
+  }
+  if op == 7 {
+    return x.tanh().to_bits();
+  }
+  if op == 8 {
+    return x.sqrt().to_bits();
+  }
+  if op == 9 {
+    return x.rsqrt().to_bits();
+  }
+  if op == 10 {
+    return ((x as f16) as f32).to_bits();
+  }
+  if op == 11 {
+    return ((x as bf16) as f32).to_bits();
+  }
+  if op == 12 {
+    return ((x as f8e4m3) as f32).to_bits();
+  }
+  if op == 13 {
+    return ((x as f8e5m2) as f32).to_bits();
+  }
+  if op == 14 {
+    return ((x as f4e2m1) as f32).to_bits();
+  }
+  return ((x as f8e8m0) as f32).to_bits();
+}
+
+pub fn census_kernel(out : &mut Tensor<u32, [1048576], Memory::HBM>, op : i32, chunk : u32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..4096 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        out[i] = apply(op, f32::from_bits((chunk << 20u32) | (i as u32)));
+      }
+    }
+  }
+  return;
+}
+
+// The `digits` lowest hex digits of `v`, most significant first.
+fn hex(v : u64, digits : i32) -> String {
+  let mut s = String::new();
+  let mut k = digits - 1;
+  while k >= 0 {
+    let d = ((v >> ((k * 4) as u64)) & 15u64) as u8;
+    if d < 10u8 {
+      s.push_ascii(48u8 + d);
+    } else {
+      s.push_ascii(87u8 + d);
+    }
+    k = k - 1;
+  }
+  return s;
+}
+
+// The bits as a signed integer in the order of the values, so that the distance of two
+// integers is the distance of the two values in units in the last place.
+fn ordered(bits : u32) -> i64 {
+  let magnitude = i64::from(bits & 2147483647u32);
+  if (bits >> 31u32) == 1u32 {
+    return 0i64 - magnitude;
+  }
+  return magnitude;
+}
+
+fn is_nan_bits(bits : u32) -> bool {
+  return (bits & 2147483647u32) > 2139095040u32;
+}
+
+// Runs operation `op` over chunks `first` to `first + count - 1` and prints one line for each
+// chunk. Returns the number of inputs whose bits differ.
+fn census(op : i32, first : i32, count : i32) -> i64 {
+  let name = op_name(op);
+  let mut dev = transfer(Tensor<u32, [1048576]>::fill(0u32), Memory::HBM);
+  let mut total : i64 = 0i64;
+  let mut total_nan : i64 = 0i64;
+  let mut worst : i64 = 0i64;
+  for c in first..(first + count) {
+    let chunk = c as u32;
+    census_kernel(&mut dev, op, chunk);
+    let back = transfer(dev, Memory::CPU_DRAM);
+    // FNV-1a over the 32-bit words of the chunk, in input order.
+    let mut hash : u64 = 14695981039346656037u64;
+    let mut differ : i64 = 0i64;
+    let mut differ_nan : i64 = 0i64;
+    let mut ulp : i64 = 0i64;
+    let mut shown = 0;
+    for i in 0..CHUNK {
+      let input = (chunk << 20u32) | (i as u32);
+      let got = back[i];
+      hash = (hash ^ u64::from(got)) * 1099511628211u64;
+      let want = apply(op, f32::from_bits(input));
+      if got != want {
+        if is_nan_bits(got) && is_nan_bits(want) {
+          differ_nan = differ_nan + 1i64;
+        } else {
+          differ = differ + 1i64;
+          let mut d = ordered(got) - ordered(want);
+          if d < 0i64 {
+            d = 0i64 - d;
+          }
+          if is_nan_bits(got) || is_nan_bits(want) {
+            d = 4294967296i64;
+          }
+          if d > ulp {
+            ulp = d;
+          }
+          if shown < SHOWN {
+            println!("differ {} input {} kernel {} host {}", name, hex(u64::from(input), 8), hex(u64::from(got), 8), hex(u64::from(want), 8));
+            shown = shown + 1;
+          }
+        }
+      }
+    }
+    println!("chunk {} {} hash {} differ {} nan_payload {} ulp {}", name, c, hex(hash, 16), differ, differ_nan, ulp);
+    total = total + differ;
+    total_nan = total_nan + differ_nan;
+    if ulp > worst {
+      worst = ulp;
+    }
+    dev = transfer(back, Memory::HBM);
+  }
+  println!("total {} chunks {} to {} differ {} nan_payload {} ulp {}", name, first, first + count - 1, total, total_nan, worst);
+  return total;
+}
+
+fn number(s : &String) -> i32 {
+  let bytes = s.to_bytes();
+  return i64::parse(&bytes, 0, bytes.len()).unwrap() as i32;
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  if args.len() > 1 && args[1].to_bytes()[0] == 108u8 {
+    for op in 0..OPS {
+      println!("{} {}", op, op_name(op));
+    }
+    return 0;
+  }
+  let mut first_op = 0;
+  let mut last_op = OPS - 1;
+  // `all`, or an operation number.
+  if args.len() > 1 && args[1].to_bytes()[0] != 97u8 {
+    first_op = number(&args[1]);
+    last_op = first_op;
+  }
+  let mut first = 0;
+  let mut count = CHUNKS;
+  if args.len() > 2 {
+    first = number(&args[2]);
+    count = CHUNKS - first;
+  }
+  if args.len() > 3 {
+    count = number(&args[3]);
+  }
+  assert(first_op >= 0 && last_op < OPS, "the operation is not from 0 to 15; `census_f32 list` prints them");
+  assert(first >= 0 && count >= 1 && first + count <= CHUNKS, "the chunks are not inside 0 to 4095");
+  for op in first_op..(last_op + 1) {
+    census(op, first, count);
+  }
+  return 0;
+}

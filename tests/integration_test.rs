@@ -21,6 +21,7 @@ mod integration_test {
     mod borrow_check_vs_rust;
     mod borrow_test;
     mod build_commit_in_the_version;
+    mod census_test;
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
