@@ -425,10 +425,11 @@ fn b(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
-/// The AST code generator prints `false` for `(if true { 952 } else { 0 }) > 0`.
+/// The AST code generator printed `false` for `(if true { 952 } else { 0 }) > 0`. Now both code
+/// generators must print the same value.
 #[test]
 #[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
-fn reports_an_if_left_of_a_comparison() {
+fn an_if_left_of_a_comparison_gives_its_value_on_both_code_generators() {
     let left = Expr::If(b(Expr::Bool(true)), b(Expr::Int(952)), b(Expr::Int(0)));
     let p = Program {
         main: vec![Stmt::Mix {
@@ -438,7 +439,7 @@ fn reports_an_if_left_of_a_comparison() {
         ..Program::default()
     };
     assert!(has_if_left_of_compare(&p));
-    assert_reported("if_left_of_compare", &p, "codegen outputs differ");
+    assert_not_reported("if_left_of_compare", &p);
 }
 
 /// E3007 "&S0 and &S0" for `if c { &v0 } else { v1 }` after an untyped `let v1 = &v0;`, inside

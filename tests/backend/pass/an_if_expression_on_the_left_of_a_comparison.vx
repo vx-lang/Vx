@@ -5,24 +5,29 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// An `if` expression on the left of `<`, `>` or `<=` gives the same result as its value.
-// Each comparison below is true, so each `print` writes `true`. `print` writes no separator.
-//
-// The AST code generator prints `false` for all three. So this file is XFAIL, and only the AST
-// code generator runs it. When the bug is fixed, remove the XFAIL line and add a RUN line
-// without `--legacy-codegen`. The default code generator prints `true` for all three today.
+// An `if` expression on the left of a comparison gives its value to the comparison. Each
+// comparison below is true. The AST code generator gave the `if` the type `bool` of the `let`,
+// so it compared 0 or 1 instead of 952 and printed `false` for each of them.
 // vx-gen found this program.
 //
-// XFAIL: *
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s | FileCheck %s
 // RUN: vxc %s --legacy-codegen | FileCheck %s
-// CHECK: truetruetrue
+// CHECK: {{^}}greater true{{$}}
+// CHECK: {{^}}less true{{$}}
+// CHECK: {{^}}at_most true{{$}}
+// CHECK: {{^}}at_least true{{$}}
+// CHECK: {{^}}not_equal true{{$}}
 
 fn main() -> i32 {
-  let positive: bool = (if true { 952i64 } else { 0i64 }) > 0i64;
-  print(positive);
-  let below: bool = (if true { 952i64 } else { 0i64 }) < 1000i64;
-  print(below);
-  let negative: bool = (if true { (-952i64) } else { 0i64 }) <= (-1i64);
-  print(negative);
+  let greater: bool = (if true { 952i64 } else { 0i64 }) > 0i64;
+  println!("greater {}", greater);
+  let less: bool = (if true { 952i64 } else { 0i64 }) < 1000i64;
+  println!("less {}", less);
+  let at_most: bool = (if true { (-952i64) } else { 0i64 }) <= (-1i64);
+  println!("at_most {}", at_most);
+  let at_least: bool = (if true { 3i64 } else { 0i64 }) >= 2i64;
+  println!("at_least {}", at_least);
+  let not_equal: bool = (if true { 3i64 } else { 0i64 }) != 1i64;
+  println!("not_equal {}", not_equal);
   return 0i32;
 }

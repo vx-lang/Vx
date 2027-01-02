@@ -1844,7 +1844,9 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
             span: _,
             operand_ty,
         } = self;
-        let (lhs_val, lhs_ty, block) = gen.generate_expr(lhs, block)?;
+        // The expected type is that of the result, a `bool`, and not that of the operands. An
+        // `if` on the left would make its value a `bool` too.
+        let (lhs_val, lhs_ty, block) = gen.generate_expr_with_expected_type(lhs, block, None)?;
         let (lhs_val, lhs_ty) = load_rank_zero(gen, &block, lhs_val, lhs_ty)?;
         let prev_expected = gen.expected_type;
         gen.expected_type = Some(lhs_ty);
