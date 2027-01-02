@@ -3697,9 +3697,11 @@ impl<'a> TypeChecker<'a> {
         // defaulting and mismatching (#240).
         // `*t = v` with `t : &mut Tensor<..>` copies `v`'s elements into the tensor `t` refers
         // to, so it reads `v` rather than moving it. The copy needs the shapes to match, which a
-        // `?` extent does not promise.
-        let copies_into_tensor =
-            matches!(lhs, Expr::Dereference(_)) && matches!(lhs_ty, Type::Tensor(..));
+        // `?` extent does not promise. `*p = v` through a raw pointer stores `v` itself, as
+        // `p[0] = v` does, so it moves `v`.
+        let copies_into_tensor = derefs_borrow
+            && matches!(lhs, Expr::Dereference(_))
+            && matches!(lhs_ty, Type::Tensor(..));
         if let (true, Type::Tensor(_, dims, _)) = (copies_into_tensor, &lhs_ty) {
             if dims.iter().any(|d| d.as_static().is_none()) && !self.speculating {
                 self.errors.error_with_code(
