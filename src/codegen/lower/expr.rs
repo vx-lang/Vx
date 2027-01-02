@@ -2099,7 +2099,7 @@ impl<'c> LowerToMelior<'c> for StructInitExpr {
                 // A reference field holds the address that `&x` gives as a scalar memref.
                 field_val = memref_data_pointer(gen, block, field_val)?;
             } else if expr_ty != field_ty {
-                // A closure literal given to a `ClosureK` field: build the `{env, func}` pair,
+                // A closure given to a `ClosureK` field: build the `{env, func}` struct,
                 // as a function argument of that type already gets.
                 if let Some(adapted) =
                     gen.adapt_closure_to_nominal(&block, field_val, expr_ty, field_ty)?
@@ -4177,12 +4177,6 @@ fn call_argument<'c>(
             arg_val = tensor_in_a_slot(gen, &block, arg_val, expr_ty, param_ty)?;
         } else if gen.is_memref(&expr_ty) && gen.is_memref(&param_ty) {
             arg_val = crate::codegen::lower::cast_memref(gen, &block, arg_val, expr_ty, param_ty)?;
-        } else if let Some(adapted) =
-            gen.adapt_closure_to_nominal(&block, arg_val, expr_ty, param_ty)?
-        {
-            // A closure literal (`Closure_N` env) passed where a nominal `ClosureK` struct is
-            // expected (e.g. `.map(|x| ..)`): build the `{env, func}` value.
-            arg_val = adapted;
         } else {
             arg_val = gen.coerce_type(&block, arg_val, expr_ty, param_ty)?;
         }
@@ -4846,7 +4840,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             finish_call(gen, current_b, builder, ret_ty, ret_slot, reference)
         } else if let Some((ptr_val, func_ty)) = callee_value {
             let callee_type = local.and_then(|l| gen.ast_env.get(&l)).cloned();
-            let is_closure = func_ty == closure_pair_ty(gen);
+            let is_closure = func_ty == gen.closure_pair_ty();
             let params = match &callee_type {
                 Some(syntax::Type::Function(params, ..) | syntax::Type::Closure(params, _)) => {
                     params.clone()
@@ -4881,35 +4875,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 None
             };
 
-            let mut env_ptr = None;
-            let mut actual_ptr_val = ptr_val;
-            if is_closure {
-                // Extract env_ptr
-                let extract_env_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-                    .add_operands(&[ptr_val])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "position"),
-                        melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0])
-                            .into(),
-                    )])
-                    .add_results(&[gen.ptr_ty])
-                    .build()?;
-                let extract_env_ref = block.append_operation(extract_env_op);
-                env_ptr = Some(extract_env_ref.result(0)?.into());
-
-                // Extract func_ptr
-                let extract_func_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-                    .add_operands(&[ptr_val])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "position"),
-                        melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[1])
-                            .into(),
-                    )])
-                    .add_results(&[gen.ptr_ty])
-                    .build()?;
-                let extract_func_ref = block.append_operation(extract_func_op);
-                actual_ptr_val = extract_func_ref.result(0)?.into();
-            }
+            let (env_ptr, mut actual_ptr_val) = if is_closure {
+                let (env, func) = gen.split_closure_pair(&block, ptr_val)?;
+                (Some(env), func)
+            } else {
+                (None, ptr_val)
+            };
             // The result buffer comes first, then the environment, then the arguments.
             let leading: Vec<Value> = slot.into_iter().chain(env_ptr).collect();
 
@@ -4972,28 +4943,15 @@ impl<'c> LowerToMelior<'c> for IndirectCallExpr {
             syntax::Type::Function(func_args, ret, _) => (func_args, ret, false),
             other => panic!("Unsupported callee type for indirect call: {other}"),
         };
-        let pair = callee_ty == closure_pair_ty(gen);
+        let pair = callee_ty == gen.closure_pair_ty();
         assert_eq!(
             pair, is_closure,
             "an indirect call of a closure takes a pair, and of a function a pointer: {callee_ty}"
         );
 
-        let extract = |block: melior::ir::BlockRef<'c, 'c>,
-                       position: i64|
-         -> Result<Value<'c, 'c>, LowerError> {
-            let op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-                .add_operands(&[callee_val])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "position"),
-                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[position])
-                        .into(),
-                )])
-                .add_results(&[gen.ptr_ty])
-                .build()?;
-            Ok(block.append_operation(op).result(0)?.into())
-        };
         let (env_ptr, mut actual_ptr_val) = if is_closure {
-            (Some(extract(block, 0)?), extract(block, 1)?)
+            let (env, func) = gen.split_closure_pair(&block, callee_val)?;
+            (Some(env), func)
         } else {
             (None, callee_val)
         };
@@ -5772,7 +5730,7 @@ pub(crate) fn reinterpret_through_memory<'c>(
     Ok(block.append_operation(load).result(0)?.into())
 }
 
-/// Resizes an enum payload to the width of the slot that holds it.
+/// Converts an enum payload to the type of the slot that holds it.
 ///
 /// A slot is sized for the widest variant, so a narrower variant is zero-extended into
 /// it. The AST path then binds a matched payload at the slot type rather than at its own
@@ -5803,6 +5761,12 @@ pub(crate) fn fit_payload_to_slot<'c>(
             val = block.append_operation(cast).result(0)?.into();
         }
         return reinterpret_through_memory(gen, block, val, slot_ty, slot_ty);
+    }
+    // A closure variable or literal going into a `ClosureK` payload slot.
+    if let Some(adapted) =
+        gen.adapt_closure_to_nominal(&block, payload_val, *payload_ty, slot_ty)?
+    {
+        return Ok(adapted);
     }
     // Integers only. Reinterpreting an integer into a float slot would make a denormal
     // that a copy may flush to zero, which is the hazard
@@ -6631,7 +6595,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             fn_ptr_val = bitcast_ref.result(0)?.into();
 
             // Fat-pointer layout is { env, func }, the ClosureK convention every call site extracts.
-            let fat_ptr_ty = Type::parse(gen.context, "!llvm.struct<(ptr, ptr)>").unwrap();
+            let fat_ptr_ty = gen.closure_pair_ty();
             let undef_op = OperationBuilder::new("llvm.mlir.undef", gen.loc())
                 .add_results(&[fat_ptr_ty])
                 .build()?;
@@ -7376,11 +7340,6 @@ fn without_strided_layout(ty: Type<'_>) -> Type<'_> {
     }
     let shape = memref_shape(ty);
     MemRefType::new(memref.element(), &shape, None, memref.memory_space()).into()
-}
-
-/// The type of a closure value: the pair `{env, func}` of two pointers.
-fn closure_pair_ty<'c>(gen: &MeliorGenerator<'c>) -> Type<'c> {
-    melior::dialect::llvm::r#type::r#struct(gen.context, &[gen.ptr_ty, gen.ptr_ty], false)
 }
 
 /// Whether some part of the size of a memref is known only when the program runs: an extent,

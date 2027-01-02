@@ -1,0 +1,123 @@
+//===- a_closure_variable_works_as_a_closure_struct.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A variable of a closure type such as `|i32| -> i32` becomes a `Closure1` where a `Closure1` is
+// expected. `Closure0` to `Closure3` are structs of the standard library. Each holds a pointer to
+// the captured variables and a pointer to the function. This test converts a variable in an
+// argument, a `let`, an assignment, a struct field, a `return` and an enum. Most closures read
+// captured variables, so swapped pointers crash or print a wrong number. Both code generators run.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}arguments 107 105 123 1123{{$}}
+// CHECK-NEXT: {{^}}arguments 7 6 23 123{{$}}
+// CHECK-NEXT: {{^}}let 105 105{{$}}
+// CHECK-NEXT: {{^}}assigned variable 205{{$}}
+// CHECK-NEXT: {{^}}struct field 105{{$}}
+// CHECK-NEXT: {{^}}assigned struct field 205{{$}}
+// CHECK-NEXT: {{^}}returned 105{{$}}
+// CHECK-NEXT: {{^}}enum 105{{$}}
+// CHECK-NEXT: {{^}}option 205{{$}}
+
+import core::ops;
+import core::option;
+
+struct Job {
+  run : Closure1<i32, i32>,
+}
+
+enum Maybe {
+  Some(Closure1<i32, i32>),
+  None,
+}
+
+fn call_0(c : Closure0<i32>) -> i32 {
+  return (c.func)(c.env);
+}
+
+fn call_1(c : Closure1<i32, i32>) -> i32 {
+  return (c.func)(c.env, 5);
+}
+
+fn call_2(c : Closure2<i32, i32, i32>) -> i32 {
+  return (c.func)(c.env, 2, 3);
+}
+
+fn call_3(c : Closure3<i32, i32, i32, i32>) -> i32 {
+  return (c.func)(c.env, 1, 2, 3);
+}
+
+fn show_arguments(
+  f0 : || -> i32,
+  f1 : |i32| -> i32,
+  f2 : |i32, i32| -> i32,
+  f3 : |i32, i32, i32| -> i32
+) -> void {
+  println!("arguments {} {} {} {}", call_0(f0), call_1(f1), call_2(f2), call_3(f3));
+}
+
+fn return_struct(f : |i32| -> i32) -> Closure1<i32, i32> {
+  return f;
+}
+
+fn call_enum(m : Maybe) -> i32 {
+  match m {
+    Maybe::Some(c) => {
+      return call_1(c);
+    }
+    Maybe::None => {
+      return 0;
+    }
+  }
+}
+
+fn call_option(o : Option<Closure1<i32, i32>>) -> i32 {
+  match o {
+    Option::Some(c) => {
+      return call_1(c);
+    }
+    Option::None => {
+      return 0;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let hundred = 100;
+  let thousand = 1000;
+  show_arguments( || hundred + 7,
+    |x : i32| x + hundred,
+    |x : i32, y : i32| x * 10 + y + hundred,
+    |x : i32, y : i32, z : i32| x * 100 + y * 10 + z + thousand
+  );
+  show_arguments( || 7,
+    |x : i32| x + 1,
+    |x : i32, y : i32| x * 10 + y,
+    |x : i32, y : i32, z : i32| x * 100 + y * 10 + z
+  );
+
+  let two_hundred = 200;
+  let f : |i32| -> i32 = |x : i32| x + hundred;
+  let g : |i32| -> i32 = |x : i32| x + two_hundred;
+
+  let c : Closure1<i32, i32> = f;
+  let same : Closure1<i32, i32> = c;
+  println!("let {} {}", call_1(c), call_1(same));
+  let mut d : Closure1<i32, i32> = f;
+  d = g;
+  println!("assigned variable {}", call_1(d));
+
+  let mut j = Job { run : f };
+  println!("struct field {}", call_1(j.run));
+  j.run = g;
+  println!("assigned struct field {}", call_1(j.run));
+
+  println!("returned {}", call_1(return_struct(f)));
+  println!("enum {}", call_enum(Maybe::Some(f)));
+  println!("option {}", call_option(Option<Closure1<i32, i32>>::Some(g)));
+  return 0;
+}
