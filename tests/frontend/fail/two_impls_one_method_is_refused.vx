@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="not found"
 //
 // Two traits define `describe` for `i64`, and `x.describe()` does not say which one it means.
 // Naming the trait, `Loud::describe(&x)`, does: see
