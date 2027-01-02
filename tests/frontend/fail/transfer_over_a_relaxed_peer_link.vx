@@ -1,0 +1,31 @@
+//===- transfer_over_a_relaxed_peer_link.vx ----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `relaxed` `peer` link does not make the copy visible to the other device in time. The
+// declaration gets a warning, and a transfer over the link is an error.
+//
+// VERIFY-SEAMS
+// RUN: not vxc %s --verify-seams 2>&1 | FileCheck %s
+
+Memory HBM {
+  capacity: 1 GiB, managed: explicit, scope: device
+}
+// CHECK: Warning[W1027] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: topology 'Gpu': declared relaxed transfer HBM -> HBM does not preserve visibility
+Topology Gpu {
+  count: 2, memory: Memory::HBM, visible: [Memory::HBM],
+  transfer Memory::HBM -> Memory::HBM : 450 GB/s relaxed peer
+}
+
+fn between_two_devices(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
+  // CHECK: Error[E6004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: relaxed transfer of 't' across the
+  let _copy = transfer(t, Topology::Gpu[1]);
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

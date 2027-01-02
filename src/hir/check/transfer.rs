@@ -36,6 +36,8 @@ pub(crate) struct ResolvedEdge {
     /// Every space the value passes through, source first. More than two means the transfer is
     /// staged, and gets rewritten into a chain of single hops.
     pub path: Vec<MemorySpace>,
+    /// The declared link that a direct transfer between two devices takes.
+    pub peer: Option<crate::arch::TransferEdge>,
     /// The cost graph's total for the route, which is the reachability cost rather than the
     /// bandwidth-derived one below.
     pub graph_cost: u32,
@@ -1952,8 +1954,8 @@ impl<'a> TypeChecker<'a> {
         let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
             .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
 
-        // Same-space transfers do not read a self-edge link rate: a same-device copy is local,
-        // and a cross-device transfer stages through another space until peer links exist.
+        // Same-space transfers do not read a self-edge link rate: a same-device copy is local, and
+        // a cross-device transfer takes a `peer` edge, priced below, or stages through another space.
         let link_bw = if source_mem == target_mem {
             None
         } else {
@@ -1992,12 +1994,37 @@ impl<'a> TypeChecker<'a> {
             }
         });
 
-        let mut path_result = if cross_device {
+        // A `peer` edge connects the devices of one topology. Another topology can hold the same
+        // space, and an end with no named device can be the same device as the other end.
+        let one_topology = (source_device.topology())
+            .filter(|t| target_device.topology() == Some(*t))
+            .map(crate::syntax::TopologyKind::from_name);
+        let mut peer = None;
+        let mut path_result = if let (true, Some(topology)) = (cross_device, &one_topology) {
+            self.transfer_cost_graph
+                .cross_device_transfer_path(topology, &source_mem)
+                .map(|route| {
+                    peer = route.peer;
+                    (route.weight, route.path)
+                })
+        } else if cross_device {
             self.transfer_cost_graph
                 .transfer_path_via_other_space(&source_mem)
         } else {
             self.transfer_cost_graph
                 .transfer_path(&source_mem, &target_mem)
+        };
+
+        let (derived_cost, derived_unit, cost_source) = match peer.as_ref().map(|e| e.cost) {
+            Some(crate::arch::EdgeCost::Rate(bw)) => {
+                let cost = moved_bytes.and_then(|b| crate::hir::memory::hop_cost(b, bw));
+                (
+                    cost,
+                    cost.map(|_| bw.per),
+                    cost.map(|_| crate::report::CostSource::LinkRate),
+                )
+            }
+            _ => (derived_cost, derived_unit, cost_source),
         };
 
         // Sub-spaces have no transfer edges of their own (SMEM/TMEM); a transfer into or
@@ -2040,13 +2067,32 @@ impl<'a> TypeChecker<'a> {
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
                 );
-                if cross_device && self.transfer_cost_graph.has_self_edge(&source_mem) {
+                // The end that names no device, and the topology of the end that names one.
+                let unnamed = match (source_device.topology(), target_device.topology()) {
+                    (None, Some(t)) => Some(("source", t)),
+                    (Some(t), None) => Some(("target", t)),
+                    _ => None,
+                };
+                let has_peer = |t: &str| {
+                    let kind = crate::syntax::TopologyKind::from_name(t);
+                    self.transfer_cost_graph.has_peer_edge(&kind, &source_mem)
+                };
+                let note = match unnamed {
+                    _ if !cross_device => None,
+                    Some((end, t)) if has_peer(t) => Some(format!(
+                        "the `peer` link of '{t}' connects two named devices. Write the {end} as \
+                         `Topology::{t}[i]`, where `i` is the number of its device"
+                    )),
+                    _ if self.transfer_cost_graph.has_self_edge(&source_mem) => Some(format!(
+                        "a self-edge on '{}' is not a peer link. Add `peer` to declare a link \
+                         between devices",
+                        source_mem.name()
+                    )),
+                    _ => None,
+                };
+                if let Some(note) = note {
                     err.notes.push(crate::diagnostic::Note {
-                        message: format!(
-                            "a self-edge on '{}' does not declare a peer link between devices yet",
-                            source_mem.name()
-                        )
-                        .into(),
+                        message: note.into(),
                         span: None,
                     });
                 }
@@ -2105,6 +2151,7 @@ impl<'a> TypeChecker<'a> {
             source_device,
             target_device,
             path,
+            peer,
             graph_cost,
             moved_bytes,
             derived_cost,
@@ -2439,9 +2486,10 @@ impl<'a> TypeChecker<'a> {
         // (leaving it to the endpoints' bandwidths), its routing weight is 1 — and
         // reporting that 1 here would put a number nobody wrote into the record a
         // measurement campaign harvests.
-        let declared_cost = self
-            .transfer_cost_graph
-            .declared_edge_cost(&source_mem, &target_mem);
+        let declared_cost = match &edge.peer {
+            Some(peer) => peer.cost.declared(),
+            None => (self.transfer_cost_graph).declared_edge_cost(&source_mem, &target_mem),
+        };
         // Derived traffic (#353). The builtin copy reads the whole tile
         // from the source space and writes it into the target: one pass, no
         // amplification, exact by construction. A hop whose body a user
@@ -2599,9 +2647,10 @@ impl<'a> TypeChecker<'a> {
         // declared relaxed transfer gets the per-buffer E6004 at the use site, not only the
         // blunt declaration-time W1027. A relaxed hop anywhere in a staged multi-hop
         // route taints that hop, since each single hop re-enters this check.
-        let hop_relaxed = self
-            .transfer_cost_graph
-            .is_relaxed_edge(&source_mem, &target_mem);
+        let hop_relaxed = match &edge.peer {
+            Some(peer) => !peer.sync,
+            None => (self.transfer_cost_graph).is_relaxed_edge(&source_mem, &target_mem),
+        };
         self.run_seam_hop(
             &source_mem,
             &target_mem,
@@ -2708,7 +2757,8 @@ impl<'a> TypeChecker<'a> {
         // A single hop is the unit everything below is stated for: which lowering runs on it,
         // what it costs, and the obligation crossing it.
         let single_hop = edge.path.len() == 2;
-        if single_hop {
+        // A lowering runs on one device, so a link between two devices has none (E6015).
+        if single_hop && edge.peer.is_none() {
             self.select_transfer_lowering(t, &edge);
         }
         // Record the bandwidth-derived roofline cost when the hierarchy provides one; otherwise

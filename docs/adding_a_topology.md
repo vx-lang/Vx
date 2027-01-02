@@ -149,6 +149,26 @@ consistency grade (`relaxed` or `sync`, default `sync`), and an optional `copy_e
 legal in a lowering for that edge. Omitting the cost declares that the move is possible and leaves
 the number to be derived from the endpoints.
 
+The marker `peer` declares a link between two devices of one topology, such as NVLink:
+
+```vx
+Topology Gpu {
+  count: 8,
+  memory: Memory::HBM,
+  transfer Memory::HBM -> Memory::HBM : 450 GB/s peer
+}
+```
+
+A transfer from `Topology::Gpu[0]` to `Topology::Gpu[1]` takes the link when it is the cheapest
+route. Otherwise it goes through another memory, such as host memory. Both ends must name a device
+of the topology that declares the link. The link needs a cost. A cost with no unit (`: 40 peer`)
+loses to a route through other memories when every step of that route has a bandwidth in seconds.
+
+`peer` changes the checks, the choice of route and the predicted cost. The generated code does not
+name the device yet. It passes the ID of the memory, which is the same for each device, so the copy
+stays on one GPU. A copy through host memory has the same limit. A `transfer_async` over a `peer`
+link is not a copy in the background yet.
+
 The cost `: shared` says that both sides address the same memory, as on a Mac with unified memory.
 The hop copies no bytes, so the cost model gives it a cost of 0 and the JSON report says
 `"cost_source": "shared"`.
