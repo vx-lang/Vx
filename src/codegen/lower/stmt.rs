@@ -1111,6 +1111,15 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         // rank-1 memref aliasing `o`) and `vector.store` the result back into it.
         // A place of a vector type, such as `v`, `*r` or `b.pos`, takes the vector as one value.
         let to_a_vector_place = matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Simd(..)));
+        // A tensor variable gets a new tensor, as the `let` does. Its old tensor can be a view of
+        // another tensor, such as the row in `let mut row = t[1]`, which must not change.
+        let (rhs_val, rhs_ty) =
+            if rhs_ty.is_vector() && !to_a_vector_place && matches!(lhs, Expr::Identifier(_)) {
+                let buffer = store_vector_in_a_new_buffer(gen, &block, rhs_val, rhs_ty)?;
+                (buffer, buffer.r#type())
+            } else {
+                (rhs_val, rhs_ty)
+            };
         if rhs_ty.is_vector() && !to_a_vector_place {
             gen.place_indices = place_indices.take();
             let lowered = gen.generate_expr(lhs, block);
