@@ -1,0 +1,34 @@
+//===- st_ref_cannot_go_to_another_task.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `StRef` stays in one task. Its cell changes through `&` with no lock, so a task cannot move
+// an `StRef` into itself, and two tasks cannot share one.
+import lean_core::st;
+
+fn keep(_r : StRef<i64>) -> void {
+}
+
+fn read(r : &StRef<i64>) -> i64 {
+  return lean_st_ref_get(r);
+}
+
+fn main() -> i32 {
+  let r = lean_st_mk_ref(1i64);
+  let moved = r.clone_ref();
+  tasks {
+    spawn {
+      keep(moved);
+    };
+    spawn {
+      let _v = read(&r);
+    };
+  };
+  return 0;
+}
+
+// ERROR: so its type 'StRef<i64>' must be `Send`
+// ERROR: so its type 'StRef<i64>' must be `Sync`

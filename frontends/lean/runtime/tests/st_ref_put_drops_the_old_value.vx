@@ -1,0 +1,36 @@
+//===- st_ref_put_drops_the_old_value.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_st_ref_put` on a cell that still holds a value stores the new value and drops the old
+// one. A `Noisy` prints a line when it is dropped. `r2` is a copy of `r` from `clone`, so a read
+// through `r2` sees the value that `put` stored through `r`.
+import lean_core::st;
+
+struct Noisy {
+  id : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn main() -> i32 {
+  let r = lean_st_mk_ref(Noisy { id : 1 });
+  let r2 = r.clone();
+  lean_st_ref_put(&r, Noisy { id : 2 });
+  println!("after put");
+  let v = lean_st_ref_take(&r2);
+  println!("take {}", v.id);
+  return 0;
+}
+
+// EXPECT: drop 1
+// EXPECT: after put
+// EXPECT: take 2
+// EXPECT: drop 2

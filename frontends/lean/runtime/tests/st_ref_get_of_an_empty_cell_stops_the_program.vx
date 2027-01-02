@@ -1,0 +1,22 @@
+//===- st_ref_get_of_an_empty_cell_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_st_ref_get` after `take`, with no `put`, stops the program. Lean's code always puts the
+// value back first, so such a read is a mistake in the translation.
+import lean_core::st;
+
+fn main() -> i32 {
+  let r = lean_st_mk_ref(5i64);
+  let v = lean_st_ref_take(&r);
+  println!("take {}", v);
+  println!("get {}", lean_st_ref_get(&r));
+  return 0;
+}
+
+// EXPECT: take 5
+// EXIT: -6
+// STDERR: panic: ST.Ref: the value was taken and not put back
