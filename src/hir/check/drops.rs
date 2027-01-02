@@ -1188,7 +1188,7 @@ impl<'a> TypeChecker<'a> {
                 if name == "ManuallyDrop" || name.starts_with("ManuallyDrop<") {
                     return Vec::new();
                 }
-                let Some(fields) = self.drops_struct_fields(ty) else {
+                let Some(fields) = self.fields_of_struct_type(ty) else {
                     return Vec::new();
                 };
                 let mut glue = Vec::new();
@@ -1291,7 +1291,7 @@ impl<'a> TypeChecker<'a> {
                 return;
             }
         }
-        for (field, field_ty) in self.drops_struct_fields(ty).unwrap_or_default() {
+        for (field, field_ty) in self.fields_of_struct_type(ty).unwrap_or_default() {
             path.push((field, ty.clone()));
             self.drops_channel_end_paths(&field_ty, path, found, depth + 1);
             path.pop();
@@ -1364,41 +1364,6 @@ impl<'a> TypeChecker<'a> {
             });
         }
         glue
-    }
-
-    /// The fields of struct type `ty`, with its type arguments put in. `None` when `ty` is not
-    /// a struct.
-    fn drops_struct_fields(&self, ty: &Type) -> Option<Vec<(crate::symbol::Symbol, Type)>> {
-        let (name, args): (&crate::symbol::Symbol, &[Type]) = match ty {
-            Type::Struct(name, _) => (name, &[]),
-            Type::GenericInstance(base, args) => match base.as_ref() {
-                Type::Struct(name, _) => (name, args.as_slice()),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let base = name.split('<').next().unwrap_or(name);
-        let decl = match self.env.structs.get(base) {
-            Some(s) => (*s).clone(),
-            None => self
-                .mono
-                .generated_structs
-                .iter()
-                .find(|s| s.name.as_ref() == base)?
-                .clone(),
-        };
-        let mapping: HashMap<crate::symbol::Symbol, Type> = decl
-            .generics
-            .iter()
-            .map(|g| crate::symbol::Symbol::from(g.name()))
-            .zip(args.iter().cloned())
-            .collect();
-        Some(
-            decl.fields
-                .iter()
-                .map(|(n, t)| (n.clone(), t.substitute(&mapping)))
-                .collect(),
-        )
     }
 
     /// The mangled name of `ty`'s `Drop::drop`, instantiated for `ty` when the impl is

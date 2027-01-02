@@ -1430,6 +1430,105 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// For a fact `x == y` about two structs, the fact `x.f == y.f` for each field `f` of an
+    /// integer type or a struct type. A fact `a && b` gives the facts of `a` and of `b`. A field
+    /// that is a struct gets its own fields from the caller, which passes each new fact to this
+    /// function again.
+    fn fields_of_equal_structs(&self, fact: &Expr) -> Vec<Expr> {
+        if let Expr::LogicalOp(l) = fact {
+            if l.op != LogicalOp::And {
+                return Vec::new();
+            }
+            let mut facts = self.fields_of_equal_structs(&l.lhs);
+            facts.extend(self.fields_of_equal_structs(&l.rhs));
+            return facts;
+        }
+        let r = match fact {
+            Expr::RelationalOp(r) if r.op == RelationalOp::Eq => r,
+            _ => return Vec::new(),
+        };
+        // Both sides have the same type, so one side with a known type is enough. A call
+        // result, such as `$call_0`, has no type that a lookup can find.
+        let Some(ty) = self
+            .type_of_a_place(&r.lhs)
+            .or_else(|| self.type_of_a_place(&r.rhs))
+        else {
+            return Vec::new();
+        };
+        // An `eq` of its own may compare only some fields.
+        if self.has_its_own_eq(&ty) {
+            return Vec::new();
+        }
+        let Some(fields) = self.fields_of_struct_type(&ty) else {
+            return Vec::new();
+        };
+        let member = |side: &Expr, field: &crate::symbol::Symbol| {
+            Expr::MemberAccess(MemberAccessExpr::new(
+                Box::new(side.clone()),
+                field.clone(),
+                Span::default(),
+            ))
+        };
+        let mut facts = Vec::new();
+        for (field, field_ty) in &fields {
+            let integer = matches!(field_ty,
+                Type::Scalar(t) if t.int_bits().is_some() && *t != ElementType::Bool);
+            // The prover cannot model other fields, and a fact about one would only warn.
+            if !integer && !crate::hir::check::control::is_struct_like(field_ty) {
+                continue;
+            }
+            facts.push(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(member(&r.lhs, field)),
+                op: RelationalOp::Eq,
+                rhs: Box::new(member(&r.rhs, field)),
+                span: Span::default(),
+                operand_ty: None,
+            }));
+        }
+        facts
+    }
+
+    /// Whether an impl block gives struct type `ty` a method `eq`, which `==` then calls. Only the
+    /// struct's name is compared: an `eq` for one instance of a generic struct counts for all.
+    fn has_its_own_eq(&self, ty: &Type) -> bool {
+        let struct_name = |t: &Type| match t {
+            Type::Struct(name, _) => Some(name.split('<').next().unwrap_or(name).to_string()),
+            Type::GenericInstance(base, _) => match base.as_ref() {
+                Type::Struct(name, _) => Some(name.split('<').next().unwrap_or(name).to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(name) = struct_name(ty) else {
+            return false;
+        };
+        self.env.impls.values().flatten().any(|ib| {
+            struct_name(&ib.target_type).as_deref() == Some(name.as_str())
+                && ib.methods.iter().any(|m| m.name.as_ref() == "eq")
+        })
+    }
+
+    /// The type of `place`, `return`, a variable or a field of one, without the references
+    /// around it. `None` for any other expression.
+    fn type_of_a_place(&self, place: &Expr) -> Option<Type> {
+        let mut ty = match place {
+            Expr::Identifier(id) if id.name.as_ref() == "return" => {
+                self.current_return_type.clone()?
+            }
+            Expr::Identifier(id) => self.type_of_local(id)?.clone(),
+            Expr::MemberAccess(m) => {
+                let base = self.type_of_a_place(&m.base)?;
+                let fields = self.fields_of_struct_type(&base)?;
+                fields.into_iter().find(|(f, _)| *f == m.member)?.1
+            }
+            _ => return None,
+        };
+        while let Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) = ty {
+            ty = *inner;
+        }
+        Some(ty)
+    }
+
     /// The facts of the struct literal `value` of type `ty` at `place`: `place.f == e` for each
     /// field `f` of an integer type, when the prover can model `e`. A field that is a struct
     /// literal gives the facts of its own fields.
@@ -5317,6 +5416,11 @@ impl<'a> TypeChecker<'a> {
                     )
                 {
                     work.push(range);
+                }
+                // The prover sees a struct as one number, so `x == y` says nothing about the
+                // fields. Equal structs have equal fields: `x.n == y.n` for each field.
+                for field in self.fields_of_equal_structs(&fact) {
+                    work.push(hir::prover::with_integer_types(&field, type_of));
                 }
                 if let Err(what) = prover.add_constraint(&fact, type_of) {
                     warnings.push(what);
