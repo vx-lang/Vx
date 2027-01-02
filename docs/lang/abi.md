@@ -160,6 +160,15 @@ wrapper, which Vx exports as `_vx_ciface_vx_npu_kernel_N` (see §4). The capture
 parameters, and memref-backed captures are passed as pointers to their memref
 descriptor structs (consistent with §2).
 
+`N` counts the kernels of one compile from 0. The runtime finds the host copy of a
+kernel by its name, so the name must be unique in the library or program that
+holds it. A program has `main`, and a link has only one program, so its kernels
+are `vx_npu_kernel_N`. In an object (`--action emit-obj`) or LLVM IR
+(`--emit-llvm`) from a file without `main`, the kernels are `vx_npu_kernel_H_N`.
+`H` is 8 hexadecimal digits of a hash of the path of the file, as given to
+`vxc`. So objects from different files link into one library. Other output, such
+as `--emit-ptx` and `--emit-msl`, keeps the name `vx_npu_kernel_N`.
+
 The kernel takes the parameters of its function first, in the order that the
 function declares them. The other captured values come after them, in the order
 of their first use in the region. So an edit to the region body does not change

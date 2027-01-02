@@ -111,9 +111,9 @@ static inline void vx_host_refuse_coop(const void *payload, size_t payload_size,
 /// differs between backends.
 ///
 /// `kernel_name` is the start of the payload, a constant in the library that
-/// made the call. The symbol is looked up in that library first: every library
-/// names its kernels `vx_npu_kernel_0`, `vx_npu_kernel_1` and so on, and a
-/// process can load more than one.
+/// made the call. This function looks in that library first. Two libraries can
+/// use the same kernel name, for example when they come from files at the same
+/// path, and a process can load both.
 static inline void *vx_host_kernel_symbol(const char *kernel_name) {
   char ciface_name[256];
   snprintf(ciface_name, sizeof(ciface_name), "_vx_ciface_%s", kernel_name);
