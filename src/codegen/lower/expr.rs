@@ -1201,6 +1201,31 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     });
                 }
                 let offset_val = offset_val.expect("partial index has >= 1 index");
+                // The offset of `reinterpret_cast` counts from the start of the buffer. A view,
+                // such as `v` in `let v = m[1]`, starts at an offset of its own, so a row of it
+                // adds that offset.
+                let offset_val = if crate::codegen::generator::is_strided_memref(base_memref) {
+                    let memref = MemRefType::try_from(base_memref)
+                        .map_err(|_| LowerError::from(format!("a row of {base_memref}")))?;
+                    let buffer_ty: Type =
+                        MemRefType::new(memref.element(), &[], None, memref.memory_space()).into();
+                    let mut result_tys = vec![buffer_ty, index_ty];
+                    result_tys.extend(std::iter::repeat_n(index_ty, 2 * memref.rank()));
+                    let meta = block.append_operation(
+                        OperationBuilder::new("memref.extract_strided_metadata", gen.loc())
+                            .add_operands(&[base_val])
+                            .add_results(&result_tys)
+                            .build()?,
+                    );
+                    let start: Value = meta.result(1)?.into();
+                    let add = OperationBuilder::new("arith.addi", gen.loc())
+                        .add_operands(&[start, offset_val])
+                        .add_results(&[index_ty])
+                        .build()?;
+                    block.append_operation(add).result(0)?.into()
+                } else {
+                    offset_val
+                };
 
                 let kept = indices.len()..rank;
                 let dynamic = i64::MIN; // ShapedType::kDynamic marker

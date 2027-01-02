@@ -1,0 +1,51 @@
+//===- a_row_of_a_view_starts_where_the_view_starts.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `let v = m[1]` is a view of a row of `m`, which starts some elements after the start of `m`.
+// A row of `v`, `v[1]`, starts 1 row after the start of `v`, not after the start of `m`.
+//
+// - `write`: `&mut v[1]` of a view of a `&mut` parameter, and a write through it.
+// - `read`: a row of a view of a `&` parameter.
+// - `local`: a row of a view of a local tensor.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}write 3 3 1{{$}}
+// CHECK: {{^}}read 213{{$}}
+// CHECK: {{^}}local 110 112{{$}}
+
+fn set_through_a_view(m : &mut Tensor<i32, [2, 2, 4]>) -> i32 {
+  let mut v = m[1];
+  let a = &mut v[1];
+  a[0] = 3;
+  return a[0];
+}
+
+fn read_a_row_of_a_row(m : &Tensor<i32, [3, 2, 4]>) -> i32 {
+  let v = m[2];
+  let r = v[1];
+  return r[3];
+}
+
+fn main() -> i32 {
+  let mut m = Tensor<i32, [2, 2, 4]>::fill(1);
+  let r = set_through_a_view(&mut m);
+  println!("write {} {} {}", r, m[1][1][0], m[0][1][0]);
+  let mut n = Tensor<i32, [3, 2, 4]>::fill(0);
+  for i in 0..3 {
+    for j in 0..2 {
+      for k in 0..4 {
+        n[i][j][k] = i * 100 + j * 10 + k;
+      }
+    }
+  }
+  println!("read {}", read_a_row_of_a_row(&n));
+  let t = n[1];
+  let u = t[1];
+  println!("local {} {}", u[0], u[2]);
+  return 0;
+}
