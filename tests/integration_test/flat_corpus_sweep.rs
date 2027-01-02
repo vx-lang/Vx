@@ -287,6 +287,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
         "frontend/pass/packages/vx_crypto_aead.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_aead_wipes_the_poly1305_key.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_aes.vx",         // needs --package
+        "frontend/pass/packages/vx_crypto_aes_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_aes_gcm_secrets_are_wiped.vx", // needs --package
         "frontend/pass/packages/vx_crypto_bech32.vx",      // needs --package
         "frontend/pass/packages/vx_crypto_bech32_declassify_count.vx", // needs --package
         "frontend/pass/packages/vx_crypto_bech32_secret_buffers_never_grow_and_are_wiped.vx", // needs --package
@@ -302,6 +305,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_edwards25519.vx", // needs --package
         "frontend/pass/packages/vx_crypto_edwards25519_stays_constant_time.vx", // needs --package
         "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
+        "frontend/pass/packages/vx_crypto_gcm.vx",         // needs --package
+        "frontend/pass/packages/vx_crypto_gcm_declassify_count.vx", // needs --package
+        "frontend/pass/packages/vx_crypto_gcm_with_512_mib_of_associated_data.vx", // needs --package
         "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx", // needs --package
