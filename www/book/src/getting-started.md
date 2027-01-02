@@ -115,10 +115,24 @@ curl -fsSL https://vxlang.org/install.sh | VX_VERSION=v0.0.8 sh
 
 `VX_VERSION` goes after the `|`, so that it is set for the `sh` that runs the installer.
 
-Toolchains are unpacked side by side under `~/.vx/toolchains/`, and `~/.vx/current` is a symlink to
-the active one, so switching versions is a matter of repointing that link.
+## Switching versions with vxup
+
+The installer also puts `vxup` in `~/.vx/bin`. It installs more versions of Vx next to the first
+one, and chooses the default version, which `vxc` and the other tools in `~/.vx/bin` run:
+
+```bash
+vxup list                # the installed versions, with "(default)" after the default
+vxup install v0.0.7      # install v0.0.7. With no version, install the latest release
+vxup default v0.0.7      # make v0.0.7 the default
+vxup uninstall v0.0.7    # delete v0.0.7. vxup does not delete the default
+```
+
+`vxup install` does not change the default, except for the first version in `~/.vx`. Each version
+is in `~/.vx/toolchains/<version>`, and `~/.vx/current` points at the default one.
 
 ## Uninstalling
+
+To delete one version, use `vxup uninstall`. To delete all of Vx:
 
 ```bash
 rm -rf ~/.vx
