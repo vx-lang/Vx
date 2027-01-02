@@ -1,0 +1,107 @@
+//===- a_method_called_through_two_references_is_checked.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A method call looks through each reference and raw pointer to find the value. The program cannot
+// change the value if one of them is a `&` or a `*const` (E4006). It cannot move the value out
+// (E4008). It needs `unsafe` if one of them is a raw pointer (E5002). Each call has one error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::vec;
+
+struct Counter {
+  n : i64,
+}
+
+impl Counter {
+  fn bump(self : &mut Counter) -> void {
+    self.n = self.n + 1;
+    return;
+  }
+  fn get(self : &Counter) -> i64 {
+    return self.n;
+  }
+}
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn take(self : Bag) -> i32 {
+    return self.items.len();
+  }
+}
+
+fn change_mut_of_shared(p : &mut &Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a shared reference (`&`), which only allows reading
+  p.bump();
+}
+
+fn change_shared_of_mut(p : &&mut Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a shared reference (`&`)
+  p.bump();
+}
+
+fn change_const(p : *const Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a `*const` pointer, which only allows reading. Use a `*mut` pointer to change the memory
+  unsafe { p.bump(); }
+}
+
+fn change_mut_of_const(p : &mut *const Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a `*const` pointer
+  unsafe { p.bump(); }
+}
+
+fn change_const_of_mut(p : *const &mut Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a `*const` pointer
+  unsafe { p.bump(); }
+}
+
+fn change_shared_of_const(p : &*const Counter) -> void {
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `bump` takes `&mut self`, and this calls it through a shared reference (`&`)
+  unsafe { p.bump(); }
+}
+
+fn take_two(p : &&Bag) -> i32 {
+  // CHECK: Error[E4008] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
+  return p.take();
+}
+
+fn take_three(p : &&&Bag) -> i32 {
+  // CHECK: Error[E4008] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
+  return p.take();
+}
+
+fn take_const_of_shared(p : *const &Bag) -> i32 {
+  // CHECK: Error[E4008] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: `take` takes `self` by value, so this call moves a value of type `Bag` out from behind a reference
+  return unsafe { p.take() };
+}
+
+fn take_shared_of_const(p : &*const Bag) -> i32 {
+  // CHECK: Error[E4008] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this moves a value of type `Bag` out from behind a raw pointer
+  return unsafe { p.take() };
+}
+
+fn take_const_of_const(p : *const *const Bag) -> i32 {
+  // CHECK: Error[E4008] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: this moves a value of type `Bag` out from behind a raw pointer
+  return unsafe { p.take() };
+}
+
+fn read_shared_of_const(p : &*const Counter) -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Calling `get` through a raw pointer requires an unsafe block
+  return p.get();
+}
+
+fn read_const_of_shared(p : *const &Counter) -> i64 {
+  // CHECK: Error[E5002] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Calling `get` through a raw pointer requires an unsafe block
+  return p.get();
+}
+
+fn main() -> i32 {
+  return 0;
+}
