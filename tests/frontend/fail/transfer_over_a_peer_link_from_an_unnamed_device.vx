@@ -23,14 +23,14 @@ Topology Other {
 
 fn from_unnamed(t : Tensor<f32, [4], Memory::HBM>) -> void {
   // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from HBM to HBM of Gpu[1]: no hardware path exists
-  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices; write the source as `Topology::Gpu[i]`, where `i` is the number of its device
+  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices. Write the source as `Topology::Gpu[i]`, where `i` is the number of its device
   let _copy = transfer(t, Topology::Gpu[1]);
   return;
 }
 
 fn to_unnamed(t : Tensor<f32, [4], Topology::Gpu[0]>) -> void {
   // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from HBM of Gpu[0] to HBM: no hardware path exists
-  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices; write the target as `Topology::Gpu[i]`, where `i` is the number of its device
+  // CHECK-NEXT: note: the `peer` link of 'Gpu' connects two named devices. Write the target as `Topology::Gpu[i]`, where `i` is the number of its device
   let _copy = transfer(t, Memory::HBM);
   return;
 }

@@ -26,7 +26,7 @@ Topology Card {
 fn main() -> i32 {
   let a = transfer(Tensor<f32, [256]>::fill(1.0), Topology::Card[0]);
   // CHECK: Error[E6002] at {{.*}}.vx:[[@LINE+2]]:{{[0-9]+}}: Cannot transfer from CARD_RAM of Card[0] to CARD_RAM of Card[1]: no hardware path exists
-  // CHECK: note: a self-edge on 'CARD_RAM' is not a peer link; add `peer` to declare a link between devices
+  // CHECK: note: a self-edge on 'CARD_RAM' is not a peer link. Add `peer` to declare a link between devices
   let _b = transfer(a, Topology::Card[1]);
   return 0;
 }

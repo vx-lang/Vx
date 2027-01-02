@@ -165,8 +165,9 @@ of the topology that declares the link. The link needs a cost. A cost with no un
 loses to a route through other memories when every step of that route has a bandwidth in seconds.
 
 `peer` changes the checks, the choice of route and the predicted cost. The generated code does not
-name the device yet: it passes the ID of the memory, which is the same for each device. A
-`transfer_async` over a `peer` link is not a copy in the background yet.
+name the device yet. It passes the ID of the memory, which is the same for each device, so the copy
+stays on one GPU. A copy through host memory has the same limit. A `transfer_async` over a `peer`
+link is not a copy in the background yet.
 
 The cost `: shared` says that both sides address the same memory, as on a Mac with unified memory.
 The hop copies no bytes, so the cost model gives it a cost of 0 and the JSON report says
