@@ -9,7 +9,8 @@
 //
 // The compiler knows that "hi" is 2 bytes and a NUL. Safe code can read the 2 bytes but not the
 // NUL, so a length that counts the NUL is an error. A cast keeps these facts only between
-// pointers to integers of the same width.
+// pointers to integers of the same width. A cast to a wider element type compiles, but the new
+// pointer has no facts.
 
 import core::result;
 import std::string;
@@ -28,11 +29,17 @@ fn its_nul() -> i32 {
   }
 }
 
-// A `u16` is 2 bytes, so a cast to `*const u16` would read the bytes two at a time.
-// CHECK-DAG: Error[E3011] at {{.*}}.vx:[[@LINE+2]]:19: Unsupported cast: cannot cast from `*const i8` to `*const u16`
-fn wider_elements() -> i32 {
-  let _p = "abcd" as *const u16;
+fn read_u16s(p : *const u16, n : i64) -> i32
+requires valid(p, n)
+{
   return 0;
+}
+
+// A `u16` is 2 bytes. "abcd" has 4 bytes and a NUL, so 3 `u16` values read past its end.
+// CHECK-DAG: Error[E8006] at {{.*}}.vx:[[@LINE+3]]:10: this call to 'read_u16s' may not meet its precondition `valid(p, n)`
+fn wider_elements() -> i32 {
+  let p = "abcd" as *const u16;
+  return read_u16s(p, 3i64);
 }
 
 // CHECK: 3 error(s) emitted
