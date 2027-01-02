@@ -1,0 +1,158 @@
+//===- a_method_that_takes_self_by_value_called_on_a_branch.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `take` takes `self` by value, so it moves the value that an `if`, a `match` or an `unsafe`
+// block gives. The program drops that value one time, in `take`, before it prints "took".
+
+import core::option;
+
+struct Ticket {
+  id : i64,
+}
+
+impl Ticket {
+  fn take(self : Ticket) -> i64 {
+    return self.id;
+  }
+}
+
+impl Drop for Ticket {
+  fn drop(self : &mut Ticket) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+struct Point {
+  x : i64,
+}
+
+impl Copy for Point {}
+
+impl Point {
+  fn next(self : Point) -> i64 {
+    return self.x + 1i64;
+  }
+}
+
+fn from_an_if(c : bool) -> void {
+  let a = Ticket { id : 1i64 };
+  let b = Ticket { id : 2i64 };
+  let n = (if c { a } else { b }).take();
+  println!("took {}", n);
+}
+
+fn from_an_else_if(c : bool) -> void {
+  let a = Ticket { id : 3i64 };
+  let b = Ticket { id : 4i64 };
+  let d = Ticket { id : 5i64 };
+  let n = (if !c {
+    a
+  } else if c {
+    b
+  } else {
+    d
+  }).take();
+  println!("took {}", n);
+}
+
+fn from_a_variable_of_the_branch(c : bool) -> void {
+  let n = (if c {
+    let a = Ticket { id : 6i64 };
+    a
+  } else {
+    Ticket { id : 7i64 }
+  }).take();
+  println!("took {}", n);
+}
+
+fn from_a_match(k : i64) -> void {
+  let a = Ticket { id : 8i64 };
+  let b = Ticket { id : 9i64 };
+  let n = (match k {
+    1 => {
+      a
+    }
+    _ => {
+      b
+    }
+  }).take();
+  println!("took {}", n);
+}
+
+fn from_a_variable_of_a_pattern(maybe : Option<Ticket>) -> void {
+  let n = (match maybe {
+    Option::Some(t) => {
+      t
+    }
+    Option::None => {
+      Ticket { id : 11i64 }
+    }
+  }).take();
+  println!("took {}", n);
+}
+
+fn from_a_call_in_the_branch(c : bool, maybe : Option<Ticket>) -> void {
+  let n = (if c {
+    maybe.unwrap()
+  } else {
+    Ticket { id : 15i64 }
+  }).take();
+  println!("took {}", n);
+}
+
+fn from_an_if_in_an_unsafe_block(c : bool) -> void {
+  let a = Ticket { id : 12i64 };
+  let b = Ticket { id : 13i64 };
+  let n = (unsafe { if c { a } else { b } }).take();
+  println!("took {}", n);
+}
+
+// `next` takes a copy of the `Point`, so the block does not move the reference `m`.
+fn from_a_reference_in_an_unsafe_block() -> void {
+  let mut p = Point { x : 20i64 };
+  let m = &mut p;
+  let n = (unsafe { m }).next();
+  m.x = 30i64;
+  println!("{} {}", n, m.x);
+}
+
+fn main() -> i32 {
+  from_an_if(true);
+  from_an_else_if(true);
+  from_a_variable_of_the_branch(true);
+  from_a_match(2);
+  from_a_variable_of_a_pattern(Option<Ticket>::Some(Ticket { id : 10i64 }));
+  from_a_call_in_the_branch(true, Option<Ticket>::Some(Ticket { id : 14i64 }));
+  from_an_if_in_an_unsafe_block(true);
+  from_a_reference_in_an_unsafe_block();
+  return 0;
+}
+
+// CHECK: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}took 1{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NEXT: {{^}}drop 4{{$}}
+// CHECK-NEXT: {{^}}took 4{{$}}
+// CHECK-NEXT: {{^}}drop 5{{$}}
+// CHECK-NEXT: {{^}}drop 3{{$}}
+// CHECK-NEXT: {{^}}drop 6{{$}}
+// CHECK-NEXT: {{^}}took 6{{$}}
+// CHECK-NEXT: {{^}}drop 9{{$}}
+// CHECK-NEXT: {{^}}took 9{{$}}
+// CHECK-NEXT: {{^}}drop 8{{$}}
+// CHECK-NEXT: {{^}}drop 10{{$}}
+// CHECK-NEXT: {{^}}took 10{{$}}
+// CHECK-NEXT: {{^}}drop 14{{$}}
+// CHECK-NEXT: {{^}}took 14{{$}}
+// CHECK-NEXT: {{^}}drop 12{{$}}
+// CHECK-NEXT: {{^}}took 12{{$}}
+// CHECK-NEXT: {{^}}drop 13{{$}}
+// CHECK-NEXT: {{^}}21 30{{$}}
+// CHECK-NOT: drop

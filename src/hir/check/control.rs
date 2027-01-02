@@ -826,6 +826,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_one_if(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
+        let receiver_of = self.receiver_of.take();
         let overwritten = self.borrow.overwritten_on_branch.take();
         let if_expr = match expr {
             Expr::If(e) => e,
@@ -935,6 +936,7 @@ impl<'a> TypeChecker<'a> {
                 self.record_loop_kill_holder(holder);
             }
             self.value_unused = unused;
+            self.receiver_of = receiver_of.clone();
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
             let exit_borrows = self.borrow.loop_exit_borrow_count();
@@ -987,6 +989,7 @@ impl<'a> TypeChecker<'a> {
                         self.record_loop_kill_holder(holder);
                     }
                     self.value_unused = unused;
+                    self.receiver_of = receiver_of;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
                     let exit_borrows = self.borrow.loop_exit_borrow_count();
@@ -1191,6 +1194,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_unsafeblock_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
+        let receiver_of = self.receiver_of.take();
         match expr {
             Expr::UnsafeBlock(UnsafeBlockExpr {
                 stmts,
@@ -1236,6 +1240,7 @@ impl<'a> TypeChecker<'a> {
                 self.move_the_last_value_into_a_variable(stmts, ret_expr);
                 self.push_scope();
                 self.value_unused = unused;
+                self.receiver_of = receiver_of;
                 // A `return` of the closure, or its written return type, gives the last value of
                 // its body its type, as the return type of a function does.
                 self.closure_body_next = closure_body;
@@ -2038,6 +2043,7 @@ impl<'a> TypeChecker<'a> {
             return self.check_expr_type_flag(expr, consume);
         }
         let unused = std::mem::replace(&mut self.value_unused, false);
+        let receiver_of = self.receiver_of.take();
         match expr {
             Expr::Match(MatchExpr {
                 expr: match_expr,
@@ -2297,6 +2303,7 @@ impl<'a> TypeChecker<'a> {
                     let errors_before_arm = self.errors.error_count();
                     let (arm_ty, never_statement) = if !self.speculating {
                         self.value_unused = unused;
+                        self.receiver_of = receiver_of.clone();
                         self.consteval.uncertain_branch_depth += uncertain;
                         let ty = self.check_expr_block(&mut arm.body, None, consume);
                         self.consteval.uncertain_branch_depth -= uncertain;

@@ -1,0 +1,47 @@
+//===- a_method_that_borrows_self_called_on_a_branch.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Default code generator only: the legacy one cannot borrow the value that an `if` gives.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `number` takes `&self`, so it borrows the value that an `if` gives. The program can use both
+// variables after the call, and drops each of them one time.
+
+struct Ticket {
+  id : i64,
+}
+
+impl Ticket {
+  fn number(self : &Ticket) -> i64 {
+    return self.id;
+  }
+}
+
+impl Drop for Ticket {
+  fn drop(self : &mut Ticket) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn number_from_an_if(c : bool) -> void {
+  let a = Ticket { id : 1i64 };
+  let b = Ticket { id : 2i64 };
+  let n = (if c { a } else { b }).number();
+  println!("{} of {} {}", n, a.id, b.id);
+}
+
+fn main() -> i32 {
+  number_from_an_if(true);
+  return 0;
+}
+
+// CHECK: {{^}}1 of 1 2{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NEXT: {{^}}drop 1{{$}}
+// CHECK-NOT: drop

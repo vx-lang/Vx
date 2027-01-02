@@ -162,6 +162,7 @@ impl<'a> TypeChecker<'a> {
         self.name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
         let block_unused = std::mem::replace(&mut self.value_unused, false);
+        let receiver_of = self.receiver_of.take();
         let mut ret_ty = Type::Struct("void".into(), None);
         let mut terminated = false;
         let mut terminated_at = None;
@@ -219,6 +220,7 @@ impl<'a> TypeChecker<'a> {
                 let consume =
                     consume && !(self.value_unused && matches!(expr, Expr::Identifier(_)));
                 self.allow_spawn_statement(expr);
+                self.receiver_of = receiver_of.clone().filter(|_| is_value);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
                 if keeps_last_type && i == last {
@@ -289,6 +291,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(t) = returned.filter(|t| closure_body && *t != Type::Unknown) {
                 self.expected_type = Some(t);
             }
+            self.receiver_of = receiver_of;
             let ty = self.check_expr_type_flag(value, consume);
             if !unused && self.current_assignment_target.collects_borrows() {
                 let holder = self.current_assignment_target.holder();
@@ -326,6 +329,14 @@ impl<'a> TypeChecker<'a> {
         // given. The expression or binding that settles its type is checked instead.
         let untyped_literal = is_untyped_numeric_literal(expr);
         let value_unused = std::mem::replace(&mut self.value_unused, false);
+        let receiver_of = self.receiver_of.take();
+        let gives_its_last_value =
+            matches!(expr, Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_));
+        let consume = consume
+            || (!gives_its_last_value
+                && receiver_of
+                    .as_ref()
+                    .is_some_and(|m| self.method_takes_self_by_value(expr, m)));
         let mut is_enum_variant = false;
         if let Expr::FunctionCall(fc) = expr {
             if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
@@ -425,6 +436,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::If(..) => {
                 self.value_unused = value_unused;
+                self.receiver_of = receiver_of;
                 let ty = self.check_if_expr(expr, consume);
                 self.note_a_value_into_its_own_blocks(expr, &ty);
                 ty
@@ -506,6 +518,7 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(..) => self.check_dereference_expr(expr, consume),
             Expr::UnsafeBlock(..) => {
                 self.value_unused = value_unused;
+                self.receiver_of = receiver_of;
                 let ty = self.check_unsafeblock_expr(expr, consume);
                 self.note_a_value_into_its_own_blocks(expr, &ty);
                 ty
@@ -526,6 +539,7 @@ impl<'a> TypeChecker<'a> {
             Expr::Range(..) => self.check_range_expr(expr),
             Expr::Match(..) => {
                 self.value_unused = value_unused;
+                self.receiver_of = receiver_of;
                 let ty = self.check_match_expr(expr, consume);
                 self.note_a_value_into_its_own_blocks(expr, &ty);
                 ty

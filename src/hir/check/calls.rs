@@ -5141,6 +5141,27 @@ impl<'a> TypeChecker<'a> {
         )
     }
 
+    /// Whether `method`, called on `receiver`, takes `self` by value, so that the call moves the
+    /// receiver. A receiver that is a reference or a raw pointer stays in place: the call takes
+    /// what it points at, which `check_receiver_taken_through` checks.
+    pub(crate) fn method_takes_self_by_value(
+        &mut self,
+        receiver: &Expr,
+        method: &crate::symbol::Symbol,
+    ) -> bool {
+        let ty = self.operand_type_without_diagnostics(receiver);
+        if matches!(ty, Type::Borrow { .. } | Type::Pointer(..)) {
+            return false;
+        }
+        let prev = std::mem::replace(&mut self.speculating, true);
+        let found = self.resolve_method_in_impls(&ty, method, &mut HashMap::new());
+        self.speculating = prev;
+        found
+            .as_ref()
+            .and_then(|(m, _)| m.params.first())
+            .is_some_and(|(_, t)| !matches!(t, Type::Borrow { .. } | Type::Pointer(..)))
+    }
+
     fn check_receiver_taken_through(&mut self, base_ty: &Type, method: &str, span: &Span) {
         match base_ty {
             Type::Borrow { inner, .. } if inner.is_linear() && !self.is_copy(inner) => {
@@ -5214,6 +5235,18 @@ impl<'a> TypeChecker<'a> {
                     .unwrap_or_default();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
+                // `(*p).take()`, where `take` takes `self` by value, moves the value out of `*p`,
+                // as `take(*p)` does. A variable or a field is moved after the method is found.
+                if matches!(
+                    &**obj,
+                    Expr::Dereference(_)
+                        | Expr::IndexAccess(_)
+                        | Expr::UnsafeBlock(_)
+                        | Expr::If(_)
+                        | Expr::Match(_)
+                ) {
+                    self.receiver_of = Some(_method.clone());
+                }
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);

@@ -1,0 +1,86 @@
+//===- a_method_called_on_a_dereferenced_value.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `(*p).moved()` takes `self` by value. On a `Copy` value it gets a copy, and the value behind
+// `p` does not change. A method that takes `&self` or `&mut self` borrows the value, so the
+// program can call it on `*p` or `v[0]` and still use the value.
+
+import std::vec;
+
+struct Point {
+  x : i64,
+}
+
+impl Copy for Point {}
+
+impl Point {
+  fn moved(self : Point) -> i64 {
+    let mut p = self;
+    p.x = p.x + 1i64;
+    return p.x;
+  }
+}
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn count(self : &Bag) -> i32 {
+    return self.items.len();
+  }
+  fn put(self : &mut Bag, item : i64) -> void {
+    self.items.push(item);
+  }
+}
+
+impl Drop for Bag {
+  fn drop(self : &mut Bag) -> void {
+    println!("drop {}", self.items.len());
+  }
+}
+
+fn count_of(b : &Bag) -> i32 {
+  return (*b).count();
+}
+
+fn put_two(b : &mut Bag) -> void {
+  (*b).put(1i64);
+  (*b).put(2i64);
+}
+
+fn main() -> i32 {
+  let p = Point { x : 7i64 };
+  let r = &p;
+  println!("{} {}", (*r).moved(), p.x);
+  let raw = &p as *const Point;
+  let from_raw = unsafe { (*raw).moved() };
+  println!("{}", from_raw);
+  let mut points = Vec<Point>::new();
+  points.push(Point { x : 30i64 });
+  println!("{} {}", points[0].moved(), points[0].x);
+  let mut b = Bag { items : Vec<i64>::new() };
+  put_two(&mut b);
+  println!("{} {}", count_of(&b), b.items.len());
+  let mut bags = Vec<Bag>::new();
+  bags.push(Bag { items : Vec<i64>::new() });
+  bags[0].put(5i64);
+  println!("{} {}", bags[0].count(), bags.len());
+  return 0;
+}
+
+// CHECK: {{^}}8 7{{$}}
+// CHECK-NEXT: {{^}}8{{$}}
+// CHECK-NEXT: {{^}}31 30{{$}}
+// CHECK-NEXT: {{^}}2 2{{$}}
+// CHECK-NEXT: {{^}}1 1{{$}}
+// CHECK-NEXT: {{^}}drop 1{{$}}
+// CHECK-NEXT: {{^}}drop 2{{$}}
+// CHECK-NOT: drop

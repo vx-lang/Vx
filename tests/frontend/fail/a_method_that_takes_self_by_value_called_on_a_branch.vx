@@ -1,0 +1,86 @@
+//===- a_method_that_takes_self_by_value_called_on_a_branch.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `take` takes `self` by value, so it moves the value that an `if`, a `match` or an `unsafe`
+// block gives. The compiler refuses a branch that gives the value behind a reference. After the
+// call, the program cannot use a variable that a branch gave.
+
+import std::vec;
+
+struct Bag {
+  items : Vec<i64>,
+}
+
+impl Bag {
+  fn take(self : Bag) -> i32 {
+    return self.items.len();
+  }
+}
+
+fn an_if_on_two_references(c : bool, p : &Bag, q : &Bag) -> i32 {
+  return (if c { *p } else { *q }).take();
+}
+
+fn a_match_on_a_reference(k : i64, p : &Bag) -> i32 {
+  return (match k {
+    1 => {
+      *p
+    }
+    _ => {
+      Bag { items : Vec<i64>::new() }
+    }
+  }).take();
+}
+
+fn an_unsafe_block_on_a_reference(p : &Bag) -> i32 {
+  return (unsafe { *p }).take();
+}
+
+fn an_unsafe_block_on_a_raw_pointer(raw : *const Bag) -> i32 {
+  return (unsafe { *raw }).take();
+}
+
+fn a_variable_used_after_an_if(c : bool, b : Bag, d : Bag) -> i32 {
+  let n = (if c { b } else { d }).take();
+  let _kept = b;
+  return n;
+}
+
+fn a_variable_used_after_a_match(k : i64, b : Bag, d : Bag) -> i32 {
+  let n = (match k {
+    1 => {
+      b
+    }
+    _ => {
+      d
+    }
+  }).take();
+  let _kept = d;
+  return n;
+}
+
+fn a_variable_used_after_an_unsafe_block(b : Bag) -> i32 {
+  let n = (unsafe { b }).take();
+  let _kept = b;
+  return n;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E4008] at {{.*}}.vx:27:18: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:27:30: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:33:7: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:42:20: this moves a value of type `Bag` out from behind a reference, which does not own it; copy or clone it instead
+// CHECK: Error[E4008] at {{.*}}.vx:46:20: this moves a value of type `Bag` out from behind a raw pointer, and its owner still drops it
+// CHECK: Error[E4001] at {{.*}}.vx:51:15: Use of moved or consumed linear variable: b
+// CHECK: Error[E4001] at {{.*}}.vx:64:15: Use of moved or consumed linear variable: d
+// CHECK: Error[E4001] at {{.*}}.vx:70:15: Use of moved or consumed linear variable: b
+// CHECK: 8 error(s) emitted

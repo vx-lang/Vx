@@ -380,6 +380,7 @@ pub(crate) struct CheckerSnapshot {
     device_spawn: Option<crate::syntax::Span>,
     indexed_name: Option<crate::symbol::Symbol>,
     value_unused: bool,
+    receiver_of: Option<crate::symbol::Symbol>,
     cancel_loops: Vec<Option<Vec<String>>>,
     extent_homes: HashMap<crate::symbol::Symbol, crate::hir::check::extent_names::ExtentHome>,
     in_drop: bool,
@@ -500,6 +501,7 @@ impl<'a> TypeChecker<'a> {
             device_spawn,
             indexed_name,
             value_unused,
+            receiver_of,
             cancel_loops,
             extent_homes,
             in_drop,
@@ -598,6 +600,7 @@ impl<'a> TypeChecker<'a> {
             device_spawn: *device_spawn,
             indexed_name: indexed_name.clone(),
             value_unused: *value_unused,
+            receiver_of: receiver_of.clone(),
             cancel_loops: cancel_loops.clone(),
             extent_homes: extent_homes.clone(),
             in_drop: *in_drop,
@@ -686,6 +689,7 @@ impl<'a> TypeChecker<'a> {
             device_spawn,
             indexed_name,
             value_unused,
+            receiver_of,
             cancel_loops,
             extent_homes,
             in_drop,
@@ -767,6 +771,7 @@ impl<'a> TypeChecker<'a> {
         self.device_spawn = device_spawn;
         self.indexed_name = indexed_name;
         self.value_unused = value_unused;
+        self.receiver_of = receiver_of;
         self.cancel_loops = cancel_loops;
         self.extent_homes = extent_homes;
         self.in_drop = in_drop;
