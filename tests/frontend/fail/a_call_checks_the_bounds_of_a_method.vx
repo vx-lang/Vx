@@ -1,0 +1,102 @@
+//===- a_call_checks_the_bounds_of_a_method.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A method can have its own type parameter with a bound, as in `fn take_key<U : Key>`. Each call
+// of the method must give a type that meets the bound: `h.take_key(..)`, `Host::make(..)` and
+// `Tag::tag(&h, ..)`. An argument that has its own error gives no second error, at the call or in
+// the body of the function.
+//
+// A `&mut` to an iterator is an iterator, but a `&` to one is not, because `next` changes it.
+
+import core::cell;
+import core::iter;
+import core::marker;
+import std::vec;
+
+trait Key {
+  fn key(self : &Self) -> i32;
+}
+
+trait Tag {
+  fn tag<U : Key>(self : &Self, u : &U) -> i32;
+}
+
+struct Host {
+  n : i32,
+}
+
+impl Host {
+  fn make<U : Key>(_u : U) -> i32 {
+    return 1;
+  }
+  fn take_key<U : Key>(self : &Host, u : U) -> i32 {
+    return self.n + u.key();
+  }
+  fn take_owned<U : Owned>(self : &Host, _u : U) -> i32 {
+    return self.n;
+  }
+  fn take_send<U : Send>(self : &Host, _u : U) -> i32 {
+    return self.n;
+  }
+  fn take_sync<U : Sync>(self : &Host, _u : &U) -> i32 {
+    return self.n;
+  }
+  fn take_copy<U : Copy>(self : &Host, _u : &U) -> i32 {
+    return self.n;
+  }
+  fn count<I : Iterator>(self : &Host, _it : I) -> i32 {
+    return self.n;
+  }
+}
+
+impl Tag for Host {
+  fn tag<U : Key>(self : &Host, _u : &U) -> i32 {
+    return self.n;
+  }
+}
+
+fn free<T : Key>(t : T) -> i32 {
+  return t.key();
+}
+
+// The failed call still gives an `i32`, as `take_key` declares, so the `%` is not an error.
+fn key_of(h : Host, n : i64) -> i32 {
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'i64' does not implement trait 'Key' required by parameter 'U'
+  let k = h.take_key(n);
+  return k % 2;
+}
+
+fn main() -> i32 {
+  let h = Host { n : 2 };
+  let n = 1i64;
+  let p = &n as *const i64;
+  let cell = SharedCell<i64>::new(1);
+  let vec = Vec<i64>::new();
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'i64' does not implement trait 'Key' required by parameter 'U'
+  let mut total = Host::make(1i64);
+  total = total + key_of(Host { n : 3 }, 1i64);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type '&i64' does not implement trait 'Owned' required by parameter 'U'
+  total = total + h.take_owned(&n);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type '*const i64' does not implement trait 'Send' required by parameter 'U'
+  total = total + h.take_send(p);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'SharedCell<i64>' does not implement trait 'Sync' required by parameter 'U'
+  total = total + h.take_sync(&cell);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'Vec<i64>' does not implement trait 'Copy' required by parameter 'U'
+  total = total + h.take_copy(&vec);
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'i64' does not implement trait 'Key' required by parameter 'U'
+  total = total + Tag::tag(&h, &n);
+  let it = vec.iter();
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type '&VecIter<i64>' does not implement trait 'Iterator' required by parameter 'I'
+  total = total + h.count(&it);
+  // CHECK: Error[E2001] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Undefined variable 'missing'
+  total = total + h.take_key(missing);
+  // CHECK: Error[E2001] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Undefined variable 'missing'
+  total = total + free(missing);
+  return total;
+}

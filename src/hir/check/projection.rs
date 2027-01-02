@@ -39,6 +39,19 @@ pub(crate) fn projections_in(ty: &Type, out: &mut Vec<crate::symbol::Symbol>) {
     }
 }
 
+/// The type whose impl gives the trait `trait_name` to `ty`. A `&mut` to an iterator is an
+/// iterator, as in Rust: `it.sum()` passes a `&mut` to `it` on.
+fn type_with_the_impl<'t>(trait_name: &str, ty: &'t Type) -> &'t Type {
+    match ty {
+        Type::Borrow {
+            inner,
+            is_mut: true,
+            ..
+        } if trait_name == "Iterator" => type_with_the_impl(trait_name, inner),
+        _ => ty,
+    }
+}
+
 impl<'a> TypeChecker<'a> {
     /// Bind the projections of an instantiation of `callee`, whose signature is `params` and
     /// `ret`, and report the ones that disagree or that nothing binds. False when one did.
@@ -153,12 +166,6 @@ impl<'a> TypeChecker<'a> {
                 if !self.env.traits.contains_key(&bound.trait_name) {
                     continue;
                 }
-                if bound.trait_name.as_ref() == "Copy" {
-                    if !self.is_copy(bound_to) {
-                        return false;
-                    }
-                    continue;
-                }
                 let bound = self.substitute_bound(bound, mapping);
                 if !self.bound_holds(&bound, bound_to) {
                     return false;
@@ -215,9 +222,9 @@ impl<'a> TypeChecker<'a> {
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(b.0));
         let mut out: Vec<(crate::symbol::Symbol, Type)> = Vec::new();
-        for (_, ib) in keyed {
+        for (trait_name, ib) in keyed {
             let mut m = HashMap::new();
-            if !self.impl_applies(ib, ty, &mut m) {
+            if !self.impl_applies(ib, type_with_the_impl(trait_name, ty), &mut m) {
                 continue;
             }
             for (assoc, bound) in &ib.assoc_bindings {
@@ -267,6 +274,10 @@ impl<'a> TypeChecker<'a> {
         if let Some(which) = self.env.thread_trait(&bound.trait_name) {
             return self.has_thread_trait(ty, which);
         }
+        // A `&T`, a raw pointer and a function value are `Copy` with no impl.
+        if bound.trait_name.as_ref() == "Copy" {
+            return self.is_copy(ty);
+        }
         self.impl_for_bound(bound, ty).is_some()
     }
 
@@ -278,6 +289,7 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<&'a decl::ImplBlock> {
         let wanted_args = &bound.args;
         let wanted_bindings = &bound.bindings;
+        let ty = type_with_the_impl(&bound.trait_name, ty);
         let env = self.env;
         let blocks = env.impls.get(bound.trait_name.as_ref())?;
         blocks.iter().copied().find(|ib| {

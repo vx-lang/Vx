@@ -5,16 +5,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // The bound on a trait method's own type parameter still holds when the impl inherits the
 // default rather than writing it. The default is copied into the impl, and a copy that
 // dropped the bound would take any type at all.
 //
-// The error has to name `Plain`, the type that fails the bound. Losing the bound instead
-// reports `Method 'ok' not found on type U` from inside the default body, which points at
-// the trait rather than at the call.
-// CHECK: Method 'ok' not found on type Plain
+// The error is at the call, and not in the body of the default, which the reader of the call did
+// not write.
 
 trait Marker {
   fn ok(self : Self) -> i32;
@@ -51,6 +49,7 @@ impl Host for Tagged {
 fn main() -> i32 {
   let t : Tagged = Tagged { n : 4 };
   let p : Plain = Plain { n : 9 };
+  // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:3: Type 'Plain' does not implement trait 'Marker' required by parameter 'U'
   print(t.via(p));
   return 0;
 }

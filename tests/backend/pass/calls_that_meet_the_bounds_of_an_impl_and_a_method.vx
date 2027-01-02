@@ -1,0 +1,118 @@
+//===- calls_that_meet_the_bounds_of_an_impl_and_a_method.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each call gives types that meet the bounds of the impl and of the method. A `&T`, a raw pointer
+// and a function are `Copy` with no impl. A `&mut` to an iterator is an iterator, so a function
+// can take some items and leave the others.
+
+import core::convert;
+import core::iter;
+import core::marker;
+import std::vec;
+
+trait Key {
+  fn key(self : &Self) -> i64;
+}
+
+extern impl Key for i64 {
+  fn key(self : &i64) -> i64 {
+    return *self * 10;
+  }
+}
+
+trait Same<A> {
+  fn same(self : &Self, a : A) -> i64;
+}
+
+struct Adder {
+  n : i64,
+}
+
+impl Same<i64> for Adder {
+  fn same(self : &Adder, a : i64) -> i64 {
+    return self.n + a;
+  }
+}
+
+struct Keyed<T> {
+  v : T,
+}
+
+impl<T : Key> Keyed<T> {
+  fn new(v : T) -> Keyed<T> {
+    return Keyed<T> { v : v };
+  }
+
+  fn sum<U : Key>(self : &Keyed<T>, u : U) -> i64 {
+    return self.v.key() + u.key();
+  }
+
+  fn first<I : Iterator, S : Same<I::Item>>(self : &Keyed<T>, from : I, s : S) -> i64 {
+    let mut it = from;
+    return self.v.key() + s.same(it.next().unwrap());
+  }
+}
+
+struct Pair<T> {
+  a : T,
+  b : T,
+}
+
+impl<T : Copy> Pair<T> {
+  fn twice(v : T) -> Pair<T> {
+    return Pair<T> { a : v, b : v };
+  }
+
+  fn with<U : Copy>(self : &Pair<T>, u : U) -> Pair<U> {
+    return Pair<U> { a : u, b : u };
+  }
+}
+
+fn pair<T : Copy>(v : T) -> Pair<T> {
+  return Pair<T> { a : v, b : v };
+}
+
+fn add_one(x : i32) -> i32 {
+  return x + 1;
+}
+
+fn take_one<I : Iterator<Item = i64>>(from : I) -> i64 {
+  let mut it = from;
+  return it.next().unwrap();
+}
+
+fn main() -> i32 {
+  let k = Keyed::new(1i64);
+  // CHECK: bounds: 30 30{{$}}
+  println!("bounds: {} {}", k.sum(2i64), Keyed<i64>::sum(&k, 2i64));
+
+  let n = 7i64;
+  let p = &n as *const i64;
+  let f : fn(i32) -> i32 = add_one;
+  let refs = pair(&n);
+  let pointers = Pair::twice(p);
+  let functions = refs.with(f);
+  let more = Pair::twice(&n).with(&n);
+  // CHECK: copies: 7 7 3 7{{$}}
+  println!("copies: {} {} {} {}", *refs.b, unsafe { *pointers.b }, (functions.b)(2), *more.b);
+
+  let mut v = Vec<i64>::new();
+  for i in 1..6 {
+    v.push(i64::from(i));
+  }
+  let mut it = v.iter().copied();
+  let one = take_one(&mut it);
+  let two = k.first(&mut it, Adder { n : 100 });
+  // CHECK: iterators: 1 112 12{{$}}
+  println!("iterators: {} {} {}", one, two, it.sum());
+  let all : Vec<i64> = v.iter().copied().collect();
+  // CHECK: collected: 5{{$}}
+  println!("collected: {}", all.len());
+  return 0;
+}
