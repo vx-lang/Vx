@@ -1,0 +1,49 @@
+//===- a_from_call_whose_argument_no_impl_takes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Celsius` has two `From` impls, for a `Kelvin` and a `&Kelvin`. No impl takes a `Rankine` or a
+// `&mut Kelvin`, so each of these calls gets E3036. A `-j 2` compile gives the type of each
+// parameter a declaration ID, and a struct literal has none. The calls get E3036 there too.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import core::convert;
+
+struct Kelvin {
+  degrees : i32,
+}
+
+struct Rankine {
+  degrees : i32,
+}
+
+struct Celsius {
+  degrees : i32,
+}
+
+impl From<&Kelvin> for Celsius {
+  fn from(k : &Kelvin) -> Celsius {
+    return Celsius { degrees: k.degrees - 273 };
+  }
+}
+
+impl From<Kelvin> for Celsius {
+  fn from(k : Kelvin) -> Celsius {
+    return Celsius { degrees: k.degrees - 273 };
+  }
+}
+
+fn main() -> i32 {
+  // CHECK: Error[E3036] at {{.*}}.vx:[[@LINE+1]]:11: No impl of 'from' on 'Celsius' takes (Rankine); 'Celsius' implements From<&Kelvin>, From<Kelvin>
+  let a = Celsius::from(Rankine { degrees: 492 });
+  let mut k = Kelvin { degrees: 283 };
+  // CHECK: Error[E3036] at {{.*}}.vx:[[@LINE+1]]:11: No impl of 'from' on 'Celsius' takes (&mut Kelvin); 'Celsius' implements From<&Kelvin>, From<Kelvin>
+  let b = Celsius::from(&mut k);
+  return a.degrees + b.degrees;
+}
+// CHECK: 2 error(s) emitted

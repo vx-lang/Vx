@@ -10,8 +10,6 @@
 // Sources:
 // - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.6 and 2.8.
 // - draft-irtf-cfrg-xchacha-03, section 2.3.
-// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause),
-// chacha20poly1305/chacha20poly1305_generic.go and chacha20poly1305/xchacha20poly1305.go.
 //
 // Keys, XChaCha20 subkeys, block 0 keystream bytes, Poly1305 one-time keys, and computed tags
 // stay in `Secret` values so vxc forbids branches and indexes that depend on them. The 32-byte

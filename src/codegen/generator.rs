@@ -2127,10 +2127,16 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Attribute::unit(self.context),
             ));
         }
-        // That pass gives a function with `vx.private` internal linkage.
+        // That pass gives a function with `vx.private` or `vx.object_local` internal linkage.
         if is_file_private(func) {
             func_attributes.push((
                 melior::ir::Identifier::new(self.context, "vx.private"),
+                melior::ir::Attribute::unit(self.context),
+            ));
+        }
+        if is_object_local(func) {
+            func_attributes.push((
+                melior::ir::Identifier::new(self.context, "vx.object_local"),
                 melior::ir::Attribute::unit(self.context),
             ));
         }
@@ -2880,6 +2886,11 @@ impl<'c> MeliorGenerator<'c> {
                     ty => ty,
                 };
                 let mut lowered = self.lower_type(&ty)?;
+                // A `void` payload holds nothing, so it claims no slot, and building the variant
+                // puts nothing there.
+                if lowered == self.none_ty {
+                    continue;
+                }
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
                 // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
                 // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
@@ -2925,6 +2936,10 @@ impl<'c> MeliorGenerator<'c> {
                 types.insert((variant.clone(), position), *ty);
             }
             drop(payloads);
+            // Only `void` payloads here: an empty struct keeps the later positions where they are.
+            if slot == self.none_ty {
+                slot = melior::dialect::llvm::r#type::r#struct(self.context, &[], false);
+            }
             if mixed {
                 slot = self.enum_byte_slot(&by_variant)?;
             } else if scalars.len() > 1 && scalars.iter().any(|t| t.is_float()) {
@@ -4363,6 +4378,18 @@ pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
 /// object file can link to it. `main` has no level, and C can call an `extern fn`.
 pub(crate) fn is_file_private(func: &syntax::Function) -> bool {
     func.visibility == crate::gid::Visibility::Private
+        && !func.exported
+        && func.name.as_ref() != "main"
+}
+
+/// Whether `func` is a function of `core` or `std` that other files can call. Each object has
+/// its own copy of it, so the object keeps the symbol to itself: two objects that use it do not
+/// clash, and a C function can have its name.
+pub(crate) fn is_object_local(func: &syntax::Function) -> bool {
+    func.package
+        .as_ref()
+        .is_some_and(|p| matches!(p.as_ref(), "core" | "std"))
+        && !is_file_private(func)
         && !func.exported
         && func.name.as_ref() != "main"
 }

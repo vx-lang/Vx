@@ -22,7 +22,7 @@
 // RUN: FileCheck %s --input-file=%t.flat --check-prefix=MAIN --implicit-check-not=Closure_2_call.from_foreign
 // RUN: FileCheck %s --input-file=%t.ast --check-prefix=MAIN --implicit-check-not=Closure_2_call.from_foreign
 //
-// WRAP-LABEL: llvm.func hidden @Closure_1_call.from_foreign(
+// WRAP-LABEL: llvm.func internal @Closure_1_call.from_foreign(
 // WRAP-NEXT: llvm.call @vx_callback_enter()
 // WRAP-NEXT: llvm.call @Closure_1_call(
 // WRAP-NEXT: llvm.call @vx_callback_exit()

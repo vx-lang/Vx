@@ -171,6 +171,10 @@ pub(crate) struct PointerFacts {
     /// The variables whose elements can be in another variable now, after a move or a change of
     /// the variable. A closure body or a task body gives them to the code around it.
     moved_elements: Vec<Var>,
+    /// The bases that point at the element 0 of their `Memory::Elements`, as the value of
+    /// `u.as_mut_ptr()` does. Another base in that memory can point at another element, as the
+    /// new base of a pointer that a loop body moves.
+    element_starts: std::collections::HashSet<usize>,
 }
 
 impl PointerFacts {
@@ -310,6 +314,7 @@ impl PointerFacts {
             }
         }
         self.owners.retain(|o| other.owners.contains(o));
+        (self.element_starts).retain(|b| other.element_starts.contains(b));
         for var in &other.moved_elements {
             if !self.moved_elements.contains(var) {
                 self.moved_elements.push(var.clone());
@@ -874,6 +879,9 @@ impl<'a> TypeChecker<'a> {
             if !memory.iter().any(|m| matches!(m, Memory::Elements { .. })) {
                 *memory = vec![Memory::Elements { var }];
             }
+            if v.offset.is_empty() {
+                self.pointer_facts.element_starts.insert(v.base);
+            }
             return v;
         }
         match e {
@@ -1009,6 +1017,22 @@ impl<'a> TypeChecker<'a> {
             Memory::Other | Memory::Static => None,
         };
         memory.iter().map(var).collect()
+    }
+
+    /// The variable `u` and the offset of the raw pointer variable `p` from the element 0 of `u`,
+    /// when `p` can point only into the elements of `u`, as after `let p = u.as_mut_ptr();`.
+    pub(crate) fn elements_a_pointer_points_into(
+        &self,
+        p: &IdentifierExpr,
+    ) -> Option<(Var, &[Expr])> {
+        let value = self.pointer_facts.entries.get(&self.pointer_var_of(p))?;
+        if !self.pointer_facts.element_starts.contains(&value.base) {
+            return None;
+        }
+        match self.pointer_facts.memory.get(&value.base)?.as_slice() {
+            [Memory::Elements { var }] => Some((var.clone(), &value.offset)),
+            _ => None,
+        }
     }
 
     /// A move or a change of the variable `var`, as a call with `&mut var`, can put its elements

@@ -1,0 +1,509 @@
+//===- base64.vx - Vx Standard Library ---------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RFC 4648 base64 and base64url encoding and decoding, with public and
+// constant-time secret paths.
+// Sources: RFC 4648 sections 3, 4, 5 and 10.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::option;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::string;
+import std::vec;
+
+const BASE64_MAX_I32 : i64 = 2147483647i64;
+const BASE64_PAD_BYTE : u8 = 61u8;
+const BASE64_INVALID_VAL : u8 = 255u8;
+
+const BASE64_STD_ENC : Tensor<u8, [64]> = [
+  65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+  81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+  103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+  119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8
+];
+
+const BASE64_URL_ENC : Tensor<u8, [64]> = [
+  65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+  81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+  103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+  119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 45u8, 95u8
+];
+
+const BASE64_STD_DEC : Tensor<u8, [128]> = [
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 62u8, 255u8, 255u8, 255u8, 63u8,
+  52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+  15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8,
+  41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8, 51u8, 255u8, 255u8, 255u8, 255u8, 255u8
+];
+
+const BASE64_URL_DEC : Tensor<u8, [128]> = [
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 62u8, 255u8, 255u8,
+  52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+  255u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+  15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 255u8, 255u8, 255u8, 255u8, 63u8,
+  255u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8,
+  41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8, 51u8, 255u8, 255u8, 255u8, 255u8, 255u8
+];
+
+/// Why base64 decoding failed.
+pub enum Base64Error {
+  // Public path: index of the first byte that is not allowed at its position.
+  InvalidByte(i32),
+  // A length that no valid encoding of this form has.
+  InvalidLength,
+  // Public path: a missing, extra, or misplaced '='.
+  InvalidPadding,
+  // Public path: the unused low bits of the last character are not zero.
+  NonZeroPadBits,
+  // Secret path: the text is not valid, without saying where it failed.
+  Invalid,
+}
+
+/// An RFC 4648 base64 or base64url encoder and decoder.
+pub struct Base64 {
+  url : bool,
+  padded : bool,
+}
+
+impl Copy for Base64 {}
+
+// Computes the encoded length of `n` bytes (for `n >= 0`) as an `i64` without overflow.
+fn base64_encoded_len_i64(padded : bool, n : i32) -> i64 {
+  let n64 = i64::from(n);
+  let full = n64 / 3i64;
+  let rem = n64 % 3i64;
+  let mut out = full * 4i64;
+  if rem != 0i64 {
+    if padded {
+      out = out + 4i64;
+    } else {
+      out = out + rem + 1i64;
+    }
+  }
+  return out;
+}
+
+// Maps a 6-bit value `0..=63` to its ASCII byte in the standard or URL alphabet.
+fn base64_encode_6bit(v : u8, url : bool) -> u8 {
+  let idx = i64::from(v);
+  if url {
+    return BASE64_URL_ENC[idx];
+  }
+  return BASE64_STD_ENC[idx];
+}
+
+// Maps an ASCII byte to its 6-bit value `0..=63`, or `BASE64_INVALID_VAL` if outside the alphabet.
+fn base64_decode_byte(b : u8, url : bool) -> u8 {
+  if b >= 128u8 {
+    return BASE64_INVALID_VAL;
+  }
+  let idx = i64::from(b);
+  if url {
+    return BASE64_URL_DEC[idx];
+  }
+  return BASE64_STD_DEC[idx];
+}
+
+// Reports `InvalidPadding` for `=` and `InvalidByte(index)` for any other non-alphabet byte.
+fn base64_byte_error(b : u8, index : i32) -> Base64Error {
+  if b == BASE64_PAD_BYTE {
+    return Base64Error::InvalidPadding;
+  }
+  return Base64Error::InvalidByte(index);
+}
+
+// Decodes the final 4-byte padded group starting at `i`.
+fn base64_decode_padded_tail(text : &Slice<u8>, i : i32, url : bool, out : &mut Vec<u8>)
+-> Option<Base64Error> {
+  let b0 = text[i];
+  let b1 = text[i + 1];
+  let b2 = text[i + 2];
+  let b3 = text[i + 3];
+  let v0 = base64_decode_byte(b0, url);
+  if v0 >= 64u8 {
+    return Option<Base64Error>::Some(base64_byte_error(b0, i));
+  }
+  let v1 = base64_decode_byte(b1, url);
+  if v1 >= 64u8 {
+    return Option<Base64Error>::Some(base64_byte_error(b1, i + 1));
+  }
+  if b2 == BASE64_PAD_BYTE {
+    if b3 != BASE64_PAD_BYTE {
+      return Option<Base64Error>::Some(Base64Error::InvalidPadding);
+    }
+    if (v1 & 15u8) != 0u8 {
+      return Option<Base64Error>::Some(Base64Error::NonZeroPadBits);
+    }
+    out.push((v0 << 2u8) | (v1 >> 4u8));
+    return Option<Base64Error>::None();
+  }
+  let v2 = base64_decode_byte(b2, url);
+  if v2 >= 64u8 {
+    return Option<Base64Error>::Some(Base64Error::InvalidByte(i + 2));
+  }
+  if b3 == BASE64_PAD_BYTE {
+    if (v2 & 3u8) != 0u8 {
+      return Option<Base64Error>::Some(Base64Error::NonZeroPadBits);
+    }
+    out.push((v0 << 2u8) | (v1 >> 4u8));
+    out.push((v1 << 4u8) | (v2 >> 2u8));
+    return Option<Base64Error>::None();
+  }
+  let v3 = base64_decode_byte(b3, url);
+  if v3 >= 64u8 {
+    return Option<Base64Error>::Some(Base64Error::InvalidByte(i + 3));
+  }
+  out.push((v0 << 2u8) | (v1 >> 4u8));
+  out.push((v1 << 4u8) | (v2 >> 2u8));
+  out.push((v2 << 6u8) | v3);
+  return Option<Base64Error>::None();
+}
+
+// Decodes an unpadded trailing group of 2 or 3 bytes starting at `i`.
+fn base64_decode_unpadded_tail(text : &Slice<u8>, i : i32, url : bool, out : &mut Vec<u8>)
+-> Option<Base64Error> {
+  let rem = text.len() - i;
+  let b0 = text[i];
+  let b1 = text[i + 1];
+  let v0 = base64_decode_byte(b0, url);
+  if v0 >= 64u8 {
+    return Option<Base64Error>::Some(base64_byte_error(b0, i));
+  }
+  let v1 = base64_decode_byte(b1, url);
+  if v1 >= 64u8 {
+    return Option<Base64Error>::Some(base64_byte_error(b1, i + 1));
+  }
+  if rem == 2 {
+    if (v1 & 15u8) != 0u8 {
+      return Option<Base64Error>::Some(Base64Error::NonZeroPadBits);
+    }
+    out.push((v0 << 2u8) | (v1 >> 4u8));
+    return Option<Base64Error>::None();
+  }
+  let b2 = text[i + 2];
+  let v2 = base64_decode_byte(b2, url);
+  if v2 >= 64u8 {
+    return Option<Base64Error>::Some(base64_byte_error(b2, i + 2));
+  }
+  if (v2 & 3u8) != 0u8 {
+    return Option<Base64Error>::Some(Base64Error::NonZeroPadBits);
+  }
+  out.push((v0 << 2u8) | (v1 >> 4u8));
+  out.push((v1 << 4u8) | (v2 >> 2u8));
+  return Option<Base64Error>::None();
+}
+
+// Constant-time range test: returns -1 when `lo <= x <= hi` and 0 otherwise, for values in 0..=255.
+fn base64_ct_in_range(x : Secret<i32>, lo : i32, hi : i32) -> Secret<i32> {
+  return ((secret(lo - 1) - x) & (x - secret(hi + 1))).shift_right(31u32);
+}
+
+// Constant-time map from a 6-bit value `0..=63` to an RFC 4648 ASCII byte.
+fn base64_ct_encode_6bit(x : Secret<i32>, d62 : Secret<i32>, d63 : Secret<i32>) -> Secret<u8> {
+  let m26 = (secret(25) - x).shift_right(31u32);
+  let m52 = (secret(51) - x).shift_right(31u32);
+  let m62 = (secret(61) - x).shift_right(31u32);
+  let m63 = (secret(62) - x).shift_right(31u32);
+  let ch = x + secret(65) + (m26 & secret(6)) + (m52 & secret(-75)) + (m62 & d62) + (m63 & d63);
+  return ch.to_u8();
+}
+
+// Constant-time map from an ASCII byte to `(6-bit value, valid_mask)` where `valid_mask` is -1 or 0.
+fn base64_ct_decode_char(b : Secret<u8>, c62 : i32, c63 : i32) -> (Secret<i32>, Secret<i32>) {
+  let c = b.to_i32();
+  let m_upper = base64_ct_in_range(c, 65, 90);
+  let m_lower = base64_ct_in_range(c, 97, 122);
+  let m_digit = base64_ct_in_range(c, 48, 57);
+  let m_62 = base64_ct_in_range(c, c62, c62);
+  let m_63 = base64_ct_in_range(c, c63, c63);
+  let valid = m_upper | m_lower | m_digit | m_62 | m_63;
+  let val = (m_upper & (c - secret(65))) | (m_lower & (c - secret(71))) | (m_digit & (c + secret(4))) | (m_62 & secret(62)) | (m_63 & secret(63));
+  return (val, valid);
+}
+
+impl Base64 {
+  /// Standard RFC 4648 section 4 alphabet (`+` and `/`), with `=` padding.
+  pub fn standard() -> Base64 {
+    return Base64 { url : false, padded : true };
+  }
+
+  /// Standard RFC 4648 section 4 alphabet (`+` and `/`), without padding.
+  pub fn standard_unpadded() -> Base64 {
+    return Base64 { url : false, padded : false };
+  }
+
+  /// URL-safe RFC 4648 section 5 alphabet (`-` and `_`), with `=` padding.
+  pub fn url() -> Base64 {
+    return Base64 { url : true, padded : true };
+  }
+
+  /// URL-safe RFC 4648 section 5 alphabet (`-` and `_`), without padding.
+  pub fn url_unpadded() -> Base64 {
+    return Base64 { url : true, padded : false };
+  }
+
+  /// Returns the encoded length in bytes for `n` input bytes.
+  ///
+  /// Stops the program when `n < 0` or the encoded length does not fit in an `i32`.
+  pub fn encoded_len(self : &Base64, n : i32) -> i32 {
+    if n < 0 {
+      panic("Base64::encoded_len: input length is negative");
+    }
+    let out = base64_encoded_len_i64(self.padded, n);
+    if out > BASE64_MAX_I32 {
+      panic("Base64::encoded_len: encoded length does not fit in an i32");
+    }
+    return out as i32;
+  }
+
+  /// Encodes public bytes into a base64 `String`.
+  pub fn encode(self : &Base64, data : &Slice<u8>) -> String {
+    let n = data.len();
+    let out_len = self.encoded_len(n);
+    let mut out = Vec<u8>::with_capacity(out_len);
+    let full_end = (n / 3) * 3;
+    let mut i = 0;
+    while i < full_end {
+      let b0 = data[i];
+      let b1 = data[i + 1];
+      let b2 = data[i + 2];
+      out.push(base64_encode_6bit(b0 >> 2u8, self.url));
+      out.push(base64_encode_6bit(((b0 & 3u8) << 4u8) | (b1 >> 4u8), self.url));
+      out.push(base64_encode_6bit(((b1 & 15u8) << 2u8) | (b2 >> 6u8), self.url));
+      out.push(base64_encode_6bit(b2 & 63u8, self.url));
+      i = i + 3;
+    }
+    let rem = n - full_end;
+    if rem == 1 {
+      let b0 = data[full_end];
+      out.push(base64_encode_6bit(b0 >> 2u8, self.url));
+      out.push(base64_encode_6bit((b0 & 3u8) << 4u8, self.url));
+      if self.padded {
+        out.push(BASE64_PAD_BYTE);
+        out.push(BASE64_PAD_BYTE);
+      }
+    } else if rem == 2 {
+      let b0 = data[full_end];
+      let b1 = data[full_end + 1];
+      out.push(base64_encode_6bit(b0 >> 2u8, self.url));
+      out.push(base64_encode_6bit(((b0 & 3u8) << 4u8) | (b1 >> 4u8), self.url));
+      out.push(base64_encode_6bit((b1 & 15u8) << 2u8, self.url));
+      if self.padded {
+        out.push(BASE64_PAD_BYTE);
+      }
+    }
+    match String::from_utf8(&out) {
+      Result<String, Utf8Error>::Ok(s) => {
+        return s;
+      }
+      Result<String, Utf8Error>::Err(_) => {
+        panic("Base64::encode: output is not valid UTF-8");
+      }
+    }
+  }
+
+  /// Decodes base64 text bytes strictly according to RFC 4648.
+  ///
+  /// Checks the length first and returns `InvalidLength` before reading bytes.
+  /// Scans bytes from left to right and returns the first error: any `=` where
+  /// padding is not allowed (including in an unpadded form, before the final
+  /// group, or in a malformed final group) returns `InvalidPadding`, and any
+  /// other byte outside the alphabet returns `InvalidByte(index)`.
+  /// Rejects non-zero unused pad bits with `NonZeroPadBits`.
+  pub fn decode(self : &Base64, text : &Slice<u8>) -> Result<Vec<u8>, Base64Error> {
+    let n = text.len();
+    if n == 0 {
+      return Result<Vec<u8>, Base64Error>::Ok(Vec<u8>::new());
+    }
+    if self.padded {
+      if n % 4 != 0 {
+        return Result<Vec<u8>, Base64Error>::Err(Base64Error::InvalidLength);
+      }
+    } else {
+      if n % 4 == 1 {
+        return Result<Vec<u8>, Base64Error>::Err(Base64Error::InvalidLength);
+      }
+    }
+    let mut full_groups = n / 4;
+    if self.padded {
+      full_groups = full_groups - 1;
+    }
+    let full_end = full_groups * 4;
+    let mut out = Vec<u8>::with_capacity(n);
+    let mut i = 0;
+    while i < full_end {
+      let b0 = text[i];
+      let b1 = text[i + 1];
+      let b2 = text[i + 2];
+      let b3 = text[i + 3];
+      let v0 = base64_decode_byte(b0, self.url);
+      let v1 = base64_decode_byte(b1, self.url);
+      let v2 = base64_decode_byte(b2, self.url);
+      let v3 = base64_decode_byte(b3, self.url);
+      if (v0 | v1 | v2 | v3) >= 64u8 {
+        if v0 >= 64u8 {
+          return Result<Vec<u8>, Base64Error>::Err(base64_byte_error(b0, i));
+        }
+        if v1 >= 64u8 {
+          return Result<Vec<u8>, Base64Error>::Err(base64_byte_error(b1, i + 1));
+        }
+        if v2 >= 64u8 {
+          return Result<Vec<u8>, Base64Error>::Err(base64_byte_error(b2, i + 2));
+        }
+        return Result<Vec<u8>, Base64Error>::Err(base64_byte_error(b3, i + 3));
+      }
+      out.push((v0 << 2u8) | (v1 >> 4u8));
+      out.push((v1 << 4u8) | (v2 >> 2u8));
+      out.push((v2 << 6u8) | v3);
+      i = i + 4;
+    }
+    if self.padded {
+      match base64_decode_padded_tail(text, full_end, self.url, &mut out) {
+        Option<Base64Error>::Some(e) => {
+          return Result<Vec<u8>, Base64Error>::Err(e);
+        }
+        Option<Base64Error>::None() => {
+          return Result<Vec<u8>, Base64Error>::Ok(out);
+        }
+      }
+    }
+    if full_end < n {
+      match base64_decode_unpadded_tail(text, full_end, self.url, &mut out) {
+        Option<Base64Error>::Some(e) => {
+          return Result<Vec<u8>, Base64Error>::Err(e);
+        }
+        Option<Base64Error>::None() => {}
+      }
+    }
+    return Result<Vec<u8>, Base64Error>::Ok(out);
+  }
+
+  /// Decodes a base64 `String` using the rules of `decode`.
+  pub fn decode_string(self : &Base64, text : &String) -> Result<Vec<u8>, Base64Error> {
+    let bytes = text.to_bytes();
+    let sl = bytes.slice(0, bytes.len());
+    return self.decode(&sl);
+  }
+
+  /// Encodes secret bytes in constant time into ASCII `SecretBytes`.
+  pub fn encode_secret(self : &Base64, data : &Slice<Secret<u8>>) -> SecretBytes {
+    let n = data.len();
+    let out_len = self.encoded_len(n);
+    let mut out = Vec<Secret<u8>>::with_capacity(out_len);
+    let d62 = if self.url { secret(-13) } else { secret(-15) };
+    let d63 = if self.url { secret(49) } else { secret(3) };
+    let full_end = (n / 3) * 3;
+    let mut i = 0;
+    while i < full_end {
+      let b0 = data[i].to_i32();
+      let b1 = data[i + 1].to_i32();
+      let b2 = data[i + 2].to_i32();
+      out.push(base64_ct_encode_6bit(b0.shift_right(2u32), d62, d63));
+      out.push(base64_ct_encode_6bit(((b0 & secret(3)).shift_left(4u32)) | b1.shift_right(4u32), d62, d63));
+      out.push(base64_ct_encode_6bit(((b1 & secret(15)).shift_left(2u32)) | b2.shift_right(6u32), d62, d63));
+      out.push(base64_ct_encode_6bit(b2 & secret(63), d62, d63));
+      i = i + 3;
+    }
+    let rem = n - full_end;
+    if rem == 1 {
+      let b0 = data[full_end].to_i32();
+      out.push(base64_ct_encode_6bit(b0.shift_right(2u32), d62, d63));
+      out.push(base64_ct_encode_6bit((b0 & secret(3)).shift_left(4u32), d62, d63));
+      if self.padded {
+        out.push(secret(BASE64_PAD_BYTE));
+        out.push(secret(BASE64_PAD_BYTE));
+      }
+    } else if rem == 2 {
+      let b0 = data[full_end].to_i32();
+      let b1 = data[full_end + 1].to_i32();
+      out.push(base64_ct_encode_6bit(b0.shift_right(2u32), d62, d63));
+      out.push(base64_ct_encode_6bit(((b0 & secret(3)).shift_left(4u32)) | b1.shift_right(4u32), d62, d63));
+      out.push(base64_ct_encode_6bit((b1 & secret(15)).shift_left(2u32), d62, d63));
+      if self.padded {
+        out.push(secret(BASE64_PAD_BYTE));
+      }
+    }
+    return SecretBytes::from_vec(out);
+  }
+
+  /// Decodes secret base64 text of an expected decoded length `len` in constant time.
+  ///
+  /// Returns `InvalidLength` when `len < 0` or `text.len()` does not match the
+  /// encoded length of `len`. Checks every byte, padding byte, and pad bit with
+  /// masks, wipes the output buffer on failure, and calls `declassify` once.
+  pub fn decode_secret(self : &Base64, text : &Slice<Secret<u8>>, len : i32)
+  -> Result<SecretBytes, Base64Error> {
+    if len < 0 {
+      return Result<SecretBytes, Base64Error>::Err(Base64Error::InvalidLength);
+    }
+    let expected = base64_encoded_len_i64(self.padded, len);
+    if i64::from(text.len()) != expected {
+      return Result<SecretBytes, Base64Error>::Err(Base64Error::InvalidLength);
+    }
+    let c62 = if self.url { 45 } else { 43 };
+    let c63 = if self.url { 95 } else { 47 };
+    let mut out = Vec<Secret<u8>>::with_capacity(len);
+    let mut valid_mask = secret(-1);
+    let full = len / 3;
+    let rem = len % 3;
+    let mut g = 0;
+    while g < full {
+      let ti = g * 4;
+      let (v0, m0) = base64_ct_decode_char(text[ti], c62, c63);
+      let (v1, m1) = base64_ct_decode_char(text[ti + 1], c62, c63);
+      let (v2, m2) = base64_ct_decode_char(text[ti + 2], c62, c63);
+      let (v3, m3) = base64_ct_decode_char(text[ti + 3], c62, c63);
+      valid_mask = valid_mask & m0 & m1 & m2 & m3;
+      out.push((v0.shift_left(2u32) | v1.shift_right(4u32)).to_u8());
+      out.push((v1.shift_left(4u32) | v2.shift_right(2u32)).to_u8());
+      out.push((v2.shift_left(6u32) | v3).to_u8());
+      g = g + 1;
+    }
+    let base = full * 4;
+    if rem == 1 {
+      let (v0, m0) = base64_ct_decode_char(text[base], c62, c63);
+      let (v1, m1) = base64_ct_decode_char(text[base + 1], c62, c63);
+      let m_pad = base64_ct_in_range(v1 & secret(15), 0, 0);
+      valid_mask = valid_mask & m0 & m1 & m_pad;
+      if self.padded {
+        let m2 = base64_ct_in_range(text[base + 2].to_i32(), 61, 61);
+        let m3 = base64_ct_in_range(text[base + 3].to_i32(), 61, 61);
+        valid_mask = valid_mask & m2 & m3;
+      }
+      out.push((v0.shift_left(2u32) | v1.shift_right(4u32)).to_u8());
+    } else if rem == 2 {
+      let (v0, m0) = base64_ct_decode_char(text[base], c62, c63);
+      let (v1, m1) = base64_ct_decode_char(text[base + 1], c62, c63);
+      let (v2, m2) = base64_ct_decode_char(text[base + 2], c62, c63);
+      let m_pad = base64_ct_in_range(v2 & secret(3), 0, 0);
+      valid_mask = valid_mask & m0 & m1 & m2 & m_pad;
+      if self.padded {
+        let m3 = base64_ct_in_range(text[base + 3].to_i32(), 61, 61);
+        valid_mask = valid_mask & m3;
+      }
+      out.push((v0.shift_left(2u32) | v1.shift_right(4u32)).to_u8());
+      out.push((v1.shift_left(4u32) | v2.shift_right(2u32)).to_u8());
+    }
+    let ok : Choice = valid_mask.ct_eq(secret(-1));
+    if !ok.declassify() {
+      out.wipe();
+      return Result<SecretBytes, Base64Error>::Err(Base64Error::Invalid);
+    }
+    return Result<SecretBytes, Base64Error>::Ok(SecretBytes::from_vec(out));
+  }
+}

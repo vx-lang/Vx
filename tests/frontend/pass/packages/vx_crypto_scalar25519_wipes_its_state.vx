@@ -1,52 +1,201 @@
-// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=DROP
-// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=REDUCE
-// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=MULADD
-// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=CLAMP
-//
-// Checks that `vx_crypto::scalar25519` wipes its secret state and temporary limb vectors.
-// The checks read LLVM IR with no `-O` option so each function stays whole:
-// - `Scalar::drop` calls `SecretBytes::wipe` on `bytes`.
-// - `sc_reduce` calls `Vec::wipe` on its 24-limb vector `s`.
-// - `sc_mul_add` calls `Vec::wipe` on all four limb vectors (`av`, `bv`, `cv`, `s`).
-// - `scalar_from_bytes_with_clamping` calls `Vec::wipe` on its 64-byte buffer `wide`.
+// RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir -o %t.ll
+// RUN: FileCheck %s --check-prefix=DROP < %t.ll
+// RUN: FileCheck %s --check-prefix=COND_SUB < %t.ll
+// RUN: FileCheck %s --check-prefix=REDUCE < %t.ll
+// RUN: FileCheck %s --check-prefix=UNIFORM < %t.ll
+// RUN: FileCheck %s --check-prefix=CANON < %t.ll
+// RUN: FileCheck %s --check-prefix=CLAMP < %t.ll
+// RUN: FileCheck %s --check-prefix=MUL_ADD < %t.ll
+// RUN: FileCheck %s --check-prefix=ADD < %t.ll
+// RUN: FileCheck %s --check-prefix=SUB < %t.ll
+// RUN: FileCheck %s --check-prefix=NEG < %t.ll
+// RUN: FileCheck %s --check-prefix=MUL < %t.ll
+// RUN: FileCheck %s --check-prefix=USE < %t.ll
 //
 // Sources: packages/vx_crypto/scalar25519.vx.
 //
+// `Scalar` holds 32 secret bytes in `SecretBytes`, and the scalar operations unpack
+// secret limbs into heap vectors. The checks read the LLVM IR with no `-O` option so
+// each function stays whole. They check that `Scalar::drop` wipes its `SecretBytes`,
+// that each function wipes every temporary secret vector before return, and that
+// callers drop `Scalar` values.
+//
 // DROP-LABEL: define hidden void @"Scalar$drop"(
-// DROP-SAME: ptr noalias [[STATE:%[0-9]+]])
-// DROP-NEXT: [[BYTES:%[0-9]+]] = getelementptr {{.*}}, ptr [[STATE]], i32 0, i32 0
+// DROP-SAME: ptr noalias [[SC:%[0-9]+]])
+// DROP-NOT: {{^define }}
+// DROP: [[BYTES:%[0-9]+]] = getelementptr {{.*}}, ptr [[SC]], i32 0, i32 0
 // DROP-NEXT: call void @"SecretBytes$wipe"(ptr [[BYTES]])
-// DROP-NEXT: ret void
+// DROP-NOT: {{^define }}
+// DROP: ret void
 //
-// REDUCE-LABEL: define internal {{.*}}@sc_reduce(
-// REDUCE-NOT: {{^(define |declare |attributes )}}
-// REDUCE: call {{.*}}@reduce_24_limbs(ptr [[LIMBS:%[0-9]+]])
-// REDUCE-NOT: {{^(define |declare |attributes )}}
-// REDUCE: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[LIMBS]])
-// REDUCE-NOT: {{^(define |declare |attributes )}}
-// REDUCE: ret { ptr, i32, i32 }
+// COND_SUB-LABEL: define internal void @cond_sub_order(
+// COND_SUB-NOT: {{^define }}
+// COND_SUB: [[DIFF_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(
+// COND_SUB-NOT: {{^define }}
+// COND_SUB: store { ptr, i32, i32 } [[DIFF_VAL]], ptr [[DIFF:%[0-9]+]], align 8
+// COND_SUB-NOT: {{^define }}
+// COND_SUB: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[DIFF]])
+// COND_SUB-NOT: {{^define }}
+// COND_SUB: ret void
 //
-// MULADD-LABEL: define internal {{.*}}@sc_mul_add(
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: call {{.*}}@reduce_24_limbs(ptr [[S:%[0-9]+]])
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[AV:%[0-9]+]])
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[BV:%[0-9]+]])
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[CV:%[0-9]+]])
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: call void @"Vec$Secret$i64$wipe$Secret$i64"(ptr [[S]])
-// MULADD-NOT: {{^(define |declare |attributes )}}
-// MULADD: ret { ptr, i32, i32 }
+// REDUCE-LABEL: define internal { { { ptr, i32, i32 } } } @reduce_wide_to_scalar(
+// REDUCE-NOT: {{^define }}
+// REDUCE: [[Q3_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 11)
+// REDUCE-NOT: {{^define }}
+// REDUCE: store { ptr, i32, i32 } [[Q3_VAL]], ptr [[Q3:%[0-9]+]], align 8
+// REDUCE-NOT: {{^define }}
+// REDUCE: [[R2_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 11)
+// REDUCE-NOT: {{^define }}
+// REDUCE: store { ptr, i32, i32 } [[R2_VAL]], ptr [[R2:%[0-9]+]], align 8
+// REDUCE-NOT: {{^define }}
+// REDUCE: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[Q3]])
+// REDUCE-NOT: {{^define }}
+// REDUCE: [[REM_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 11)
+// REDUCE-NOT: {{^define }}
+// REDUCE: store { ptr, i32, i32 } [[REM_VAL]], ptr [[REM:%[0-9]+]], align 8
+// REDUCE-NOT: {{^define }}
+// REDUCE: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[R2]])
+// REDUCE-NOT: {{^define }}
+// REDUCE: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[REM]])
+// REDUCE-NOT: {{^define }}
+// REDUCE: ret { { { ptr, i32, i32 } } }
+//
+// UNIFORM-LABEL: define hidden {{.*}}@scalar_from_uniform_bytes(
+// UNIFORM-NOT: {{^define }}
+// UNIFORM: [[WIDE_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 20)
+// UNIFORM-NOT: {{^define }}
+// UNIFORM: store { ptr, i32, i32 } [[WIDE_VAL]], ptr [[WIDE:%[0-9]+]], align 8
+// UNIFORM-NOT: {{^define }}
+// UNIFORM: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[WIDE]])
+// UNIFORM-NOT: {{^define }}
+// UNIFORM: ret { i32, { i64, [1 x i64] } }
+//
+// CANON-LABEL: define hidden {{.*}}@scalar_from_canonical_bytes(
+// CANON-NOT: {{^define }}
+// CANON: [[LIMBS_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// CANON-NOT: {{^define }}
+// CANON: store { ptr, i32, i32 } [[LIMBS_VAL]], ptr [[LIMBS:%[0-9]+]], align 8
+// CANON-NOT: {{^define }}
+// CANON: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[LIMBS]])
+// CANON-NOT: {{^define }}
+// CANON: call i1 @"Choice$declassify"(
+// CANON-NOT: {{^define }}
+// CANON: ret { i32, { i64, [1 x i64] } }
 //
 // CLAMP-LABEL: define hidden {{.*}}@scalar_from_bytes_with_clamping(
-// CLAMP-NOT: {{^(define |declare |attributes )}}
-// CLAMP: call {{.*}}@sc_reduce(
-// CLAMP-NOT: {{^(define |declare |attributes )}}
-// CLAMP: call void @"Vec$Secret$u8$wipe$Secret$u8"(
-// CLAMP-NOT: {{^(define |declare |attributes )}}
-// CLAMP: ret { i32,
+// CLAMP-NOT: {{^define }}
+// CLAMP: [[CLAMP_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u8"(i32 32)
+// CLAMP-NOT: {{^define }}
+// CLAMP: store { ptr, i32, i32 } [[CLAMP_VAL]], ptr [[CLAMPED:%[0-9]+]], align 8
+// CLAMP-NOT: {{^define }}
+// CLAMP: [[WIDE_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 20)
+// CLAMP-NOT: {{^define }}
+// CLAMP: store { ptr, i32, i32 } [[WIDE_VAL]], ptr [[WIDE:%[0-9]+]], align 8
+// CLAMP-NOT: {{^define }}
+// CLAMP: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[CLAMPED]])
+// CLAMP-NOT: {{^define }}
+// CLAMP: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[WIDE]])
+// CLAMP-NOT: {{^define }}
+// CLAMP: ret { i32, { i64, [1 x i64] } }
+//
+// MUL_ADD-LABEL: define hidden { { { ptr, i32, i32 } } } @scalar_mul_add(
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: [[AL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: store { ptr, i32, i32 } [[AL_VAL]], ptr [[AL:%[0-9]+]], align 8
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: [[BL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: store { ptr, i32, i32 } [[BL_VAL]], ptr [[BL:%[0-9]+]], align 8
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: [[CL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: store { ptr, i32, i32 } [[CL_VAL]], ptr [[CL:%[0-9]+]], align 8
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: [[WIDE_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 20)
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: store { ptr, i32, i32 } [[WIDE_VAL]], ptr [[WIDE:%[0-9]+]], align 8
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[AL]])
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[BL]])
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[CL]])
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[WIDE]])
+// MUL_ADD-NOT: {{^define }}
+// MUL_ADD: ret { { { ptr, i32, i32 } } }
+//
+// ADD-LABEL: define hidden { { { ptr, i32, i32 } } } @scalar_add(
+// ADD-NOT: {{^define }}
+// ADD: [[AL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// ADD-NOT: {{^define }}
+// ADD: store { ptr, i32, i32 } [[AL_VAL]], ptr [[AL:%[0-9]+]], align 8
+// ADD-NOT: {{^define }}
+// ADD: [[BL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// ADD-NOT: {{^define }}
+// ADD: store { ptr, i32, i32 } [[BL_VAL]], ptr [[BL:%[0-9]+]], align 8
+// ADD-NOT: {{^define }}
+// ADD: [[SUM_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 10)
+// ADD-NOT: {{^define }}
+// ADD: store { ptr, i32, i32 } [[SUM_VAL]], ptr [[SUM:%[0-9]+]], align 8
+// ADD-NOT: {{^define }}
+// ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[AL]])
+// ADD-NOT: {{^define }}
+// ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[BL]])
+// ADD-NOT: {{^define }}
+// ADD: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[SUM]])
+// ADD-NOT: {{^define }}
+// ADD: ret { { { ptr, i32, i32 } } }
+//
+// SUB-LABEL: define hidden { { { ptr, i32, i32 } } } @scalar_sub(
+// SUB-NOT: {{^define }}
+// SUB: [[AL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// SUB-NOT: {{^define }}
+// SUB: store { ptr, i32, i32 } [[AL_VAL]], ptr [[AL:%[0-9]+]], align 8
+// SUB-NOT: {{^define }}
+// SUB: [[BL_VAL:%[0-9]+]] = call { ptr, i32, i32 } @unpack_bytes_to_limbs({{.*}}, i32 10)
+// SUB-NOT: {{^define }}
+// SUB: store { ptr, i32, i32 } [[BL_VAL]], ptr [[BL:%[0-9]+]], align 8
+// SUB-NOT: {{^define }}
+// SUB: [[DIFF_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u64"(i32 10)
+// SUB-NOT: {{^define }}
+// SUB: store { ptr, i32, i32 } [[DIFF_VAL]], ptr [[DIFF:%[0-9]+]], align 8
+// SUB-NOT: {{^define }}
+// SUB: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[AL]])
+// SUB-NOT: {{^define }}
+// SUB: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[BL]])
+// SUB-NOT: {{^define }}
+// SUB: call void @"Vec$Secret$u64$wipe$Secret$u64"(ptr [[DIFF]])
+// SUB-NOT: {{^define }}
+// SUB: ret { { { ptr, i32, i32 } } }
+//
+// NEG-LABEL: define hidden { { { ptr, i32, i32 } } } @scalar_neg(
+// NEG-NOT: {{^define }}
+// NEG: [[ZERO_VAL:%[0-9]+]] = call { { { ptr, i32, i32 } } } @scalar_zero()
+// NEG-NOT: {{^define }}
+// NEG: store { { { ptr, i32, i32 } } } [[ZERO_VAL]], ptr [[ZERO:%[0-9]+]], align 8
+// NEG-NOT: {{^define }}
+// NEG: call void @"Scalar$drop"(ptr [[ZERO]])
+// NEG-NOT: {{^define }}
+// NEG: ret { { { ptr, i32, i32 } } }
+//
+// MUL-LABEL: define hidden { { { ptr, i32, i32 } } } @scalar_mul(
+// MUL-NOT: {{^define }}
+// MUL: [[ZERO_VAL:%[0-9]+]] = call { { { ptr, i32, i32 } } } @scalar_zero()
+// MUL-NOT: {{^define }}
+// MUL: store { { { ptr, i32, i32 } } } [[ZERO_VAL]], ptr [[ZERO:%[0-9]+]], align 8
+// MUL-NOT: {{^define }}
+// MUL: call void @"Scalar$drop"(ptr [[ZERO]])
+// MUL-NOT: {{^define }}
+// MUL: ret { { { ptr, i32, i32 } } }
+//
+// USE-LABEL: define {{.*}}@use_scalar(
+// USE-NOT: {{^define }}
+// USE: call void @"Scalar$drop"(
+// USE-NOT: {{^define }}
+// USE: ret { ptr, i32, i32 }
+
 import core::ct;
 import core::result;
 import core::slice;
@@ -56,14 +205,28 @@ import std::root;
 import std::vec;
 import vx_crypto::scalar25519;
 
+fn use_scalar(uniform : &Slice<Secret<u8>>, raw32 : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  let a = scalar_from_uniform_bytes(uniform).unwrap();
+  let b = scalar_from_bytes_with_clamping(raw32).unwrap();
+  let c = scalar_add(&a, &b);
+  let d = scalar_sub(&c, &a);
+  let e = scalar_neg(&d);
+  let f = scalar_mul(&e, &b);
+  let g = scalar_mul_add(&a, &b, &f);
+  let mut raw_g = scalar_to_bytes(&g);
+  let h = scalar_from_canonical_bytes(&raw_g.slice(0, SCALAR25519_BYTES)).unwrap();
+  raw_g.wipe();
+  return scalar_to_bytes(&h);
+}
+
 fn main(root : Root) -> i32 {
-  let raw64 = SecretBytes::random(&root.entropy, SCALAR25519_UNIFORM_BYTES);
+  let uniform = SecretBytes::random(&root.entropy, SCALAR25519_UNIFORM_BYTES);
   let raw32 = SecretBytes::random(&root.entropy, SCALAR25519_BYTES);
-  let a = scalar_from_uniform_bytes(&raw64.slice(0, SCALAR25519_UNIFORM_BYTES)).unwrap();
-  let b = scalar_from_bytes_with_clamping(&raw32.slice(0, SCALAR25519_BYTES)).unwrap();
-  let c = scalar_one();
-  let d = scalar_mul_add(&a, &b, &c);
-  let out = scalar_to_bytes(&d);
+  let mut out = use_scalar(
+    &uniform.slice(0, uniform.len()),
+    &raw32.slice(0, raw32.len())
+  );
   println!("scalar {} bytes", out.len());
+  out.wipe();
   return 0;
 }

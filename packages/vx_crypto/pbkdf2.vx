@@ -6,13 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // PBKDF2: a key from a password, with HMAC as the pseudorandom function.
-// Sources: RFC 8018 section 5.2 (the steps), RFC 7914 section 11 (test vectors),
-// golang.org/x/crypto at 9fdfd382df7f (pbkdf2/pbkdf2_test.go "sha256TestVectors", BSD-3-Clause,
-// Copyright The Go Authors), Wycheproof at cb2308fa39a7 (Apache-2.0, pbkdf2_hmacsha256_test and
-// pbkdf2_hmacsha512_test). The test program for scrypt reads all of them.
-// Design follows: the interface of golang.org/x/crypto/pbkdf2 at 9fdfd382df7f (BSD-3-Clause,
-// Copyright The Go Authors): one function with a password, a salt, a count and a length. The code
-// itself comes from RFC 8018 section 5.2 only.
+// Sources: RFC 8018 section 5.2 (the steps), RFC 7914 section 11 (test vectors), and Wycheproof
+// at cb2308fa39a7 (Apache-2.0, pbkdf2_hmacsha256_test and pbkdf2_hmacsha512_test). The test
+// program for scrypt reads all of them.
 //
 // DK = T_1 || T_2 || ... and T_i = U_1 xor U_2 xor ... xor U_c, where U_1 = HMAC(P, S || INT(i))
 // and U_j = HMAC(P, U_(j-1)). INT(i) is the number i in 4 bytes, the highest byte first.
@@ -21,7 +17,8 @@
 // `copy_plain_bytes`. Only a SHA-2 hash reads those bytes. SHA-2 has no branch and no index on its
 // input, so the hash takes the same time for each value. Nothing else reads them.
 //
-// Each PBKDF2 round hashes the key block again. HMAC does not keep a clone of the hashed key yet.
+// Each round of PBKDF2 starts from clones of the two hashed key blocks that `Hmac` keeps, so a
+// round hashes no key block again.
 //===----------------------------------------------------------------------===//
 import core::ct;
 import core::result;

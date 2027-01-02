@@ -1,0 +1,17 @@
+// RUN: vxc --audit --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s > %t.audit 2>&1
+// RUN: awk '/\/gcm.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=GCM
+//
+// Counts `declassify` calls in `packages/vx_crypto/gcm.vx` via `vxc --audit`.
+// Sources: NIST SP 800-38D (November 2007); design follows `vx_crypto_aes_declassify_count.vx`
+// and `vx_crypto_ed25519_declassify_count.vx`.
+//
+// The 3 audited `declassify` calls in `gcm.vx` are in `gcm_xor_keystream` (keystream XOR data),
+// `AesGcm::seal` (the 16 public tag bytes), and `AesGcm::open` (the final `Choice` of the tag
+// compare). A new `declassify` anywhere in `gcm.vx` fails this test even when outputs stay right.
+//
+// GCM: {{^3$}}
+import vx_crypto::gcm;
+
+fn main() -> i32 {
+  return 0;
+}

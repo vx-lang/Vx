@@ -1331,7 +1331,7 @@ impl<'a> TypeChecker<'a> {
             *span,
         ));
         let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::by_the_compiler(
-            "c_str_equals".into(),
+            TEXT_EQUALS.into(),
             vec![(**lhs).clone(), (**rhs).clone(), bound],
             *span,
         ));
@@ -1342,7 +1342,7 @@ impl<'a> TypeChecker<'a> {
                 *span,
             ));
         }
-        if matches!(**lhs, Expr::StringLiteral(_)) && matches!(**rhs, Expr::StringLiteral(_)) {
+        if compares_two_literals(expr) {
             compare = Expr::ComptimeBlock(crate::syntax::ComptimeBlockExpr::new(
                 Vec::new(),
                 Some(Box::new(compare)),
@@ -1787,4 +1787,17 @@ impl<'a> TypeChecker<'a> {
             UnaryOp::Try => unreachable!("check_try handles `?`"),
         }
     }
+}
+
+/// The function that `==` and `!=` with a string literal call.
+pub(crate) const TEXT_EQUALS: &str = "c_str_equals";
+
+/// Whether `e` is `==` or `!=` of two string literals. The checker runs such a comparison while
+/// compiling, in a `comptime` block.
+pub(crate) fn compares_two_literals(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::RelationalOp(RelationalOpExpr { lhs, op: RelationalOp::Eq | RelationalOp::NotEq, rhs, .. })
+            if matches!(**lhs, Expr::StringLiteral(_)) && matches!(**rhs, Expr::StringLiteral(_))
+    )
 }

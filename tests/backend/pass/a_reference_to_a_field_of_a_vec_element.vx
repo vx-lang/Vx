@@ -1,0 +1,58 @@
+//===- a_reference_to_a_field_of_a_vec_element.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 7 7 7 7 7
+//
+// A function returns a reference to a field of an element reached through a
+// reference parameter, a local reference, or a call. The field is in the caller's
+// memory, not in the function's stack frame.
+
+import std::vec;
+
+struct Item {
+  a: Vec<i32>,
+  b: i32,
+}
+
+fn item(v: &Vec<Item>, i: i32) -> &Item {
+  return v.get_ref(i);
+}
+
+fn first_a(v: &Vec<Item>, i: i32) -> &Vec<i32> {
+  return &v.get_ref(i).a;
+}
+
+fn first_a_through_a_local(v: &Vec<Item>, i: i32) -> &Vec<i32> {
+  let r = v.get_ref(i);
+  return &r.a;
+}
+
+fn field_b(v: &Vec<Item>, i: i32) -> &i32 {
+  return &v.get_ref(i).b;
+}
+
+fn field_b_through_a_call(v: &Vec<Item>, i: i32) -> &i32 {
+  return &item(v, i).b;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<Item>::new();
+  let mut a = Vec<i32>::new();
+  let _x = a.push(7);
+  let _pushed = v.push(Item { a: a, b: 7 });
+  println!(
+    "{} {} {} {} {}",
+    item(&v, 0).a.get(0),
+    first_a(&v, 0).get(0),
+    first_a_through_a_local(&v, 0).get(0),
+    *field_b(&v, 0),
+    *field_b_through_a_call(&v, 0)
+  );
+  return 0;
+}

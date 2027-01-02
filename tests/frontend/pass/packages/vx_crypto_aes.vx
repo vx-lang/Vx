@@ -1,0 +1,539 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/aes.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// Tests `vx_crypto::aes` against FIPS 197 known vectors, an exhaustive S-box sweep across all 64
+// byte places of a 4-block batch, random ECB vectors, CTR32 keystream vectors with counter wrap,
+// and error/edge cases. Reads `packages/vx_crypto/tests/vectors/aes.txt` from standard input.
+//
+// Sources:
+// - NIST FIPS 197 (updated May 9, 2023), Appendix B and standard 128-/192-/256-bit vectors.
+// - NIST SP 800-38D (November 2007), section 6.2 (`inc32`).
+// - `packages/vx_crypto/tests/vectors/aes.py`, which verified every record with both its own
+//   FIPS 197 implementation and OpenSSL AES-ECB.
+//
+// parity: fips197:appendix-b
+// parity: fips197:sbox-sweep
+// parity: sp800-38d:inc32
+//
+// CHECK: fips_vectors: 4 passed, 0 failed
+// CHECK: sbox_sweeps: 3 passed, 0 failed
+// CHECK: random_ecb: 36 passed, 0 failed
+// CHECK: ctr32_vectors: 216 passed, 0 failed
+// CHECK: errors_and_edges: 35 passed, 0 failed
+// CHECK: every vector passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::aes;
+import vx_pqc::sha2;
+
+const AES_TEST_SPACE : u8 = 32u8;
+const AES_TEST_NEWLINE : u8 = 10u8;
+const AES_TEST_DASH : u8 = 45u8;
+
+struct AesRecords {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn aes_test_hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl AesRecords {
+  fn word(self : &mut AesRecords) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == AES_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != AES_TEST_SPACE && self.text[self.at] != AES_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn kind(self : &mut AesRecords) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn skip_word(self : &mut AesRecords) -> void {
+    let (_s, _e) = self.word();
+  }
+
+  fn bytes(self : &mut AesRecords) -> Vec<u8> {
+    let (start, end) = self.word();
+    if end - start == 1 && self.text[start] == AES_TEST_DASH {
+      return Vec<u8>::new();
+    }
+    let mut out = Vec<u8>::with_capacity((end - start) / 2);
+    let mut i = start;
+    while i + 1 < end {
+      out.push(aes_test_hex_digit(self.text[i]) * 16u8 + aes_test_hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn hex_u32(self : &mut AesRecords) -> u32 {
+    let (start, end) = self.word();
+    let mut v = 0u32;
+    for i in start..end {
+      v = (v << 4u32) | u32::from(aes_test_hex_digit(self.text[i]));
+    }
+    return v;
+  }
+
+  fn dec_i32(self : &mut AesRecords) -> i32 {
+    let (start, end) = self.word();
+    let mut v = 0;
+    for i in start..end {
+      v = v * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return v;
+  }
+
+  fn next_line(self : &mut AesRecords) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != AES_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &AesRecords) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+struct AesTally {
+  passed : i32,
+  failed : i32,
+}
+
+impl AesTally {
+  fn new() -> AesTally {
+    return AesTally { passed : 0, failed : 0 };
+  }
+
+  fn check(self : &mut AesTally, ok : bool, code : i32) -> void {
+    if ok {
+      self.passed = self.passed + 1;
+    } else {
+      println!("FAIL: check {}", code);
+      self.failed = self.failed + 1;
+    }
+  }
+}
+
+fn aes_test_to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn aes_test_declassify(s : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(s.len());
+  for i in 0..s.len() {
+    out.push(s[i].declassify());
+  }
+  return out;
+}
+
+fn aes_test_same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn aes_test_same_slice(a : &Vec<u8>, off : i32, b : &Vec<u8>) -> bool {
+  if off < 0 || off + b.len() > a.len() {
+    return false;
+  }
+  for i in 0..b.len() {
+    if a[off + i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn aes_test_err_code(e : AesError) -> i32 {
+  match e {
+    AesError::BadKeyLength => {
+      return 1;
+    }
+    AesError::BadInputLength => {
+      return 2;
+    }
+  }
+}
+
+fn aes_test_is_new_err(r : Result<Aes, AesError>, want : AesError) -> bool {
+  match r {
+    Result<Aes, AesError>::Ok(_a) => {
+      return false;
+    }
+    Result<Aes, AesError>::Err(got) => {
+      return aes_test_err_code(got) == aes_test_err_code(want);
+    }
+  }
+}
+
+fn aes_test_is_bytes_err(r : Result<SecretBytes, AesError>, want : AesError) -> bool {
+  match r {
+    Result<SecretBytes, AesError>::Ok(_b) => {
+      return false;
+    }
+    Result<SecretBytes, AesError>::Err(got) => {
+      return aes_test_err_code(got) == aes_test_err_code(want);
+    }
+  }
+}
+
+fn aes_test_fill(n : i32, seed : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  for i in 0..n {
+    out.push(((i as u8) ^ seed) + 3u8);
+  }
+  return out;
+}
+
+fn aes_test_check_ecb(key_raw : &Vec<u8>, pt_raw : &Vec<u8>, want_ct : &Vec<u8>) -> bool {
+  let key = aes_test_to_secret(key_raw);
+  let pt = aes_test_to_secret(pt_raw);
+  let cipher = match Aes::new(&key.slice(0, key.len())) {
+    Result<Aes, AesError>::Ok(c) => {
+      c
+    }
+    Result<Aes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  let got = match cipher.encrypt_blocks(&pt.slice(0, pt.len())) {
+    Result<SecretBytes, AesError>::Ok(b) => {
+      aes_test_declassify(&b)
+    }
+    Result<SecretBytes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  return aes_test_same(&got, want_ct);
+}
+
+// Exhaustive S-box sweep: 1024 blocks (256 batches of 4 blocks) where byte `p` (0..63) of batch
+// `t` (0..255) enters the first SubBytes with value `(t + p) mod 256`.
+fn aes_test_check_sweep(
+  key_raw : &Vec<u8>,
+  want_sha256 : &Vec<u8>,
+  want_first : &Vec<u8>,
+  want_last : &Vec<u8>
+) -> bool {
+  let key = aes_test_to_secret(key_raw);
+  let cipher = match Aes::new(&key.slice(0, key.len())) {
+    Result<Aes, AesError>::Ok(c) => {
+      c
+    }
+    Result<Aes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  let total = 1024 * AES_BLOCK_BYTES;
+  let mut pt_vec = Vec<Secret<u8>>::with_capacity(total);
+  for t in 0..256 {
+    for p in 0..64 {
+      let target = ((t + p) & 255) as u8;
+      pt_vec.push(secret(target ^ key_raw[p & 15]));
+    }
+  }
+  let pt = SecretBytes::from_vec(pt_vec);
+  let got = match cipher.encrypt_blocks(&pt.slice(0, total)) {
+    Result<SecretBytes, AesError>::Ok(b) => {
+      aes_test_declassify(&b)
+    }
+    Result<SecretBytes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  if got.len() != total {
+    return false;
+  }
+  let digest = sha256(&got.slice(0, total));
+  if !aes_test_same(&digest, want_sha256) {
+    return false;
+  }
+  if !aes_test_same_slice(&got, 0, want_first) {
+    return false;
+  }
+  return aes_test_same_slice(&got, total - AES_BLOCK_BYTES, want_last);
+}
+
+fn aes_test_check_ctr32(
+  key_raw : &Vec<u8>,
+  prefix : &Vec<u8>,
+  counter : u32,
+  n_blocks : i32,
+  want_ks : &Vec<u8>
+) -> bool {
+  let key = aes_test_to_secret(key_raw);
+  let cipher = match Aes::new(&key.slice(0, key.len())) {
+    Result<Aes, AesError>::Ok(c) => {
+      c
+    }
+    Result<Aes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  let got = match cipher.ctr32_keystream(&prefix.slice(0, prefix.len()), counter, n_blocks) {
+    Result<SecretBytes, AesError>::Ok(b) => {
+      aes_test_declassify(&b)
+    }
+    Result<SecretBytes, AesError>::Err(_e) => {
+      return false;
+    }
+  };
+  return aes_test_same(&got, want_ks);
+}
+
+// Checks public constants, error paths, empty inputs, and 4-block batch equivalence against
+// single-block encryption across all three key sizes.
+fn aes_test_errors_and_edges(tally : &mut AesTally, runtime_zero : i32) -> void {
+  // Public constant checked with a runtime offset so vxc cannot fold it.
+  tally.check(AES_BLOCK_BYTES + runtime_zero == 16, 9001);
+
+  // Bad key lengths: 0, 15, 17, 23, 25, 31, 33, 64 -> BadKeyLength.
+  let mut bad_keys = Vec<i32>::new();
+  bad_keys.push(0);
+  bad_keys.push(15);
+  bad_keys.push(17);
+  bad_keys.push(23);
+  bad_keys.push(25);
+  bad_keys.push(31);
+  bad_keys.push(33);
+  bad_keys.push(64);
+  for i in 0..bad_keys.len() {
+    let kl = bad_keys[i];
+    let k = aes_test_to_secret(&aes_test_fill(kl, 0x11u8));
+    tally.check(aes_test_is_new_err(Aes::new(&k.slice(0, kl)), AesError::BadKeyLength), 9100 + i);
+  }
+
+  let k16 = aes_test_to_secret(&aes_test_fill(16, 0x22u8));
+  let k24 = aes_test_to_secret(&aes_test_fill(24, 0x33u8));
+  let k32 = aes_test_to_secret(&aes_test_fill(32, 0x44u8));
+  let aes128 = Aes::new(&k16.slice(0, 16)).unwrap();
+  let aes192 = Aes::new(&k24.slice(0, 24)).unwrap();
+  let aes256 = Aes::new(&k32.slice(0, 32)).unwrap();
+
+  // Bad input lengths to encrypt_blocks: 1, 15, 17, 31 -> BadInputLength.
+  let mut bad_ins = Vec<i32>::new();
+  bad_ins.push(1);
+  bad_ins.push(15);
+  bad_ins.push(17);
+  bad_ins.push(31);
+  for i in 0..bad_ins.len() {
+    let il = bad_ins[i];
+    let inp = aes_test_to_secret(&aes_test_fill(il, 0x55u8));
+    tally.check(aes_test_is_bytes_err(aes128.encrypt_blocks(&inp.slice(0, il)), AesError::BadInputLength), 9200 + i);
+  }
+
+  // Empty input to encrypt_blocks returns empty result for all 3 key sizes.
+  let empty = aes_test_to_secret(&Vec<u8>::new());
+  let e128 = aes128.encrypt_blocks(&empty.slice(0, 0)).unwrap();
+  let e192 = aes192.encrypt_blocks(&empty.slice(0, 0)).unwrap();
+  let e256 = aes256.encrypt_blocks(&empty.slice(0, 0)).unwrap();
+  tally.check(e128.len() == 0, 9301);
+  tally.check(e192.len() == 0, 9302);
+  tally.check(e256.len() == 0, 9303);
+
+  // ctr32_keystream with bad prefix lengths (0, 11, 13, 16) -> BadInputLength.
+  let mut bad_pfxs = Vec<i32>::new();
+  bad_pfxs.push(0);
+  bad_pfxs.push(11);
+  bad_pfxs.push(13);
+  bad_pfxs.push(16);
+  for i in 0..bad_pfxs.len() {
+    let pl = bad_pfxs[i];
+    let pfx = aes_test_fill(pl, 0x66u8);
+    tally.check(aes_test_is_bytes_err(aes128.ctr32_keystream(&pfx.slice(0, pl), 0u32, 1), AesError::BadInputLength), 9400 + i);
+  }
+
+  // ctr32_keystream with bad prefix length even when n_blocks == 0 -> BadInputLength.
+  let pfx11 = aes_test_fill(11, 0x67u8);
+  let pfx13 = aes_test_fill(13, 0x68u8);
+  tally.check(aes_test_is_bytes_err(aes128.ctr32_keystream(&pfx11.slice(0, 11), 0u32, 0), AesError::BadInputLength), 9410);
+  tally.check(aes_test_is_bytes_err(aes128.ctr32_keystream(&pfx13.slice(0, 13), 0u32, 0), AesError::BadInputLength), 9411);
+
+  // ctr32_keystream with n_blocks < 0 and with n_blocks * 16 overflowing i32 -> BadInputLength.
+  let pfx12 = aes_test_fill(12, 0x77u8);
+  tally.check(aes_test_is_bytes_err(aes128.ctr32_keystream(&pfx12.slice(0, 12), 0u32, -1), AesError::BadInputLength), 9420);
+  tally.check(aes_test_is_bytes_err(aes128.ctr32_keystream(&pfx12.slice(0, 12), 0u32, 134217728), AesError::BadInputLength), 9421);
+
+  // ctr32_keystream with n_blocks == 0 returns empty result for all 3 key sizes.
+  tally.check(aes128.ctr32_keystream(&pfx12.slice(0, 12), 0u32, 0).unwrap().len() == 0, 9431);
+  tally.check(aes192.ctr32_keystream(&pfx12.slice(0, 12), 1u32, 0).unwrap().len() == 0, 9432);
+  tally.check(aes256.ctr32_keystream(&pfx12.slice(0, 12), 0xFFFFFFFFu32, 0).unwrap().len() == 0, 9433);
+
+  // 4 different blocks encrypted in one call match 4 calls of 1 block each (all 3 key sizes).
+  let four_raw = aes_test_fill(64, 0x99u8);
+  let four = aes_test_to_secret(&four_raw);
+  for k_idx in 0..3 {
+    let cipher = if k_idx == 0 {
+      Aes::new(&k16.slice(0, 16)).unwrap()
+    } else if k_idx == 1 {
+      Aes::new(&k24.slice(0, 24)).unwrap()
+    } else {
+      Aes::new(&k32.slice(0, 32)).unwrap()
+    };
+    let batch_out = aes_test_declassify(&cipher.encrypt_blocks(&four.slice(0, 64)).unwrap());
+    let mut singles = Vec<u8>::with_capacity(64);
+    for b in 0..4 {
+      let one = aes_test_declassify(&cipher.encrypt_blocks(&four.slice(b * 16, (b + 1) * 16)).unwrap());
+      for j in 0..16 {
+        singles.push(one[j]);
+      }
+    }
+    tally.check(aes_test_same(&batch_out, &singles), 9500 + k_idx);
+  }
+
+  // Check 1, 2, 3, and 5 blocks in one call match 1-block calls (tests partial batch tails).
+  let five_raw = aes_test_fill(80, 0xA5u8);
+  let five = aes_test_to_secret(&five_raw);
+  let mut five_singles = Vec<u8>::with_capacity(80);
+  for b in 0..5 {
+    let one = aes_test_declassify(&aes128.encrypt_blocks(&five.slice(b * 16, (b + 1) * 16)).unwrap());
+    for j in 0..16 {
+      five_singles.push(one[j]);
+    }
+  }
+  for nb in 1..6 {
+    if nb != 4 {
+      let got = aes_test_declassify(&aes128.encrypt_blocks(&five.slice(0, nb * 16)).unwrap());
+      let mut expect = Vec<u8>::with_capacity(nb * 16);
+      for j in 0..(nb * 16) {
+        expect.push(five_singles[j]);
+      }
+      tally.check(aes_test_same(&got, &expect), 9510 + nb);
+    }
+  }
+
+  // ctr32_keystream across 0xFFFFFFFE -> 0xFFFFFFFF -> 0x00000000 -> 0x00000001 -> 0x00000002
+  // matches encrypt_blocks on the explicit counter blocks.
+  let ctr_ks = aes_test_declassify(&aes256.ctr32_keystream(&pfx12.slice(0, 12), 0xFFFFFFFEu32, 5).unwrap());
+  let mut ctr_blocks_raw = Vec<u8>::with_capacity(80);
+  let mut c = 0xFFFFFFFEu32;
+  for _b in 0..5 {
+    for j in 0..12 {
+      ctr_blocks_raw.push(pfx12[j]);
+    }
+    ctr_blocks_raw.push((c >> 24u32) as u8);
+    ctr_blocks_raw.push((c >> 16u32) as u8);
+    ctr_blocks_raw.push((c >> 8u32) as u8);
+    ctr_blocks_raw.push(c as u8);
+    c = c + 1u32;
+  }
+  let ctr_blocks = aes_test_to_secret(&ctr_blocks_raw);
+  let ecb_ks = aes_test_declassify(&aes256.encrypt_blocks(&ctr_blocks.slice(0, 80)).unwrap());
+  tally.check(aes_test_same(&ctr_ks, &ecb_ks), 9600);
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let runtime_zero = if text.len() > 0 { 0 } else { 1 };
+  let mut r = AesRecords { text : text, at : 0 };
+
+  let mut fips_tally = AesTally::new();
+  let mut sweep_tally = AesTally::new();
+  let mut rand_tally = AesTally::new();
+  let mut ctr_tally = AesTally::new();
+  let mut idx = 0;
+
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 70u8 {
+      // F: FIPS 197 Appendix B and standard 128-, 192-, and 256-bit vectors.
+      // parity: fips197:appendix-b
+      r.skip_word();
+      let key = r.bytes();
+      let pt = r.bytes();
+      let want = r.bytes();
+      fips_tally.check(aes_test_check_ecb(&key, &pt, &want), 100 + idx);
+      idx = idx + 1;
+    } else if kind == 83u8 {
+      // S: exhaustive 1024-block S-box sweep across all 64 byte places of a 4-block batch.
+      // parity: fips197:sbox-sweep
+      r.skip_word();
+      let key = r.bytes();
+      let want_sha = r.bytes();
+      let want_first = r.bytes();
+      let want_last = r.bytes();
+      sweep_tally.check(aes_test_check_sweep(&key, &want_sha, &want_first, &want_last), 200 + idx);
+      idx = idx + 1;
+    } else if kind == 82u8 {
+      // R: random ECB records from SHAKE-256.
+      r.skip_word();
+      let key = r.bytes();
+      let pt = r.bytes();
+      let want = r.bytes();
+      rand_tally.check(aes_test_check_ecb(&key, &pt, &want), 300 + idx);
+      idx = idx + 1;
+    } else if kind == 67u8 {
+      // C: CTR32 keystream records including 32-bit counter wrap (inc32 of SP 800-38D).
+      // parity: sp800-38d:inc32
+      r.skip_word();
+      let key = r.bytes();
+      let prefix = r.bytes();
+      let ctr = r.hex_u32();
+      let n_blocks = r.dec_i32();
+      let want = r.bytes();
+      ctr_tally.check(aes_test_check_ctr32(&key, &prefix, ctr, n_blocks, &want), 1000 + idx);
+      idx = idx + 1;
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: unknown record kind {}", kind);
+      return 1;
+    }
+    r.next_line();
+  }
+
+  let mut edge_tally = AesTally::new();
+  aes_test_errors_and_edges(&mut edge_tally, runtime_zero);
+
+  println!("fips_vectors: {} passed, {} failed", fips_tally.passed, fips_tally.failed);
+  println!("sbox_sweeps: {} passed, {} failed", sweep_tally.passed, sweep_tally.failed);
+  println!("random_ecb: {} passed, {} failed", rand_tally.passed, rand_tally.failed);
+  println!("ctr32_vectors: {} passed, {} failed", ctr_tally.passed, ctr_tally.failed);
+  println!("errors_and_edges: {} passed, {} failed", edge_tally.passed, edge_tally.failed);
+
+  let failures = fips_tally.failed + sweep_tally.failed + rand_tally.failed + ctr_tally.failed + edge_tally.failed;
+  if failures == 0 {
+    println!("every vector passed");
+    return 0;
+  }
+  return 1;
+}

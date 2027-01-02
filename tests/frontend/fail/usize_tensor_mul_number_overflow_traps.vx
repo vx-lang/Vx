@@ -1,0 +1,22 @@
+//===- usize_tensor_mul_number_overflow_traps.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+//
+// A `*` on a tensor of `usize` and a number stops the program when one element of the result
+// leaves the range, on both code generators. Only the last element does here: 2^62 * 2 is one
+// past the largest `usize`.
+
+// CHECK: {{^}}usize multiplication overflowed{{$}}
+// CHECK-NOT: wrong answer
+fn main() -> i32 {
+  let t : Tensor<usize, [2]> = [3usize, 4611686018427387904usize];
+  let r = &t * 2usize;
+  println!("{} {} wrong answer", r[0], r[1]);
+  return 0;
+}

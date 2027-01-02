@@ -49,6 +49,7 @@
 #include "mlir/Transforms/InliningUtils.h"
 #include "mlir/Transforms/Mem2Reg.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/SROA.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -3087,6 +3088,54 @@ static void splitSharedOffsets(gpu::GPUModuleOp m) {
   }
 }
 
+// Copies each field of the struct of type `type` at `from` to `to`, and each
+// field of a struct in it.
+static void copyFields(OpBuilder &b, Location loc, Value from, Value to,
+                       LLVM::LLVMStructType type) {
+  for (auto [i, field] : llvm::enumerate(type.getBody())) {
+    auto at = [&](Value base) -> Value {
+      return LLVM::GEPOp::create(b, loc, base.getType(), type, base,
+                                 ArrayRef<LLVM::GEPArg>{0, int32_t(i)});
+    };
+    Value src = at(from);
+    Value dst = at(to);
+    if (auto inner = dyn_cast<LLVM::LLVMStructType>(field)) {
+      copyFields(b, loc, src, dst, inner);
+      continue;
+    }
+    Value value = LLVM::LoadOp::create(b, loc, field, src);
+    LLVM::StoreOp::create(b, loc, value, dst);
+  }
+}
+
+// A copy of a whole struct from one slot to another, a load whose only use is
+// a store, becomes a copy of each field. SROA cannot split a slot that a load
+// or a store takes whole. Nothing between the load and the store may write
+// memory, so the fields read the same values at the store.
+static void copyStructsFieldByField(gpu::GPUFuncOp f) {
+  SmallVector<LLVM::StoreOp> copies;
+  f.walk([&](LLVM::StoreOp store) {
+    auto load = store.getValue().getDefiningOp<LLVM::LoadOp>();
+    if (!load || !load->hasOneUse() || load->getBlock() != store->getBlock() ||
+        !isa<LLVM::LLVMStructType>(load.getType()) || load.getVolatile_() ||
+        store.getVolatile_())
+      return;
+    for (Operation *op = load->getNextNode(); op != store;
+         op = op->getNextNode())
+      if (!isMemoryEffectFree(op))
+        return;
+    copies.push_back(store);
+  });
+  for (LLVM::StoreOp store : copies) {
+    auto load = store.getValue().getDefiningOp<LLVM::LoadOp>();
+    OpBuilder b(store);
+    copyFields(b, store.getLoc(), load.getAddr(), store.getAddr(),
+               cast<LLVM::LLVMStructType>(load.getType()));
+    store.erase();
+    load.erase();
+  }
+}
+
 LogicalResult structure(gpu::GPUModuleOp m, std::string &error) {
   MLIRContext *context = m.getContext();
   {
@@ -3130,13 +3179,49 @@ LogicalResult structure(gpu::GPUModuleOp m, std::string &error) {
     op->erase();
 
   for (gpu::GPUFuncOp f : m.getOps<gpu::GPUFuncOp>()) {
+    OpBuilder builder(context);
+    // mem2reg takes an `llvm.alloca` only in the entry block. The default code
+    // generator puts the slot of a struct where the program makes the struct,
+    // which can be in a loop. A slot of one value moves to the entry block,
+    // and each pass of the loop uses the same slot.
+    Block &entry = f.getBody().front();
+    SmallVector<LLVM::AllocaOp> inLoops;
+    f.walk([&](LLVM::AllocaOp a) {
+      if (a->getBlock() != &entry && matchPattern(a.getArraySize(), m_One()))
+        inLoops.push_back(a);
+    });
+    for (LLVM::AllocaOp a : inLoops) {
+      OpBuilder at = OpBuilder::atBlockBegin(&entry);
+      Type count = a.getArraySize().getType();
+      Value one = LLVM::ConstantOp::create(at, a.getLoc(), count,
+                                           at.getIntegerAttr(count, 1));
+      a->moveAfter(one.getDefiningOp());
+      a.getArraySizeMutable().assign(one);
+    }
+    // A struct or a tuple on the stack, as the default code generator makes
+    // one, becomes one slot for each field. Metal has no `llvm.alloca`, and
+    // the slots then become values below. A struct in a struct takes a second
+    // pass.
+    copyStructsFieldByField(f);
+    for (bool split = true; split;) {
+      SmallVector<DestructurableAllocationOpInterface> structs;
+      f.walk([&](LLVM::AllocaOp a) {
+        if (auto d = dyn_cast<DestructurableAllocationOpInterface>(*a))
+          structs.push_back(d);
+      });
+      split = succeeded(tryToDestructureMemorySlots(structs, builder,
+                                                    DataLayout::closest(f)));
+    }
     SmallVector<PromotableAllocationOpInterface> slots;
     f.walk([&](memref::AllocaOp a) {
       if (a.getType().getRank() == 0)
         if (auto p = dyn_cast<PromotableAllocationOpInterface>(*a))
           slots.push_back(p);
     });
-    OpBuilder builder(context);
+    f.walk([&](LLVM::AllocaOp a) {
+      if (auto p = dyn_cast<PromotableAllocationOpInterface>(*a))
+        slots.push_back(p);
+    });
     DominanceInfo dominance(f);
     (void)tryToPromoteMemorySlots(slots, builder, DataLayout::closest(f),
                                   dominance);

@@ -785,7 +785,7 @@ fn lower_comptime_block<'c>(
 
 /// The pointee AST type of a pointer/borrow/ref (`*mut i32` -> `i32`), for recovering a dereference's
 /// loaded type. `None` for a non-pointer. (#242)
-fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
+pub(super) fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
     match ty {
         syntax::Type::Pointer(inner, ..)
         | syntax::Type::Borrow { inner, .. }
@@ -876,12 +876,18 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
+        // A raw pointer to a tensor points at the tensor's descriptor, as `p[0]` reads it.
+        let rank = buffer_rank(inner_ty);
+        let slot_ty = rank.map_or(inner_ty, |rank| gen.tensor_descriptor_ty(rank));
         let load_op = OperationBuilder::new("llvm.load", gen.loc())
             .add_operands(&[ptr_val])
-            .add_results(&[inner_ty])
+            .add_results(&[slot_ty])
             .build()?;
-        let load_ref = block.append_operation(load_op);
-        Ok((load_ref.result(0)?.into(), inner_ty, block))
+        let loaded: Value = block.append_operation(load_op).result(0)?.into();
+        if rank.is_some() {
+            return Ok((memref_of(gen, &block, loaded, inner_ty)?, inner_ty, block));
+        }
+        Ok((loaded, inner_ty, block))
     }
 }
 
@@ -5504,6 +5510,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         gen.expected_type = outer_expected;
         let (mut match_val, mut match_ty, block) = scrutinee?;
         let mut matched_reference = None;
+        // The reference itself, when the scrutinee is one. A name arm gets it.
+        let mut scrutinee_address = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
@@ -5515,6 +5523,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                 if self.binds_references {
                     matched_reference = Some((match_val, subject_ty.clone()));
                 }
+                scrutinee_address = Some(match_val);
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5611,6 +5620,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_address,
             scrutinee_ty.as_ref(),
             block,
             merge_block,
@@ -5932,6 +5942,12 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
             let slots = enum_payload_slots(struct_ty);
+            let declared = gen
+                .enums
+                .get(enum_name)
+                .and_then(|def| def.iter().find(|v| *v.0 == **variant_name))
+                .and_then(|v| v.1.clone())
+                .unwrap_or_default();
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let inferred_ty = gen.infer_ast_type(payload_expr);
                 let rank = inferred_ty.as_ref().and_then(|ty| {
@@ -5940,9 +5956,18 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         _ => None,
                     }
                 });
+                // A number for a rank-0 tensor payload has the rank of the declared type.
+                let rank = rank.or(match declared.get(i) {
+                    Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() => Some(0),
+                    _ => None,
+                });
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
                 block = next;
+                // A `void` value holds nothing, and its slot takes nothing.
+                if payload_val_ty == gen.none_ty {
+                    continue;
+                }
                 // A memref that goes in a slot for a descriptor is a tensor whose type the
                 // expression does not show, such as `unsafe { Distinct(t) }`.
                 let rank = rank.or_else(|| {
@@ -7181,6 +7206,15 @@ pub(crate) fn tensor_into_field<'c>(
     // descriptor itself.
     let mut val = load_tensor_slot(gen, block, val, &mut val_ty)?;
     let mut field_ty = field_ty;
+    // A number for a rank-0 tensor goes into a new buffer of one value, as in a `let`. The
+    // struct or the enum owns the buffer. An enum payload gives the number's type as `field_ty`.
+    if rank == 0 && (val_ty.is_integer() || is_float_arith(val_ty)) {
+        let number_ty = val_ty;
+        (val, val_ty) = in_rank_zero_tensor(gen, block, val)?;
+        if field_ty == number_ty {
+            field_ty = val_ty;
+        }
+    }
     load_tensor_slot_ty(&mut field_ty);
     if MemRefType::try_from(val_ty).is_ok_and(|m| m.layout().is_strided_layout()) {
         let plain_ty = contiguous_view_as_plain(val_ty)
@@ -7578,6 +7612,9 @@ fn lower_mixed_tensor_operation<'c>(
     };
     let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
         .ok_or_else(|| "an iterator type that does not parse".to_string())?;
+    if elem == Some(&syntax::ElementType::USize) {
+        crate::codegen::lower::check_usize_elements(gen, &block, op, lhs, rhs, rank)?;
+    }
     let generic = OperationBuilder::new("linalg.generic", gen.loc())
         .add_operands(&[lhs, rhs, out])
         .add_attributes(&[

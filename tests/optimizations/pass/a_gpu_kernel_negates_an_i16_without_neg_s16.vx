@@ -1,0 +1,70 @@
+//===- a_gpu_kernel_negates_an_i16_without_neg_s16.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// NVIDIA's driver gives a wrong result for `neg.s16` and `abs.s16` of the smallest `i16`. So the
+// compiler does not write these two instructions. This test reads the PTX, and it needs no GPU.
+// `the_smallest_i16_is_negated_on_the_gpu_as_on_the_cpu.vx` runs such kernels.
+//
+// RUN: vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --implicit-check-not=neg.s16 --implicit-check-not=abs.s16 --implicit-check-not=sub.s16 < %t.ptx
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --emit-ptx -o %t.ast.ptx
+// RUN: FileCheck %s --implicit-check-not=neg.s16 --implicit-check-not=abs.s16 --implicit-check-not=sub.s16 < %t.ast.ptx
+//
+// CHECK-LABEL: .entry negate(
+// CHECK: sub.u16 %rs{{[0-9]+}}, 0, %rs{{[0-9]+}};
+//
+// The positive number is the larger one of x and -x.
+// CHECK-LABEL: .entry make_positive(
+// CHECK: sub.u16 [[NEGATED:%[a-z0-9]+]], 0, [[X:%rs[0-9]+]];
+// CHECK-NEXT: max.s16 %rs{{[0-9]+}}, [[X]], [[NEGATED]];
+//
+// PTX that the user wrote in the program does not change.
+// CHECK-LABEL: .entry subtract_from_7(
+// CHECK: ld.global{{.*}} [[Y:%rs[0-9]+]], [
+// CHECK: begin inline asm
+// CHECK-NEXT: neg.s16 [[R:%rs[0-9]+]], [[Y]];
+// CHECK-NEXT: add.s16 [[R]], [[R]], 7;
+// CHECK-NEXT: end inline asm
+
+import core::num;
+
+pub fn negate(out : &mut Tensor<i16, [4], Memory::HBM>, x : &Tensor<i16, [4], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      out[i] = x[i].wrapping_neg();
+    }
+  }
+  return;
+}
+
+pub fn make_positive(out : &mut Tensor<i16, [4], Memory::HBM>, x : &Tensor<i16, [4], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      let v = x[i];
+      out[i] = if v < (0 as i16) { v.wrapping_neg() } else { v };
+    }
+  }
+  return;
+}
+
+fn seven_minus(x : i16) on Topology::Device -> i16 {
+  return unsafe { mlir!( inputs : (%x = x : i16), returns : i16, dialects : ["llvm"]) {
+      %r = llvm.inline_asm "neg.s16 $0, $1;\0Aadd.s16 $0, $0, 7;", "=h,h" %x : (i16) -> i16
+      macro.yield %r : i16
+    } };
+}
+
+pub fn subtract_from_7(out : &mut Tensor<i16, [1], Memory::HBM>, x : &Tensor<i16, [1], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    out[0] = seven_minus(x[0]);
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

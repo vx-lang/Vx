@@ -1,12 +1,8 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/hmac.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
-// Tests `vx_crypto::hmac` (HMAC with SHA-224, SHA-256, SHA-384 and SHA-512) against outside vectors.
-// Sources: RFC 4231 sections 4.2 to 4.8, golang/go crypto/hmac/hmac_test.go at the commit in
-// runs/upstream/go-std/COMMIT (BSD-3-Clause, Copyright The Go Authors), and Wycheproof at commit
-// cb2308fa39a7 (Apache-2.0), hmac_sha256_test.json and hmac_sha512_test.json.
-//
-// `vx_crypto::hmac` against the vectors of those three sources, which the program reads from
-// standard input. packages/vx_crypto/tests/vectors/hmac.py made hmac.txt. It says where each vector
-// comes from, and it checks each vector with the HMAC of the Python standard library.
+// Tests `vx_crypto::hmac` (HMAC with SHA-224, SHA-256, SHA-384 and SHA-512) against RFC 4231,
+// Wycheproof, and vectors of this project. The program reads `hmac.txt` from standard input.
+// `hmac.py` made that file: SHAKE-256 gives the key and the message of each vector of this
+// project, and OpenSSL gives the tag.
 //
 // For each vector the program makes the tag in one call. A tag of a valid vector must be the
 // start of that HMAC, and `hmac_verify` must accept it. For a whole tag the program also makes
@@ -15,34 +11,17 @@
 // does not verify, and that a tag of the wrong length does not verify. An invalid vector of
 // Wycheproof must not verify.
 //
-// parity: go:crypto/hmac/TestHMAC
-// Go's TestHMAC has 28 vectors. 8 of them use SHA-1 or MD5, and `vx_pqc` has neither, so the
-// program does not run them. The other 20 use SHA-224, SHA-256, SHA-384 and SHA-512. Go writes the
-// message 4 times, takes the sum twice each time, and calls Reset. A `Hmac` gives its tag once
-// with `finish`, so the program calls `finish` and `reset` 4 times in a row. Go also checks Size and
-// BlockSize, and the program checks `output_bytes` and `block_bytes`. Go's second pass uses a hash
-// without MarshalBinary. Vx has no `hash.Hash` interface, so that pass has no counterpart.
-// parity: go:crypto/hmac/TestEqual
-// The 4 checks of Go's TestEqual are in `check_equal` below, with more.
-// parity: rfc4231:4.2
-// parity: rfc4231:4.3
-// parity: rfc4231:4.4
-// parity: rfc4231:4.5
-// parity: rfc4231:4.6
-// Section 4.6 gives the first 128 bits of the HMAC. `hmac_verify` takes such a tag.
-// parity: rfc4231:4.7
-// parity: rfc4231:4.8
-// parity: wycheproof:hmac_sha256_test
-// parity: wycheproof:hmac_sha512_test
-// A tag of Wycheproof can be 128 bits for SHA-256 and 256 bits for SHA-512, and then it is cut
-// short. The program takes such a valid tag as a start of the HMAC, and an invalid one must not
-// verify.
+// Sources:
+// - RFC 4231, sections 4.2 to 4.8. Section 4.6 gives the first 128 bits of the HMAC, and
+//   `hmac_verify` takes such a tag.
+// - Wycheproof at commit cb2308fa39a7 (Apache-2.0), hmac_sha256_test.json and
+//   hmac_sha512_test.json. A tag of Wycheproof can be 128 bits for SHA-256 and 256 bits for
+//   SHA-512. The program takes such a valid tag as the start of the HMAC.
 //
 // CHECK: RFC 4231: 28 vectors, 28 valid and 0 invalid, 28 right and 0 wrong.
-// CHECK: Go: 20 vectors, 20 valid and 0 invalid, 20 right and 0 wrong.
 // CHECK: Wycheproof SHA-256: 174 vectors, 66 valid and 108 invalid, 174 right and 0 wrong.
 // CHECK: Wycheproof SHA-512: 174 vectors, 66 valid and 108 invalid, 174 right and 0 wrong.
-// CHECK: Extra: 96 vectors, 96 valid and 0 invalid, 96 right and 0 wrong.
+// CHECK: This project: 192 vectors, 192 valid and 0 invalid, 192 right and 0 wrong.
 // CHECK: PASS: output_bytes and block_bytes of the four hashes
 // CHECK: PASS: finish and update after finish give an error, and reset makes the state new
 // CHECK: PASS: reset in the middle of a message drops the bytes before it
@@ -281,7 +260,7 @@ fn check_vector(source : u8, number : i64, bits : i64, key : &Vec<u8>, msg : &Ve
   let kind = kind_of(bits);
   let out = output_bytes(kind);
   let mut bad = 0;
-  // The sizes of the hash: Go's Size and BlockSize.
+  // The output size and the block size of the hash.
   let mut block = 64;
   if bits >= 384 {
     block = 128;
@@ -388,62 +367,38 @@ fn check_vector(source : u8, number : i64, bits : i64, key : &Vec<u8>, msg : &Ve
   return bad;
 }
 
-// The bytes of a text, for the checks below.
-fn text_bytes(a : u8, b : u8, c : u8, d : u8, e : u8) -> Vec<u8> {
+// `n` bytes that depend on `seed`.
+fn pattern(n : i32, seed : i32) -> Vec<u8> {
   let mut out = Vec<u8>::new();
-  out.push(a);
-  out.push(b);
-  out.push(c);
-  out.push(d);
-  if e != 0u8 {
-    out.push(e);
+  for i in 0..n {
+    out.push((29 * i + seed) as u8);
   }
   return out;
 }
 
-// The 4 checks of TestEqual of Go: "test", "test1" and "test2" (the digit 1 is 49, and 2 is 50).
-// More checks follow: strings with no bytes, and one difference in each place.
+// Checks `ct_equal` on byte strings of 0 to 65 bytes: a string and its copy are equal, a string
+// and the same string with one byte more or less are not, and a string with one bit changed is
+// not equal to the first string.
 fn check_equal() -> bool {
-  let a = text_bytes(116u8, 101u8, 115u8, 116u8, 0u8);
-  let b = text_bytes(116u8, 101u8, 115u8, 116u8, 49u8);
-  let c = text_bytes(116u8, 101u8, 115u8, 116u8, 50u8);
-  let empty = Vec<u8>::new();
   let mut ok = true;
-  // Go: Equal(b, b) is true.
-  if !ct_equal(&all(&b), &all(&b)).declassify() {
-    ok = false;
-  }
-  // Go: a is a prefix of b, and Equal says no. Also the other way.
-  if ct_equal(&all(&a), &all(&b)).declassify() {
-    ok = false;
-  }
-  if ct_equal(&all(&b), &all(&a)).declassify() {
-    ok = false;
-  }
-  // Go: Equal(b, c) is false.
-  if ct_equal(&all(&b), &all(&c)).declassify() {
-    ok = false;
-  }
-  if !ct_equal(&all(&empty), &all(&empty)).declassify() {
-    ok = false;
-  }
-  if ct_equal(&all(&empty), &all(&a)).declassify() || ct_equal(&all(&a), &all(&empty)).declassify() {
-    ok = false;
-  }
-  // Flip each bit of each byte of `b` in turn. Each changed copy must differ from `b`.
-  let mut at = 0;
-  while at < b.len() {
-    for bit in 0..8 {
-      let other = flipped(&b, at, (1u32 << (bit as u32)) as u8);
-      if ct_equal(&all(&b), &all(&other)).declassify() || ct_equal(&all(&other), &all(&b)).declassify() {
-        ok = false;
+  for n in 0..66 {
+    let a = pattern(n, 11);
+    let copy = pattern(n, 11);
+    let longer = pattern(n + 1, 11);
+    if !ct_equal(&all(&a), &all(&a)).declassify() || !ct_equal(&all(&a), &all(&copy)).declassify() {
+      ok = false;
+    }
+    if ct_equal(&all(&a), &all(&longer)).declassify() || ct_equal(&all(&longer), &all(&a)).declassify() {
+      ok = false;
+    }
+    for at in 0..n {
+      for bit in 0..8 {
+        let other = flipped(&a, at, (1u32 << (bit as u32)) as u8);
+        if ct_equal(&all(&a), &all(&other)).declassify() || ct_equal(&all(&other), &all(&a)).declassify() {
+          ok = false;
+        }
       }
     }
-    at = at + 1;
-  }
-  let copy = flipped(&b, 0, 0u8);
-  if !ct_equal(&all(&b), &all(&copy)).declassify() {
-    ok = false;
   }
   return ok;
 }
@@ -454,11 +409,11 @@ fn main(root : Root) -> i32 {
   let _read = input.read_to_end(&mut text).unwrap();
   let mut r = Records { text : text, at : 0 };
   let mut failed = 0;
-  // Index 0 is RFC 4231, 1 is Go, 2 is Wycheproof SHA-256, 3 is Wycheproof SHA-512, 4 is extra.
+  // Index 0 is RFC 4231, 1 is Wycheproof SHA-256, 2 is Wycheproof SHA-512, 3 is this project.
   let mut total = Vec<i64>::new();
   let mut valid_count = Vec<i64>::new();
   let mut right = Vec<i64>::new();
-  for _ in 0..5 {
+  for _ in 0..4 {
     total.push(0);
     valid_count.push(0);
     right.push(0);
@@ -478,17 +433,14 @@ fn main(root : Root) -> i32 {
       let result = r.letter();
       r.next_line();
       let mut which = 0;
-      if source == 71u8 {
+      if source == 65u8 {
         which = 1;
       }
-      if source == 65u8 {
+      if source == 66u8 {
         which = 2;
       }
-      if source == 66u8 {
-        which = 3;
-      }
       if source == 88u8 {
-        which = 4;
+        which = 3;
       }
       let valid = result == 118u8;
       total[which] = total[which] + 1;
@@ -504,10 +456,9 @@ fn main(root : Root) -> i32 {
     }
   }
   println!("RFC 4231: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[0], valid_count[0], total[0] - valid_count[0], right[0], total[0] - right[0]);
-  println!("Go: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
-  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
-  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
-  println!("Extra: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[4], valid_count[4], total[4] - valid_count[4], right[4], total[4] - right[4]);
+  println!("Wycheproof SHA-256: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[1], valid_count[1], total[1] - valid_count[1], right[1], total[1] - right[1]);
+  println!("Wycheproof SHA-512: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[2], valid_count[2], total[2] - valid_count[2], right[2], total[2] - right[2]);
+  println!("This project: {} vectors, {} valid and {} invalid, {} right and {} wrong.", total[3], valid_count[3], total[3] - valid_count[3], right[3], total[3] - right[3]);
 
   // The sizes of the four hashes, from FIPS 180-4, and the minimum tag size.
   if HMAC_MIN_TAG_BYTES == 16 && output_bytes(HashKind::Sha224) == 28 && output_bytes(HashKind::Sha256) == 32 && output_bytes(HashKind::Sha384) == 48 && output_bytes(HashKind::Sha512) == 64 && block_bytes(HashKind::Sha224) == 64 && block_bytes(HashKind::Sha256) == 64 && block_bytes(HashKind::Sha384) == 128 && block_bytes(HashKind::Sha512) == 128 {

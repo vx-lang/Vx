@@ -141,8 +141,9 @@ executable, and the level of an item is the same in each.
 
 Today Vx builds executables and object files, and it links Vx code statically. So today the
 compiler exports only `extern fn`, `main` and the entry points of kernels. A private function has
-internal linkage, and each other function is `hidden` and `dso_local`. Shared libraries that
-export `pub` come later (section 8).
+internal linkage, and each other function is `hidden` and `dso_local`. Each object has its own
+copy of the functions of `core` and `std` that it uses, so these have internal linkage too.
+Shared libraries that export `pub` come later (section 8).
 
 ## 6. Visibility and versions
 

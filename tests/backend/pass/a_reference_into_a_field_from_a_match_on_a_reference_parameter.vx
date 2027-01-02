@@ -1,0 +1,49 @@
+//===- a_reference_into_a_field_from_a_match_on_a_reference_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}7 5{{$}}
+//
+// A `match` on the reference parameter `c` gives `p` a reference into the caller's data. So a
+// reference into a field of `p` can go to a variable outside the `match`.
+
+struct Inner {
+  value : u64,
+}
+
+struct Pair {
+  left : Inner,
+  right : Inner,
+}
+
+enum Choice {
+  one(Pair),
+  none,
+}
+
+fn left_or(c : &Choice, fallback : &Inner) -> u64 {
+  let mut r : &Inner = fallback;
+  match c {
+    Choice::one(p) => {
+      r = &p.left;
+    },
+    Choice::none => {}
+  }
+  return r.value;
+}
+
+fn main() -> i32 {
+  let fallback = Inner { value : 5u64 };
+  let c = Choice::one(Pair {
+    left : Inner { value : 7u64 },
+    right : Inner { value : 8u64 }
+  });
+  let n = Choice::none;
+  println!("{} {}", left_or(&c, &fallback), left_or(&n, &fallback));
+  return 0;
+}

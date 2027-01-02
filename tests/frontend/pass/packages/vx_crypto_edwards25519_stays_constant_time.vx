@@ -1,39 +1,142 @@
 // RUN: vxc --package vx_crypto=packages/vx_crypto %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir -o %t.ll
-// RUN: FileCheck %s --check-prefix=SELECT < %t.ll
-// RUN: FileCheck %s --check-prefix=SCALARMULT < %t.ll
-// RUN: FileCheck %s --check-prefix=BASEMULT < %t.ll
-// RUN: FileCheck %s --check-prefix=RADIX16 < %t.ll
+// RUN: FileCheck %s --check-prefix=SCALAR_MULT < %t.ll
+// RUN: FileCheck %s --check-prefix=BASE_MULT < %t.ll
+// RUN: FileCheck %s --check-prefix=LOOKUP_PT < %t.ll
+// RUN: FileCheck %s --check-prefix=LOOKUP_BASE < %t.ll
+// RUN: FileCheck %s --check-prefix=SUMMAND_SEL < %t.ll
+// RUN: FileCheck %s --check-prefix=SUMMAND_NEG < %t.ll
+// RUN: FileCheck %s --check-prefix=AFFINE_SEL < %t.ll
+// RUN: FileCheck %s --check-prefix=AFFINE_NEG < %t.ll
 //
-// Checks that the constant-time scalar multiplication path in `vx_crypto::edwards25519` and
-// `vx_crypto::scalar25519` calls no `declassify`, and that `point_scalar_mult` wipes `digits`.
-// The checks read LLVM IR with no `-O` option so each function stays whole.
+// Sources: packages/vx_crypto/edwards25519.vx.
 //
-// Sources: packages/vx_crypto/edwards25519.vx, packages/vx_crypto/scalar25519.vx.
+// Constant-time scalar multiplication uses signed radix-16 digits and
+// constant-time table lookups. The checks read unoptimized LLVM IR so each
+// function stays whole. They check that `point_scalar_mult`,
+// `point_scalar_base_mult`, `lookup_radix16_ct`, `lookup_base_stride_ct` and
+// their select and negate helpers call no `declassify`, and that both
+// `point_scalar_mult` and `point_scalar_base_mult` wipe their digit vectors.
 //
-// SELECT-LABEL: define internal {{.*}}@proj_lookup_table_select(
-// SELECT-NOT: declassify
-// SELECT-LABEL: {{^(define |declare |attributes )}}
+// SCALAR_MULT-LABEL: define hidden {{.*}}@point_scalar_mult(
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT-NOT: {{^define }}
+// SCALAR_MULT: [[DIGITS_VAL:%[0-9]+]] = call { ptr, i32, i32 } @scalar_signed_radix16(
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT-NOT: {{^define }}
+// SCALAR_MULT: store { ptr, i32, i32 } [[DIGITS_VAL]], ptr [[DIGITS:%[0-9]+]], align 8
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT-NOT: {{^define }}
+// SCALAR_MULT: call {{.*}}@lookup_radix16_ct(
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT-NOT: {{^define }}
+// SCALAR_MULT: call void @"Vec$Secret$i8$wipe$Secret$i8"(ptr [[DIGITS]])
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT-NOT: {{^define }}
+// SCALAR_MULT: ret {{.*}}
+// SCALAR_MULT-NOT: declassify
+// SCALAR_MULT: {{^\}$}}
 //
-// SCALARMULT-LABEL: define hidden {{.*}}@point_scalar_mult(
-// SCALARMULT-NOT: {{^(define |declare |attributes )}}
-// SCALARMULT-NOT: declassify
-// SCALARMULT: call {{.*}}@scalar_signed_radix16(
-// SCALARMULT-NOT: {{^(define |declare |attributes )}}
-// SCALARMULT-NOT: declassify
-// SCALARMULT: call void @"Vec$Secret$i8$wipe$Secret$i8"(
-// SCALARMULT-NOT: declassify
-// SCALARMULT-LABEL: {{^(define |declare |attributes )}}
+// BASE_MULT-LABEL: define hidden {{.*}}@point_scalar_base_mult(
+// BASE_MULT-NOT: declassify
+// BASE_MULT-NOT: {{^define }}
+// BASE_MULT: [[DIGITS_VAL:%[0-9]+]] = call { ptr, i32, i32 } @scalar_signed_radix16(
+// BASE_MULT-NOT: declassify
+// BASE_MULT-NOT: {{^define }}
+// BASE_MULT: store { ptr, i32, i32 } [[DIGITS_VAL]], ptr [[DIGITS:%[0-9]+]], align 8
+// BASE_MULT-NOT: declassify
+// BASE_MULT-NOT: {{^define }}
+// BASE_MULT: call {{.*}}@lookup_base_stride_ct(
+// BASE_MULT-NOT: declassify
+// BASE_MULT-NOT: {{^define }}
+// BASE_MULT: call void @"Vec$Secret$i8$wipe$Secret$i8"(ptr [[DIGITS]])
+// BASE_MULT-NOT: declassify
+// BASE_MULT-NOT: {{^define }}
+// BASE_MULT: ret {{.*}}
+// BASE_MULT-NOT: declassify
+// BASE_MULT: {{^\}$}}
 //
-// BASEMULT-LABEL: define hidden {{.*}}@point_scalar_base_mult(
-// BASEMULT-NOT: {{^(define |declare |attributes )}}
-// BASEMULT-NOT: declassify
-// BASEMULT: call {{.*}}@point_scalar_mult(
-// BASEMULT-NOT: declassify
-// BASEMULT-LABEL: {{^(define |declare |attributes )}}
+// LOOKUP_PT-LABEL: define internal {{.*}}@lookup_radix16_ct(
+// LOOKUP_PT-NOT: declassify
+// LOOKUP_PT-NOT: br i1
+// LOOKUP_PT-NOT: {{^define }}
+// LOOKUP_PT: call {{.*}}@summand_select(
+// LOOKUP_PT-NOT: declassify
+// LOOKUP_PT-NOT: br i1
+// LOOKUP_PT-NOT: {{^define }}
+// LOOKUP_PT: call {{.*}}@summand_cond_negate(
+// LOOKUP_PT-NOT: declassify
+// LOOKUP_PT-NOT: br i1
+// LOOKUP_PT-NOT: {{^define }}
+// LOOKUP_PT: ret {{.*}}
+// LOOKUP_PT-NOT: declassify
+// LOOKUP_PT-NOT: br i1
+// LOOKUP_PT: {{^\}$}}
 //
-// RADIX16-LABEL: define hidden {{.*}}@scalar_signed_radix16(
-// RADIX16-NOT: declassify
-// RADIX16-LABEL: {{^(define |declare |attributes )}}
+// LOOKUP_BASE-LABEL: define internal {{.*}}@lookup_base_stride_ct(
+// LOOKUP_BASE-NOT: declassify
+// LOOKUP_BASE-NOT: br i1
+// LOOKUP_BASE-NOT: {{^define }}
+// LOOKUP_BASE: call {{.*}}@affine_summand_select(
+// LOOKUP_BASE-NOT: declassify
+// LOOKUP_BASE-NOT: br i1
+// LOOKUP_BASE-NOT: {{^define }}
+// LOOKUP_BASE: call {{.*}}@affine_summand_cond_negate(
+// LOOKUP_BASE-NOT: declassify
+// LOOKUP_BASE-NOT: br i1
+// LOOKUP_BASE-NOT: {{^define }}
+// LOOKUP_BASE: ret {{.*}}
+// LOOKUP_BASE-NOT: declassify
+// LOOKUP_BASE-NOT: br i1
+// LOOKUP_BASE: {{^\}$}}
+//
+// SUMMAND_SEL-LABEL: define internal {{.*}}@summand_select(
+// SUMMAND_SEL-NOT: declassify
+// SUMMAND_SEL-NOT: br i1
+// SUMMAND_SEL-NOT: {{^define }}
+// SUMMAND_SEL: call {{.*}}@fe_select(
+// SUMMAND_SEL-NOT: declassify
+// SUMMAND_SEL-NOT: br i1
+// SUMMAND_SEL-NOT: {{^define }}
+// SUMMAND_SEL: {{^\}$}}
+//
+// SUMMAND_NEG-LABEL: define internal {{.*}}@summand_cond_negate(
+// SUMMAND_NEG-NOT: declassify
+// SUMMAND_NEG-NOT: br i1
+// SUMMAND_NEG-NOT: {{^define }}
+// SUMMAND_NEG: call void @fe_swap(
+// SUMMAND_NEG-NOT: declassify
+// SUMMAND_NEG-NOT: br i1
+// SUMMAND_NEG-NOT: {{^define }}
+// SUMMAND_NEG: call {{.*}}@fe_cond_negate(
+// SUMMAND_NEG-NOT: declassify
+// SUMMAND_NEG-NOT: br i1
+// SUMMAND_NEG-NOT: {{^define }}
+// SUMMAND_NEG: {{^\}$}}
+//
+// AFFINE_SEL-LABEL: define internal {{.*}}@affine_summand_select(
+// AFFINE_SEL-NOT: declassify
+// AFFINE_SEL-NOT: br i1
+// AFFINE_SEL-NOT: {{^define }}
+// AFFINE_SEL: call {{.*}}@fe_select(
+// AFFINE_SEL-NOT: declassify
+// AFFINE_SEL-NOT: br i1
+// AFFINE_SEL-NOT: {{^define }}
+// AFFINE_SEL: {{^\}$}}
+//
+// AFFINE_NEG-LABEL: define internal {{.*}}@affine_summand_cond_negate(
+// AFFINE_NEG-NOT: declassify
+// AFFINE_NEG-NOT: br i1
+// AFFINE_NEG-NOT: {{^define }}
+// AFFINE_NEG: call void @fe_swap(
+// AFFINE_NEG-NOT: declassify
+// AFFINE_NEG-NOT: br i1
+// AFFINE_NEG-NOT: {{^define }}
+// AFFINE_NEG: call {{.*}}@fe_cond_negate(
+// AFFINE_NEG-NOT: declassify
+// AFFINE_NEG-NOT: br i1
+// AFFINE_NEG-NOT: {{^define }}
+// AFFINE_NEG: {{^\}$}}
+
 import core::ct;
 import core::result;
 import core::slice;
@@ -44,14 +147,19 @@ import std::vec;
 import vx_crypto::edwards25519;
 import vx_crypto::scalar25519;
 
-fn main(root : Root) -> i32 {
-  let raw = SecretBytes::random(&root.entropy, SCALAR25519_UNIFORM_BYTES);
-  let s = scalar_from_uniform_bytes(&raw.slice(0, SCALAR25519_UNIFORM_BYTES)).unwrap();
+fn use_scalar_mult(raw32 : &Slice<Secret<u8>>) -> Vec<Secret<u8>> {
+  let s = scalar_from_bytes_with_clamping(raw32).unwrap();
   let g = point_generator();
-  let p1 = point_scalar_mult(&s, &g);
-  let p2 = point_scalar_base_mult(&s);
-  let out1 = point_to_bytes(&p1);
-  let out2 = point_to_bytes(&p2);
-  println!("points {} and {} bytes", out1.len(), out2.len());
+  let p = point_scalar_mult(&s, &g);
+  let q = point_scalar_base_mult(&s);
+  let sum = point_add(&p, &q);
+  return point_to_bytes(&sum);
+}
+
+fn main(root : Root) -> i32 {
+  let raw32 = SecretBytes::random(&root.entropy, SCALAR25519_BYTES);
+  let mut out = use_scalar_mult(&raw32.slice(0, raw32.len()));
+  println!("point {} bytes", out.len());
+  out.wipe();
   return 0;
 }

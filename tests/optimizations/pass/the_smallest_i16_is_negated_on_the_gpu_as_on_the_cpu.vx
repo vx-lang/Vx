@@ -1,0 +1,57 @@
+//===- the_smallest_i16_is_negated_on_the_gpu_as_on_the_cpu.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The smallest `i16` is -32768, and 32768 does not fit in an `i16`. So `wrapping_neg` of it gives
+// -32768 again. NVIDIA's driver used 32768 when the kernel then made an `i32` from the result.
+//
+// REQUIRES: nvidia-gpu
+// RUN: env VX_DISPATCH_VERBOSE=1 vxc %s --host default --machine fleet/a100-80.vx --run 2>%t.gpu | FileCheck %s
+// RUN: FileCheck %s --check-prefix=GPU --implicit-check-not=Error < %t.gpu
+// RUN: env VX_DISPATCH_VERBOSE=1 vxc %s --legacy-codegen --host default --machine fleet/a100-80.vx --run 2>%t.ast.gpu | FileCheck %s
+// RUN: FileCheck %s --check-prefix=GPU --implicit-check-not=Error < %t.ast.gpu
+// CHECK: {{^}}negated: -32768 -32767 0 5{{$}}
+// CHECK: {{^}}positive: -32768 32767 0 5{{$}}
+//
+// The kernels must run on the GPU, not on the CPU.
+// GPU: (from negate at {{.*}} ran on GPU
+// GPU: (from make_positive at {{.*}} ran on GPU
+
+import core::convert;
+import core::num;
+
+pub fn negate(out : &mut Tensor<i32, [4], Memory::HBM>, x : &Tensor<i16, [4], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      out[i] = i32::from(x[i].wrapping_neg());
+    }
+  }
+  return;
+}
+
+pub fn make_positive(out : &mut Tensor<i32, [4], Memory::HBM>, x : &Tensor<i16, [4], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      let v = x[i];
+      out[i] = i32::from(if v < (0 as i16) { v.wrapping_neg() } else { v });
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let numbers : Tensor<i16, [4]> = [-32768, 32767, 0, -5];
+  let x = transfer(numbers, Memory::HBM);
+  let mut gpu_negated = transfer(Tensor<i32, [4]>::fill(1), Memory::HBM);
+  negate(&mut gpu_negated, &x);
+  let negated = transfer(gpu_negated, Memory::CPU_DRAM);
+  println!("negated: {} {} {} {}", negated[0], negated[1], negated[2], negated[3]);
+  let mut gpu_positive = transfer(Tensor<i32, [4]>::fill(1), Memory::HBM);
+  make_positive(&mut gpu_positive, &x);
+  let positive = transfer(gpu_positive, Memory::CPU_DRAM);
+  println!("positive: {} {} {} {}", positive[0], positive[1], positive[2], positive[3]);
+  return 0;
+}

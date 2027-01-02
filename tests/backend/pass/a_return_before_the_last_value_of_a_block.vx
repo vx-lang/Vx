@@ -1,0 +1,69 @@
+//===- a_return_before_the_last_value_of_a_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `return` can come before the last value of a block, as in `unsafe { return 1; 2 }`. The
+// last value then never runs, and the function gives the value of the `return`. Both code
+// generators compile each form, and the default one needs no help from the other.
+//
+// - `value_of_unsafe`: the value of an `unsafe` block goes to a `let`.
+// - `struct_from_unsafe`: the same, with a struct as the last value, after an `if`.
+// - `match_arm`: an arm of a `match` whose value goes to a `let`.
+// - `if_branch`: a branch of an `if` whose value goes to a `let`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}value_of_unsafe 1{{$}}
+// CHECK: {{^}}struct_from_unsafe 10 11{{$}}
+// CHECK: {{^}}match_arm 2 8{{$}}
+// CHECK: {{^}}if_branch 6 9{{$}}
+//===----------------------------------------------------------------------===//
+
+struct P {
+  a : i64,
+  b : i64,
+}
+
+fn value_of_unsafe() -> i32 {
+  let x = unsafe { return 1; 2 };
+  return x;
+}
+
+fn struct_from_unsafe(c : bool) -> i64 {
+  let p = unsafe { if c { return 10; } return 11; P { a : 3, b : 4 } };
+  return p.a + p.b;
+}
+
+fn match_arm(k : i32) -> i32 {
+  let x = match k {
+    1 => {
+      8
+    }
+    _ => {
+      return 2;
+      7
+    }
+  };
+  return x;
+}
+
+fn if_branch(c : bool) -> i32 {
+  let x = if c {
+    return 6;
+    5
+  } else {
+    9
+  };
+  return x;
+}
+
+fn main() -> i32 {
+  println!("value_of_unsafe {}", value_of_unsafe());
+  println!("struct_from_unsafe {} {}", struct_from_unsafe(true), struct_from_unsafe(false));
+  println!("match_arm {} {}", match_arm(0), match_arm(1));
+  println!("if_branch {} {}", if_branch(true), if_branch(false));
+  return 0;
+}

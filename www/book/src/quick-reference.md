@@ -124,6 +124,10 @@ fn main() -> i32 {
 - `std::linked_list` (`LinkedList<T>`: `push_front`, `push_back`, `pop_front`, `pop_back`,
   `iter`). A push gives a `ListRef<T>`, and `get`, `remove`, `insert_after` and
   `move_to_front` take it in constant time.
+- `std::base64` (`Base64::standard()`, `standard_unpadded()`, `url()` and `url_unpadded()`, each
+  with `encode`, `decode` and `decode_string`). The decoder refuses any text but the one
+  encoding of the bytes. `encode_secret` and `decode_secret` take and give secret bytes in
+  constant time, for keys.
 
 ## Three programs
 

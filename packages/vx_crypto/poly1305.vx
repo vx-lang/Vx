@@ -8,9 +8,6 @@
 // The message authentication code Poly1305 of RFC 8439, section 2.5. It makes a 16-byte tag from
 // a 32-byte one-time key and a message. A key must sign one message only.
 // Sources: RFC 8439 sections 2.5 and A.3.
-// Design follows: golang.org/x/crypto 9fdfd382df7f (BSD-3-Clause), internal/poly1305: the loop
-// "h = (h + block) * r mod 2^130 - 5", the buffer for a partial block, and the last reduction
-// with a select. The limbs differ: Go uses 64-bit limbs, and this file uses 5 limbs of 26 bits.
 //
 // A number modulo 2^130 - 5 is 5 limbs. Limb i counts 2^(26 i). Because 2^130 = 5 modulo
 // 2^130 - 5, a limb above limb 4 folds into a lower limb times 5.
