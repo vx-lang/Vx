@@ -2756,7 +2756,10 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             // A variable that can hold a view frees only a tensor of its own, as its flag says.
-            let flag = self.drops_owner(local).and_then(|o| o.flag.clone());
+            let flag = self
+                .drops_owner(local)
+                .filter(|o| o.starts_as_view)
+                .and_then(|o| o.flag.clone());
             if self.printing() {
                 let if_not_moved = if flag.is_some() {
                     " if it was not moved"
