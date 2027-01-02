@@ -179,6 +179,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
         "optimizations/pass/a_tile_of_shared_memory_gets_a_new_value.vx",     // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine
+        "optimizations/pass/a_gpu_kernel_negates_an_i16_without_neg_s16.vx", // needs --machine
         "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
         "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine
         "optimizations/pass/atomic_adds_in_across_loops.vx",                  // needs --machine

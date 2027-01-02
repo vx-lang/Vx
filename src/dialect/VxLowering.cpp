@@ -13051,6 +13051,48 @@ static void alignDynamicShared(ModuleOp device,
   });
 }
 
+/// Replaces `neg.s16` and `abs.s16` in `ptx` with other operations. For -32768
+/// the result is -32768 again, because 32768 does not fit. NVIDIA's driver does
+/// not know that when it optimizes (seen with versions 575.57 and 595.112). It
+/// uses 32768 in a later comparison, or in a conversion to a wider type.
+/// `sub.s16` from 0 has the same problem, and `sub.u16` does not. PTX that the
+/// user wrote does not change.
+static std::string avoidNegAndAbsOfShorts(StringRef ptx) {
+  std::string out;
+  out.reserve(ptx.size());
+  bool fromUser = false;
+  while (!ptx.empty()) {
+    size_t end = ptx.find('\n');
+    StringRef line = ptx.take_front(end == StringRef::npos ? end : end + 1);
+    ptx = ptx.drop_front(line.size());
+    StringRef code = line.trim();
+    if (code == "// begin inline asm")
+      fromUser = true;
+    else if (code == "// end inline asm")
+      fromUser = false;
+    bool isNeg = code.consume_front("neg.s16");
+    if (fromUser || (!isNeg && !code.consume_front("abs.s16"))) {
+      out += line;
+      continue;
+    }
+    assert(code.count("%rs") == 2 && code.count(';') == 1 &&
+           code.ends_with(";") &&
+           "LLVM writes one operation with two registers");
+    auto [to, from] = code.drop_back().split(',');
+    to = to.trim();
+    from = from.trim();
+    if (isNeg) {
+      out += (Twine("\tsub.u16 \t") + to + ", 0, " + from + ";\n").str();
+      continue;
+    }
+    // `to` and `from` can be one register, so -x gets a register of its own.
+    out += (Twine("\t{\n\t.reg .b16 \t%negated;\n\tsub.u16 \t%negated, 0, ") +
+            from + ";\n\tmax.s16 \t" + to + ", " + from + ", %negated;\n\t}\n")
+               .str();
+  }
+  return out;
+}
+
 /// The PTX of the one `gpu.module` in `device`, which `lowerGpuModuleToNvvm`
 /// made. Returns the empty string on failure, with `error` naming the stage.
 static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
@@ -13109,7 +13151,7 @@ static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
     error = "the device image is not text (it contains a NUL)";
     return {};
   }
-  return image;
+  return avoidNegAndAbsOfShorts(image);
 }
 
 static SmallVector<gpu::GPUFuncOp> kernelsOf(gpu::GPUModuleOp gpuModule) {
