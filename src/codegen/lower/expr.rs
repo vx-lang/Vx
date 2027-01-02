@@ -876,12 +876,18 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
+        // A raw pointer to a tensor points at the tensor's descriptor, as `p[0]` reads it.
+        let rank = buffer_rank(inner_ty);
+        let slot_ty = rank.map_or(inner_ty, |rank| gen.tensor_descriptor_ty(rank));
         let load_op = OperationBuilder::new("llvm.load", gen.loc())
             .add_operands(&[ptr_val])
-            .add_results(&[inner_ty])
+            .add_results(&[slot_ty])
             .build()?;
-        let load_ref = block.append_operation(load_op);
-        Ok((load_ref.result(0)?.into(), inner_ty, block))
+        let loaded: Value = block.append_operation(load_op).result(0)?.into();
+        if rank.is_some() {
+            return Ok((memref_of(gen, &block, loaded, inner_ty)?, inner_ty, block));
+        }
+        Ok((loaded, inner_ty, block))
     }
 }
 

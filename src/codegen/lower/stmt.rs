@@ -1357,6 +1357,15 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
             } else {
                 "llvm.store"
             };
+            // A raw pointer to a tensor points at the tensor's descriptor, as `p[0] = v` stores it.
+            let rhs_val = match crate::codegen::lower::expr::buffer_rank(rhs_ty) {
+                Some(rank) if op_name == "llvm.store" => {
+                    crate::codegen::lower::expr::tensor_into_field(
+                        gen, &new_b, rhs_val, rhs_ty, rhs_ty, rank,
+                    )?
+                }
+                _ => rhs_val,
+            };
             let store_op = OperationBuilder::new(op_name, gen.loc())
                 .add_operands(&[rhs_val, ptr_val])
                 .build()?;
