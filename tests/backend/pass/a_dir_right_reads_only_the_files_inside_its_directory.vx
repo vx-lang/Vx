@@ -1,13 +1,13 @@
-//===- a_folder_right_reads_only_the_files_inside_its_folder.vx -*- Vx -*-===//
+//===- a_dir_right_reads_only_the_files_inside_its_directory.vx -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `main` narrows its file right to a `Folder` for the folder `models`, and passes only the
-// `Folder` to `serve`. `serve` can read the files inside `models`, also through a narrower
-// `Folder` for `models/sub`. A name that leads out of the folder gives `NotInFolder`: a `..`
+// `main` narrows its file right to a `Dir` for the directory `models`, and passes only the
+// `Dir` to `serve`. `serve` can read the files inside `models`, also through a narrower `Dir`
+// for `models/sub`. A name that leads out of the directory gives `NotInDir`: a `..`
 // part, an absolute path, and a symbolic link to a file outside it.
 // The RUN lines make the files and give the paths in MODELS and SECRET. The test runner gives
 // no such variables, so NO_EXEC.
@@ -24,12 +24,12 @@
 // RUN: rm -rf %t
 // CHECK: {{^}}a.txt: 3 bytes{{$}}
 // CHECK-NEXT: {{^}}sub/b.txt: 2 bytes{{$}}
-// CHECK-NEXT: {{^}}../secret.txt: NotInFolder{{$}}
-// CHECK-NEXT: {{^}}the absolute path of secret.txt: NotInFolder{{$}}
-// CHECK-NEXT: {{^}}link.txt, a link to secret.txt: NotInFolder{{$}}
+// CHECK-NEXT: {{^}}../secret.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}the absolute path of secret.txt: NotInDir{{$}}
+// CHECK-NEXT: {{^}}link.txt, a link to secret.txt: NotInDir{{$}}
 // CHECK-NEXT: {{^}}missing.txt: NotFound{{$}}
-// CHECK-NEXT: {{^}}b.txt in the folder sub: 2 bytes{{$}}
-// CHECK-NEXT: {{^}}../a.txt from the folder sub: NotInFolder{{$}}
+// CHECK-NEXT: {{^}}b.txt in the directory sub: 2 bytes{{$}}
+// CHECK-NEXT: {{^}}../a.txt from the directory sub: NotInDir{{$}}
 
 import core::result;
 import std::fs;
@@ -46,8 +46,8 @@ fn text(s : *const i8) -> String {
 
 fn report_error(name : *const i8, e : FileError) -> void {
   match e {
-    FileError::NotInFolder => {
-      println!("{}: NotInFolder", name);
+    FileError::NotInDir => {
+      println!("{}: NotInDir", name);
     }
     FileError::NotFound => {
       println!("{}: NotFound", name);
@@ -69,9 +69,9 @@ fn report(name : *const i8, result : Result<u64, FileError>) -> void {
   }
 }
 
-// The number of bytes in the file `name` of `folder`, up to 16.
-fn read_in(folder : &Folder, name : &String) -> Result<u64, FileError> {
-  let mut file = folder.open_file(name)?;
+// The number of bytes in the file `name` of `dir`, up to 16.
+fn read_in(dir : &Dir, name : &String) -> Result<u64, FileError> {
+  let mut file = dir.open_file(name)?;
   let mut buffer = Vec<u8>::new();
   for _i in 0..16 {
     buffer.push(0u8);
@@ -80,19 +80,19 @@ fn read_in(folder : &Folder, name : &String) -> Result<u64, FileError> {
 }
 
 // `serve` gets no `&Files`, so it can open only what `models` lets it open.
-fn serve(models : &Folder, secret_path : &String) -> void {
+fn serve(models : &Dir, secret_path : &String) -> void {
   report("a.txt", read_in(models, &text("a.txt")));
   report("sub/b.txt", read_in(models, &text("sub/b.txt")));
   report("../secret.txt", read_in(models, &text("../secret.txt")));
   report("the absolute path of secret.txt", read_in(models, secret_path));
   report("link.txt, a link to secret.txt", read_in(models, &text("link.txt")));
   report("missing.txt", read_in(models, &text("missing.txt")));
-  match models.open_folder(&text("sub")) {
-    Result<Folder, FileError>::Ok(sub) => {
-      report("b.txt in the folder sub", read_in(&sub, &text("b.txt")));
-      report("../a.txt from the folder sub", read_in(&sub, &text("../a.txt")));
+  match models.open_dir(&text("sub")) {
+    Result<Dir, FileError>::Ok(sub) => {
+      report("b.txt in the directory sub", read_in(&sub, &text("b.txt")));
+      report("../a.txt from the directory sub", read_in(&sub, &text("../a.txt")));
     }
-    Result<Folder, FileError>::Err(e) => {
+    Result<Dir, FileError>::Err(e) => {
       report_error("sub", e);
     }
   }
@@ -101,11 +101,11 @@ fn serve(models : &Folder, secret_path : &String) -> void {
 fn main(root : Root) -> i32 {
   let models_path = text(unsafe { getenv("MODELS") });
   let secret_path = text(unsafe { getenv("SECRET") });
-  match Folder::open(&root.files, &models_path) {
-    Result<Folder, FileError>::Ok(models) => {
+  match Dir::open(&root.files, &models_path) {
+    Result<Dir, FileError>::Ok(models) => {
       serve(&models, &secret_path);
     }
-    Result<Folder, FileError>::Err(e) => {
+    Result<Dir, FileError>::Err(e) => {
       report_error("models", e);
     }
   }

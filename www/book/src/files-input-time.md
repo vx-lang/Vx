@@ -174,10 +174,10 @@ not move it.
 `open`, `read`, `write` and `seek_to` give a `Result`. When a call does not work, its `Err` holds a
 `FileError`:
 
-- `NotFound`: no file has the path, or a folder of the path is missing.
+- `NotFound`: no file has the path, or a directory of the path is missing.
 - `PermissionDenied`: the system does not let the program open the file in the mode.
 - `BadPath`: the path holds a zero byte.
-- `NotInFolder`: the name leads out of a `Folder`. The end of this section explains `Folder`.
+- `NotInDir`: the name leads out of a `Dir`. The end of this section explains `Dir`.
 - `AlreadyExists`: the file exists, and `create_new` is on.
 - `InvalidInput`: the `OpenOptions` choices do not go together, or a seek goes before the start
   of the file.
@@ -212,20 +212,20 @@ end of `write_text`. So `write_and_read` reads all 14 bytes.
 `open_c_str`, `read_raw` and `write_raw`. They need `unsafe`, and they need no `&Files`. A failed
 `open_c_str` gives a `File` that does nothing: each later `read_raw` and `write_raw` gives 0.
 
-A `Folder` is a narrower right: the right to read the files of one folder.
-`Folder::open(files, path)` opens the folder at `path`. `folder.open_file(name)` opens the file
-`name` inside it, for reading, and `folder.open_folder(name)` gives a `Folder` for a folder inside
-it. A name that leads out of the folder gives `FileError::NotInFolder`: an absolute path, a `..`
-part, or a symbolic link. So a function that gets only a `&Folder` can read the files of that
-folder, and no others. For example, a model server can give the code that loads its weights a
-`Folder`, and give the code that reads requests no right at all
-(`a_folder_right_reads_only_the_files_inside_its_folder.vx`).
+A `Dir` is a narrower right: the right to read the files of one directory.
+`Dir::open(files, path)` opens the directory at `path`. `dir.open_file(name)` opens the file
+`name` inside it, for reading, and `dir.open_dir(name)` gives a `Dir` for a directory inside it.
+A name that leads out of the directory gives `FileError::NotInDir`: an absolute path, a `..`
+part, or a symbolic link. So a function that gets only a `&Dir` can read the files of that
+directory, and no others. For example, a model server can give the code that loads its weights a
+`Dir`, and give the code that reads requests no right at all
+(`a_dir_right_reads_only_the_files_inside_its_directory.vx`).
 
 A `PendingFile` is narrower still: the right to open one path in one mode, later.
 `PendingFile::new(files, path, mode)` opens nothing, and `pending.open()` opens the path once. So
 a program can make or empty an output file only when the first byte arrives, and the code that
 writes it needs no `&Files`. `remove_file(files, path)` removes a file. `file_kind(files, path)` gives
-`FileKind::Regular`, `Folder` or `Other`, and follows a symbolic link, so a program can leave a
+`FileKind::Regular`, `Dir` or `Other`, and follows a symbolic link, so a program can leave a
 device such as `/dev/null` alone (`a_file_can_be_opened_later_removed_and_asked_its_kind.vx`).
 
 `file.map()` gives the whole file in memory, read-only, as a `Mapping`. It copies nothing: the
@@ -550,7 +550,7 @@ it in `root.processes`. Only `std::process` can make a `Processes`, so a functio
 - `Err(ProcessError::Killed(signal))` means that a signal stopped the program, so it gave no exit
   code.
 
-A name with no `/` names a program in a folder of `PATH`. Each `String` in `args` is one argument,
+A name with no `/` names a program in a directory of `PATH`. Each `String` in `args` is one argument,
 and no shell splits it. The program uses the standard input, output and error of this program, and
 gets its environment variables.
 

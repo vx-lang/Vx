@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-//! The Rust core behind `std::fs::Folder`, the right to read the files of one folder.
+//! The Rust core behind `std::fs::Dir`, the right to read the files of one directory.
 //!
 //! A name in a folder is a relative path. Each part of it opens with `openat` and `O_NOFOLLOW`,
 //! from the folder, so a `..` part, an absolute path or a symbolic link cannot lead out of it.
@@ -98,7 +98,7 @@ mod below {
     }
 }
 
-/// Opens the folder at `c_path`, for `Folder::open`. On success it gives 0 and stores the
+/// Opens the folder at `c_path`, for `Dir::open`. On success it gives 0 and stores the
 /// folder in `*folder`. Else it stores null in `*folder`, gives the status of
 /// `vx_file_try_open`, and stores the error number of the system in `*native_code`.
 ///
@@ -149,8 +149,8 @@ fn open_a_folder(_path: &[u8]) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-/// Opens `c_name` inside `folder` for reading, for `Folder::open_file` and, with `want_folder`
-/// not 0, for `Folder::open_folder`. On success it gives 0 and stores the file or the folder in
+/// Opens `c_name` inside `folder` for reading, for `Dir::open_file` and, with `want_folder`
+/// not 0, for `Dir::open_dir`. On success it gives 0 and stores the file or the folder in
 /// `*out`. A name that does not name a file inside the folder gives
 /// `VX_FOLDER_STATUS_NOT_IN_FOLDER`. Another failure gives the status of `vx_file_try_open`,
 /// with the error number of the system in `*native_code`.
