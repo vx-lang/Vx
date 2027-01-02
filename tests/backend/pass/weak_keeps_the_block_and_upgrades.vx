@@ -1,0 +1,134 @@
+//===- weak_keeps_the_block_and_upgrades.vx - Vx Compiler ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Weak` pointer does not keep the value alive. It keeps the block alive until its own last drop.
+// It can upgrade to an `Arc` while an `Arc` exists. Moving the value out with `try_unwrap` or
+// `into_inner` also leaves the block alive for the `Weak` pointers.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// CHECK: {{^}}start 1 0{{$}}
+// CHECK: {{^}}weak 1 2 true{{$}}
+// CHECK: {{^}}upgraded 7 2 2{{$}}
+// CHECK: {{^}}after upgrade 1 2{{$}}
+// CHECK: {{^}}one weak 1 1{{$}}
+// CHECK: {{^}}dropped 7{{$}}
+// CHECK: {{^}}after arc 0{{$}}
+// CHECK: {{^}}late upgrade none{{$}}
+// CHECK: {{^}}late upgrade still none{{$}}
+// CHECK: {{^}}after failed upgrades 0{{$}}
+// CHECK: {{^}}unwrapped 8 0{{$}}
+// CHECK: {{^}}dropped 8{{$}}
+// CHECK: {{^}}unwrapped upgrade none{{$}}
+// CHECK: {{^}}inner 9 0{{$}}
+// CHECK: {{^}}dropped 9{{$}}
+// CHECK: {{^}}inner upgrade none{{$}}
+// CHECK: {{^}}end{{$}}
+import std::sync::arc;
+
+struct Noisy {
+  id : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+fn main() -> i32 {
+  let a = Arc<Noisy>::new(Noisy { id : 7 });
+  println!("start {} {}", a.strong_count(), a.weak_count());
+
+  let w = a.downgrade();
+  let w2 = w.clone();
+  println!("weak {} {} {}", w.strong_count(), a.weak_count(), w.ptr_eq(&w2));
+
+  match w.upgrade() {
+    Option<Arc<Noisy>>::Some(up) => {
+      println!("upgraded {} {} {}", up.get().id, up.strong_count(), a.weak_count());
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("the weak pointer did not upgrade");
+      return 1;
+    }
+  }
+  println!("after upgrade {} {}", a.strong_count(), a.weak_count());
+
+  drop(w2);
+  println!("one weak {} {}", a.strong_count(), a.weak_count());
+  drop(a);
+  println!("after arc {}", w.strong_count());
+  match w.upgrade() {
+    Option<Arc<Noisy>>::Some(_up) => {
+      println!("late upgrade");
+      return 2;
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("late upgrade none");
+    }
+  }
+
+  // A failed upgrade must leave the strong count at 0. A second attempt must also fail.
+  match w.upgrade() {
+    Option<Arc<Noisy>>::Some(_up) => {
+      println!("late upgrade after failure");
+      return 7;
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("late upgrade still none");
+    }
+  }
+  println!("after failed upgrades {}", w.strong_count());
+  drop(w);
+
+  let b = Arc<Noisy>::new(Noisy { id : 8 });
+  let bw = b.downgrade();
+  match b.try_unwrap() {
+    Result<Noisy, Arc<Noisy>>::Ok(value) => {
+      println!("unwrapped {} {}", value.id, bw.strong_count());
+    }
+    Result<Noisy, Arc<Noisy>>::Err(_back) => {
+      println!("the Arc did not unwrap");
+      return 3;
+    }
+  }
+  match bw.upgrade() {
+    Option<Arc<Noisy>>::Some(_up) => {
+      println!("unwrapped upgrade");
+      return 4;
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("unwrapped upgrade none");
+    }
+  }
+  drop(bw);
+
+  let c = Arc<Noisy>::new(Noisy { id : 9 });
+  let cw = c.downgrade();
+  match c.into_inner() {
+    Option<Noisy>::Some(value) => {
+      println!("inner {} {}", value.id, cw.strong_count());
+    }
+    Option<Noisy>::None => {
+      println!("the Arc did not give its value");
+      return 5;
+    }
+  }
+  match cw.upgrade() {
+    Option<Arc<Noisy>>::Some(_up) => {
+      println!("inner upgrade");
+      return 6;
+    }
+    Option<Arc<Noisy>>::None => {
+      println!("inner upgrade none");
+    }
+  }
+  drop(cw);
+  println!("end");
+  return 0;
+}

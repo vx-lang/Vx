@@ -1,0 +1,80 @@
+//===- weak_moves_between_tasks_and_borrows.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Weak` pointer can go through a channel, move into a task, and be borrowed by a task. Each
+// task upgrades it or reads its strong count while the parent still holds the `Arc`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=shared VX_TASK_WORKERS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sum 8{{$}}
+// CHECK: {{^}}counts 1 1{{$}}
+// CHECK: {{^}}after arc 0{{$}}
+// CHECK: {{^}}late upgrade none{{$}}
+// CHECK: {{^}}end{{$}}
+import core::sync::atomic;
+import std::sync::arc;
+import std::sync::channel;
+
+fn value_or_zero(w : Weak<i64>) -> i64 {
+  match w.upgrade() {
+    Option<Arc<i64>>::Some(up) => {
+      return *up.get();
+    }
+    Option<Arc<i64>>::None => {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  let a = Arc<i64>::new(7);
+  let w = a.downgrade();
+  let (tx, rx) = channel<Weak<i64>>(1);
+  match tx.send(w.clone()) {
+    Result<void, SendError<Weak<i64>>>::Ok() => {}
+    Result<void, SendError<Weak<i64>>>::Err(_e) => {
+      println!("the send failed");
+      return 1;
+    }
+  }
+  let got = match rx.recv() {
+    Result<Weak<i64>, RecvError>::Ok(value) => {
+      value
+    }
+    Result<Weak<i64>, RecvError>::Err(_e) => {
+      println!("the receive failed");
+      return 2;
+    }
+  };
+  let sum = AtomicI64::new(0);
+  tasks {
+    spawn {
+      sum.fetch_add(w.strong_count(), AtomicOrdering::SeqCst);
+    };
+    spawn {
+      sum.fetch_add(value_or_zero(got), AtomicOrdering::SeqCst);
+    };
+  };
+  println!("sum {}", sum.load(AtomicOrdering::SeqCst));
+  println!("counts {} {}", a.strong_count(), a.weak_count());
+  drop(a);
+  println!("after arc {}", w.strong_count());
+  match w.upgrade() {
+    Option<Arc<i64>>::Some(_up) => {
+      println!("late upgrade");
+      return 3;
+    }
+    Option<Arc<i64>>::None => {
+      println!("late upgrade none");
+    }
+  }
+  drop(w);
+  println!("end");
+  return 0;
+}

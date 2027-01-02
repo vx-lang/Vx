@@ -1,0 +1,71 @@
+//===- weak_upgrade_races_with_the_last_drop.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A task drops the last `Arc` while another task upgrades its `Weak` pointer. The value drops once,
+// whether the upgrade wins or loses. A second case races the last `Arc` drop with the last explicit
+// `Weak` drop, checking that the block is freed safely.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// REQUIRES: thread-sanitizer
+// RUN: vxc --sanitize=thread %s 2>&1 | FileCheck %s --implicit-check-not=ThreadSanitizer
+// RUN: vxc --sanitize=thread --legacy-codegen %s 2>&1 | FileCheck %s --implicit-check-not=ThreadSanitizer
+// CHECK: {{^}}drops 40{{$}}
+import core::sync::atomic;
+import std::sync::arc;
+
+struct Counted {
+  drops : Arc<AtomicI64>,
+}
+
+impl Drop for Counted {
+  fn drop(self : &mut Counted) -> void {
+    self.drops.get().fetch_add(1, AtomicOrdering::SeqCst);
+  }
+}
+
+fn main() -> i32 {
+  let drops = Arc<AtomicI64>::new(AtomicI64::new(0));
+
+  // Race the last `Arc` drop against an upgrade of the only explicit `Weak`.
+  for _i in 0..20 {
+    let value = Arc<Counted>::new(Counted { drops : drops.clone() });
+    let weak = value.downgrade();
+    tasks {
+      spawn {
+        drop(value);
+      };
+      spawn {
+        match weak.upgrade() {
+          Option<Arc<Counted>>::Some(up) => {
+            drop(up);
+          }
+          Option<Arc<Counted>>::None => {}
+        }
+      };
+    };
+    drop(weak);
+  }
+
+  // Race the last `Arc` drop, which releases the implicit `Weak`, against the last explicit
+  // `Weak` drop. Whichever decrement happens second must free the block exactly once.
+  for _i in 0..20 {
+    let value = Arc<Counted>::new(Counted { drops : drops.clone() });
+    let weak = value.downgrade();
+    tasks {
+      spawn {
+        drop(value);
+      };
+      spawn {
+        drop(weak);
+      };
+    };
+  }
+
+  println!("drops {}", drops.get().load(AtomicOrdering::SeqCst));
+  return 0;
+}

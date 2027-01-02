@@ -11,13 +11,20 @@
 // A task can borrow the locals of its parent, so most programs need no `Arc`. Use one when the
 // value must live longer than the `tasks` block, for example a value sent through a channel.
 //
-// The clones share one block on the heap: the count in bytes 0 to 7, and the value from byte 16.
+// The clones share one block on the heap: the count of `Arc`s in bytes 0 to 7, the count of `Weak`
+// pointers in bytes 8 to 15, and the value from byte 16. The count of `Weak` pointers starts at 1
+// for one implicit `Weak` reference shared by all `Arc`s. The last `Arc` releases this reference,
+// and `weak_count` does not include it.
 //
-// A clone adds 1 to the count with `Relaxed`, because the new `Arc` comes from one that already
-// holds the value. A drop takes 1 away with `Release`. The drop that takes the count to 0 runs an
-// `Acquire` fence before it drops the value. So every use of the value through another `Arc`
-// happens before the drop of the value. formal/memory_model/tests/arc_last_drop_*.litmus check
-// this order, and formal/memory_model/lean/VxMemoryModel/Arc.lean proves it.
+// A clone adds 1 to the count of `Arc`s with `Relaxed`, because the new `Arc` comes from one that
+// already holds the value. A drop takes 1 away with `Release`. The drop that takes the count to 0
+// runs an `Acquire` fence before it drops the value. That `Arc` then releases its implicit `Weak`
+// pointer. The last `Arc` or `Weak` takes 1 away from the count of `Weak` pointers with `Release`.
+// The drop that takes that count to 0 runs an `Acquire` fence before it frees the block.
+// `Weak::upgrade` adds 1 to the count of `Arc`s with a compare-and-swap loop, only when that count
+// is not 0. So every use of the value through another `Arc` happens before its drop.
+// formal/memory_model/tests/arc_last_drop_*.litmus check this order, and
+// formal/memory_model/lean/VxMemoryModel/Arc.lean proves it.
 //===----------------------------------------------------------------------===//
 import core::clone;
 import core::marker;
@@ -29,9 +36,18 @@ import core::sync::atomic;
 import std::alloc;
 
 /// A value that tasks can share, with a count of its owners. A clone shares the value, and the
-/// drop of the last clone drops the value.
+/// drop of the last clone drops the value. `downgrade` gives a `Weak` pointer that does not keep
+/// the value alive.
 pub struct Arc<T> {
-  // The count, at the start of the block. The value is 16 bytes after it.
+  // The count of `Arc`s is at the start of the block. The count of `Weak` pointers is 8 bytes
+  // after it. The value is 16 bytes after it.
+  count : *mut AtomicI64,
+  value : PhantomData<T>,
+}
+
+/// A pointer to the value of an `Arc` that does not keep the value alive. `upgrade` gives an `Arc`
+/// while one exists.
+pub struct Weak<T> {
   count : *mut AtomicI64,
   value : PhantomData<T>,
 }
@@ -42,6 +58,13 @@ unsafe impl<T : Send + Sync> Send for Arc<T> {}
 unsafe impl<T : Send + Sync> Sync for Arc<T> {}
 // An `Arc<&i64>` holds a reference, although its field is a raw pointer.
 unsafe impl<T : Owned> Owned for Arc<T> {}
+
+// `Weak` gives access to `T` only through `upgrade`, which gives an `Arc<T>`. So it has the same
+// bounds as `Arc<T>`.
+unsafe impl<T : Send + Sync> Send for Weak<T> {}
+unsafe impl<T : Send + Sync> Sync for Weak<T> {}
+// A `Weak<&i64>` holds a reference in its type, although its field is a raw pointer.
+unsafe impl<T : Owned> Owned for Weak<T> {}
 
 /// The byte where the value starts in the block. It keeps a value aligned to 16 bytes or less.
 pub fn core_arc_value_offset() -> i64 {
@@ -60,6 +83,11 @@ fn core_arc_value<T>(count : *mut AtomicI64) -> *mut T {
   return value;
 }
 
+/// The count of `Weak` pointers in the block that starts with `count`.
+fn core_arc_weak(count : *mut AtomicI64) -> *mut AtomicI64 {
+  return offset_mut(count, 1);
+}
+
 impl<T>
 Arc<T> {
   /// Move `v` to the heap, with a count of 1. Stops the program when there is no memory.
@@ -69,7 +97,10 @@ Arc<T> {
       panic("Arc: out of memory");
     }
     let value : *mut T = core_arc_value(count);
-    unsafe { *count = AtomicI64::new(1); *value = v; }
+    let weak : *mut AtomicI64 = core_arc_weak(count);
+    unsafe {
+      *count = AtomicI64::new(1); *weak = AtomicI64::new(1); *value = v;
+    }
     return Arc<T> {
       count : count,
       value : PhantomData<T> {}
@@ -86,6 +117,14 @@ Arc<T> {
   pub fn strong_count(self : &Arc<T>) -> i64 {
     let count = self.count;
     return unsafe { (&*count).load(AtomicOrdering::Relaxed) };
+  }
+
+  /// The number of `Weak` pointers to the value. This does not count `self`. Another task can
+  /// change it at any time.
+  pub fn weak_count(self : &Arc<T>) -> i64 {
+    let weak = core_arc_weak(self.count);
+    let n = unsafe { (&*weak).load(AtomicOrdering::Relaxed) };
+    return n - 1;
   }
 
   /// Whether `self` and `other` share one value.
@@ -121,16 +160,87 @@ Arc<T> {
     fence(AtomicOrdering::Acquire);
     return Option<T>::Some(core_arc_take(self));
   }
+
+  /// A `Weak` pointer to the value of `self`. Adds 1 to the count of `Weak` pointers.
+  pub fn downgrade(self : &Arc<T>) -> Weak<T> {
+    let count = self.count;
+    let weak = core_arc_weak(count);
+    let before = unsafe { (&*weak).fetch_add(1, AtomicOrdering::Relaxed) };
+    if before > core_arc_max_count() {
+      panic("Arc: too many Weak pointers");
+    }
+    return Weak<T> {
+      count : count,
+      value : PhantomData<T> {}
+    };
+  }
 }
 
-/// Move the value out of `a`, free the block, and forget `a`. The caller has the only access.
-pub fn core_arc_take<T>(a : Arc<T>) -> T {
-  let count = a.count;
-  let value_at : *mut T = core_arc_value(count);
-  let value : T = unsafe { read(value_at as *const T) };
+impl<T>
+Weak<T> {
+  /// The number of `Arc`s that share the value. It is 0 after the last `Arc` drops it.
+  pub fn strong_count(self : &Weak<T>) -> i64 {
+    let count = self.count;
+    return unsafe { (&*count).load(AtomicOrdering::Relaxed) };
+  }
+
+  /// Whether `self` and `other` point to the same value.
+  pub fn ptr_eq(self : &Weak<T>, other : &Weak<T>) -> bool {
+    return eq(self.count as *const AtomicI64, other.count as *const AtomicI64);
+  }
+
+  /// An `Arc` that shares the value, or `None` after the last `Arc` dropped it. Adds 1 to the
+  /// count of `Arc`s, and adds it only while that count is not 0.
+  pub fn upgrade(self : &Weak<T>) -> Option<Arc<T>> {
+    let count = self.count;
+    let strong = unsafe { &*count };
+    let mut n = strong.load(AtomicOrdering::Relaxed);
+    loop {
+      if n == 0 {
+        return Option<Arc<T>>::None;
+      }
+      if n > core_arc_max_count() {
+        panic("Arc: too many clones");
+      }
+      match strong.compare_exchange_weak(
+        n, n + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed
+      ) {
+        Result<i64, i64>::Ok(_old) => {
+          return Option<Arc<T>>::Some(Arc<T> {
+            count : count,
+            value : PhantomData<T> {}
+          });
+        }
+        Result<i64, i64>::Err(seen) => {
+          n = seen;
+        }
+      }
+    }
+    // The loop returns on each path that leaves it.
+    return Option<Arc<T>>::None;
+  }
+}
+
+/// Takes 1 from the count of `Weak` pointers. The drop that takes it to 0 frees the block.
+fn core_arc_release_weak(count : *mut AtomicI64) -> void {
+  let weak = core_arc_weak(count);
+  let before = unsafe { (&*weak).fetch_sub(1, AtomicOrdering::Release) };
+  if before != 1 {
+    return;
+  }
+  fence(AtomicOrdering::Acquire);
   let block : *mut i8 = count;
   unsafe { dealloc(block, 16) };
+}
+
+/// Moves the value out of `a`, releases its implicit `Weak` pointer, and forgets `a`. The caller
+/// already took the last `Arc` count to 0.
+pub fn core_arc_take<T>(a : Arc<T>) -> T {
+  let count = a.count;
+  let value_at : *mut T = core_arc_value<T>(count);
+  let value : T = unsafe { read(value_at as *const T) };
   forget(a);
+  core_arc_release_weak(count);
   return value;
 }
 
@@ -150,7 +260,8 @@ impl<T> Clone for Arc<T> {
 }
 
 impl<T> Drop for Arc<T> {
-  /// Takes 1 from the count. The drop that takes it to 0 drops the value and frees the block.
+  /// Takes 1 from the count. The drop that takes it to 0 drops the value and releases the
+  /// implicit `Weak` pointer of the `Arc`.
   fn drop(self : &mut Arc<T>) -> void {
     let count = self.count;
     let before = unsafe { (&*count).fetch_sub(1, AtomicOrdering::Release) };
@@ -161,7 +272,29 @@ impl<T> Drop for Arc<T> {
     let value_at : *mut T = core_arc_value(count);
     let value : T = unsafe { read(value_at as *const T) };
     drop(value);
-    let block : *mut i8 = count;
-    unsafe { dealloc(block, 16) };
+    core_arc_release_weak(count);
+  }
+}
+
+impl<T> Clone for Weak<T> {
+  /// Another `Weak` pointer to the same value. Adds 1 to the count of `Weak` pointers.
+  fn clone(self : &Weak<T>) -> Weak<T> {
+    let count = self.count;
+    let weak = core_arc_weak(count);
+    let before = unsafe { (&*weak).fetch_add(1, AtomicOrdering::Relaxed) };
+    if before > core_arc_max_count() {
+      panic("Arc: too many Weak pointers");
+    }
+    return Weak<T> {
+      count : count,
+      value : PhantomData<T> {}
+    };
+  }
+}
+
+impl<T> Drop for Weak<T> {
+  /// Takes 1 from the count of `Weak` pointers. The drop that takes it to 0 frees the block.
+  fn drop(self : &mut Weak<T>) -> void {
+    core_arc_release_weak(self.count);
   }
 }
