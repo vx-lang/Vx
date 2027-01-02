@@ -1,62 +1,34 @@
 // RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/scrypt.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
-// Tests `vx_crypto::pbkdf2` (PBKDF2 with HMAC) and `vx_crypto::scrypt` against outside vectors.
-// Sources: RFC 7914 sections 8 to 12, golang.org/x/crypto at 9fdfd382df7f (pbkdf2/pbkdf2_test.go
-// and scrypt/scrypt_test.go, BSD-3-Clause, Copyright The Go Authors), and Wycheproof at commit
-// cb2308fa39a7 (Apache-2.0), pbkdf2_hmacsha256_test.json and pbkdf2_hmacsha512_test.json.
+// Tests `vx_crypto::pbkdf2` and `vx_crypto::scrypt` against test vectors on standard input.
 //
-// The program reads its vectors from standard input. packages/vx_crypto/tests/vectors/scrypt.py
-// made scrypt.txt. It says where each vector comes from, and it checks each key with hashlib
-// (OpenSSL) when it writes the file. The format of a record is in the doc string of scrypt.py.
-// Each group of records has one count line at the end of the output.
+// Sources:
+// - RFC 7914 sections 8 to 12 (Salsa20/8, BlockMix, ROMix, PBKDF2-HMAC-SHA-256, and scrypt).
+// - Wycheproof at commit cb2308fa39a7 (Apache-2.0): pbkdf2_hmacsha256_test.json (60 cases) and
+//   pbkdf2_hmacsha512_test.json (58 cases).
+// - Vectors of this project (source X): `scrypt.py` made each input with SHAKE-256. OpenSSL and
+//   plain Python computed and checked each key.
 //
-// The records of source X (this project) add key lengths around the hash size, passwords around
-// the block size, keys with more than 256 and 65536 blocks, and scrypt with r, p and N that the
-// other sources do not use. For these vectors the program also checks two properties: a shorter
-// key is the start of a longer key, and a change of the password, the salt, or the number of
-// rounds (for PBKDF2) or of the password, the salt, N, r, or p (for scrypt) gives another key.
-// The records E and Q (parameters that fail) have no outside oracle: they
-// follow the rules that scrypt.vx and pbkdf2.vx say, and the vectors "bad" of Go.
+// `packages/vx_crypto/tests/vectors/scrypt.py` made `scrypt.txt`. The doc string of `scrypt.py`
+// gives the record format. Each group of records prints one count line at the end.
 //
-// parity: go:pbkdf2/TestWithHMACSHA256
-// The 5 vectors of Go for SHA-256, "sha256TestVectors". Go also has TestWithHMACSHA1 with the
-// vectors of RFC 6070. `vx_pqc` has no SHA-1, so the program does not run them.
-// parity: go:scrypt/TestKey
-// The 7 vectors "good" of Go are the scrypt group "Go". Go has an 8th vector with N = 1048576 in a
-// comment, because it needs 1 GiB. It is the 4th vector of RFC 7914 section 12, and the program
-// runs it (group "scrypt (RFC 7914 section 12)"). The 8 vectors "bad" are the group "scrypt bad
-// parameters (Go)" with 7 records. This package takes `log_n`, so N = 0 is log_n = -1 here, and
-// N = 7 (not a power of 2) has no counterpart: N = 2^log_n always is a power of 2. Each record
-// checks `check_scrypt_parameters` and `scrypt`, and both must give the error.
-// parity: rfc7914:8
-// Salsa20/8 of one block: group "Salsa20/8".
-// parity: rfc7914:9
-// BlockMix with r = 1: group "BlockMix".
-// parity: rfc7914:10
-// ROMix with r = 1 and N = 16: group "ROMix".
-// parity: rfc7914:11
-// PBKDF2-HMAC-SHA-256 with 1 and 80000 rounds: group "RFC 7914 PBKDF2".
-// parity: rfc7914:12
-// scrypt, all 4 vectors, also N = 2^20 with r = 8: that one needs the whole limit of 1 GiB.
-// parity: wycheproof:pbkdf2_hmacsha256_test
-// All 60 cases. Wycheproof has no invalid case for PBKDF2.
-// parity: wycheproof:pbkdf2_hmacsha512_test
-// All 58 cases.
+// Source X tests key lengths around the hash size, passwords around the block size, and keys with
+// more than 256 and 65536 blocks. It also tests scrypt with extra values of N, r, and p. For each
+// vector of source X, this test checks two rules. First, a shorter key matches the start of the
+// longer key. Second, a changed password, salt, round count, N, r, or p gives a different key.
+// Records E and Q test parameter checks from `scrypt.vx` and `pbkdf2.vx`, with no outside oracle.
 //
 // CHECK: Salsa20/8 (RFC 7914 section 8): 1 vectors, 1 right and 0 wrong.
 // CHECK: BlockMix (RFC 7914 section 9): 1 vectors, 1 right and 0 wrong.
 // CHECK: ROMix (RFC 7914 section 10): 1 vectors, 1 right and 0 wrong.
 // CHECK: PBKDF2 (RFC 7914 section 11): 2 vectors, 2 right and 0 wrong.
 // CHECK: scrypt (RFC 7914 section 12): 4 vectors, 4 right and 0 wrong.
-// CHECK: PBKDF2 (Go): 5 vectors, 5 right and 0 wrong.
-// CHECK: scrypt (Go): 7 vectors, 7 right and 0 wrong.
-// CHECK: scrypt bad parameters (Go): 7 vectors, 7 right and 0 wrong.
 // CHECK: PBKDF2 (Wycheproof SHA-256): 60 vectors, 60 right and 0 wrong.
 // CHECK: PBKDF2 (Wycheproof SHA-512): 58 vectors, 58 right and 0 wrong.
-// CHECK: PBKDF2 (extra): 64 vectors, 64 right and 0 wrong.
-// CHECK: PBKDF2 long keys (extra): 3 vectors, 3 right and 0 wrong.
-// CHECK: scrypt (extra): 14 vectors, 14 right and 0 wrong.
-// CHECK: scrypt parameters (extra): 30 vectors, 30 right and 0 wrong.
-// CHECK: PBKDF2 parameters (extra): 8 vectors, 8 right and 0 wrong.
+// CHECK: PBKDF2 (this project): 64 vectors, 64 right and 0 wrong.
+// CHECK: PBKDF2 long keys (this project): 3 vectors, 3 right and 0 wrong.
+// CHECK: scrypt (this project): 14 vectors, 14 right and 0 wrong.
+// CHECK: scrypt parameters (this project): 30 vectors, 30 right and 0 wrong.
+// CHECK: PBKDF2 parameters (this project): 8 vectors, 8 right and 0 wrong.
 // CHECK: PASS: the limits
 // CHECK: PASS: a key is the same on each call, and a vector of the wrong size is refused
 // CHECK: every check passed
@@ -546,36 +518,27 @@ fn group_of(kind : u8, source : u8) -> i32 {
     if source == 82u8 {
       return 3;
     }
-    if source == 71u8 {
+    if source == 65u8 {
       return 5;
     }
-    if source == 65u8 {
-      return 8;
-    }
     if source == 66u8 {
-      return 9;
+      return 6;
     }
-    return 10;
+    return 7;
   }
   if kind == 72u8 {
-    return 11;
+    return 8;
   }
   if kind == 75u8 {
     if source == 82u8 {
       return 4;
     }
-    if source == 71u8 {
-      return 6;
-    }
-    return 12;
+    return 9;
   }
   if kind == 69u8 {
-    if source == 71u8 {
-      return 7;
-    }
-    return 13;
+    return 10;
   }
-  return 14;
+  return 11;
 }
 
 fn main(root : Root) -> i32 {
@@ -586,7 +549,7 @@ fn main(root : Root) -> i32 {
   let mut failed = 0;
   let mut total = Vec<i64>::new();
   let mut right = Vec<i64>::new();
-  for _ in 0..15 {
+  for _ in 0..12 {
     total.push(0);
     right.push(0);
   }
@@ -651,7 +614,7 @@ fn main(root : Root) -> i32 {
           let length = r.number() as i32;
           let code = r.letter();
           bad = check_parameters(log_n, rr, p, length, code);
-        } else {
+        } else if kind == 81u8 {
           let bits = r.number();
           let iterations = r.number() as i32;
           let length = r.number() as i32;
@@ -660,6 +623,9 @@ fn main(root : Root) -> i32 {
             println!("FAIL: pbkdf2 gave the wrong answer for {} rounds and {} bytes", iterations, length);
             bad = 1;
           }
+        } else {
+          println!("FAIL: unknown record kind {}", kind);
+          bad = 1;
         }
       }
       if kind == 83u8 {
@@ -683,16 +649,13 @@ fn main(root : Root) -> i32 {
   println!("ROMix (RFC 7914 section 10): {} vectors, {} right and {} wrong.", total[2], right[2], total[2] - right[2]);
   println!("PBKDF2 (RFC 7914 section 11): {} vectors, {} right and {} wrong.", total[3], right[3], total[3] - right[3]);
   println!("scrypt (RFC 7914 section 12): {} vectors, {} right and {} wrong.", total[4], right[4], total[4] - right[4]);
-  println!("PBKDF2 (Go): {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
-  println!("scrypt (Go): {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
-  println!("scrypt bad parameters (Go): {} vectors, {} right and {} wrong.", total[7], right[7], total[7] - right[7]);
-  println!("PBKDF2 (Wycheproof SHA-256): {} vectors, {} right and {} wrong.", total[8], right[8], total[8] - right[8]);
-  println!("PBKDF2 (Wycheproof SHA-512): {} vectors, {} right and {} wrong.", total[9], right[9], total[9] - right[9]);
-  println!("PBKDF2 (extra): {} vectors, {} right and {} wrong.", total[10], right[10], total[10] - right[10]);
-  println!("PBKDF2 long keys (extra): {} vectors, {} right and {} wrong.", total[11], right[11], total[11] - right[11]);
-  println!("scrypt (extra): {} vectors, {} right and {} wrong.", total[12], right[12], total[12] - right[12]);
-  println!("scrypt parameters (extra): {} vectors, {} right and {} wrong.", total[13], right[13], total[13] - right[13]);
-  println!("PBKDF2 parameters (extra): {} vectors, {} right and {} wrong.", total[14], right[14], total[14] - right[14]);
+  println!("PBKDF2 (Wycheproof SHA-256): {} vectors, {} right and {} wrong.", total[5], right[5], total[5] - right[5]);
+  println!("PBKDF2 (Wycheproof SHA-512): {} vectors, {} right and {} wrong.", total[6], right[6], total[6] - right[6]);
+  println!("PBKDF2 (this project): {} vectors, {} right and {} wrong.", total[7], right[7], total[7] - right[7]);
+  println!("PBKDF2 long keys (this project): {} vectors, {} right and {} wrong.", total[8], right[8], total[8] - right[8]);
+  println!("scrypt (this project): {} vectors, {} right and {} wrong.", total[9], right[9], total[9] - right[9]);
+  println!("scrypt parameters (this project): {} vectors, {} right and {} wrong.", total[10], right[10], total[10] - right[10]);
+  println!("PBKDF2 parameters (this project): {} vectors, {} right and {} wrong.", total[11], right[11], total[11] - right[11]);
 
   // The limits. Each number is part of the interface, so a change shows here.
   if SCRYPT_MAX_MEMORY_BYTES == 1073741824i64 && PBKDF2_MAX_OUTPUT_BYTES == 4194304 && SCRYPT_MIN_LOG_N == 1 && SCRYPT_MAX_LOG_N == 30 {

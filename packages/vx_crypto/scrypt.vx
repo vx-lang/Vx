@@ -8,14 +8,15 @@
 // scrypt: a key from a password that needs a lot of memory to guess, with checked parameters and
 // a memory limit.
 // Sources: RFC 7914 sections 2 to 6 (the parameters and the steps), sections 8 to 12 (test
-// vectors, used by the test program), Colin Percival, "Stronger Key Derivation via Sequential
+// vectors, used by the test program), and Colin Percival, "Stronger Key Derivation via Sequential
 // Memory-Hard Functions" (the paper).
 // Design follows: golang.org/x/crypto/scrypt at 9fdfd382df7f (BSD-3-Clause, Copyright The Go
-// Authors): the same parameter checks (plus the RFC 7914 N < 2^(16 * r) rule), and a ROMix that
-// works in place with two buffers that take turns. The rounds follow RFC 7914 section 3 and
-// Bernstein's "Salsa20 specification". The diagonal word order is a known SIMD layout of Salsa20,
-// for example in crypto_scrypt-sse.c of Colin Percival's scrypt (BSD-2-Clause). No code came from
-// that file.
+// Authors): the same parameter checks (plus the RFC 7914 N < 2^(16 * r) rule), and the loops of
+// ROMix, which work in place with two buffers that take turns.
+// The rounds follow RFC 7914 section 3 and Bernstein's "Salsa20 specification". ROMix works in
+// place with two buffers that take turns. The diagonal word order is a known SIMD layout of
+// Salsa20, for example in crypto_scrypt-sse.c of Colin Percival's scrypt (BSD-2-Clause). No code
+// came from that file.
 //
 // scrypt(P, S, N, r, p, dkLen):
 //   B = PBKDF2-HMAC-SHA-256(P, S, 1, p * 128 * r)
@@ -57,7 +58,7 @@ pub const SCRYPT_MAX_MEMORY_BYTES : i64 = 1073741824;
 pub const SCRYPT_MIN_LOG_N : i32 = 1;
 pub const SCRYPT_MAX_LOG_N : i32 = 30;
 
-// r * p must be below 2^30 (RFC 7914 section 2 and Go's `scrypt.Key`).
+// r * p must be below 2^30 (RFC 7914 section 2).
 const SCRYPT_MAX_R_TIMES_P : i64 = 1073741824;
 
 // The bytes, u32 words, and <4 x u32> vectors of one ROMix block for r = 1.
@@ -80,7 +81,6 @@ fn check_cost_parameters(log_n : i32, r : i32) -> Result<void, KdfError> {
   }
   let wide_r = i64::from(r);
   // RFC 7914 section 2 requires N < 2^(128 * r / 8), which is log_n < 16 * r.
-  // Go's scrypt.Key does not check this rule, and this package enforces it.
   if i64::from(log_n) >= 16i64 * wide_r {
     return Result<void, KdfError>::Err(KdfError::BadParameters);
   }
@@ -92,8 +92,8 @@ fn check_cost_parameters(log_n : i32, r : i32) -> Result<void, KdfError> {
 
 /// Checks the parameters of `scrypt`. It gives the errors of `check_cost_parameters`. It also gives
 /// `BadParameters` when p is below 1, when length is not from 1 to `PBKDF2_MAX_OUTPUT_BYTES`, or
-/// when r * p is not below 2^30 (RFC 7914 section 2 and Go's `scrypt.Key`). It gives
-/// `TooMuchMemory` when the block B of 128 * r * p bytes is above `SCRYPT_MAX_MEMORY_BYTES`.
+/// when r * p is not below 2^30 (RFC 7914 section 2). It gives `TooMuchMemory` when the block B
+/// of 128 * r * p bytes is above `SCRYPT_MAX_MEMORY_BYTES`.
 pub fn check_scrypt_parameters(log_n : i32, r : i32, p : i32, length : i32) -> Result<void, KdfError> {
   if p < 1 || length < 1 || length > PBKDF2_MAX_OUTPUT_BYTES {
     return Result<void, KdfError>::Err(KdfError::BadParameters);

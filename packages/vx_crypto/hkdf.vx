@@ -72,9 +72,9 @@ pub fn hkdf_extract(kind : HashKind, salt : &Slice<u8>, ikm : &Slice<Secret<u8>>
   return prk;
 }
 
-/// Streaming HKDF-Expand state (RFC 5869 section 2.3), as Go's `hkdf.New` and `hkdf.Expand`
-/// `io.Reader`. Calling `read(n)` in pieces gives the same bytes as one `hkdf_expand` call of the
-/// total length, up to `255 * output_bytes(kind)` bytes.
+/// Reader state for HKDF-Expand (RFC 5869 section 2.3). Calling `read(n)` in pieces returns the
+/// same bytes as one `hkdf_expand` call of the total length, up to `255 * output_bytes(kind)`
+/// bytes.
 ///
 /// Its `expander` (`Hmac`) and `prev` (`SecretBytes`) wipe their secret buffers on `Drop`.
 pub struct HkdfReader {
