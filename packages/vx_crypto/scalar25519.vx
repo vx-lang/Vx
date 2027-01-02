@@ -1,0 +1,546 @@
+//===- scalar25519.vx - Vx Crypto ----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Scalar arithmetic modulo the edwards25519 group order:
+//   L = 2^252 + 27742317777372353535851937790883648493.
+//
+// Sources:
+// - RFC 8032, sections 5.1 and 5.1.5 (group order L, clamping, scalar uses).
+// - A. Menezes, P. van Oorschot and S. Vanstone, "Handbook of Applied
+//   Cryptography", Algorithm 14.42 (Barrett modular reduction).
+// - D. J. Bernstein, N. Duif, T. Lange, P. Schwabe and B.-Y. Yang,
+//   "High-speed high-security signatures" (2011), section 4 (signed radix-16
+//   digits).
+// - D. Hankerson, A. Menezes and S. Vanstone, "Guide to Elliptic Curve
+//   Cryptography", Algorithm 3.35 (width-w non-adjacent form).
+//
+// Representation and bounds:
+// Each `Scalar` stores 32 canonical little-endian secret bytes in [0, L).
+// Arithmetic unpacks scalars into unsigned 28-bit limbs in `Secret<u64>`
+// with radix b = 2^28. A canonical scalar uses k = 10 limbs (up to b^10 =
+// 2^280). A wide integer below 2^512 uses 2k = 20 limbs (up to b^20 = 2^560).
+// Every normalized limb stays in [0, 2^28 - 1] (at most 268435455).
+// The product of two limbs is at most (2^28 - 1)^2 = 72057593501057025.
+// The largest column sum with carry across all multiplications occurs in
+// Barrett step 1 (`q1 * mu`, 11 terms): 792633531195981824 (60 bits).
+// Every intermediate value fits in unsigned 64 bits (max 18446744073709551615).
+//
+// Constant time and memory wiping:
+// No branch, shift amount, division or index depends on a secret value.
+// `scalar_from_canonical_bytes` has the single `declassify` call in this file,
+// which reveals only whether the input is below L.
+// Every function wipes temporary secret vectors before return, and `Scalar`'s
+// `Drop` wipes its `SecretBytes`.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::num;
+import core::ops;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// Length of a canonical scalar in bytes.
+pub const SCALAR25519_BYTES : i32 = 32;
+
+/// Length of a uniform byte string that reduces to a scalar.
+pub const SCALAR25519_UNIFORM_BYTES : i32 = 64;
+
+/// Number of signed radix-16 digits for a 256-bit scalar.
+pub const SCALAR25519_RADIX16_DIGITS : i32 = 64;
+
+/// Number of digits in a width-w non-adjacent form of a 255-bit scalar.
+pub const SCALAR25519_NAF_DIGITS : i32 = 256;
+
+/// Smallest allowed window width for `scalar_non_adjacent_form`.
+pub const SCALAR25519_MIN_NAF_W : i32 = 2;
+
+/// Largest allowed window width for `scalar_non_adjacent_form`.
+pub const SCALAR25519_MAX_NAF_W : i32 = 8;
+
+const LIMB_BITS : u32 = 28u32;
+const LIMB_MASK : u64 = 0x0fffffffu64;
+const SCALAR_LIMBS : i32 = 10;
+const WIDE_LIMBS : i32 = 20;
+const BARRETT_REM_LIMBS : i32 = 11;
+const BARRETT_PROD_LIMBS : i32 = 22;
+
+// Group order L in base 2^28 (10 limbs, lowest limb first).
+// L satisfies b^9 = 2^252 <= L < 2^280 = b^10, so k = 10 meets Algorithm 14.42.
+// Python:
+//   L = (1 << 252) + 27742317777372353535851937790883648493
+//   [(L >> (28 * i)) & ((1 << 28) - 1) for i in range(10)]
+const ORDER_L : Tensor<u64, [10]> = [
+  0x0cf5d3edu64,
+  0x012631a5u64,
+  0x079cd658u64,
+  0x0f9dea2fu64,
+  0x000014deu64,
+  0x00000000u64,
+  0x00000000u64,
+  0x00000000u64,
+  0x00000000u64,
+  0x00000001u64
+];
+
+// Barrett constant mu = floor(b^(2*k) / L) = floor(2^560 / L) in base 2^28
+// (11 limbs, lowest limb first).
+// Because L > 2^252, mu < 2^308 = b^11 and fits in 11 limbs.
+// Python:
+//   L = (1 << 252) + 27742317777372353535851937790883648493
+//   mu = (1 << 560) // L
+//   [(mu >> (28 * i)) & ((1 << 28) - 1) for i in range(11)]
+const BARRETT_MU : Tensor<u64, [11]> = [
+  0x01b7c309u64,
+  0x01b39941u64,
+  0x030a2c13u64,
+  0x0ed9ce5au64,
+  0x086329a7u64,
+  0x006215d0u64,
+  0x0fffeb21u64,
+  0x0fffffffu64,
+  0x0fffffffu64,
+  0x0fffffffu64,
+  0x0fffffffu64
+];
+
+/// Errors from decoding a scalar from bytes.
+pub enum ScalarError {
+  // The input slice has the wrong byte length.
+  BadLength,
+  // The 32-byte little-endian integer is L or larger.
+  NotCanonical,
+}
+
+impl Copy for ScalarError {}
+
+/// A canonical scalar in [0, L), stored as 32 little-endian secret bytes.
+pub struct Scalar {
+  bytes : SecretBytes,
+}
+
+impl Drop for Scalar {
+  fn drop(self : &mut Scalar) -> void {
+    self.bytes.wipe();
+  }
+}
+
+// Unpacks little-endian secret bytes into `num_limbs` unsigned 28-bit limbs.
+// Each output limb lies in [0, 2^28 - 1]. The accumulator holds at most 35 bits.
+fn unpack_bytes_to_limbs(src : &Slice<Secret<u8>>, num_limbs : i32) -> Vec<Secret<u64>> {
+  let mut limbs = Vec<Secret<u64>>::with_capacity(num_limbs);
+  let mask = secret(LIMB_MASK);
+  let mut acc = secret(0u64);
+  let mut bits : u32 = 0u32;
+  for i in 0..src.len() {
+    acc = acc | src[i].to_u64().shift_left(bits);
+    bits = bits + 8u32;
+    if bits >= LIMB_BITS {
+      limbs.push(acc & mask);
+      acc = acc.shift_right(LIMB_BITS);
+      bits = bits - LIMB_BITS;
+    }
+  }
+  if bits > 0u32 {
+    limbs.push(acc & mask);
+  }
+  while limbs.len() < num_limbs {
+    limbs.push(secret(0u64));
+  }
+  return limbs;
+}
+
+// Packs the first 10 unsigned 28-bit limbs of a canonical scalar into 32 bytes.
+// Each input limb lies in [0, 2^28 - 1]. The accumulator holds at most 35 bits.
+fn pack_limbs_to_bytes(limbs : &Vec<Secret<u64>>) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  let mut acc = secret(0u64);
+  let mut bits : u32 = 0u32;
+  for i in 0..SCALAR_LIMBS {
+    acc = acc | limbs[i].shift_left(bits);
+    bits = bits + LIMB_BITS;
+    while bits >= 8u32 && out.len() < SCALAR25519_BYTES {
+      out.push(acc.to_u8());
+      acc = acc.shift_right(8u32);
+      bits = bits - 8u32;
+    }
+  }
+  return out;
+}
+
+// Subtracts L from `a` in place when `a >= L`, in constant time.
+// Works for normalized limb vectors of length 10 or 11.
+// In each limb, `a[i] - L[i] - borrow` wraps in 64 bits to a negative value
+// with bit 63 set when a borrow occurs, and to [0, 2^28 - 1] otherwise.
+fn cond_sub_order(a : &mut Vec<Secret<u64>>) -> void {
+  let n = a.len();
+  let mask = secret(LIMB_MASK);
+  let mut diff = Vec<Secret<u64>>::with_capacity(n);
+  let mut borrow = secret(0u64);
+  for i in 0..n {
+    let li = if i < SCALAR_LIMBS { secret(ORDER_L[i]) } else { secret(0u64) };
+    let d = a[i] - li - borrow;
+    diff.push(d & mask);
+    borrow = d.shift_right(63u32);
+  }
+  let keep_diff = borrow.ct_eq(secret(0u64));
+  for i in 0..n {
+    a[i] = keep_diff.select(diff[i], a[i]);
+  }
+  diff.wipe();
+}
+
+// Reduces a 20-limb unsigned integer `wide` below 2^560 modulo L using
+// Barrett reduction (Handbook of Applied Cryptography, Algorithm 14.42).
+// Every input limb is at most 2^28 - 1.
+// Step 1 (`q1 * mu`, 11 limbs by 11 limbs): column 10 sums 11 products plus
+// carry (at most 2684354549), reaching at most 792633531195981824 (60 bits).
+// Step 2 (`q3 * L` mod b^11, 11 limbs by 10 limbs): column 10 sums 10 products
+// plus carry (at most 2684354549), reaching at most 720575937694924799 (60 bits).
+// Both sums fit inside unsigned 64 bits (max 18446744073709551615).
+// Algorithm 14.42 guarantees 0 <= r < 3 * L after step 3, so two constant-time
+// conditional subtractions of L yield the canonical result in [0, L).
+fn reduce_wide_to_scalar(wide : &Vec<Secret<u64>>) -> Scalar {
+  let mask = secret(LIMB_MASK);
+
+  // Step 1: q1 = floor(x / b^9), q2 = q1 * mu, q3 = floor(q2 / b^11).
+  let mut q3 = Vec<Secret<u64>>::with_capacity(BARRETT_REM_LIMBS);
+  let mut carry = secret(0u64);
+  for t in 0..BARRETT_PROD_LIMBS {
+    let mut sum = carry;
+    let i_start = if t >= BARRETT_REM_LIMBS { t - (BARRETT_REM_LIMBS - 1) } else { 0 };
+    let i_end = if t < BARRETT_REM_LIMBS { t + 1 } else { BARRETT_REM_LIMBS };
+    for i in i_start..i_end {
+      sum = sum + wide[i + (SCALAR_LIMBS - 1)] * secret(BARRETT_MU[t - i]);
+    }
+    if t >= BARRETT_REM_LIMBS {
+      q3.push(sum & mask);
+    }
+    carry = sum.shift_right(LIMB_BITS);
+  }
+
+  // Step 2: r2 = (q3 * L) mod b^11.
+  let mut r2 = Vec<Secret<u64>>::with_capacity(BARRETT_REM_LIMBS);
+  carry = secret(0u64);
+  for t in 0..BARRETT_REM_LIMBS {
+    let mut sum = carry;
+    let j_end = if t < SCALAR_LIMBS { t + 1 } else { SCALAR_LIMBS };
+    for j in 0..j_end {
+      sum = sum + q3[t - j] * secret(ORDER_L[j]);
+    }
+    r2.push(sum & mask);
+    carry = sum.shift_right(LIMB_BITS);
+  }
+  q3.wipe();
+
+  // Steps 2 and 3: r = (r1 - r2) mod b^11, where r1 = x mod b^11.
+  // Discarding the borrow out of limb 10 adds b^11 when r1 < r2.
+  let mut rem = Vec<Secret<u64>>::with_capacity(BARRETT_REM_LIMBS);
+  let mut borrow = secret(0u64);
+  for i in 0..BARRETT_REM_LIMBS {
+    let d = wide[i] - r2[i] - borrow;
+    rem.push(d & mask);
+    borrow = d.shift_right(63u32);
+  }
+  r2.wipe();
+
+  // Step 4: subtract L at most twice in constant time.
+  cond_sub_order(&mut rem);
+  cond_sub_order(&mut rem);
+
+  let out = pack_limbs_to_bytes(&rem);
+  rem.wipe();
+  return Scalar { bytes : SecretBytes::from_vec(out) };
+}
+
+/// Returns the scalar 0.
+pub fn scalar_zero() -> Scalar {
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  for _i in 0..SCALAR25519_BYTES {
+    out.push(secret(0u8));
+  }
+  return Scalar { bytes : SecretBytes::from_vec(out) };
+}
+
+/// Returns the scalar 1.
+pub fn scalar_one() -> Scalar {
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  out.push(secret(1u8));
+  for _i in 1..SCALAR25519_BYTES {
+    out.push(secret(0u8));
+  }
+  return Scalar { bytes : SecretBytes::from_vec(out) };
+}
+
+/// Reduces a 64-byte little-endian integer modulo L.
+/// Returns `ScalarError::BadLength` when `b` does not have 64 bytes.
+pub fn scalar_from_uniform_bytes(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_UNIFORM_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  let mut wide = unpack_bytes_to_limbs(b, WIDE_LIMBS);
+  let s = reduce_wide_to_scalar(&wide);
+  wide.wipe();
+  return Result<Scalar, ScalarError>::Ok(s);
+}
+
+/// Decodes a canonical 32-byte little-endian scalar in [0, L).
+/// Returns `BadLength` when `b` does not have 32 bytes, or `NotCanonical`
+/// when the value is L or larger.
+pub fn scalar_from_canonical_bytes(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  let mut limbs = unpack_bytes_to_limbs(b, SCALAR_LIMBS);
+  let mut borrow = secret(0u64);
+  for i in 0..SCALAR_LIMBS {
+    let d = limbs[i] - secret(ORDER_L[i]) - borrow;
+    borrow = d.shift_right(63u32);
+  }
+  limbs.wipe();
+  // Borrow is 1 if and only if the input is below L.
+  // Whether the input is canonical is the public Result of this function.
+  if !borrow.ct_eq(secret(1u64)).declassify() {
+    return Result<Scalar, ScalarError>::Err(ScalarError::NotCanonical);
+  }
+  return Result<Scalar, ScalarError>::Ok(Scalar { bytes : SecretBytes::from_slice(b) });
+}
+
+/// Clamps 32 bytes per RFC 8032 section 5.1.5 and reduces the result modulo L.
+/// Returns `ScalarError::BadLength` when `b` does not have 32 bytes.
+pub fn scalar_from_bytes_with_clamping(b : &Slice<Secret<u8>>) -> Result<Scalar, ScalarError> {
+  if b.len() != SCALAR25519_BYTES {
+    return Result<Scalar, ScalarError>::Err(ScalarError::BadLength);
+  }
+  let mut clamped = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  for i in 0..SCALAR25519_BYTES {
+    clamped.push(b[i]);
+  }
+  // Clear bits 0, 1 and 2 of byte 0, clear bit 7 of byte 31, and set bit 6 of byte 31.
+  clamped[0] = clamped[0] & secret(248u8);
+  clamped[31] = (clamped[31] & secret(127u8)) | secret(64u8);
+  let mut wide = unpack_bytes_to_limbs(&clamped.slice(0, SCALAR25519_BYTES), WIDE_LIMBS);
+  clamped.wipe();
+  let s = reduce_wide_to_scalar(&wide);
+  wide.wipe();
+  return Result<Scalar, ScalarError>::Ok(s);
+}
+
+/// Returns `(a * b + c) mod L`.
+pub fn scalar_mul_add(a : &Scalar, b : &Scalar, c : &Scalar) -> Scalar {
+  let mask = secret(LIMB_MASK);
+  let mut al = unpack_bytes_to_limbs(&a.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+  let mut bl = unpack_bytes_to_limbs(&b.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+  let mut cl = unpack_bytes_to_limbs(&c.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+
+  // Computes x = a * b + c in 20 limbs of 28 bits.
+  // Each limb is at most 2^28 - 1. Column 9 sums 10 products plus cl[9] plus
+  // carry (at most 2415919095), reaching at most 720575937694924800 (60 bits).
+  // This fits inside unsigned 64 bits (max 18446744073709551615).
+  let mut wide = Vec<Secret<u64>>::with_capacity(WIDE_LIMBS);
+  let mut carry = secret(0u64);
+  for k in 0..WIDE_LIMBS {
+    let mut sum = carry;
+    if k < SCALAR_LIMBS {
+      sum = sum + cl[k];
+    }
+    let i_start = if k >= SCALAR_LIMBS { k - SCALAR_LIMBS + 1 } else { 0 };
+    let i_end = if k < SCALAR_LIMBS { k + 1 } else { SCALAR_LIMBS };
+    for i in i_start..i_end {
+      sum = sum + al[i] * bl[k - i];
+    }
+    wide.push(sum & mask);
+    carry = sum.shift_right(LIMB_BITS);
+  }
+  al.wipe();
+  bl.wipe();
+  cl.wipe();
+
+  let out = reduce_wide_to_scalar(&wide);
+  wide.wipe();
+  return out;
+}
+
+/// Returns `(a + b) mod L`.
+pub fn scalar_add(a : &Scalar, b : &Scalar) -> Scalar {
+  let mask = secret(LIMB_MASK);
+  let mut al = unpack_bytes_to_limbs(&a.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+  let mut bl = unpack_bytes_to_limbs(&b.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+
+  // Each limb sum plus carry is at most 2 * (2^28 - 1) + 1 = 536870911 (29 bits).
+  // Because a + b < 2 * L < 2^254 < b^10, the final carry is 0.
+  let mut sum = Vec<Secret<u64>>::with_capacity(SCALAR_LIMBS);
+  let mut carry = secret(0u64);
+  for i in 0..SCALAR_LIMBS {
+    let t = al[i] + bl[i] + carry;
+    sum.push(t & mask);
+    carry = t.shift_right(LIMB_BITS);
+  }
+  al.wipe();
+  bl.wipe();
+
+  cond_sub_order(&mut sum);
+  let out = pack_limbs_to_bytes(&sum);
+  sum.wipe();
+  return Scalar { bytes : SecretBytes::from_vec(out) };
+}
+
+/// Returns `(a - b) mod L`.
+pub fn scalar_sub(a : &Scalar, b : &Scalar) -> Scalar {
+  let mask = secret(LIMB_MASK);
+  let mut al = unpack_bytes_to_limbs(&a.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+  let mut bl = unpack_bytes_to_limbs(&b.bytes.slice(0, SCALAR25519_BYTES), SCALAR_LIMBS);
+
+  let mut diff = Vec<Secret<u64>>::with_capacity(SCALAR_LIMBS);
+  let mut borrow = secret(0u64);
+  for i in 0..SCALAR_LIMBS {
+    let d = al[i] - bl[i] - borrow;
+    diff.push(d & mask);
+    borrow = d.shift_right(63u32);
+  }
+  al.wipe();
+  bl.wipe();
+
+  // When a < b, borrow is 1 and diff holds a - b + b^10.
+  // Adding L modulo b^10 yields a - b + L in [1, L - 1].
+  let need_add = borrow.ct_eq(secret(1u64));
+  let mut carry = secret(0u64);
+  for i in 0..SCALAR_LIMBS {
+    let term = need_add.select(secret(ORDER_L[i]), secret(0u64));
+    let t = diff[i] + term + carry;
+    diff[i] = t & mask;
+    carry = t.shift_right(LIMB_BITS);
+  }
+
+  let out = pack_limbs_to_bytes(&diff);
+  diff.wipe();
+  return Scalar { bytes : SecretBytes::from_vec(out) };
+}
+
+/// Returns `(-a) mod L`.
+pub fn scalar_neg(a : &Scalar) -> Scalar {
+  let zero = scalar_zero();
+  return scalar_sub(&zero, a);
+}
+
+/// Returns `(a * b) mod L`.
+pub fn scalar_mul(a : &Scalar, b : &Scalar) -> Scalar {
+  let zero = scalar_zero();
+  return scalar_mul_add(a, b, &zero);
+}
+
+/// Returns a fresh 32-byte copy of the canonical little-endian scalar bytes.
+pub fn scalar_to_bytes(a : &Scalar) -> Vec<Secret<u8>> {
+  let mut out = Vec<Secret<u8>>::with_capacity(SCALAR25519_BYTES);
+  for i in 0..SCALAR25519_BYTES {
+    out.push(a.bytes[i]);
+  }
+  return out;
+}
+
+/// Compares two canonical scalars in constant time.
+pub fn scalar_equal(a : &Scalar, b : &Scalar) -> Choice {
+  let mut diff = secret(0u8);
+  for i in 0..SCALAR25519_BYTES {
+    diff = diff | (a.bytes[i] ^ b.bytes[i]);
+  }
+  return diff.ct_eq(secret(0u8));
+}
+
+/// Encodes `a` as 64 signed radix-16 digits in constant time.
+/// Digits 0 to 62 lie in [-8, 8). Digit 63 lies in [-8, 8].
+pub fn scalar_signed_radix16(a : &Scalar) -> Vec<Secret<i8>> {
+  let mut out = Vec<Secret<i8>>::with_capacity(SCALAR25519_RADIX16_DIGITS);
+  let mut carry = secret(0i16);
+  for i in 0..SCALAR25519_BYTES {
+    let byte = a.bytes[i];
+
+    // Low nibble plus carry lies in [0, 16].
+    // Adding 8 and shifting right by 4 yields carry 1 when the sum is 8 or more.
+    let lo = (byte & secret(15u8)).to_i16() + carry;
+    let c0 = (lo + secret(8i16)).shift_right(4u32);
+    out.push((lo - c0.shift_left(4u32)).to_i8());
+    carry = c0;
+
+    let hi = byte.shift_right(4u32).to_i16() + carry;
+    if i < SCALAR25519_BYTES - 1 {
+      let c1 = (hi + secret(8i16)).shift_right(4u32);
+      out.push((hi - c1.shift_left(4u32)).to_i8());
+      carry = c1;
+    } else {
+      out.push(hi.to_i8());
+    }
+  }
+  return out;
+}
+
+// Loads 8 little-endian public bytes from `a` starting at `offset` into a u64.
+fn load_le_u64(a : &Slice<u8>, offset : i32) -> u64 {
+  let mut w = 0u64;
+  for i in 0..8 {
+    w = w | (u64::from(a[offset + i]) << ((i * 8) as u64));
+  }
+  return w;
+}
+
+/// Computes the width-w non-adjacent form of a public 32-byte little-endian
+/// integer with bit 255 clear (Guide to Elliptic Curve Cryptography, Algorithm 3.35).
+/// Panics when `a` does not have 32 bytes, `a[31] > 127`, or `w` is outside 2 to 8.
+pub fn scalar_non_adjacent_form(a : &Slice<u8>, w : i32) -> Vec<i8> {
+  if a.len() != SCALAR25519_BYTES {
+    panic("scalar_non_adjacent_form: scalar must be 32 bytes");
+  }
+  if a[31] > 127u8 {
+    panic("scalar_non_adjacent_form: scalar has high bit set");
+  }
+  if w < SCALAR25519_MIN_NAF_W || w > SCALAR25519_MAX_NAF_W {
+    panic("scalar_non_adjacent_form: w must be between 2 and 8");
+  }
+
+  let mut w0 = load_le_u64(a, 0);
+  let mut w1 = load_le_u64(a, 8);
+  let mut w2 = load_le_u64(a, 16);
+  let mut w3 = load_le_u64(a, 24);
+
+  let width = 1u64 << (w as u64);
+  let width_mask = width - 1u64;
+  let half_width = 1u64 << ((w - 1) as u64);
+
+  let mut out = Vec<i8>::with_capacity(SCALAR25519_NAF_DIGITS);
+  for _i in 0..SCALAR25519_NAF_DIGITS {
+    if (w0 & 1u64) != 0u64 {
+      let rem = w0 & width_mask;
+      if rem >= half_width {
+        let abs_d = width - rem;
+        out.push((0 - (abs_d as i32)) as i8);
+        let new_w0 = w0.wrapping_add(abs_d);
+        let c0 = if new_w0 < w0 { 1u64 } else { 0u64 };
+        w0 = new_w0;
+        let new_w1 = w1.wrapping_add(c0);
+        let c1 = if new_w1 < w1 { 1u64 } else { 0u64 };
+        w1 = new_w1;
+        let new_w2 = w2.wrapping_add(c1);
+        let c2 = if new_w2 < w2 { 1u64 } else { 0u64 };
+        w2 = new_w2;
+        w3 = w3.wrapping_add(c2);
+      } else {
+        out.push(rem as i8);
+        w0 = w0 - rem;
+      }
+    } else {
+      out.push(0i8);
+    }
+    w0 = (w0 >> 1u64) | (w1 << 63u64);
+    w1 = (w1 >> 1u64) | (w2 << 63u64);
+    w2 = (w2 >> 1u64) | (w3 << 63u64);
+    w3 = w3 >> 1u64;
+  }
+  return out;
+}

@@ -1,0 +1,34 @@
+name: Keep the release LLVM in the cache
+
+# The Linux jobs of release.yml run on Ubuntu 22.04, for an older glibc, so they need an LLVM built
+# on Ubuntu 22.04. CI builds LLVM only on Ubuntu 26.04. A run for a tag can restore the cache of
+# main, but not the cache of another tag. When the cache is full, GitHub deletes the entries that
+# runs used least recently. So each day this workflow restores the Ubuntu 22.04 LLVM on main, or
+# builds it when the cache does not have it. A release then finds it, and does not spend one to
+# three hours on LLVM.
+on:
+  schedule:
+    - cron: '40 4 * * *'
+  push:
+    branches: [ main ]
+    paths:
+      - 'scripts/provision/build_llvm.sh'
+      - '.github/actions/build-own-llvm/**'
+      - '.github/workflows/release-llvm-cache.yml'
+  workflow_dispatch:
+
+# Two runs that both miss the cache would each build LLVM. The second one waits, and then finds it.
+concurrency:
+  group: release-llvm-cache
+
+jobs:
+  llvm:
+    if: ${{ github.repository == 'vx-lang/Vx' }}
+    name: Restore or build the LLVM of the release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+
+      # A full restore, not a lookup, so that GitHub counts the entry as used.
+      - uses: ./.github/actions/build-own-llvm

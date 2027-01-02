@@ -1,0 +1,27 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `SharedCell::raw_get` gives the address of the value in a cell, with no borrow of the cell. So
+// it can fill a cell that holds no value yet. `main` fills two empty cells of a buffer, and `get`
+// then reads the same values.
+//
+// CHECK: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}9{{$}}
+
+import core::cell;
+import core::ptr;
+import std::alloc;
+
+fn main() -> i32 {
+  let cells : *mut SharedCell<i64> = alloc(2 * sizeof<SharedCell<i64>>(), 8);
+  let first = SharedCell<i64>::raw_get(cells);
+  let second = SharedCell<i64>::raw_get(add_mut(cells, 1));
+  unsafe { first[0] = 7; second[0] = 9; }
+  let a : &SharedCell<i64> = unsafe { &cells[0] };
+  let b : &SharedCell<i64> = unsafe { &cells[1] };
+  println!("{}", unsafe { *a.get() });
+  println!("{}", unsafe { *b.get() });
+  let bytes : *mut i8 = cells;
+  unsafe { dealloc(bytes, 8); }
+  return 0;
+}

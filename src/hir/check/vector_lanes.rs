@@ -55,7 +55,7 @@ impl crate::hir::TypeChecker<'_> {
     /// shift, is the same in each lane.
     fn lane_of(&self, value: &Expr, k: usize) -> Option<Expr> {
         match crate::syntax::bare_unsafe_value(value) {
-            id @ Expr::Identifier(i) => match self.lookup(i.name.as_ref()) {
+            id @ Expr::Identifier(i) => match self.lookup_local(i) {
                 Some((Type::Simd(_, lanes), _)) if k < *lanes => Some(lane_read(id, k)),
                 _ => None,
             },
@@ -104,7 +104,7 @@ impl crate::hir::TypeChecker<'_> {
     fn is_a_vector(&self, e: &Expr) -> bool {
         match crate::syntax::bare_unsafe_value(e) {
             Expr::Identifier(i) => {
-                matches!(self.lookup(i.name.as_ref()), Some((Type::Simd(..), _)))
+                matches!(self.lookup_local(i), Some((Type::Simd(..), _)))
             }
             Expr::BinaryOp(b) => self.is_a_vector(&b.lhs) || self.is_a_vector(&b.rhs),
             Expr::UnaryOp(u) => self.is_a_vector(&u.expr),
@@ -114,15 +114,16 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// Whether `e` is a call of the built-in `splat`, which no function of the program hides.
+    /// Whether `e` is a call of the built-in `splat`, which no function or variable of the
+    /// program hides. A call through a variable has the ID of that variable.
     fn is_the_builtin_splat(&self, e: &Expr) -> bool {
         let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(e) else {
             return false;
         };
         call.name.as_ref() == "splat"
             && call.args.len() == 1
+            && call.local.is_none()
             && !self.env.functions.contains_key("splat")
             && !self.env.generic_functions.contains_key("splat")
-            && self.lookup("splat").is_none()
     }
 }

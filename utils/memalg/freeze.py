@@ -61,7 +61,8 @@ def probe_source(dim, target):
 
 
 def harvest(vxc, machine, dim, target, workdir):
-    src = os.path.join(workdir, f"probe_{dim}_{target}.vx")
+    probe_name = f"probe_{dim}_{target}.vx"
+    src = os.path.join(workdir, probe_name)
     with open(src, "w") as f:
         f.write(probe_source(dim, target))
     js = os.path.join(workdir, f"probe_{dim}_{target}.json")
@@ -95,12 +96,14 @@ def harvest(vxc, machine, dim, target, workdir):
         return {"harvest_error": (proc.stderr or proc.stdout).strip()[:400]}
     with open(js) as f:
         rec = json.load(f)
-    # The record names the probe by its absolute path, which is wherever this ran. Left in, the
-    # frozen artifact is not byte-reproducible (regenerating elsewhere diffs on every file) and it
-    # commits a local filesystem path into the paper repo. Replaced with the logical cell name,
-    # which is the only part that identifies anything.
-    if "file" in rec:
-        rec["file"] = f"probe_{dim}_{target}.vx"
+    # The record names the probe by its path, which is wherever this ran, and so does each diagnostic
+    # about the probe. Left in, the frozen artifact is not byte-reproducible (regenerating elsewhere
+    # diffs on every file) and it commits a local filesystem path into the paper repo. Replaced with
+    # the logical cell name, which is the only part that identifies anything. A diagnostic about
+    # another file, such as the machine file, keeps its path.
+    for entry in [rec, *rec["diagnostics"]]:
+        if entry.get("file") == src:
+            entry["file"] = probe_name
     return rec
 
 

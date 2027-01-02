@@ -38,9 +38,7 @@ impl Pick for Picker {
 
 fn main() -> i32 {
   let t = Tensor<i32, [4]>::fill(3);
-  let p = Picker {
-    x : 0
-  };
+  let p = Picker { x : 0 };
   println!("pick: {}, widen: {}", p.pick(&t, 2), p.widen(5));
   return 0;
 }

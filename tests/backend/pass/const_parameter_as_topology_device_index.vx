@@ -1,0 +1,52 @@
+//===- const_parameter_as_topology_device_index.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A generic function can use its const parameter `R` as a device index. In a call with `R = 5`,
+// the value `Topology::NPU[R]` is device 5, the same as `Topology::NPU[5]`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}direct 5, generic 5 and 2{{$}}
+// CHECK: {{^}}is device 5: 1 and 0{{$}}
+// CHECK: {{^}}next device: 5 and 2{{$}}
+
+// Returns the index of `d`, or 9 for any other device.
+fn device_index(d : Topology) -> i32 {
+  if d == Topology::NPU[5] {
+    return 5;
+  }
+  if d == Topology::NPU[2] {
+    return 2;
+  }
+  if d == Topology::NPU[0] {
+    return 0;
+  }
+  return 9;
+}
+
+fn device<const R : i32>() -> i32 {
+  return device_index(Topology::NPU[R]);
+}
+
+fn is_device_5<const R : i32>() -> i32 {
+  if Topology::NPU[R] == Topology::NPU[5] {
+    return 1;
+  }
+  return 0;
+}
+
+fn next_device<const R : i32>() -> i32 {
+  return device_index(Topology::NPU[R + 1]);
+}
+
+fn main() -> i32 {
+  println!("direct {}, generic {} and {}", device_index(Topology::NPU[5]), device<5>(), device<2>());
+  println!("is device 5: {} and {}", is_device_5<5>(), is_device_5<2>());
+  println!("next device: {} and {}", next_device<4>(), next_device<1>());
+  return 0;
+}

@@ -177,6 +177,52 @@ the ranges, so it costs one sort on the CPU.
 `[?, 2]`, and it moves `t`. If two ranges overlap, two blocks write the same row. That is a data
 race, and Vx makes no promise about the result.
 
+### Why Rust cannot check this kernel
+
+Rust keeps two threads apart through types: each thread must hold its own `&mut` reference to its
+part of the data. The borrow checker does not look at the values of indices, so the test
+`row < end` does not help. This is the same `write_rows` with CPU threads in Rust:
+
+<!-- vx-doctest: skip -- Rust code, not Vx -->
+
+```rust
+fn write_rows(out: &mut [f32], tiles: &[[usize; 2]]) {
+    std::thread::scope(|s| {
+        for (t, &[start, end]) in tiles.iter().enumerate() {
+            let out = &mut *out;
+            s.spawn(move || {
+                for r in 0..4 {
+                    let row = start + r;
+                    if row < end {
+                        out[row] = (10 * t + r) as f32;
+                    }
+                }
+            });
+        }
+    });
+}
+```
+
+Rust refuses it, because each thread borrows all of `out` as `&mut`:
+
+```text
+error[E0499]: cannot borrow `*out` as mutable more than once at a time
+```
+
+On a CPU, safe Rust can sort the ranges and split `out` with `split_at_mut`, one `&mut` part for
+each range, before the threads start. A GPU kernel cannot get its parts that way. Every block runs
+the same function with the same arguments, and finds its rows from its block number. So in Rust,
+every block writes through the same pointer, and the compiler does not check these writes. Suppose
+the test is `row <= end`. Then a block also writes row `end`, which can be the first row of
+another range. The program still compiles with no warning, and two blocks write the same row.
+
+Vx proves from the index of each write that block `t` writes only the rows of range `t`. The type
+`DisjointRanges` gives the compiler one more fact: no two ranges overlap. The proof uses that
+fact, the row `tiles[t][0] + r` and the test `row < tiles[t][1]`. With `row <= end`, the same
+kernel gives error E6032. So the blocks write their rows in parallel with plain writes, and need no
+atomics. The compiler takes only one fact without proof, that the ranges do not overlap.
+`DisjointRanges::check(t)` checks this fact on the CPU.
+
 ## A tile in shared memory
 
 `Memory::SMEM` is the fast memory of a block. A tensor in it, a tile, lives as long as the code of
@@ -362,4 +408,11 @@ instructions. [Exact and fast math](exact-and-fast-math.md) explains when to use
   routines. Each kernel asks for subgroups of 32 lanes. It does not run `lanes::copy_async` and
   `lanes::copy_rows_async` yet. A region with one of them gets no image, and the compiler says why.
 - Each kernel also has a copy for the CPU, which runs when there is no GPU. The threads of the host
-  share the blocks. `VX_HOST_THREADS=n` sets their number.
+  share the blocks. `VX_HOST_THREADS=n` sets their number. `VX_HOST_ORDER` runs the blocks of the
+  first axis one at a time, in the order `ascending`, `descending` or `seeded:N`. A GPU runs the
+  blocks in any order, and a sum of floats through atomic adds can change with the order. So a test
+  can run the program in several orders and compare the outputs. Each block, or each pass of a
+  split loop, is then a call of its own, so a loop of many passes runs slower. A kernel that the
+  compiler did not split cannot follow an order, so the program stops if such a kernel has more
+  than one block. With an order, a block that waits for a later block to set a flag waits
+  forever.

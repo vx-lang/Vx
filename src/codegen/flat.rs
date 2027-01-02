@@ -1800,10 +1800,43 @@ pub fn parse_emitted_module<'c>(
             return Err(why);
         }
     }
+    // A function that the generator declines is named in a `declined` line. Name this one too,
+    // so that a user can find the cause without reading the MLIR.
+    let part = match errors
+        .first()
+        .and_then(|(location, _)| function_at(text, location))
+    {
+        Some(function) => format!("function `{function}`"),
+        None => "the program".to_string(),
+    };
+    eprintln!(
+        "[flat-codegen] the MLIR of {part} does not parse, so the program uses the AST path. \
+         This is a bug in the flat code generator."
+    );
     for (_, message) in errors.iter() {
         eprintln!("{message}");
     }
     Ok(None)
+}
+
+/// The name of the function whose MLIR holds the error at `location`, such as `loc("-":4:5)`
+/// in `text`.
+fn function_at<'t>(text: &'t str, location: &str) -> Option<&'t str> {
+    let mut parts = location.trim_end_matches(')').rsplit(':');
+    let _column = parts.next()?;
+    let error_line: usize = parts.next()?.parse().ok()?;
+    let lines: Vec<&'t str> = text.lines().take(error_line).collect();
+    lines.into_iter().rev().find_map(|l| {
+        let l = l.trim_start();
+        let after = ["func.func ", "gpu.func ", "llvm.func "]
+            .iter()
+            .find_map(|start| l.strip_prefix(start))?;
+        let name = after.split_once('@')?.1;
+        let end = name
+            .find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(name.len());
+        Some(&name[..end])
+    })
 }
 
 /// The error for an MLIR error at `location`, such as `loc("-":4:5)` in `text`, when it is in
@@ -3259,7 +3292,7 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
-    // That pass gives a function with `vx.private` internal linkage.
+    // That pass gives a function with `vx.private` or `vx.object_local` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("llvm.passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
@@ -3271,6 +3304,9 @@ pub fn emit_function_mlir(
     }
     if crate::codegen::generator::is_file_private(func) {
         attrs.push("vx.private".to_string());
+    }
+    if crate::codegen::generator::is_object_local(func) {
+        attrs.push("vx.object_local".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3324,6 +3360,25 @@ mod tests {
         let mut named: Vec<usize> = string_globals_named_in(text).into_iter().collect();
         named.sort();
         assert_eq!(named, vec![3, 12]);
+    }
+
+    /// An MLIR error is reported for the function that holds the line of the error, not for a
+    /// function before or after it.
+    #[test]
+    fn function_at_names_the_function_that_holds_the_error() {
+        let text = "module {
+  func.func @add_one(%a: i32) -> i32 {
+    return %a : i32
+  }
+  func.func private @first(%v: !llvm.ptr) -> i8 {
+    %c = memref.cast %t : memref<?xf32> to memref<?xi8>
+  }
+  llvm.func @puts(!llvm.ptr) -> i32
+}";
+        assert_eq!(function_at(text, "loc(\"-\":3:5)"), Some("add_one"));
+        assert_eq!(function_at(text, "loc(\"-\":6:10)"), Some("first"));
+        assert_eq!(function_at(text, "loc(\"-\":1:1)"), None);
+        assert_eq!(function_at(text, "loc(unknown)"), None);
     }
 
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
@@ -3698,7 +3753,7 @@ mod tests {
             &inline_tables,
             &agg_layouts,
             &alias_tables,
-            &[],
+            &subspaces_from_env(&env),
             &[],
             &[],
             crate::config::Schedule::Parallel,
@@ -4027,7 +4082,9 @@ mod tests {
     #[case::store("fn write(fields: &mut Fields) -> void { fields.second = Second {}; }")]
     #[case::address("fn address(fields: &Fields) -> &Second { return &fields.second; }")]
     fn second_empty_field_keeps_its_identity(#[case] function: &str) {
-        let source = format!("struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}");
+        let source = format!(
+            "struct First {{}}\nstruct Second {{}}\nstruct Fields {{ first: First, second: Second, number: i32 }}\n{function}"
+        );
         let mlir = emit_module_with_layouts_and_verify(&source, |_| {});
         let accesses: Vec<_> = mlir
             .lines()
@@ -4807,7 +4864,7 @@ mod tests {
             "struct Buf { data: *mut i32, len: i32 }\n\
              fn make(p: *mut i32) -> Buf { return Buf { data: p, len: 0 }; }\n\
              fn getlen(b: &Buf) -> i32 { return b.len; }\n\
-             fn getdata(b: &Buf) -> *mut i32 { return b.data; }",
+             fn getdata(b: &Buf) -> *const i32 { return b.data; }",
         );
         assert!(mlir.contains("!llvm.struct<(!llvm.ptr, i32)>"), "{mlir}");
         assert!(mlir.contains("llvm.store %arg0"), "{mlir}"); // the pointer field initializer
@@ -4919,6 +4976,96 @@ mod tests {
         assert!(mlir.contains("@get(%arg0: memref<4xi32>"), "{mlir}");
         assert!(mlir.contains("func.call @get("), "{mlir}");
         assert!(mlir.contains("(memref<4xi32>, i32) -> i32"), "{mlir}");
+    }
+
+    /// The line of `mlir` that calls through a function value.
+    fn indirect_call(mlir: &str) -> &str {
+        mlir.lines()
+            .find(|line| line.contains("func.call_indirect"))
+            .unwrap_or_else(|| panic!("no call through a function value:\n{mlir}"))
+    }
+
+    /// A row has an offset in its tensor, and the called function reads from offset 0. So the
+    /// call moves the data pointer to the row and gives the function a plain memref.
+    #[test]
+    fn a_row_passed_through_a_function_value_starts_at_its_first_element() {
+        let mlir = emit_module_and_verify(
+            "fn call_it(f : fn(&Tensor<f32, [2]>) -> f32, m : &Tensor<f32, [2, 2]>) -> f32 \
+             { return f(&m[1]); }",
+        );
+        assert!(mlir.contains("llvm.getelementptr"), "{mlir}");
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<2xf32>) -> f32"), "{call}");
+    }
+
+    #[test]
+    fn a_range_of_rows_passed_through_a_function_value_starts_at_its_first_row() {
+        let mlir = emit_module_and_verify(
+            "fn call_it(f : fn(&Tensor<f32, [2, 2]>) -> f32, m : &Tensor<f32, [3, 2]>) -> f32 \
+             { return f(&m[1..3]); }",
+        );
+        assert!(mlir.contains("llvm.getelementptr"), "{mlir}");
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<2x2xf32>) -> f32"), "{call}");
+    }
+
+    /// Declares `Memory::SMEM` as the memory that the threads of a GPU block share, which is
+    /// address space 3, before the functions in `src`.
+    fn with_shared_memory(src: &str) -> String {
+        format!(
+            "Memory CPU_DRAM {{}}\n\
+             Memory SMEM {{ within: Memory::CPU_DRAM, capacity: 48 KiB, scope: sm }}\n{src}"
+        )
+    }
+
+    /// A whole tensor in shared GPU memory (address space 3) stays in that memory.
+    #[test]
+    fn a_shared_tensor_passed_through_a_function_value_keeps_its_memory_space() {
+        let mlir = emit_module_and_verify(&with_shared_memory(
+            "fn call_it(f : fn(&Tensor<f32, [4], Memory::SMEM>) -> f32, \
+             t : &Tensor<f32, [4], Memory::SMEM>) on Topology::Device -> f32 { return f(t); }",
+        ));
+        let call = indirect_call(&mlir);
+        assert!(call.ends_with(" : (memref<4xf32, 3>) -> f32"), "{call}");
+        assert!(!mlir.contains("memref.memory_space_cast"), "{mlir}");
+    }
+
+    /// The code that moves a data pointer to a row works only for a pointer to host memory. For a
+    /// row in shared GPU memory, the flat code generator refuses the call. It must not drop the
+    /// memory space, and it must not pass a view that the function reads from row 0.
+    #[test]
+    fn a_row_in_shared_memory_passed_through_a_function_value_does_not_compile() {
+        let result = emit_module_with_layouts(
+            &with_shared_memory(
+                "fn call_it(f : fn(&Tensor<f32, [4], Memory::SMEM>) -> f32, \
+                 t : &Tensor<f32, [2, 4], Memory::SMEM>) on Topology::Device -> f32 \
+                 { return f(&t[1]); }",
+            ),
+            |_| {},
+        );
+        let message = result.expect_err("the call must not compile").to_string();
+        assert!(
+            message.contains("an emitter gap at src/codegen/flat/emit/tensor.rs:")
+                && message.ends_with("in function 'call_it'"),
+            "{message}"
+        );
+    }
+
+    /// A returned tensor reference can point to an unaligned row, so a vector load through it must
+    /// not claim 16-byte alignment.
+    #[test]
+    fn a_returned_tensor_reference_from_a_function_value_is_not_aligned() {
+        let mlir = emit_module_and_verify(
+            "fn same(t : &Tensor<f32, [5]>) -> &Tensor<f32, [5]> { return t; }\n\
+             fn main() -> i32 { let f : fn(&Tensor<f32, [5]>) -> &Tensor<f32, [5]> = same; \
+             let m = Tensor<f32, [2, 5]>::fill(1.0); let mut out = Tensor<f32, [1, 4]>::new(); \
+             let r = f(&m[1]); out[0] = r[0..4] + 2.0; return 0; }",
+        );
+        let load = mlir
+            .lines()
+            .find(|line| line.contains("vector.load"))
+            .unwrap_or_else(|| panic!("no vector.load:\n{mlir}"));
+        assert!(!load.contains("alignment = 16"), "{load}");
     }
 
     #[test]

@@ -39,9 +39,7 @@ fn make(cap : i32) -> Counter {
   if cap < 0i32 {
     panic("make: a negative capacity");
   }
-  return Counter {
-    n : 0i32, cap : cap
-  };
+  return Counter { n : 0i32, cap : cap };
 }
 
 // The `if` checks that `n` stays below `cap`.
@@ -124,16 +122,12 @@ fn main() -> i32 {
   fill(&mut c);
   let full = c.n;
   reset(&mut c);
-  let mut h = Holder {
-    counter : copy_of(&c), k : 6i32
-  };
+  let mut h = Holder { counter : copy_of(&c), k : 6i32 };
   bump_held(&mut h);
   bump_held(&mut h);
   let mut cells : Tensor<i32, [8]> = Tensor<i32, [8]>::new();
   let p = first_cell(&mut cells);
-  let mut b = Buffer {
-    data : p, len : 0i32, cap : 2i32
-  };
+  let mut b = Buffer { data : p, len : 0i32, cap : 2i32 };
   store(&mut b, 5i32);
   store(&mut b, 6i32);
   grow(&mut b, p);

@@ -16,9 +16,7 @@ struct Grid<const S : i32> {
 }
 
 fn main() -> i32 {
-  let g : Grid<8 / 2> = Grid<(5 >> 1) + 1> {
-    n : 2
-  };
+  let g : Grid<8 / 2> = Grid<(5 >> 1) + 1> { n : 2 };
   println!("{}", g.n);
   return 0;
 }

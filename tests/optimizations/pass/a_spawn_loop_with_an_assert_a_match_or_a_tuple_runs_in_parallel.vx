@@ -73,9 +73,7 @@ fn pairs(a : &Tensor<i32, [160], Memory::GPU_HBM>) -> i32 {
   spawn on(Topology::GPU) {
     for i in 0..96 {
       let (x, y) = (a[i], a[i] * 100);
-      let p = Pair {
-        lo: x, hi: y
-      };
+      let p = Pair { lo: x, hi: y };
       out[i] = p.hi - p.lo;
     }
   }

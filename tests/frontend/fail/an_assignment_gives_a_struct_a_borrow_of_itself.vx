@@ -38,56 +38,36 @@ fn pick(a : &i64, b : &i64) -> &i64 {
   return b;
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:3: `q` is assigned a value that borrows `q.n`.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:3: `q` is assigned a value that borrows `q.n`.
 fn a_struct_literal() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
-  q = R {
-    p : &q.n,
-    n : 5
-  };
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : &q.n, n : 5 };
   println!("{}", *q.p);
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+7]]:3: `q` is assigned a value that borrows `q.n`.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:3: `q` is assigned a value that borrows `q.n`.
 fn a_call() -> void {
   let x = 2i64;
-  let mut q = R {
-    p : &x,
-    n : 0
-  };
-  q = R {
-    p : pick(&x, &q.n),
-    n : 5
-  };
+  let mut q = R { p : &x, n : 0 };
+  q = R { p : pick(&x, &q.n), n : 5 };
   println!("{}", *q.p);
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+6]]:5: `t.m` is assigned a value that borrows `t`.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+4]]:5: `t.m` is assigned a value that borrows `t`.
 fn a_mut_borrow_of_the_whole_struct() -> void {
   let mut y = 0i64;
-  let mut t = M {
-    m : id_mut(&mut y)
-  };
+  let mut t = M { m : id_mut(&mut y) };
   t.m = get_m(&mut t);
   *t.m = 4;
 }
 
-// CHECK: Error[E4009] {{.*}}:[[@LINE+8]]:3: `t` is assigned a value that borrows `t.r`.
+// CHECK: Error[E4009] {{.*}}:[[@LINE+5]]:3: `t` is assigned a value that borrows `t.r`.
 fn a_field_that_holds_a_reference() -> void {
   let x = 2i64;
   let rx = &x;
-  let mut t = Two {
-    r : &x,
-    rr : &rx
-  };
-  t = Two {
-    r : &x,
-    rr : &t.r
-  };
+  let mut t = Two { r : &x, rr : &rx };
+  t = Two { r : &x, rr : &t.r };
   println!("{}", **t.rr);
 }
 

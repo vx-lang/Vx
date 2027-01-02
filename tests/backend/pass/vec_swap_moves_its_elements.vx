@@ -29,15 +29,9 @@ impl Drop for Noisy {
 
 fn main() -> i32 {
   let mut v = Vec<Noisy>::new();
-  v.push(Noisy {
-    id: 1
-  });
-  v.push(Noisy {
-    id: 2
-  });
-  v.push(Noisy {
-    id: 3
-  });
+  v.push(Noisy { id: 1 });
+  v.push(Noisy { id: 2 });
+  v.push(Noisy { id: 3 });
   v.swap(0, 2);
   v.swap(1, 1);
   println!("{} {} {}", v[0].id, v[1].id, v[2].id);

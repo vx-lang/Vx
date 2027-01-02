@@ -6,10 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 // The last `if` of a `tasks` block is the value of the block. A `return` in that `if` must drop
-// the tensor `b` and the `Loud` `l` that the block made. `l` prints when it is dropped.
+// the tensor `b` and the `Loud` `l` that the block made. `l` prints when it is dropped. The
+// `-j 2` line compiles the program with the parallel compiler.
 //
 // RUN: env VX_PRINT_DROPS=1 vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --check-prefix=DROPS
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 //
 // DROPS-DAG: drop in leaves: b, before the return on line 40
@@ -32,9 +34,7 @@ impl Drop for Loud {
 fn leaves(leave : bool) -> i32 {
   tasks {
     let b = Tensor<f32, [4]>::fill(5.0);
-    let l = Loud {
-      id: 1
-    };
+    let l = Loud { id: 1 };
     if leave {
       println!("block sees {}", b[0]);
       return l.id;

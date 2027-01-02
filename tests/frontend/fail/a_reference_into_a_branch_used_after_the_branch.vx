@@ -41,9 +41,7 @@ impl Drop for Count {
 }
 
 fn make(n : i64) -> Count {
-  return Count {
-    n : n
-  };
+  return Count { n : n };
 }
 
 fn show(c : &Count) -> i64 {
@@ -90,14 +88,10 @@ fn an_argument_of_an_argument(c : bool) -> f32 {
 fn a_receiver(c : bool) -> f32 {
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:11: this `if` gives a value that points into one of its own blocks
   return (if c {
-    let w = Grid {
-      t : Tensor<f32, [3, 4]>::fill(3.0)
-    };
+    let w = Grid { t : Tensor<f32, [3, 4]>::fill(3.0) };
     &w
   } else {
-    let w = Grid {
-      t : Tensor<f32, [3, 4]>::fill(4.0)
-    };
+    let w = Grid { t : Tensor<f32, [3, 4]>::fill(4.0) };
     &w
   }).corner();
 }
@@ -116,11 +110,7 @@ fn a_printed_element(c : bool) -> void {
 // The `drop` of `make(7)` runs at the end of its block, before `show` runs.
 fn a_value_with_no_name(k : bool) -> i64 {
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:15: this `if` gives a value that points into one of its own blocks
-  return show(if k {
-    &make(7)
-  } else {
-    &make(8)
-  });
+  return show(if k { &make(7) } else { &make(8) });
 }
 
 // `*` and `.n` read what the reference points at, after the block of `w` ends. The value kept
@@ -200,11 +190,7 @@ fn an_unsafe_block_with_a_named_variable() -> i64 {
 // Rust keeps `make(7)` as long as `r`. Vx refuses the `let`.
 fn a_let_of_an_if_with_values_with_no_name(k : bool) -> i64 {
   // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points
-  let r = if k {
-    &make(7)
-  } else {
-    &make(8)
-  };
+  let r = if k { &make(7) } else { &make(8) };
   return show(r);
 }
 
@@ -222,21 +208,13 @@ fn an_unsafe_block_with_a_value_with_no_name() -> i64 {
 }
 
 fn outer_values(c : bool, a : &Tensor<f32, [3, 4]>, b : &Tensor<f32, [3, 4]>) -> f32 {
-  return read_grid(if c {
-    a
-  } else {
-    b
-  });
+  return read_grid(if c { a } else { b });
 }
 
 fn variables_before_the_if(c : bool) -> f32 {
   let a = Tensor<f32, [3, 4]>::fill(1.0);
   let b = Tensor<f32, [3, 4]>::fill(2.0);
-  return read_grid(if c {
-    &a
-  } else {
-    &b
-  });
+  return read_grid(if c { &a } else { &b });
 }
 
 fn a_call_in_the_branch(c : bool) -> f32 {

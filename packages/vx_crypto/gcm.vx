@@ -1,0 +1,448 @@
+//===- gcm.vx - Vx Crypto -------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// AES-128-GCM, AES-192-GCM, and AES-256-GCM authenticated encryption with associated data.
+//
+// Only a 12-byte (96-bit) nonce and a 16-byte (128-bit) tag are supported. NIST SP 800-38D
+// hashes nonces of other lengths through GHASH, which is rare and has a weaker security bound,
+// so it is omitted.
+//
+// Sources:
+// - NIST SP 800-38D (November 2007), sections 6.2 (`inc32`), 6.3 (Algorithm 1, GF(2^128)
+//   multiplication), 6.4 (Algorithm 2, GHASH), 6.5 (Algorithm 3, GCTR), 7.1 (Algorithm 4,
+//   authenticated encryption), and 7.2 (Algorithm 5, authenticated decryption).
+// - NIST FIPS 197 (updated May 9, 2023), forward cipher via `vx_crypto::aes`.
+// - Constant-time 32-bit carry-less multiplication uses 4-bit-spaced operand masks
+//   (`0x11111111` through `0x88888888`) with integer multiplication, following the technique
+//   described by T. Pornin in BearSSL. It is constant time only where an integer multiply
+//   takes the same time for all inputs. x86-64 cores do. Arm promises it only with the DIT bit
+//   set, and RISC-V only with the Zkt extension.
+//
+// Keys, AES round keys, the hash subkey H, GHASH accumulators, keystream chunks, and computed
+// tags stay in `Secret` values so vxc forbids secret-dependent branches, indexes, and shifts
+// (E8101). This module has no trusted code and calls `declassify` at exactly three places:
+// 1. `gcm_xor_keystream`: XOR of secret keystream with public data (used by `seal` and `open`).
+// 2. `AesGcm::seal`: the 16 public tag bytes appended to the ciphertext.
+// 3. `AesGcm::open`: the final `Choice` of the constant-time tag comparison, before decrypting.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::num;
+import core::option;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+import vx_crypto::aes;
+
+/// Length of an AES-GCM nonce in bytes (96 bits, SP 800-38D section 5.2.1.1).
+pub const GCM_NONCE_BYTES : i32 = 12;
+
+/// Length of an AES-GCM authentication tag in bytes (128 bits, SP 800-38D section 5.2.1.2).
+pub const GCM_TAG_BYTES : i32 = 16;
+
+// The largest piece of keystream made by one `ctr32_keystream` call (256 AES blocks = 4 KiB).
+const GCM_CHUNK_BYTES : i32 = 4096;
+
+// Masks for reversing bit order within each byte of a 64-bit word.
+const GCM_MASK_REV1 : u64 = 0x5555555555555555u64;
+const GCM_MASK_REV2 : u64 = 0x3333333333333333u64;
+const GCM_MASK_REV4 : u64 = 0x0F0F0F0F0F0F0F0Fu64;
+
+// 4-bit-spaced masks for constant-time 32-bit carry-less multiplication via integer multiply.
+const GCM_CLMUL32_M0 : u64 = 0x11111111u64;
+const GCM_CLMUL32_M1 : u64 = 0x22222222u64;
+const GCM_CLMUL32_M2 : u64 = 0x44444444u64;
+const GCM_CLMUL32_M3 : u64 = 0x88888888u64;
+
+const GCM_CLMUL64_M0 : u64 = 0x1111111111111111u64;
+const GCM_CLMUL64_M1 : u64 = 0x2222222222222222u64;
+const GCM_CLMUL64_M2 : u64 = 0x4444444444444444u64;
+const GCM_CLMUL64_M3 : u64 = 0x8888888888888888u64;
+
+/// Errors returned by AES-GCM operations.
+pub enum GcmError {
+  BadKeyLength,
+  BadNonceLength,
+  TooLong,
+  Authentication,
+}
+
+impl Copy for GcmError {}
+
+// Reverses bit order within each byte of a public 64-bit word.
+// Paired with little-endian byte loading, this maps SP 800-38D bit `k` (MSB of byte 0 is bit 0)
+// to bit position `k` of a 64-bit polynomial word.
+fn gcm_rev_bits_in_bytes(x : u64) -> u64 {
+  let a = ((x & GCM_MASK_REV1) << 1u64) | ((x >> 1u64) & GCM_MASK_REV1);
+  let b = ((a & GCM_MASK_REV2) << 2u64) | ((a >> 2u64) & GCM_MASK_REV2);
+  return ((b & GCM_MASK_REV4) << 4u64) | ((b >> 4u64) & GCM_MASK_REV4);
+}
+
+// Reverses bit order within each byte of a secret 64-bit word.
+fn gcm_rev_bits_in_bytes_secret(x : Secret<u64>) -> Secret<u64> {
+  let m1 = secret(GCM_MASK_REV1);
+  let m2 = secret(GCM_MASK_REV2);
+  let m4 = secret(GCM_MASK_REV4);
+  let a = (x & m1).shift_left(1u32) | (x.shift_right(1u32) & m1);
+  let b = (a & m2).shift_left(2u32) | (a.shift_right(2u32) & m2);
+  return (b & m4).shift_left(4u32) | (b.shift_right(4u32) & m4);
+}
+
+// Loads 8 public bytes at `data[off .. off + 8]` as a little-endian `u64`.
+fn gcm_load_le64(data : &Slice<u8>, off : i32) -> u64 {
+  return u64::from(data[off])
+  | (u64::from(data[off + 1]) << 8u64)
+  | (u64::from(data[off + 2]) << 16u64)
+  | (u64::from(data[off + 3]) << 24u64)
+  | (u64::from(data[off + 4]) << 32u64)
+  | (u64::from(data[off + 5]) << 40u64)
+  | (u64::from(data[off + 6]) << 48u64)
+  | (u64::from(data[off + 7]) << 56u64);
+}
+
+// Loads 8 secret bytes at `data[off .. off + 8]` as a little-endian `Secret<u64>`.
+fn gcm_load_le64_secret(data : &SecretBytes, off : i32) -> Secret<u64> {
+  return data[off].to_u64()
+  | data[off + 1].to_u64().shift_left(8u32)
+  | data[off + 2].to_u64().shift_left(16u32)
+  | data[off + 3].to_u64().shift_left(24u32)
+  | data[off + 4].to_u64().shift_left(32u32)
+  | data[off + 5].to_u64().shift_left(40u32)
+  | data[off + 6].to_u64().shift_left(48u32)
+  | data[off + 7].to_u64().shift_left(56u32);
+}
+
+// Converts a 64-bit big-endian length value into normal polynomial bit order.
+fn gcm_be64_to_poly(v : u64) -> u64 {
+  let mut b = 0u64;
+  for i in 0..8 {
+    let byte = (v >> ((i * 8) as u64)) & 0xFFu64;
+    b = b | (byte << ((56 - i * 8) as u64));
+  }
+  return gcm_rev_bits_in_bytes(b);
+}
+
+// Constant-time carry-less product of the low 32 bits of `x` and `y`.
+// Each 4-bit-spaced part holds at most 8 bits, so every bit position sums at most 8 terms
+// (below 16) and carries never cross into the next position of the same congruence class.
+fn gcm_clmul32(x : Secret<u64>, y : Secret<u64>) -> Secret<u64> {
+  let x0 = x & secret(GCM_CLMUL32_M0);
+  let x1 = x & secret(GCM_CLMUL32_M1);
+  let x2 = x & secret(GCM_CLMUL32_M2);
+  let x3 = x & secret(GCM_CLMUL32_M3);
+
+  let y0 = y & secret(GCM_CLMUL32_M0);
+  let y1 = y & secret(GCM_CLMUL32_M1);
+  let y2 = y & secret(GCM_CLMUL32_M2);
+  let y3 = y & secret(GCM_CLMUL32_M3);
+
+  let z0 = ((x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)) & secret(GCM_CLMUL64_M0);
+  let z1 = ((x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)) & secret(GCM_CLMUL64_M1);
+  let z2 = ((x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)) & secret(GCM_CLMUL64_M2);
+  let z3 = ((x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)) & secret(GCM_CLMUL64_M3);
+
+  return z0 | z1 | z2 | z3;
+}
+
+// Constant-time 64x64 -> 128-bit carry-less product using one level of Karatsuba.
+fn gcm_clmul64(x : Secret<u64>, y : Secret<u64>) -> (Secret<u64>, Secret<u64>) {
+  let x_hi = x.shift_right(32u32);
+  let y_hi = y.shift_right(32u32);
+  let p0 = gcm_clmul32(x, y);
+  let p2 = gcm_clmul32(x_hi, y_hi);
+  let p1 = gcm_clmul32(x ^ x_hi, y ^ y_hi) ^ p0 ^ p2;
+  let lo = p0 ^ p1.shift_left(32u32);
+  let hi = p2 ^ p1.shift_right(32u32);
+  return (lo, hi);
+}
+
+// Multiplies two 128-bit field elements `(a0, a1)` and `(b0, b1)` in normal polynomial bit order
+// modulo `u^128 + u^7 + u^2 + u + 1` (SP 800-38D section 6.3).
+fn gcm_gf128_mul(
+  a0 : Secret<u64>,
+  a1 : Secret<u64>,
+  b0 : Secret<u64>,
+  b1 : Secret<u64>
+) -> (Secret<u64>, Secret<u64>) {
+  let (l0, l1) = gcm_clmul64(a0, b0);
+  let (h0, h1) = gcm_clmul64(a1, b1);
+  let (m0, m1) = gcm_clmul64(a0 ^ a1, b0 ^ b1);
+  let mid0 = m0 ^ l0 ^ h0;
+  let mid1 = m1 ^ l1 ^ h1;
+
+  let c0 = l0;
+  let c1 = l1 ^ mid0;
+  let c2 = h0 ^ mid1;
+  let c3 = h1;
+
+  // Reduce `c3 * u^192` using `u^128 = 1 + u + u^2 + u^7`.
+  // The product has degree at most 254, so bit 63 of `c3` is always zero.
+  let t2 = c2 ^ c3.shift_right(62u32) ^ c3.shift_right(57u32);
+  let t1 = c1 ^ c3 ^ c3.shift_left(1u32) ^ c3.shift_left(2u32) ^ c3.shift_left(7u32);
+
+  // Reduce `t2 * u^128` using `u^128 = 1 + u + u^2 + u^7`.
+  let r0 = c0 ^ t2 ^ t2.shift_left(1u32) ^ t2.shift_left(2u32) ^ t2.shift_left(7u32);
+  let r1 = t1 ^ t2.shift_right(63u32) ^ t2.shift_right(62u32) ^ t2.shift_right(57u32);
+  return (r0, r1);
+}
+
+// Absorbs `data` (zero-padded to a 16-byte boundary) into the GHASH state `(y0, y1)`.
+fn gcm_ghash_update(
+  y0_in : Secret<u64>,
+  y1_in : Secret<u64>,
+  h0 : Secret<u64>,
+  h1 : Secret<u64>,
+  data : &Slice<u8>
+) -> (Secret<u64>, Secret<u64>) {
+  let mut y0 = y0_in;
+  let mut y1 = y1_in;
+  let n = data.len();
+  let full_end = n - (n % AES_BLOCK_BYTES);
+  let mut off = 0;
+  while off < full_end {
+    let b0 = gcm_rev_bits_in_bytes(gcm_load_le64(data, off));
+    let b1 = gcm_rev_bits_in_bytes(gcm_load_le64(data, off + 8));
+    let (n0, n1) = gcm_gf128_mul(y0 ^ secret(b0), y1 ^ secret(b1), h0, h1);
+    y0 = n0;
+    y1 = n1;
+    off = off + AES_BLOCK_BYTES;
+  }
+  let rem = n - full_end;
+  if rem != 0 {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for i in 0..rem {
+      let byte = u64::from(data[full_end + i]);
+      if i < 8 {
+        lo = lo | (byte << ((i * 8) as u64));
+      } else {
+        hi = hi | (byte << (((i - 8) * 8) as u64));
+      }
+    }
+    let b0 = gcm_rev_bits_in_bytes(lo);
+    let b1 = gcm_rev_bits_in_bytes(hi);
+    let (n0, n1) = gcm_gf128_mul(y0 ^ secret(b0), y1 ^ secret(b1), h0, h1);
+    y0 = n0;
+    y1 = n1;
+  }
+  return (y0, y1);
+}
+
+// Compares the 16-byte secret expected tag with `given` in constant time.
+fn gcm_tags_equal(expected : &SecretBytes, given : &Slice<u8>) -> Choice {
+  let mut diff = secret(0u8);
+  for i in 0..GCM_TAG_BYTES {
+    diff = diff | (expected[i] ^ secret(given[i]));
+  }
+  return diff.ct_eq(secret(0u8));
+}
+
+// XORs `src` with GCTR keystream starting at `inc32(J0)` (counter 2) in chunks of at most 4 KiB
+// and appends the public result bytes to `dst`.
+fn gcm_xor_keystream(
+  aes : &Aes,
+  nonce : &Slice<u8>,
+  src : &Slice<u8>,
+  dst : &mut Vec<u8>
+) -> Result<void, GcmError> {
+  let n = src.len();
+  let mut off = 0;
+  let mut ctr = 2u32;
+  while off < n {
+    let rem = n - off;
+    let take = if rem < GCM_CHUNK_BYTES { rem } else { GCM_CHUNK_BYTES };
+    let n_blocks = (take + AES_BLOCK_BYTES - 1) / AES_BLOCK_BYTES;
+    let ks = match aes.ctr32_keystream(nonce, ctr, n_blocks) {
+      Result<SecretBytes, AesError>::Ok(b) => {
+        b
+      }
+      Result<SecretBytes, AesError>::Err(_e) => {
+        return Result<void, GcmError>::Err(GcmError::BadNonceLength);
+      }
+    };
+    for i in 0..take {
+      // Audited declassify 1 of 3: XOR of secret keystream with caller data is public output.
+      dst.push((ks[i] ^ secret(src[off + i])).declassify());
+    }
+    ctr = ctr.wrapping_add(n_blocks as u32);
+    off = off + take;
+  }
+  return Result<void, GcmError>::Ok();
+}
+
+// Computes the 16-byte secret authentication tag `E(K, J0) ^ GHASH(H, A, C)` (SP 800-38D sec. 7.1).
+fn gcm_compute_tag(
+  aes : &Aes,
+  h : &Vec<Secret<u64>>,
+  nonce : &Slice<u8>,
+  ad : &Slice<u8>,
+  ct : &Slice<u8>
+) -> Result<SecretBytes, GcmError> {
+  let h0 = h[0];
+  let h1 = h[1];
+  let (a0, a1) = gcm_ghash_update(secret(0u64), secret(0u64), h0, h1, ad);
+  let (c0, c1) = gcm_ghash_update(a0, a1, h0, h1, ct);
+
+  let len_a_bits = (ad.len() as u64) << 3u64;
+  let len_c_bits = (ct.len() as u64) << 3u64;
+  let l0 = gcm_be64_to_poly(len_a_bits);
+  let l1 = gcm_be64_to_poly(len_c_bits);
+  let (s0, s1) = gcm_gf128_mul(c0 ^ secret(l0), c1 ^ secret(l1), h0, h1);
+
+  let s_lo = gcm_rev_bits_in_bytes_secret(s0);
+  let s_hi = gcm_rev_bits_in_bytes_secret(s1);
+
+  // `J0 = nonce || 0^31 || 1`, which is counter 1 with prefix `nonce`.
+  let j0_mask = match aes.ctr32_keystream(nonce, 1u32, 1) {
+    Result<SecretBytes, AesError>::Ok(b) => {
+      b
+    }
+    Result<SecretBytes, AesError>::Err(_e) => {
+      return Result<SecretBytes, GcmError>::Err(GcmError::BadNonceLength);
+    }
+  };
+
+  let mut tag = Vec<Secret<u8>>::with_capacity(GCM_TAG_BYTES);
+  for i in 0..8 {
+    let sb = s_lo.shift_right((i * 8) as u32).to_u8();
+    tag.push(j0_mask[i] ^ sb);
+  }
+  for i in 0..8 {
+    let sb = s_hi.shift_right((i * 8) as u32).to_u8();
+    tag.push(j0_mask[8 + i] ^ sb);
+  }
+  return Result<SecretBytes, GcmError>::Ok(SecretBytes::from_vec(tag));
+}
+
+/// AES-128-GCM, AES-192-GCM, or AES-256-GCM authenticated encryption state.
+///
+/// Holds the expanded AES key schedule and the GHASH subkey `H`. `Drop` wipes `H`, and `Aes::drop`
+/// wipes the AES round keys.
+pub struct AesGcm {
+  aes : Aes,
+  h : Vec<Secret<u64>>,
+}
+
+impl Drop for AesGcm {
+  fn drop(self : &mut AesGcm) -> void {
+    self.h.wipe();
+  }
+}
+
+impl AesGcm {
+  /// Builds an AES-GCM instance from a 16-, 24-, or 32-byte key.
+  /// Any other key length returns `GcmError::BadKeyLength`.
+  pub fn new(key : &Slice<Secret<u8>>) -> Result<AesGcm, GcmError> {
+    let aes = match Aes::new(key) {
+      Result<Aes, AesError>::Ok(a) => {
+        a
+      }
+      Result<Aes, AesError>::Err(_e) => {
+        return Result<AesGcm, GcmError>::Err(GcmError::BadKeyLength);
+      }
+    };
+
+    // Derive the hash subkey `H = CIPH_K(0^128)` (SP 800-38D section 7.1, step 1).
+    let mut zero_block = Vec<Secret<u8>>::with_capacity(AES_BLOCK_BYTES);
+    for _i in 0..AES_BLOCK_BYTES {
+      zero_block.push(secret(0u8));
+    }
+    let h_bytes = match aes.encrypt_blocks(&zero_block.slice(0, AES_BLOCK_BYTES)) {
+      Result<SecretBytes, AesError>::Ok(b) => {
+        b
+      }
+      Result<SecretBytes, AesError>::Err(_e) => {
+        zero_block.wipe();
+        return Result<AesGcm, GcmError>::Err(GcmError::BadKeyLength);
+      }
+    };
+    zero_block.wipe();
+
+    let h0 = gcm_rev_bits_in_bytes_secret(gcm_load_le64_secret(&h_bytes, 0));
+    let h1 = gcm_rev_bits_in_bytes_secret(gcm_load_le64_secret(&h_bytes, 8));
+    let mut h = Vec<Secret<u64>>::with_capacity(2);
+    h.push(h0);
+    h.push(h1);
+    return Result<AesGcm, GcmError>::Ok(AesGcm { aes : aes, h : h });
+  }
+
+  /// Encrypts `plaintext` and authenticates `ad` and the ciphertext with AES-GCM (SP 800-38D
+  /// section 7.1), returning ciphertext followed by the 16-byte authentication tag.
+  ///
+  /// Accepts only a 12-byte nonce. Any other nonce length returns `GcmError::BadNonceLength`.
+  /// Returns `GcmError::TooLong` if `plaintext.len() + 16` overflows `i32`.
+  ///
+  /// The caller must never use the same nonce twice with the same key. Reusing a nonce reveals
+  /// the XOR of plaintexts and lets an attacker recover the hash subkey `H` and forge tags
+  /// (SP 800-38D section 8 and Appendix A).
+  pub fn seal(
+    self : &AesGcm,
+    nonce : &Slice<u8>,
+    plaintext : &Slice<u8>,
+    ad : &Slice<u8>
+  ) -> Result<Vec<u8>, GcmError> {
+    if nonce.len() != GCM_NONCE_BYTES {
+      return Result<Vec<u8>, GcmError>::Err(GcmError::BadNonceLength);
+    }
+    let out_cap = match plaintext.len().checked_add(GCM_TAG_BYTES) {
+      Option<i32>::Some(n) => {
+        n
+      }
+      Option<i32>::None() => {
+        return Result<Vec<u8>, GcmError>::Err(GcmError::TooLong);
+      }
+    };
+
+    let pt_len = plaintext.len();
+    let mut out = Vec<u8>::with_capacity(out_cap);
+    gcm_xor_keystream(&self.aes, nonce, plaintext, &mut out)?;
+    let tag = gcm_compute_tag(&self.aes, &self.h, nonce, ad, &out.slice(0, pt_len))?;
+    for i in 0..GCM_TAG_BYTES {
+      // Audited declassify 2 of 3: authentication tag is public output of `seal`.
+      out.push(tag[i].declassify());
+    }
+    return Result<Vec<u8>, GcmError>::Ok(out);
+  }
+
+  /// Authenticates `ad` and `ciphertext` (ciphertext followed by its 16-byte tag) with AES-GCM
+  /// (SP 800-38D section 7.2) in constant time and returns the decrypted plaintext on success.
+  ///
+  /// Accepts only a 12-byte nonce. Any other nonce length returns `GcmError::BadNonceLength`.
+  /// Returns `GcmError::Authentication` without decrypting any plaintext byte if `ciphertext` is
+  /// shorter than 16 bytes or if the tag does not match.
+  pub fn open(
+    self : &AesGcm,
+    nonce : &Slice<u8>,
+    ciphertext : &Slice<u8>,
+    ad : &Slice<u8>
+  ) -> Result<Vec<u8>, GcmError> {
+    if nonce.len() != GCM_NONCE_BYTES {
+      return Result<Vec<u8>, GcmError>::Err(GcmError::BadNonceLength);
+    }
+    let total = ciphertext.len();
+    if total < GCM_TAG_BYTES {
+      return Result<Vec<u8>, GcmError>::Err(GcmError::Authentication);
+    }
+    let ct_len = total - GCM_TAG_BYTES;
+    let ct = ciphertext.slice(0, ct_len);
+    let given_tag = ciphertext.slice(ct_len, total);
+
+    let expected_tag = gcm_compute_tag(&self.aes, &self.h, nonce, ad, &ct)?;
+    let valid = gcm_tags_equal(&expected_tag, &given_tag);
+    // Audited declassify 3 of 3: final constant-time tag comparison bit before decryption.
+    if !valid.declassify() {
+      return Result<Vec<u8>, GcmError>::Err(GcmError::Authentication);
+    }
+
+    let mut plaintext = Vec<u8>::with_capacity(ct_len);
+    gcm_xor_keystream(&self.aes, nonce, &ct, &mut plaintext)?;
+    return Result<Vec<u8>, GcmError>::Ok(plaintext);
+  }
+}

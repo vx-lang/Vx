@@ -64,11 +64,7 @@ fn wait_for_a_close(a : Receiver<i64>, b : Receiver<i64>) -> void {
   match select2(&a, &b) {
     Result<i32, SelectError>::Ok(i) => {
       let mut gave : *const i8 = "a value";
-      let rx : &Receiver<i64> = if i == 0 {
-        &a
-      } else {
-        &b
-      };
+      let rx : &Receiver<i64> = if i == 0 { &a } else { &b };
       match rx.try_recv() {
         Result<i64, TryRecvError>::Ok(_) => {}
         Result<i64, TryRecvError>::Err(e) => {

@@ -44,9 +44,7 @@ fn sum(l : &Link) -> i64 {
 }
 
 fn main() -> i32 {
-  let mut a = Box<Noisy>::new(Noisy {
-    id : 5
-  });
+  let mut a = Box<Noisy>::new(Noisy { id : 5 });
   print(a.get().id);
   print!(" ");
   let r = a.get_mut();
@@ -54,21 +52,22 @@ fn main() -> i32 {
   print(a.get().id);
   print!(" | ");
 
-  let b = Box<Noisy>::new(Noisy {
-    id : 7
-  });
+  let b = Box<Noisy>::new(Noisy { id : 7 });
   let moved = b.into_inner();
   print(moved.id);
   print!(" | ");
 
   let three = Link {
-    value : 3, next : Option<Box<Link>>::None()
+    value : 3,
+    next : Option<Box<Link>>::None()
   };
   let two = Link {
-    value : 2, next : Option<Box<Link>>::Some(Box<Link>::new(three))
+    value : 2,
+    next : Option<Box<Link>>::Some(Box<Link>::new(three))
   };
   let mut one = Box<Link>::new(Link {
-    value : 1, next : Option<Box<Link>>::Some(Box<Link>::new(two))
+    value : 1,
+    next : Option<Box<Link>>::Some(Box<Link>::new(two))
   });
   let first = one.get_mut();
   first.value = 5;

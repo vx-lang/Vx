@@ -39,16 +39,12 @@ fn one() -> Vec<i64> {
 fn a_target_wrapped_in_a_struct_argument() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      keep_links(Links {
-        left : &mut h
-      }, v.get_ref(0));
+      keep_links(Links { left : &mut h }, v.get_ref(0));
     }
   }
   return *h.r;
@@ -58,16 +54,12 @@ fn a_target_wrapped_in_a_struct_argument() -> i64 {
 fn a_target_wrapped_in_a_local_struct() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let links = Links {
-        left : &mut h
-      };
+      let links = Links { left : &mut h };
       keep_links(links, v.get_ref(0));
     }
   }
@@ -78,19 +70,13 @@ fn a_target_wrapped_in_a_local_struct() -> i64 {
 fn a_struct_field_written_before_the_call() -> i64 {
   let zero = 0i64;
   let mut v = one();
-  let mut h = Holder {
-    r : &zero
-  };
-  let mut h2 = Holder {
-    r : &zero
-  };
+  let mut h = Holder { r : &zero };
+  let mut h2 = Holder { r : &zero };
   for i in 0..3 {
     // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
     v.push(6i64);
     if i == 0 {
-      let mut links = Links {
-        left : &mut h2
-      };
+      let mut links = Links { left : &mut h2 };
       links.left = &mut h;
       keep(links.left, v.get_ref(0));
     }

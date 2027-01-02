@@ -35,13 +35,17 @@ fn tree(a : &mut Arena<Node>, depth : i32, next : &mut i64) -> ArenaRef<Node> {
   *next = *next + 1;
   if depth == 1 {
     return a.alloc(Node {
-      value : value, left : Option<ArenaRef<Node>>::None, right : Option<ArenaRef<Node>>::None
+      value : value,
+      left : Option<ArenaRef<Node>>::None,
+      right : Option<ArenaRef<Node>>::None
     });
   }
   let left = tree(a, depth - 1, next);
   let right = tree(a, depth - 1, next);
   return a.alloc(Node {
-    value : value, left : Option<ArenaRef<Node>>::Some(left), right : Option<ArenaRef<Node>>::Some(right)
+    value : value,
+    left : Option<ArenaRef<Node>>::Some(left),
+    right : Option<ArenaRef<Node>>::Some(right)
   });
 }
 
@@ -84,21 +88,17 @@ fn main() -> i32 {
   println!("root {}, sum {}", a.get(root).value, sum(&a, root));
   a.clear();
   let first = a.alloc(Node {
-    value : 0, left : Option<ArenaRef<Node>>::None, right : Option<ArenaRef<Node>>::None
+    value : 0,
+    left : Option<ArenaRef<Node>>::None,
+    right : Option<ArenaRef<Node>>::None
   });
   println!("after clear {}, next index {}", a.len() - 1, first.index());
 
   let mut noisy = Arena<Noisy>::new();
-  let _one = noisy.alloc(Noisy {
-    id : 1
-  });
-  let _two = noisy.alloc(Noisy {
-    id : 2
-  });
+  let _one = noisy.alloc(Noisy { id : 1 });
+  let _two = noisy.alloc(Noisy { id : 2 });
   noisy.clear();
   println!("cleared {}", noisy.len());
-  let _three = noisy.alloc(Noisy {
-    id : 3
-  });
+  let _three = noisy.alloc(Noisy { id : 3 });
   return 0;
 }

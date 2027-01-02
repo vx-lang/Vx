@@ -21,6 +21,7 @@
 // fail/comptime_call_depth_limit.vx.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s -j 2 --action emit-mlir 2>&1 | FileCheck %s
 // CHECK-LABEL: func.func @main() -> i32
 
 fn noop() -> void {
@@ -35,11 +36,7 @@ fn pick() -> i64 {
 }
 
 fn countdown(n : i64) -> i64 {
-  return if n <= 0 {
-    0
-  } else {
-    countdown(n - 1) + 1
-  };
+  return if n <= 0 { 0 } else { countdown(n - 1) + 1 };
 }
 
 fn _guess() -> void {

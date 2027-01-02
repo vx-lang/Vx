@@ -14,7 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use crate::arch::{Level, LevelKind};
-use crate::hir::check::across_proof::Claim;
+use crate::hir::check::across_proof::{self, Claim};
 use crate::hir::check::{across_lanes, lanes};
 use crate::syntax::stmt::{ForLoopStmt, Statement};
 use crate::syntax::{ElementType, Expr, RelationalOp, Span};
@@ -32,10 +32,10 @@ struct Region {
     /// The names that the region declares. A `blocks` bound may not read them: the host
     /// computes it before the region starts.
     locals: HashSet<String>,
-    /// The `&` tensor parameters. Only an atomic operation can change one while the region runs,
-    /// and the race proof then makes every access to it atomic. So a plain read gets the same
-    /// value in every lane.
-    fixed: HashSet<String>,
+    /// The `&` tensor parameters, with their locals. Only an atomic operation can change one while
+    /// the region runs, and the race proof then makes every access to it atomic. So a plain read
+    /// gets the same value in every lane.
+    fixed: HashMap<String, crate::syntax::LocalId>,
     /// The position of the region, which names it.
     span: Span,
 }
@@ -101,11 +101,10 @@ struct Walk<'g, 'p> {
     lane_calls: Vec<LaneCall>,
     /// The `@` of each lane matmul in the code of a subgroup.
     lane_matmuls: HashSet<Span>,
-    /// The parameters of the function that are `&` tensors, not `&mut`.
-    read_only: HashSet<String>,
-    /// The parameters that are `Distinct` tensors or `DisjointRanges` tables, with the type of
-    /// their elements. A name that the body binds again is not here.
-    claims: HashMap<String, (Claim, ElementType)>,
+    /// The parameters of the function that are `&` tensors, not `&mut`, with their locals.
+    read_only: HashMap<String, crate::syntax::LocalId>,
+    /// The parameters that are `Distinct` tensors or `DisjointRanges` tables.
+    claims: across_proof::Claims,
     /// Whether a call to this function writes only the callee's own frame, which the checker
     /// froze before it checked any body. A call to such a function writes nothing a pass of the
     /// loop may race with.
@@ -158,19 +157,24 @@ impl crate::hir::TypeChecker<'_> {
         params: &[(crate::symbol::Symbol, crate::syntax::Type)],
         body: &mut Vec<Statement>,
     ) {
-        let read_only = params
-            .iter()
-            .filter(|(_, ty)| {
+        // Parameter `i` is local `i`.
+        let param_local = |i: usize, name: &crate::symbol::Symbol| {
+            let info = &self.locals[i];
+            assert!(
+                info.kind == crate::syntax::LocalKind::Param && info.name == *name,
+                "local {i} is not the parameter `{name}`"
+            );
+            crate::syntax::LocalId(i as u32)
+        };
+        let read_only = (params.iter().enumerate())
+            .filter(|(_, (_, ty))| {
                 matches!(ty, crate::syntax::Type::Borrow { inner, is_mut: false, .. }
                     if matches!(**inner, crate::syntax::Type::Tensor(..)))
             })
-            .map(|(name, _)| name.as_ref().to_string())
+            .map(|(i, (name, _))| (name.as_ref().to_string(), param_local(i, name)))
             .collect();
-        let bound = bound_names(body);
-        let claims = params
-            .iter()
-            .filter(|(name, _)| !bound.contains(name.as_ref()))
-            .filter_map(|(name, ty)| {
+        let claims = (params.iter().enumerate())
+            .filter_map(|(i, (name, ty))| {
                 let ty = match ty {
                     crate::syntax::Type::Borrow { inner, .. } => inner,
                     ty => ty,
@@ -181,9 +185,10 @@ impl crate::hir::TypeChecker<'_> {
                     _ => return None,
                 };
                 match &**t {
-                    crate::syntax::Type::Tensor(el, ..) => {
-                        Some((name.as_ref().to_string(), (claim, el.clone())))
-                    }
+                    crate::syntax::Type::Tensor(el, ..) => Some((
+                        name.as_ref().to_string(),
+                        (param_local(i, name), claim, el.clone()),
+                    )),
                     _ => None,
                 }
             })
@@ -249,63 +254,6 @@ impl crate::hir::TypeChecker<'_> {
             );
         }
     }
-}
-
-/// The names that a `let`, a loop, a closure or a `match` arm in `stmts` binds, at any depth.
-fn bound_names(stmts: &[Statement]) -> HashSet<String> {
-    fn pattern(p: &crate::syntax::expr::Pattern, out: &mut HashSet<String>) {
-        match p {
-            crate::syntax::expr::Pattern::Identifier(n, _) => {
-                out.insert(n.as_ref().to_string());
-            }
-            crate::syntax::expr::Pattern::EnumVariant {
-                payload: Some(ps), ..
-            } => {
-                ps.iter().for_each(|p| pattern(p, out));
-            }
-            _ => {}
-        }
-    }
-    // The names that the statements of one block bind, and the statements of its loops. It does
-    // not look into expressions: `visit_exprs` below reaches each nested block once.
-    fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
-        for s in stmts {
-            match s {
-                Statement::LetDecl(l) => {
-                    out.insert(l.name.as_ref().to_string());
-                }
-                Statement::ForLoop(f) => {
-                    out.insert(f.iter.to_string());
-                    statements(&f.body, out);
-                }
-                Statement::Loop(l) => statements(&l.body, out),
-                _ => {}
-            }
-        }
-    }
-    let mut out = HashSet::new();
-    statements(stmts, &mut out);
-    crate::syntax::visit_exprs(stmts, &mut |e| match e {
-        Expr::If(i) => {
-            statements(&i.then_block, &mut out);
-            if let Some(b) = &i.else_block {
-                statements(b, &mut out);
-            }
-        }
-        Expr::Match(m) => m.arms.iter().for_each(|a| {
-            pattern(&a.pattern, &mut out);
-            statements(&a.body, &mut out);
-        }),
-        Expr::UnsafeBlock(b) => statements(&b.stmts, &mut out),
-        Expr::ComptimeBlock(b) => statements(&b.stmts, &mut out),
-        Expr::SpawnOn(b) => statements(&b.stmts, &mut out),
-        Expr::TaskBlock(b) => statements(&b.stmts, &mut out),
-        Expr::Closure(c) => c.params.iter().for_each(|(n, _)| {
-            out.insert(n.as_ref().to_string());
-        }),
-        _ => {}
-    });
-    out
 }
 
 /// The integer that `e` is when it is a literal.
@@ -437,11 +385,13 @@ impl<'g, 'p> Walk<'g, 'p> {
             )
     }
 
-    /// Whether `name` is a tensor that no one writes while the region runs.
-    fn is_fixed(ctx: &Ctx, name: &str) -> bool {
-        ctx.region
-            .as_ref()
-            .is_some_and(|r| r.fixed.contains(name) && !r.locals.contains(name))
+    /// Whether `id` is a tensor that no one writes while the region runs.
+    fn is_fixed(ctx: &Ctx, id: &crate::syntax::expr::IdentifierExpr) -> bool {
+        ctx.region.as_ref().is_some_and(|r| {
+            r.fixed
+                .get(id.name.as_ref())
+                .is_some_and(|l| id.local == Some(*l))
+        })
     }
 
     fn is_uniform(ctx: &Ctx, name: &str) -> bool {
@@ -824,8 +774,29 @@ impl<'g, 'p> Walk<'g, 'p> {
             Expr::Match(m) => {
                 self.expr(&m.expr, ctx);
                 let inner = Self::inner(ctx);
+                // A name of a pattern is a name of the region. L8: it is uniform only when the
+                // value that the `match` reads is uniform, as for a `let`.
+                let uniform = Self::stretch_level(ctx)
+                    && across_lanes::not_uniform(&m.expr, &|n| Self::is_uniform(ctx, n), &|n| {
+                        Self::is_fixed(ctx, n)
+                    })
+                    .is_none();
                 for arm in &m.arms {
-                    self.stmts(&arm.body, &inner);
+                    let mut arm_ctx = inner.clone();
+                    let mut names = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
+                    for name in names {
+                        let name = name.to_string();
+                        if uniform {
+                            arm_ctx.uniform.insert(name.clone());
+                        } else {
+                            arm_ctx.uniform.remove(&name);
+                        }
+                        if let Some(r) = arm_ctx.region.as_mut() {
+                            r.locals.insert(name);
+                        }
+                    }
+                    self.stmts(&arm.body, &arm_ctx);
                 }
             }
             Expr::UnsafeBlock(b) => {

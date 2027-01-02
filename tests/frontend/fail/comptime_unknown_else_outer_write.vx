@@ -9,7 +9,7 @@
 
 // Both paths of an unknown predicate remain viable. This specifically covers a write in the
 // `else` branch, which must not be lost while merging the two outcomes.
-fn main(n : i32) -> i32 {
+fn run(n : i32) -> i32 {
   let mut outside : i32 = 0i32;
   // CHECK: Error[E3033]{{.*}}writes to 'outside'
   let value = comptime {
@@ -22,4 +22,9 @@ fn main(n : i32) -> i32 {
     1i32
   };
   return value;
+}
+
+// `run` gets the number of words on the command line, which the compiler cannot know.
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  return run(args.len());
 }

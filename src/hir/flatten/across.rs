@@ -58,8 +58,7 @@ pub(super) struct AcrossState {
     pub tail: Option<Tail>,
     /// The body of the loop of blocks whose passes end with an arrival, by its address.
     pub arrive_body: Option<usize>,
-    /// The row of a tile that the code of a subgroup alone writes. `None` when the body of the
-    /// subgroup loop binds the loop's index again.
+    /// The row of a tile that the code of a subgroup alone writes.
     pub subgroup_row: Option<SubgroupRow>,
     /// The subgroup loop gives each subgroup one pass at most, so its index is the number of the
     /// subgroup, the same in each such loop.
@@ -67,7 +66,7 @@ pub(super) struct AcrossState {
     /// In a lane loop from 0 over all the lanes of its level: the index `t` of the loop, and the
     /// level. Only lane `t` writes `tile[t]` in the code of a block, or element `t` of the row of
     /// the subgroup.
-    pub lane_element: Option<(Symbol, AcrossLevel)>,
+    pub lane_element: Option<(LocalId, AcrossLevel)>,
     /// With `lane_element`: the lanes of the lane loop, and whether the subgroup loop around it
     /// gives each subgroup one pass at most.
     pub lane_loop: Option<(u64, bool)>,
@@ -77,7 +76,7 @@ pub(super) struct AcrossState {
 #[derive(Clone)]
 pub(super) enum SubgroupRow {
     /// `tile[w]`, with `w` the index of the subgroup loop.
-    Index(Symbol),
+    Index(LocalId),
     /// The whole tile, when the subgroup loop has one subgroup.
     Whole,
 }
@@ -96,8 +95,8 @@ pub(super) struct Tail {
     pub counted: usize,
     /// The body of the outer loop of a group, which lowers only its inner loop, by its address.
     pub outer_body: Option<usize>,
-    /// The variable of the outer loop of a group, and its range.
-    pub group: Option<(crate::symbol::Symbol, crate::syntax::RangeExpr)>,
+    /// A use of the variable of the outer loop of a group, and its range.
+    pub group: Option<(crate::syntax::IdentifierExpr, crate::syntax::RangeExpr)>,
     /// The range of the loop whose passes count. The kernel computes the last count from it, so
     /// it reads no value of the host but the parameters.
     pub range: crate::syntax::RangeExpr,
@@ -499,12 +498,8 @@ impl Lowerer<'_> {
     fn arrive(&mut self) -> Lowered<()> {
         let tail = self.across.tail.clone().ok_or(crate::emitter_gap!())?;
         let group = match &tail.group {
-            Some((name, range)) => {
-                let id = crate::syntax::IdentifierExpr::new(
-                    name.clone(),
-                    crate::syntax::Span::default(),
-                );
-                let outer = self.lower_expr(&Expr::Identifier(id))?;
+            Some((index, range)) => {
+                let outer = self.lower_expr(&Expr::Identifier(index.clone()))?;
                 let start = self.lower_expr(&range.start)?;
                 self.difference_as_i32(outer, start)?
             }
@@ -717,7 +712,7 @@ impl Lowerer<'_> {
         let Some((lane, level)) = &self.across.lane_element else {
             return 0;
         };
-        if !matches!(&*ix.index, Expr::Identifier(id) if &id.name == lane) {
+        if !matches!(&*ix.index, Expr::Identifier(id) if id.local == Some(*lane)) {
             return 0;
         }
         match level {
@@ -755,7 +750,7 @@ impl Lowerer<'_> {
             (AcrossLevel::Subgroup, Some(SubgroupRow::Index(w))) if once => match e {
                 Expr::IndexAccess(r)
                     if tensor(&r.base)
-                        && matches!(&*r.index, Expr::Identifier(id) if &id.name == w) =>
+                        && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w)) =>
                 {
                     Some(LaneOwn::Subgroup)
                 }
@@ -763,7 +758,7 @@ impl Lowerer<'_> {
             },
             _ => None,
         };
-        match lane_own_access(ix, lane.as_ref(), own) {
+        match lane_own_access(ix, *lane, own) {
             Some(LaneOwn::Subgroup) => LANE_OWN_SUBGROUP | (lanes << LANE_OWN_LANES_SHIFT),
             Some(LaneOwn::Whole) => LANE_OWN_WHOLE | (lanes << LANE_OWN_LANES_SHIFT),
             None => 0,
@@ -784,7 +779,7 @@ impl Lowerer<'_> {
             (Some(SubgroupRow::Whole), Expr::Identifier(_)) => true,
             (Some(SubgroupRow::Index(w)), Expr::IndexAccess(r)) => {
                 matches!(&*r.base, Expr::Identifier(_))
-                    && matches!(&*r.index, Expr::Identifier(id) if &id.name == w)
+                    && matches!(&*r.index, Expr::Identifier(id) if id.local == Some(*w))
             }
             _ => false,
         };
@@ -888,16 +883,15 @@ impl Lowerer<'_> {
             &mut self.across.inner,
             inner_lane_loop(f).map(|g| g as *const crate::syntax::ForLoopStmt as usize),
         );
-        let index: Symbol = f.iter.as_str().into();
-        let rebound = binds_name(&f.body, &index);
+        let index = f.local.expect("a `for` variable has an ID");
         let subgroup_row = match kind {
             LevelKind::Subgroups => {
                 let row = if width == 1 {
-                    Some(SubgroupRow::Whole)
+                    SubgroupRow::Whole
                 } else {
-                    (!rebound).then(|| SubgroupRow::Index(index.clone()))
+                    SubgroupRow::Index(index)
                 };
-                Some(std::mem::replace(&mut self.across.subgroup_row, row))
+                Some(self.across.subgroup_row.replace(row))
             }
             _ => None,
         };
@@ -915,7 +909,7 @@ impl Lowerer<'_> {
             None => false,
         };
         let shared = f.across.as_ref().is_some_and(|a| a.share.is_some());
-        if kind == LevelKind::Lanes && inner == 1 && !rebound && from_zero && all_lanes && !shared {
+        if kind == LevelKind::Lanes && inner == 1 && from_zero && all_lanes && !shared {
             self.across.lane_element = root.map(|level| (index, level));
             self.across.lane_loop = Some((width, outer_once));
         }

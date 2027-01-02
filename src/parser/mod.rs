@@ -761,6 +761,33 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_link_bandwidth_must_be_positive() {
+        let parse = |rate: &str| {
+            let src = format!(
+                "Topology T {{ memory: Memory::GPU_HBM, \
+                 transfer Memory::CPU_DRAM -> Memory::GPU_HBM : {rate} }}"
+            );
+            let mut lexer = Lexer::new(&src);
+            let tokens = lexer.tokenize();
+            let mut parser = Parser::new(&tokens, &src);
+            parser
+                .parse_topology_decl()
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        };
+        for rate in ["0 GB/s", "0.0 GB/s", "0 B/cyc"] {
+            let error = parse(rate).unwrap_err();
+            assert!(
+                error.contains("transfer link bandwidth must be positive"),
+                "{rate}: {error}"
+            );
+        }
+        for rate in ["1 GB/s", "0.5 GB/s", "1 B/cyc"] {
+            assert_eq!(parse(rate), Ok(()));
+        }
+    }
+
+    #[test]
     fn test_parse_topology_decl_custom_memory_space() {
         // A declaration can name a novel (user-defined) memory space, not just a built-in.
         let input = "Topology AcmeMemTPU { memory: Memory::AcmeSRAM }";

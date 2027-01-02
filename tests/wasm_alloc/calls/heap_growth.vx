@@ -1,0 +1,9 @@
+import std::alloc;
+
+extern fn take_heap(n : i64, align : i64) -> *mut i8 {
+  return alloc(n, align);
+}
+
+extern fn take_grow(p : *mut i8, old_bytes : i64, new_bytes : i64, align : i64) -> *mut i8 {
+  return unsafe { grow(p, old_bytes, new_bytes, align) };
+}

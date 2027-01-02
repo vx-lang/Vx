@@ -87,7 +87,10 @@ fn print_all(label : *const i8, values : &Vec<i64>) -> void {
 
 fn new_counts(wait_for : i64) -> Counts {
   return Counts {
-    inside : AtomicI64::new(0), most : AtomicI64::new(0), ran : AtomicI64::new(0), wait_for : wait_for
+    inside : AtomicI64::new(0),
+    most : AtomicI64::new(0),
+    ran : AtomicI64::new(0),
+    wait_for : wait_for
   };
 }
 
@@ -96,7 +99,8 @@ fn main() -> i32 {
   for i in 0..12 {
     // Early jobs sleep longest, so later jobs end first.
     jobs.push(Job {
-      number : i64::from(i), sleep_ms : (13 - i) as u64
+      number : i64::from(i),
+      sleep_ms : (13 - i) as u64
     });
   }
   let counts = new_counts(3);

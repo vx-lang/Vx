@@ -1,0 +1,58 @@
+//===- a_body_frees_its_own_variable_that_hides_a_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function says `!frees(p)`, and frees memory of its own through a variable `p` that hides
+// the parameter: a `let p`, and a name `p` in a `match` arm. The memory of the parameter stays,
+// so the `!frees(p)` holds. The compiler used to take the new `p` for the parameter, and gave
+// E8012.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: done
+
+import core::option;
+import core::ptr;
+import std::alloc;
+
+fn fresh(o : Option<i64>) -> Option<*mut i8> {
+  match o {
+    Option<i64>::Some(n) => {
+      return Option<*mut i8>::Some(alloc(n, 8i64));
+    }
+    _ => {
+      return Option<*mut i8>::None;
+    }
+  }
+}
+
+fn in_a_let(p : *mut i8) -> i64
+ensures !frees(p)
+{
+  let p = alloc(8i64, 8i64);
+  unsafe { dealloc(p, 8i64) };
+  return 0i64;
+}
+
+fn in_a_match_arm(p : *mut i8) -> i64
+ensures !frees(p)
+{
+  match fresh(Option<i64>::Some(8i64)) {
+    Option<*mut i8>::Some(p) => {
+      unsafe { dealloc(p, 8i64) };
+    }
+    _ => {}
+  }
+  return 0i64;
+}
+
+fn main() -> i32 {
+  let q = alloc(8i64, 8i64);
+  let a = in_a_let(q);
+  let b = in_a_match_arm(q);
+  unsafe { dealloc(q, 8i64) };
+  println!("done");
+  return (a + b) as i32;
+}

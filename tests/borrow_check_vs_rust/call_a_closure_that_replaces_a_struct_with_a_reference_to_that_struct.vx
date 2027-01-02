@@ -11,14 +11,10 @@ struct Foo {
 }
 
 fn main() -> i32 {
-  let mut ptr = Foo {
-    items : Vec<i64>::new()
-  };
+  let mut ptr = Foo { items : Vec<i64>::new() };
   ptr.items.push(1i64);
   let test = | foo : &Foo | -> void {
-    ptr = Foo {
-      items : Vec<i64>::new()
-    };
+    ptr = Foo { items : Vec<i64>::new() };
     println!("{}", foo.items.len());
   };
   test(&ptr);

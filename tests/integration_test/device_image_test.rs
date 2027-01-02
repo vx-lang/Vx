@@ -464,13 +464,12 @@ fn two_apple_gpu_kernels_each_get_their_own_image() {
     two_kernels_each_get_their_own_image("fleet/m4-uma.vx", "kernel void ", "--emit-msl");
 }
 
-/// The payloads of `vx_npu_kernel_0` and `vx_npu_kernel_1` in `ir` each hold
-/// one kernel, found by the text `entry` that starts it: their own.
+/// The payloads of the two kernels in `ir` each hold one kernel, found by the
+/// text `entry` that starts it: their own.
 fn assert_each_payload_holds_only_its_kernel(ir: &str, entry: &str) {
-    for (kernel, other) in [
-        ("vx_npu_kernel_0", "vx_npu_kernel_1"),
-        ("vx_npu_kernel_1", "vx_npu_kernel_0"),
-    ] {
+    let names = kernel_names(ir);
+    assert_eq!(names.len(), 2, "{names:?}");
+    for (kernel, other) in [(&names[0], &names[1]), (&names[1], &names[0])] {
         let image = payload_image(ir, kernel);
         assert_eq!(
             image.matches(entry).count(),
@@ -486,6 +485,16 @@ fn assert_each_payload_holds_only_its_kernel(ir: &str, entry: &str) {
             "the payload of {kernel} also holds {other}:\n{image}"
         );
     }
+}
+
+/// The names of the kernels that have a dispatch payload in `ir`. The payload
+/// starts with the name. A file without `main` has a hash in its kernel names.
+fn kernel_names(ir: &str) -> Vec<String> {
+    ir.split("_str(\"")
+        .skip(1)
+        .filter(|rest| rest.starts_with("vx_npu_kernel_"))
+        .map(|rest| rest[..rest.find("\\00").expect("the name ends")].to_string())
+        .collect()
 }
 
 /// The device image in the dispatch payload of `kernel`: the text of its

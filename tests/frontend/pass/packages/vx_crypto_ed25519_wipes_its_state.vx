@@ -1,0 +1,115 @@
+// RUN: vxc --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir -o %t.ll
+// RUN: FileCheck %s --check-prefix=DROP_SEED < %t.ll
+// RUN: FileCheck %s --check-prefix=DROP_PREFIX < %t.ll
+// RUN: FileCheck %s --check-prefix=ABSORB < %t.ll
+// RUN: FileCheck %s --check-prefix=FINISH < %t.ll
+// RUN: FileCheck %s --check-prefix=SIGN_R < %t.ll
+// RUN: FileCheck %s --check-prefix=SIGN_S < %t.ll
+// RUN: FileCheck %s --check-prefix=SIGN_SIG < %t.ll
+// RUN: FileCheck %s --check-prefix=USE < %t.ll
+//
+// Sources: packages/vx_crypto/ed25519.vx.
+//
+// Ed25519 keeps the seed and nonce prefix in `Ed25519PrivateKey`, copies secret inputs and
+// digests through plain buffers around `vx_pqc::sha2::Sha512`, and holds `encoded_r_sec`,
+// `encoded_s_sec` and `sig_sec` in `sign_with_dom`. The checks read the LLVM IR with no `-O`
+// option, where each function stays whole. They check that `Ed25519PrivateKey::drop` wipes
+// `seed` and `prefix`, `sha512_absorb_secret` and `sha512_finish_secret` wipe their plain
+// buffers, `sign_with_dom` wipes `encoded_r_sec`, `encoded_s_sec` and `sig_sec`, and
+// `sign_once` drops `Ed25519PrivateKey`.
+//
+// DROP_SEED-LABEL: define hidden void @"Ed25519PrivateKey$drop"(
+// DROP_SEED-SAME: ptr noalias [[KEY:%[0-9]+]])
+// DROP_SEED-NOT: {{^define }}
+// DROP_SEED: [[SEED:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 0
+// DROP_SEED-NEXT: call void @"SecretBytes$wipe"(ptr [[SEED]])
+// DROP_SEED-NOT: {{^define }}
+// DROP_SEED: ret void
+//
+// DROP_PREFIX-LABEL: define hidden void @"Ed25519PrivateKey$drop"(
+// DROP_PREFIX-SAME: ptr noalias [[KEY:%[0-9]+]])
+// DROP_PREFIX-NOT: {{^define }}
+// DROP_PREFIX: [[PREFIX:%[0-9]+]] = getelementptr {{.*}}, ptr [[KEY]], i32 0, i32 3
+// DROP_PREFIX-NEXT: call void @"SecretBytes$wipe"(ptr [[PREFIX]])
+// DROP_PREFIX-NOT: {{^define }}
+// DROP_PREFIX: ret void
+//
+// ABSORB-LABEL: define internal void @sha512_absorb_secret(
+// ABSORB-NOT: {{^define }}
+// ABSORB: [[PLAIN_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$u8"(
+// ABSORB-NOT: {{^define }}
+// ABSORB: store { ptr, i32, i32 } [[PLAIN_VAL]], ptr [[PLAIN:%[0-9]+]], align 8
+// ABSORB-NOT: {{^define }}
+// ABSORB: call void @"ref$mut$Sha512$absorb"(
+// ABSORB-NOT: {{^define }}
+// ABSORB: call void @"Vec$u8$wipe$u8"(ptr [[PLAIN]])
+// ABSORB-NOT: {{^define }}
+// ABSORB: ret void
+//
+// FINISH-LABEL: define internal { { ptr, i32, i32 } } @sha512_finish_secret(
+// FINISH-NOT: {{^define }}
+// FINISH: [[DIGEST_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"ref$mut$Sha512$finish"(
+// FINISH-NOT: {{^define }}
+// FINISH: store { ptr, i32, i32 } [[DIGEST_VAL]], ptr [[PLAIN:%[0-9]+]], align 8
+// FINISH-NOT: {{^define }}
+// FINISH: call void @"Vec$u8$wipe$u8"(ptr [[PLAIN]])
+// FINISH-NOT: {{^define }}
+// FINISH: ret { { ptr, i32, i32 } }
+//
+// SIGN_R-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
+// SIGN_R-NOT: {{^define }}
+// SIGN_R: [[R_VAL:%[0-9]+]] = call { ptr, i32, i32 } @point_to_bytes(
+// SIGN_R-NOT: {{^define }}
+// SIGN_R: store { ptr, i32, i32 } [[R_VAL]], ptr [[R_SEC:%[0-9]+]], align 8
+// SIGN_R-NOT: {{^define }}
+// SIGN_R: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[R_SEC]])
+// SIGN_R-NOT: {{^define }}
+// SIGN_R: ret { ptr, i32, i32 }
+//
+// SIGN_S-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
+// SIGN_S-NOT: {{^define }}
+// SIGN_S: [[S_VAL:%[0-9]+]] = call { ptr, i32, i32 } @scalar_to_bytes(
+// SIGN_S-NOT: {{^define }}
+// SIGN_S: store { ptr, i32, i32 } [[S_VAL]], ptr [[S_SEC:%[0-9]+]], align 8
+// SIGN_S-NOT: {{^define }}
+// SIGN_S: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[S_SEC]])
+// SIGN_S-NOT: {{^define }}
+// SIGN_S: ret { ptr, i32, i32 }
+//
+// SIGN_SIG-LABEL: define internal { ptr, i32, i32 } @sign_with_dom(
+// SIGN_SIG-NOT: {{^define }}
+// SIGN_SIG: [[SIG_VAL:%[0-9]+]] = call { ptr, i32, i32 } @"Vec::with_capacity$Secret$u8"(i32 64)
+// SIGN_SIG-NOT: {{^define }}
+// SIGN_SIG: store { ptr, i32, i32 } [[SIG_VAL]], ptr [[SIG_SEC:%[0-9]+]], align 8
+// SIGN_SIG-NOT: {{^define }}
+// SIGN_SIG: call void @"Vec$Secret$u8$wipe$Secret$u8"(ptr [[SIG_SEC]])
+// SIGN_SIG-NOT: {{^define }}
+// SIGN_SIG: ret { ptr, i32, i32 }
+//
+// USE-LABEL: define {{.*}}@sign_once(
+// USE-NOT: {{^define }}
+// USE: call void @"Ed25519PrivateKey$drop"(
+// USE-NOT: {{^define }}
+// USE: ret { ptr, i32, i32 }
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::entropy;
+import std::root;
+import std::vec;
+import vx_crypto::ed25519;
+
+fn sign_once(seed : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Vec<u8> {
+  let key = Ed25519PrivateKey::from_seed(seed).unwrap();
+  return ed25519_sign(&key, msg);
+}
+
+fn main(root : Root) -> i32 {
+  let seed = SecretBytes::random(&root.entropy, ED25519_SEED_BYTES);
+  let msg = root.entropy.bytes(32);
+  let sig = sign_once(&seed.slice(0, seed.len()), &msg.slice(0, msg.len()));
+  println!("signed {} bytes", sig.len());
+  return 0;
+}

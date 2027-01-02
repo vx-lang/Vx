@@ -39,9 +39,7 @@ fn worker(jobs : WorkReceiver<Job>) -> void {
 
 fn ask(jobs : &Sender<Job>, n : i64) -> OneshotReceiver<i64> {
   let (reply, answer) = oneshot<i64>();
-  let _sent = jobs.send(Job {
-    n : n, reply : reply
-  });
+  let _sent = jobs.send(Job { n : n, reply : reply });
   return answer;
 }
 

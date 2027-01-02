@@ -41,9 +41,7 @@ fn take(x : Noisy) -> void {
 }
 
 fn never_called() -> void {
-  let a = Noisy {
-    n : 1
-  };
+  let a = Noisy { n : 1 };
   let _f = || -> void {
     take(a);
   };
@@ -51,9 +49,7 @@ fn never_called() -> void {
 }
 
 fn called_if(call : bool, n : i64) -> void {
-  let b = Noisy {
-    n : n
-  };
+  let b = Noisy { n : n };
   let f = || -> void {
     take(b);
   };
@@ -65,9 +61,7 @@ fn called_if(call : bool, n : i64) -> void {
 
 fn in_a_loop() -> void {
   for i in 4i64..6i64 {
-    let c = Noisy {
-      n : i
-    };
+    let c = Noisy { n : i };
     let _f = || -> void {
       take(c);
     };

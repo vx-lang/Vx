@@ -10,7 +10,8 @@
 // In `reads_twice`, nothing writes the parameter `x`. A read of `x` inside an `if` does not
 // change that, so both edges from the `param` node have `"may": false`. In `rebinds`, `x` holds
 // the first transfer or the second one, so both edges into the `return` node have
-// `"may": true`.
+// `"may": true`. In `passes_a_shared_ref`, `r` is a local `&` reference to `x`: passing `r`
+// to `count` and reading `r` in a `spawn` region both keep `"may": false` on `x`.
 //
 // RUN: vxc %s --action emit-mlir -o /dev/null --diagnostics-json 2>/dev/null | FileCheck %s
 // CHECK: "program_graph": [
@@ -34,6 +35,22 @@
 // CHECK-NEXT: {"from": 0, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true},
 // CHECK-NEXT: {"from": 1, "to": 2, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": true}
 // CHECK-NEXT: ],
+// CHECK: "function": "passes_a_shared_ref",
+// CHECK-NEXT: "nodes": [
+// CHECK-NEXT: {"id": 0, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 1, "kind": "call", "topology": "{{[^"]+}}", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "callee": "count"},
+// CHECK-NEXT: {"id": 2, "kind": "transfer", "space": "HBM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}},
+// CHECK-NEXT: {"id": 3, "kind": "spawn", "topology": "Device", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "spawn_region_index": {{[0-9]+}}, "route_indices": []},
+// CHECK-NEXT: {"id": 4, "kind": "transfer", "space": "CPU_DRAM", "line": {{[0-9]+}}, "column": {{[0-9]+}}, "route_index": {{[0-9]+}}}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "edges": [
+// CHECK-NEXT: {"from": 0, "to": 1, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 0, "to": 3, "buffer": "x", "space": "HBM", "buffer_bytes": 16, "may": false},
+// CHECK-NEXT: {"from": 2, "to": 4, "buffer": "out", "space": "HBM", "buffer_bytes": 16, "may": true},
+// CHECK-NEXT: {"from": 3, "to": 4, "buffer": "out", "space": "HBM", "buffer_bytes": 16, "may": false}
+// CHECK-NEXT: ],
+// CHECK-NEXT: "loops": [],
+// CHECK-NEXT: "edges_absent_reason": null
 
 Memory CPU_DRAM {}
 
@@ -48,7 +65,7 @@ Topology Device {
   transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
 }
 
-fn reads_twice(flag : bool, x : &Tensor<f32, [4], Memory::HBM>) -> void {
+fn reads_twice(flag: bool, x: &Tensor<f32, [4], Memory::HBM>) -> void {
   if flag {
     let _a = transfer(x, Memory::CPU_DRAM);
   }
@@ -56,7 +73,7 @@ fn reads_twice(flag : bool, x : &Tensor<f32, [4], Memory::HBM>) -> void {
   return;
 }
 
-fn rebinds(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
+fn rebinds(flag: bool) -> Tensor<f32, [4], Memory::HBM> {
   let mut x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
   if flag {
     x = transfer(Tensor<f32, [4]>::fill(2.0), Memory::HBM);
@@ -64,9 +81,28 @@ fn rebinds(flag : bool) -> Tensor<f32, [4], Memory::HBM> {
   return x;
 }
 
+fn count(_x: &Tensor<f32, [4], Memory::HBM>) -> i64 {
+  return 4;
+}
+
+fn passes_a_shared_ref() -> i32 {
+  let x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
+  let r = &x;
+  let _n = count(r);
+  let mut out = transfer(Tensor<f32, [4]>::fill(0.0), Memory::HBM);
+  spawn on(Topology::Device) {
+    for i in 0..4 {
+      out[i] = r[i] + 1.0;
+    }
+  }
+  let _back = transfer(out, Memory::CPU_DRAM);
+  return 0;
+}
+
 fn main() -> i32 {
   let x = transfer(Tensor<f32, [4]>::fill(1.0), Memory::HBM);
   reads_twice(true, &x);
   let _y = rebinds(false);
+  let _p = passes_a_shared_ref();
   return 0;
 }

@@ -25,9 +25,7 @@ impl Foo {
 }
 
 fn main() -> i32 {
-  let mut f = Foo {
-    n : 1i64
-  };
+  let mut f = Foo { n : 1i64 };
   println!("{}", f.baz());
   return 0;
 }

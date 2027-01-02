@@ -1184,11 +1184,19 @@ pub fn build_frozen_registry_with(
         .flat_map(|m| &m.traits)
         .map(|t| (t.name.clone(), t.visibility))
         .collect();
+    // A type's own method hides a trait's method of the same name, as in the checker.
+    let own_methods: std::collections::HashSet<_> = modules
+        .iter()
+        .flat_map(|m| &m.impls)
+        .filter(|imp| imp.trait_name.is_none())
+        .filter_map(|imp| Some((impl_receiver_gid(&imp.target_type, &registry)?, imp)))
+        .flat_map(|(recv, imp)| imp.methods.iter().map(move |m| (recv, m.name.clone())))
+        .collect();
     for module in modules {
         let module_hash = crate::hash::compute_module_hash(&module.module_path);
         for imp in &module.impls {
-            let Some(recv) = method_receiver_gid(&imp.target_type) else {
-                continue; // generic/tensor/unresolved receiver -- deferred
+            let Some(recv) = impl_receiver_gid(&imp.target_type, &registry) else {
+                continue; // generic/tensor/ambiguous receiver -- deferred
             };
             for m in &imp.methods {
                 let mangled = crate::syntax::types::mangle_method(
@@ -1204,6 +1212,9 @@ pub fn build_frozen_registry_with(
                     0,
                 );
                 let key = (recv, m.name.clone());
+                if imp.trait_name.is_some() && own_methods.contains(&key) {
+                    continue;
+                }
                 match registry.methods.get(&key) {
                     // Same method minted in >1 module with distinct GIDs is ambiguous -- drop it,
                     // mirroring the `fn_sigs` policy.
@@ -1384,6 +1395,20 @@ fn method_receiver_gid(ty: &crate::syntax::Type) -> Option<crate::gid::TypeId> {
         Type::Scalar(e) => Some(crate::hir::flatten::scalar_gid(e)),
         Type::Struct(_, Some(id)) | Type::Enum(_, Some(id)) => Some(*id),
         _ => None,
+    }
+}
+
+/// The receiver GID for an `impl` header. `import std::time;` does not give name resolution the
+/// type names of `std::time`, so in `extern impl WaitSource for Interval` the type has no GID yet.
+/// The type then gets the GID of the one declaration with its name.
+fn impl_receiver_gid(
+    target: &crate::syntax::Type,
+    registry: &crate::registry::ImmutableGlobalRegistry,
+) -> Option<crate::gid::TypeId> {
+    use crate::syntax::Type;
+    match target {
+        Type::Struct(name, None) | Type::Enum(name, None) => registry.resolve_unique_nominal(name),
+        _ => method_receiver_gid(target),
     }
 }
 
@@ -2536,6 +2561,42 @@ mod gid_stream_tests {
                 );
             }
         }
+    }
+
+    /// An `extern impl` in another module puts its methods in the method table, although the import
+    /// of the module gives name resolution no GID for the type. A type's own method wins over a
+    /// trait's method of the same name, in either order of the modules.
+    #[rstest::rstest]
+    fn registry_method_table_has_the_methods_of_an_extern_impl(
+        #[values(false, true)] reverse: bool,
+    ) {
+        let timer = parse_and_resolve(
+            "crate::timer",
+            "pub struct Timer { at: i64 }\n\
+             impl Timer { pub fn due(self: &Timer) -> i64 { return self.at; } }\n",
+        );
+        let select = parse_and_resolve(
+            "crate::select",
+            "import crate::timer;\n\
+             trait Source { fn is_ready(self: &Self) -> bool; fn due(self: &Self) -> i32; }\n\
+             extern impl Source for Timer {\n\
+               fn is_ready(self: &Timer) -> bool { return true; }\n\
+               fn due(self: &Timer) -> i32 { return 1; }\n\
+             }\n",
+        );
+        assert_eq!(method_receiver_gid(&select.impls[0].target_type), None);
+        let mut modules = vec![timer, select];
+        if reverse {
+            modules.reverse();
+        }
+        let reg = build_frozen_registry(&modules).expect("acyclic");
+        let timer_gid = reg.resolve_unique_nominal(&"Timer".into()).unwrap();
+        let returned = |method: &str| {
+            let sig = reg.resolve_method(timer_gid, &method.into());
+            sig.map(|sig| sig.ret_ty.to_string())
+        };
+        assert_eq!(returned("is_ready").as_deref(), Some("bool"));
+        assert_eq!(returned("due").as_deref(), Some("i64"));
     }
 
     /// The `ModuleInterface` query surface (#219) resolves types, layouts, free functions and methods

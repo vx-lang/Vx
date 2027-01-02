@@ -1118,6 +1118,12 @@ fn compile_to_object(
     opt_args.push("--indvars-predicate-loops=false".to_string());
 
     let mut passes = format!("default<O{}>", actual_opt_level);
+    // LLVM's full unroll leaves branches on `true` and `false`, and the GVN of the pipeline runs
+    // before later passes fold them. A loop that checks each index of a `Vec` then loads the
+    // length and the data pointer again after each store. A second GVN at the end removes them.
+    if actual_opt_level >= 2 {
+        passes.push_str(",function(gvn)");
+    }
 
     if let Some(enzyme_lib) = enzyme_plugin_for(&llvmir, std::env::var("ENZYME_LIB").ok())? {
         opt_args.push(format!("-load-pass-plugin={}", enzyme_lib));

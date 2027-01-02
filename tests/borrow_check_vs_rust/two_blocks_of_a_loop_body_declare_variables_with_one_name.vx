@@ -1,0 +1,31 @@
+// Two blocks of a loop body each declare a variable `t`. The first `t` copies `a`, which
+// borrows `x` after the first pass. The second `t` borrows `y`, and `c` gets it. So after the
+// loop `c` borrows only `y`, and `x.push` is correct.
+//
+// RUST: accepts
+// VX: accepts
+import std::vec;
+
+fn main() -> i32 {
+  let mut x = Vec<i64>::new();
+  x.push(1i64);
+  let mut y = Vec<i64>::new();
+  y.push(2i64);
+  let mut a = y.get_ref(0);
+  let mut b = y.get_ref(0);
+  let mut c = y.get_ref(0);
+  for i in 0i64..3i64 {
+    if i > 0i64 {
+      let t = a;
+      b = t;
+    }
+    if i > 1i64 {
+      let t = y.get_ref(0);
+      c = t;
+    }
+    a = x.get_ref(0);
+  }
+  x.push(5i64);
+  println!("{}", *c);
+  return 0;
+}

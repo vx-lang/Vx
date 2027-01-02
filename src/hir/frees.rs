@@ -45,6 +45,25 @@ pub struct FreeingUse {
 /// The parameters that a value comes from, as bits, and its type when the walk knows it.
 type Value = (u32, Option<Type>);
 
+/// A variable of the walk: its name, and its local when the body has IDs.
+type VarKey = (Symbol, Option<crate::syntax::LocalId>);
+
+fn key_of(id: &crate::syntax::IdentifierExpr) -> VarKey {
+    (id.name.clone(), id.local)
+}
+
+/// The variables that a `match` pattern binds.
+fn pattern_keys(pattern: &crate::syntax::Pattern, out: &mut Vec<VarKey>) {
+    match pattern {
+        crate::syntax::Pattern::Identifier(name, local) => out.push((name.clone(), *local)),
+        crate::syntax::Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => parts.iter().for_each(|p| pattern_keys(p, out)),
+        _ => {}
+    }
+}
+
 /// The functions of `core::ptr` that compute an address from their first argument.
 const MOVES: [&str; 6] = ["offset", "offset_mut", "add", "add_mut", "sub", "sub_mut"];
 /// The functions of `core::ptr` that compare pointers.
@@ -54,8 +73,12 @@ const COMPARES: [&str; 3] = ["eq", "is_null", "is_null_mut"];
 /// that the parameter reaches. `None` in the list for a parameter that the body frees nothing
 /// through, and for one whose type cannot free memory. `None` for a body that the walk cannot
 /// read. `callee` gives what the walk knows about each function that the body calls.
+///
+/// `params` holds the local of each parameter, or `None` for a function with no IDs. The checker
+/// gives them while it holds the locals of the function, because `f.locals` is empty then.
 pub fn freeing_uses(
     f: &Function,
+    params: &[Option<crate::syntax::LocalId>],
     decls: &Decls,
     callee: &dyn Fn(&str) -> Option<Callee>,
 ) -> Option<Vec<Option<FreeingUse>>> {
@@ -76,12 +99,13 @@ pub fn freeing_uses(
         walk.changed = false;
         walk.uses = vec![None; f.params.len()];
         for (i, (name, ty)) in f.params.iter().enumerate() {
+            let key = (name.clone(), params.get(i).copied().flatten());
             if !decls.can_free_through(ty, 0) {
                 // It is still a variable, which hides a function of the same name.
-                walk.assign(name, 0, Some(ty.clone()));
+                walk.assign(key, 0, Some(ty.clone()));
                 continue;
             }
-            walk.assign(name, 1 << i, Some(ty.clone()));
+            walk.assign(key, 1 << i, Some(ty.clone()));
             // The function owns a value that it gets by value. It drops it or moves it.
             if decls.has_drop(ty, 0) {
                 walk.uses[i] = Some(FreeingUse {
@@ -105,7 +129,8 @@ pub fn inferred_not_freed(
     decls: &Decls,
     callee: &dyn Fn(&str) -> Option<Callee>,
 ) -> u32 {
-    let Some(uses) = freeing_uses(f, decls, callee) else {
+    let params: Vec<_> = (0..f.params.len()).map(|i| f.param_local(i)).collect();
+    let Some(uses) = freeing_uses(f, &params, decls, callee) else {
         return 0;
     };
     f.params
@@ -178,8 +203,9 @@ fn through(ty: &Type) -> &Type {
 struct FreesWalk<'a> {
     decls: &'a Decls<'a>,
     callee: &'a dyn Fn(&str) -> Option<Callee>,
-    /// What each variable comes from. A name that two `let`s declare is one variable here.
-    vars: HashMap<Symbol, Value>,
+    /// What each variable comes from, by its name and its local. A variable with no local, in
+    /// a body with no IDs or one that the compiler wrote, stands for each variable of its name.
+    vars: HashMap<VarKey, Value>,
     uses: Vec<Option<FreeingUse>>,
     /// The place of the statement that the walk is in, for an expression with no place.
     at: Span,
@@ -187,15 +213,42 @@ struct FreesWalk<'a> {
 }
 
 impl FreesWalk<'_> {
-    fn var(&self, name: &str) -> Value {
-        self.vars.get(name).cloned().unwrap_or((0, None))
+    /// What the variable `key` comes from: each variable that it may be, joined.
+    fn var(&self, key: &VarKey) -> Value {
+        let may_be = |(name, local): &VarKey| {
+            *name == key.0 && (key.1.is_none() || local.is_none() || *local == key.1)
+        };
+        let mut found = (self.vars.iter())
+            .filter(|(k, _)| may_be(k))
+            .map(|(_, v)| v);
+        let Some(first) = found.next() else {
+            return (0, None);
+        };
+        found.fold(first.clone(), |(bits, ty), (b, t)| {
+            (bits | b, if ty == *t { ty } else { None })
+        })
     }
 
-    /// `name` gets a value that comes from the parameters in `bits`. A variable comes from what
-    /// each of its values comes from. It has a type only while each value has that type.
-    fn assign(&mut self, name: &Symbol, bits: u32, ty: Option<Type>) {
-        let Some(entry) = self.vars.get_mut(name) else {
-            self.vars.insert(name.clone(), (bits, ty));
+    /// `key` gets a value that comes from the parameters in `bits`. A write with no local may be
+    /// to each variable of its name, so each of them gets the value.
+    fn assign(&mut self, key: VarKey, bits: u32, ty: Option<Type>) {
+        if key.1.is_none() {
+            let of_the_name: Vec<VarKey> = (self.vars.keys())
+                .filter(|(name, local)| *name == key.0 && local.is_some())
+                .cloned()
+                .collect();
+            for other in of_the_name {
+                self.assign_one(other, bits, ty.clone());
+            }
+        }
+        self.assign_one(key, bits, ty);
+    }
+
+    /// A variable comes from what each of its values comes from. It has a type only while each
+    /// value has that type.
+    fn assign_one(&mut self, key: VarKey, bits: u32, ty: Option<Type>) {
+        let Some(entry) = self.vars.get_mut(&key) else {
+            self.vars.insert(key, (bits, ty));
             self.changed |= bits != 0;
             return;
         };
@@ -231,7 +284,7 @@ impl FreesWalk<'_> {
         let mut first = None;
         crate::syntax::visit_expr(e, &mut |x| {
             if let Expr::Identifier(id) = x {
-                let from = self.var(&id.name).0;
+                let from = self.var(&key_of(id)).0;
                 if from != 0 {
                     bits |= from;
                     first.get_or_insert_with(|| id.name.to_string());
@@ -268,7 +321,7 @@ impl FreesWalk<'_> {
         match s {
             Statement::LetDecl(l) => {
                 let (bits, ty) = self.value(&l.expr);
-                self.assign(&l.name, bits, l.ty_ann.clone().or(ty));
+                self.assign((l.name.clone(), l.local), bits, l.ty_ann.clone().or(ty));
             }
             Statement::Return(r) => {
                 if let Some(e) = &r.expr {
@@ -308,7 +361,7 @@ impl FreesWalk<'_> {
                 self.block(&l.body);
             }
             Statement::Drop(d) if !d.ends_lifetime => {
-                let (bits, _) = self.var(&d.name);
+                let (bits, _) = self.var(&(d.name.clone(), d.local));
                 self.stop(bits, d.span, || format!("it drops `{}`", d.name));
             }
             Statement::Drop(_)
@@ -324,7 +377,7 @@ impl FreesWalk<'_> {
     fn store(&mut self, lhs: &Expr, rhs: &Expr) {
         let (bits, ty) = self.value(rhs);
         if let Expr::Identifier(id) = lhs {
-            self.assign(&id.name, bits, ty);
+            self.assign(key_of(id), bits, ty);
             return;
         }
         let (to, to_ty) = self.place(lhs);
@@ -358,7 +411,7 @@ impl FreesWalk<'_> {
     /// what the pointer comes from.
     fn place(&mut self, e: &Expr) -> Value {
         match e {
-            Expr::Identifier(id) => self.var(&id.name),
+            Expr::Identifier(id) => self.var(&key_of(id)),
             Expr::Dereference(d) => {
                 let (bits, ty) = self.place(&d.expr);
                 (bits, ty.as_ref().and_then(pointee))
@@ -421,7 +474,7 @@ impl FreesWalk<'_> {
     /// The value of `e`, and the uses in it that can free memory.
     fn value(&mut self, e: &Expr) -> Value {
         match e {
-            Expr::Identifier(id) => self.var(&id.name),
+            Expr::Identifier(id) => self.var(&key_of(id)),
             Expr::Dereference(_) | Expr::IndexAccess(_) | Expr::MemberAccess(_) => self.read(e),
             Expr::Borrow(b) => {
                 let (bits, ty) = self.place(&b.expr);
@@ -538,9 +591,9 @@ impl FreesWalk<'_> {
                 let mut out: Option<Value> = None;
                 for arm in &m.arms {
                     let mut names = Vec::new();
-                    crate::hir::check::control::pattern_names(&arm.pattern, &mut names);
-                    for name in &names {
-                        self.assign(name, bits, None);
+                    pattern_keys(&arm.pattern, &mut names);
+                    for key in names {
+                        self.assign(key, bits, None);
                     }
                     let v = self.block(&arm.body);
                     out = Some(match out {
@@ -629,8 +682,9 @@ impl FreesWalk<'_> {
         let args: Vec<Value> = fc.args.iter().map(|a| self.value(a)).collect();
         let given = args.iter().fold(0, |bits, (b, _)| bits | b);
         let name = fc.name.as_ref();
-        // A variable of the same name, such as a closure, hides the function.
-        let hidden = self.vars.contains_key(name);
+        // A variable of the same name, such as a closure, hides the function. A call holds no
+        // local.
+        let hidden = self.vars.keys().any(|(n, _)| n.as_ref() == name);
         let plain = plain_name(name);
         if !hidden && MOVES.contains(&plain) {
             return args.into_iter().next().unwrap_or((0, None));

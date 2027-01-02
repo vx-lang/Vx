@@ -61,7 +61,7 @@ cd "$DEST"
 # shell that has sourced it looks for the crates.io token there and finds none -- "no token found,
 # please run `cargo login`" while ~/.cargo/credentials.toml holds a perfectly good one. These
 # stubs have no LLVM dependency, so they want the ordinary cargo home.
-cargo() { env -u CARGO_HOME command cargo "$@"; }
+cargo() { env -u CARGO_HOME cargo "$@"; }
 
 if [ "$MODE" = "--publish" ]; then
     echo "==> Publishing $CRATE $VERSION to crates.io. This cannot be undone."

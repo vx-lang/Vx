@@ -34,13 +34,17 @@ impl Copy for Node {}
 fn tree(a : &RefArena<Node>, depth : i32) -> &Node {
   if depth == 1 {
     return a.alloc(Node {
-      value : 1, left : Option<&Node>::None(), right : Option<&Node>::None()
+      value : 1,
+      left : Option<&Node>::None(),
+      right : Option<&Node>::None()
     });
   }
   let l = tree(a, depth - 1);
   let r = tree(a, depth - 1);
   return a.alloc(Node {
-    value : i64::from(depth), left : Option<&Node>::Some(l), right : Option<&Node>::Some(r)
+    value : i64::from(depth),
+    left : Option<&Node>::Some(l),
+    right : Option<&Node>::Some(r)
   });
 }
 
@@ -76,12 +80,16 @@ fn main() -> i32 {
 
   let b = RefArena<Node>::new();
   let first = b.alloc(Node {
-    value : 7, left : Option<&Node>::None(), right : Option<&Node>::None()
+    value : 7,
+    left : Option<&Node>::None(),
+    right : Option<&Node>::None()
   });
   let mut last = first;
   for i in 0..100000 {
     last = b.alloc(Node {
-      value : i64::from(i), left : Option<&Node>::None(), right : Option<&Node>::None()
+      value : i64::from(i),
+      left : Option<&Node>::None(),
+      right : Option<&Node>::None()
     });
   }
   println!("first {}, last {}", first.value, last.value);

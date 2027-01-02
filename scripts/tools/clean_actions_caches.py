@@ -8,6 +8,8 @@ use an entry of a branch, such as main, so this script keeps those. It deletes:
 - an entry of an open pull request when the same pull request has a newer entry, and the two
   keys differ only in the content hash at their end. A run restores an exact key, or else the
   newest entry with a matching prefix, so no run restores the older entry.
+- an entry of a release tag that no run used for 2 days. Only a run of the same tag can restore
+  it, such as a re-run of a failed release job.
 
 Without --delete, it only prints what it would delete. It needs `gh`, logged in, or GH_TOKEN
 and GH_REPO in CI.
@@ -22,10 +24,14 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 # A key that ends in a content hash, such as `vxlc-lean-<sha256 of the files>`.
 KEY_WITH_HASH = re.compile(r"^(?P<stem>.+)-[0-9a-f]{16,}$")
 PULL_REQUEST_REF = re.compile(r"^refs/pull/(?P<number>\d+)/")
+# GitHub lists the entries of a tag run as `refs/heads/refs/tags/<tag>`.
+TAG_REF = re.compile(r"^(refs/heads/)?refs/tags/")
+TAG_DAYS = 2
 
 
 def gh(*args: str) -> str:
@@ -47,15 +53,24 @@ def is_open(number: int) -> bool:
     return json.loads(gh("api", f"repos/{{owner}}/{{repo}}/pulls/{number}"))["state"] == "open"
 
 
-def entries_to_delete(entries: list[dict]) -> list[tuple[dict, str]]:
+def last_used(entry: dict) -> datetime:
+    # Such as 2026-12-31T17:33:17.283198Z. The seconds are enough.
+    return datetime.strptime(entry["last_accessed_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+
+
+def entries_to_delete(entries: list[dict], now: datetime) -> list[tuple[dict, str]]:
     """Return each entry that no run can use, with the reason."""
     by_pull_request: dict[int, list[dict]] = {}
+    found = []
     for entry in entries:
         ref = PULL_REQUEST_REF.match(entry["ref"])
         if ref:
             by_pull_request.setdefault(int(ref["number"]), []).append(entry)
+        elif TAG_REF.match(entry["ref"]) and now - last_used(entry) > timedelta(days=TAG_DAYS):
+            found.append((entry, f"no run used it for {TAG_DAYS} days"))
 
-    found = []
     for number, own in sorted(by_pull_request.items()):
         if not is_open(number):
             found += [(entry, f"#{number} is closed") for entry in own]
@@ -82,7 +97,7 @@ def main() -> int:
     args = parser.parse_args()
 
     entries = list_entries()
-    found = entries_to_delete(entries)
+    found = entries_to_delete(entries, datetime.now(timezone.utc))
     print(f"{len(entries)} entries, {gigabytes(entries)}.")
     for entry, reason in found:
         size = entry["size_in_bytes"] // 2**20

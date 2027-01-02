@@ -1,0 +1,538 @@
+//===- base64_refuses_bad_text_with_the_exact_error.vx ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Checks that std::base64 rejects bad bytes, wrong lengths, bad padding, and
+// non-zero pad bits with the exact Base64Error in all four forms on both the
+// public and secret decoders, and checks encoded_len at boundaries.
+// Sources: RFC 4648 sections 3, 4 and 5.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: bad byte positions and sweeps: passed
+// CHECK: other alphabet chars: passed
+// CHECK: wrong lengths: passed
+// CHECK: invalid padding: passed
+// CHECK: non-zero pad bits: passed
+// CHECK: secret wrong lengths: passed
+// CHECK: encoded_len boundaries: passed
+
+import core::ct;
+import core::result;
+import core::slice;
+import std::base64;
+import std::ct_bytes;
+import std::root;
+import std::string;
+import std::vec;
+
+// Error tags: 0 = InvalidByte(idx), 1 = InvalidLength, 2 = InvalidPadding,
+// 3 = NonZeroPadBits, 4 = Invalid.
+fn expect_pub_err(codec : Base64, text : &Vec<u8>, kind : i32, idx : i32) -> void {
+  let sl = text.slice(0, text.len());
+  match codec.decode(&sl) {
+    Result<Vec<u8>, Base64Error>::Ok(_) => {
+      panic("expected decode error, got Ok");
+    }
+    Result<Vec<u8>, Base64Error>::Err(e) => {
+      match e {
+        Base64Error::InvalidByte(at) => {
+          assert(kind == 0 && at == idx, "unexpected InvalidByte index or error kind");
+        }
+        Base64Error::InvalidLength => {
+          assert(kind == 1, "unexpected InvalidLength");
+        }
+        Base64Error::InvalidPadding => {
+          assert(kind == 2, "unexpected InvalidPadding");
+        }
+        Base64Error::NonZeroPadBits => {
+          assert(kind == 3, "unexpected NonZeroPadBits");
+        }
+        Base64Error::Invalid => {
+          panic("public decode returned secret Invalid");
+        }
+      }
+    }
+  }
+}
+
+fn expect_secret_err(codec : Base64, text : &Vec<u8>, expected_len : i32, want_invalid_len : bool) -> void {
+  let mut sec = Vec<Secret<u8>>::with_capacity(text.len());
+  for i in 0..text.len() {
+    sec.push(secret(text[i]));
+  }
+  let sl = sec.slice(0, sec.len());
+  match codec.decode_secret(&sl, expected_len) {
+    Result<SecretBytes, Base64Error>::Ok(_) => {
+      panic("expected decode_secret error, got Ok");
+    }
+    Result<SecretBytes, Base64Error>::Err(e) => {
+      match e {
+        Base64Error::InvalidLength => {
+          assert(want_invalid_len, "decode_secret gave InvalidLength instead of Invalid");
+        }
+        Base64Error::Invalid => {
+          assert(!want_invalid_len, "decode_secret gave Invalid instead of InvalidLength");
+        }
+        _ => {
+          panic("decode_secret returned a public-only error variant");
+        }
+      }
+    }
+  }
+}
+
+fn expect_secret_rejects_any_len(codec : Base64, text : &Vec<u8>, padded : bool) -> void {
+  let n = text.len();
+  if padded {
+    if n % 4 != 0 {
+      expect_secret_err(codec, text, (n / 4) * 3, true);
+    } else if n > 0 {
+      let base = (n / 4) * 3;
+      expect_secret_err(codec, text, base - 2, false);
+      expect_secret_err(codec, text, base - 1, false);
+      expect_secret_err(codec, text, base, false);
+    }
+  } else {
+    if n % 4 == 1 {
+      expect_secret_err(codec, text, (n / 4) * 3, true);
+    } else if n > 0 {
+      let mut out_len = (n / 4) * 3;
+      if n % 4 == 2 {
+        out_len = out_len + 1;
+      } else if n % 4 == 3 {
+        out_len = out_len + 2;
+      }
+      expect_secret_err(codec, text, out_len, false);
+    }
+  }
+}
+
+fn expect_both_err(codec : Base64, padded : bool, text : &Vec<u8>, kind : i32, idx : i32) -> void {
+  expect_pub_err(codec, text, kind, idx);
+  expect_secret_rejects_any_len(codec, text, padded);
+}
+
+fn make_aaa(n : i32, zero : i32) -> Vec<u8> {
+  let mut v = Vec<u8>::with_capacity(n);
+  for _i in 0..n {
+    v.push((65 + zero) as u8);
+  }
+  return v;
+}
+
+fn is_valid_char(b : u8, url : bool) -> bool {
+  if b >= 65u8 && b <= 90u8 {
+    return true;
+  }
+  if b >= 97u8 && b <= 122u8 {
+    return true;
+  }
+  if b >= 48u8 && b <= 57u8 {
+    return true;
+  }
+  if url {
+    return b == 45u8 || b == 95u8;
+  }
+  return b == 43u8 || b == 47u8;
+}
+
+fn check_bad_positions(codec : Base64, url : bool, padded : bool, z : i32) -> void {
+  // First, middle, and last group of 12 bytes, at all 4 positions of each group.
+  let mut bads = Vec<u8>::new();
+  bads.push(0u8);
+  bads.push(10u8);
+  bads.push(13u8);
+  bads.push(32u8);
+  bads.push(127u8);
+  bads.push(128u8);
+  bads.push(255u8);
+  for bi in 0..bads.len() {
+    let bad = bads[bi];
+    for pos in 0..12 {
+      let mut buf = make_aaa(12, z);
+      buf.set(pos, bad);
+      expect_both_err(codec, padded, &buf, 0, pos);
+    }
+  }
+
+  // Sweep every byte 0..=255 in full group (pos 1 of 8) and last group (pos 6 of 8).
+  for bv in 0..256 {
+    let b = (bv + z) as u8;
+    let mut g0 = make_aaa(8, z);
+    g0.set(1, b);
+    let mut g1 = make_aaa(8, z);
+    g1.set(6, b);
+    if is_valid_char(b, url) {
+      let s0 = g0.slice(0, g0.len());
+      assert(codec.decode(&s0).is_ok(), "valid alphabet byte rejected in first group");
+      let s1 = g1.slice(0, g1.len());
+      assert(codec.decode(&s1).is_ok(), "valid alphabet byte rejected in last group");
+      let mut sec0 = Vec<Secret<u8>>::with_capacity(8);
+      let mut sec1 = Vec<Secret<u8>>::with_capacity(8);
+      for k in 0..8 {
+        sec0.push(secret(g0[k]));
+        sec1.push(secret(g1[k]));
+      }
+      let sec0_sl = sec0.slice(0, sec0.len());
+      let sec1_sl = sec1.slice(0, sec1.len());
+      assert(codec.decode_secret(&sec0_sl, 6).is_ok(), "decode_secret rejected valid byte in first group");
+      assert(codec.decode_secret(&sec1_sl, 6).is_ok(), "decode_secret rejected valid byte in last group");
+    } else if b == 61u8 {
+      expect_both_err(codec, padded, &g0, 2, 1);
+      expect_both_err(codec, padded, &g1, 2, 6);
+    } else {
+      expect_both_err(codec, padded, &g0, 0, 1);
+      expect_both_err(codec, padded, &g1, 0, 6);
+    }
+  }
+
+  // A bad byte and an '=' side by side: the one further left gives the error, in the first two
+  // places of the last group too.
+  let bad_then_pad = String::from_literal("!=AA").to_bytes();
+  expect_both_err(codec, padded, &bad_then_pad, 0, 0);
+  let pad_then_bad = String::from_literal("=!AA").to_bytes();
+  expect_both_err(codec, padded, &pad_then_bad, 2, 0);
+
+  // Unpadded 2-byte and 3-byte tails with bad bytes at each position.
+  if !padded {
+    let tail_bad_then_pad = String::from_literal("AAAA!=").to_bytes();
+    expect_both_err(codec, padded, &tail_bad_then_pad, 0, 4);
+    let tail_pad_then_bad = String::from_literal("AAAA=!").to_bytes();
+    expect_both_err(codec, padded, &tail_pad_then_bad, 2, 0);
+    for pos in 0..2 {
+      let mut t2 = make_aaa(6, z);
+      t2.set(4 + pos, 32u8);
+      expect_both_err(codec, padded, &t2, 0, 4 + pos);
+    }
+    for pos in 0..3 {
+      let mut t3 = make_aaa(7, z);
+      t3.set(4 + pos, 127u8);
+      expect_both_err(codec, padded, &t3, 0, 4 + pos);
+    }
+  } else {
+    // Padded tail with valid '=' at pos 3 and bad byte at pos 0, 1, 2.
+    let mut p0 = String::from_literal("!AA=").to_bytes();
+    p0.set(0, (33 + z) as u8);
+    expect_both_err(codec, padded, &p0, 0, 0);
+    let p1 = String::from_literal("A!A=").to_bytes();
+    expect_both_err(codec, padded, &p1, 0, 1);
+    let p2 = String::from_literal("AA!=").to_bytes();
+    expect_both_err(codec, padded, &p2, 0, 2);
+    let p3 = String::from_literal("AAA!").to_bytes();
+    expect_both_err(codec, padded, &p3, 0, 3);
+    // Adjacent bytes to '=' (60 '<' and 62 '>') in every padding slot.
+    let pad_lt2 = String::from_literal("QQ<=").to_bytes();
+    expect_both_err(codec, padded, &pad_lt2, 0, 2);
+    let pad_gt2 = String::from_literal("QQ>=").to_bytes();
+    expect_both_err(codec, padded, &pad_gt2, 0, 2);
+    let pad_lt3 = String::from_literal("QQ=<").to_bytes();
+    expect_both_err(codec, padded, &pad_lt3, 2, 0);
+    let pad_gt3 = String::from_literal("QQ=>").to_bytes();
+    expect_both_err(codec, padded, &pad_gt3, 2, 0);
+    let pad2_lt3 = String::from_literal("Zm8<").to_bytes();
+    expect_both_err(codec, padded, &pad2_lt3, 0, 3);
+    let pad2_gt3 = String::from_literal("Zm8>").to_bytes();
+    expect_both_err(codec, padded, &pad2_gt3, 0, 3);
+    // Left-to-right priority: earlier bad byte beats later bad byte or misplaced '='.
+    let lr1 = String::from_literal("A!AA!AAA").to_bytes();
+    expect_both_err(codec, padded, &lr1, 0, 1);
+    let lr2 = String::from_literal("A!=!").to_bytes();
+    expect_both_err(codec, padded, &lr2, 0, 1);
+    let lr3 = String::from_literal("AA==!AAA").to_bytes();
+    expect_both_err(codec, padded, &lr3, 2, 2);
+  }
+}
+
+fn check_other_alphabet(codec : Base64, url : bool, padded : bool, z : i32) -> void {
+  let foreign0 = if url { 43u8 } else { 45u8 };
+  let foreign1 = if url { 47u8 } else { 95u8 };
+  for pos in 0..8 {
+    let mut v0 = make_aaa(8, z);
+    v0.set(pos, foreign0);
+    expect_both_err(codec, padded, &v0, 0, pos);
+    let mut v1 = make_aaa(8, z);
+    v1.set(pos, foreign1);
+    expect_both_err(codec, padded, &v1, 0, pos);
+  }
+  let mut s = String::from_literal("AAAA");
+  s.push_ascii(foreign0);
+  s.push_ascii(65u8);
+  s.push_ascii(65u8);
+  s.push_ascii(65u8);
+  match codec.decode_string(&s) {
+    Result<Vec<u8>, Base64Error>::Err(e) => {
+      match e {
+        Base64Error::InvalidByte(at) => {
+          assert(at == 4, "decode_string foreign alphabet index mismatch");
+        }
+        _ => {
+          panic("decode_string foreign alphabet wrong error");
+        }
+      }
+    }
+    Result<Vec<u8>, Base64Error>::Ok(_) => {
+      panic("decode_string accepted foreign alphabet");
+    }
+  }
+}
+
+fn check_wrong_lengths(codec : Base64, padded : bool, z : i32) -> void {
+  // Include invalid bytes inside wrong-length strings to prove length is checked first.
+  if padded {
+    let mut lens = Vec<i32>::new();
+    lens.push(1);
+    lens.push(2);
+    lens.push(3);
+    lens.push(5);
+    lens.push(6);
+    lens.push(7);
+    lens.push(9);
+    for i in 0..lens.len() {
+      let mut v = make_aaa(lens[i], z);
+      v.set(0, 33u8);
+      expect_both_err(codec, padded, &v, 1, 0);
+    }
+    // Missing or extra '=' changes the length from a multiple of 4.
+    let miss1 = String::from_literal("QQ=").to_bytes();
+    expect_both_err(codec, padded, &miss1, 1, 0);
+    let miss2 = String::from_literal("Zm8").to_bytes();
+    expect_both_err(codec, padded, &miss2, 1, 0);
+    let extra1 = String::from_literal("QQ===").to_bytes();
+    expect_both_err(codec, padded, &extra1, 1, 0);
+    let extra2 = String::from_literal("Zm8==").to_bytes();
+    expect_both_err(codec, padded, &extra2, 1, 0);
+  } else {
+    let mut lens = Vec<i32>::new();
+    lens.push(1);
+    lens.push(5);
+    lens.push(9);
+    lens.push(13);
+    for i in 0..lens.len() {
+      let mut v = make_aaa(lens[i], z);
+      v.set(0, 33u8);
+      expect_both_err(codec, padded, &v, 1, 0);
+    }
+  }
+}
+
+fn check_invalid_padding(codec : Base64, padded : bool, z : i32) -> void {
+  let mut cases = Vec<String>::new();
+  cases.push(String::from_literal("===="));
+  cases.push(String::from_literal("A==="));
+  cases.push(String::from_literal("AA=A"));
+  cases.push(String::from_literal("AA=!"));
+  cases.push(String::from_literal("A=AA"));
+  cases.push(String::from_literal("=AAA"));
+  cases.push(String::from_literal("AA==AAAA"));
+  cases.push(String::from_literal("AAA=AAAA"));
+  cases.push(String::from_literal("AAAA===="));
+  cases.push(String::from_literal("AAAAA==="));
+  cases.push(String::from_literal("AAAAAA=A"));
+  // An '=' out of place is found before the pad bits of the group.
+  cases.push(String::from_literal("QR=A"));
+  cases.push(String::from_literal("=!AAAAAA"));
+  if !padded {
+    cases.push(String::from_literal("QQ=="));
+    cases.push(String::from_literal("Zm8="));
+    cases.push(String::from_literal("Q="));
+    cases.push(String::from_literal("=Q"));
+    cases.push(String::from_literal("QQ="));
+    cases.push(String::from_literal("Q=Q"));
+    cases.push(String::from_literal("=QQ"));
+  }
+  for i in 0..cases.len() {
+    let mut b = cases.get_ref(i).to_bytes();
+    if z != 0 {
+      b.push(0u8);
+    }
+    expect_both_err(codec, padded, &b, 2, 0);
+  }
+}
+
+fn check_nonzero_pad_bits(codec : Base64, url : bool, padded : bool, z : i32) -> void {
+  // Confirm canonical 1-byte ("QQ") and 2-byte ("Zm8") decode cleanly.
+  let canon1 = if padded { String::from_literal("QQ==") } else { String::from_literal("QQ") };
+  let c1_bytes = canon1.to_bytes();
+  let c1_sl = c1_bytes.slice(0, c1_bytes.len());
+  match codec.decode(&c1_sl) {
+    Result<Vec<u8>, Base64Error>::Ok(v) => {
+      assert(v.len() == 1 && v[0] == (65 + z) as u8, "canonical QQ decode mismatch");
+    }
+    Result<Vec<u8>, Base64Error>::Err(_) => {
+      panic("canonical QQ rejected");
+    }
+  }
+
+  let canon2 = if padded { String::from_literal("Zm8=") } else { String::from_literal("Zm8") };
+  let c2_bytes = canon2.to_bytes();
+  let c2_sl = c2_bytes.slice(0, c2_bytes.len());
+  match codec.decode(&c2_sl) {
+    Result<Vec<u8>, Base64Error>::Ok(v) => {
+      assert(v.len() == 2 && v[0] == 102u8 && v[1] == 111u8, "canonical Zm8 decode mismatch");
+    }
+    Result<Vec<u8>, Base64Error>::Err(_) => {
+      panic("canonical Zm8 rejected");
+    }
+  }
+
+  // Non-zero pad bits after 1 byte: test each of the 4 low bits (1, 2, 4, 8, 15).
+  let mut bad1 = Vec<String>::new();
+  if padded {
+    bad1.push(String::from_literal("QR=="));
+    bad1.push(String::from_literal("QS=="));
+    bad1.push(String::from_literal("QU=="));
+    bad1.push(String::from_literal("QY=="));
+    bad1.push(String::from_literal("Qf=="));
+    bad1.push(String::from_literal("AAAAQR=="));
+  } else {
+    bad1.push(String::from_literal("QR"));
+    bad1.push(String::from_literal("QS"));
+    bad1.push(String::from_literal("QU"));
+    bad1.push(String::from_literal("QY"));
+    bad1.push(String::from_literal("Qf"));
+    bad1.push(String::from_literal("AAAAQR"));
+  }
+  for i in 0..bad1.len() {
+    let b = bad1.get_ref(i).to_bytes();
+    expect_both_err(codec, padded, &b, 3, 0);
+  }
+
+  // Non-zero pad bits after 2 bytes: test each of the 2 low bits (1, 2, 3).
+  let mut bad2 = Vec<String>::new();
+  if padded {
+    bad2.push(String::from_literal("Zm9="));
+    if url {
+      bad2.push(String::from_literal("Zm-="));
+      bad2.push(String::from_literal("Zm_="));
+    } else {
+      bad2.push(String::from_literal("Zm+="));
+      bad2.push(String::from_literal("Zm/="));
+    }
+    bad2.push(String::from_literal("AAAAZm9="));
+  } else {
+    bad2.push(String::from_literal("Zm9"));
+    if url {
+      bad2.push(String::from_literal("Zm-"));
+      bad2.push(String::from_literal("Zm_"));
+    } else {
+      bad2.push(String::from_literal("Zm+"));
+      bad2.push(String::from_literal("Zm/"));
+    }
+    bad2.push(String::from_literal("AAAAZm9"));
+  }
+  for i in 0..bad2.len() {
+    let b = bad2.get_ref(i).to_bytes();
+    expect_both_err(codec, padded, &b, 3, 0);
+  }
+}
+
+fn check_secret_wrong_lengths(codec : Base64, padded : bool, z : i32) -> void {
+  let empty = Vec<u8>::new();
+  expect_secret_err(codec, &empty, -1 + z, true);
+  expect_secret_err(codec, &empty, 1 + z, true);
+  expect_secret_err(codec, &empty, 1610612736 + z, true);
+  expect_secret_err(codec, &empty, 2147483647, true);
+
+  let foo = String::from_literal("Zm9v").to_bytes();
+  expect_secret_err(codec, &foo, -1 + z, true);
+  expect_secret_err(codec, &foo, 0 + z, true);
+  expect_secret_err(codec, &foo, 4 + z, true);
+  if padded {
+    // Length 4 matches encoded_len(1) and encoded_len(2), but "Zm9v" has no '=' padding.
+    expect_secret_err(codec, &foo, 1 + z, false);
+    expect_secret_err(codec, &foo, 2 + z, false);
+    // "QQ==" encodes 1 byte, so expecting 2 or 3 fails padding/alphabet masks.
+    let qq = String::from_literal("QQ==").to_bytes();
+    expect_secret_err(codec, &qq, 2 + z, false);
+    expect_secret_err(codec, &qq, 3 + z, false);
+    // "Zm8=" encodes 2 bytes, so expecting 1 or 3 fails.
+    let fo = String::from_literal("Zm8=").to_bytes();
+    expect_secret_err(codec, &fo, 1 + z, false);
+    expect_secret_err(codec, &fo, 3 + z, false);
+  } else {
+    // Unpadded: length 4 only matches encoded_len(3), so 1 and 2 give InvalidLength.
+    expect_secret_err(codec, &foo, 1 + z, true);
+    expect_secret_err(codec, &foo, 2 + z, true);
+  }
+}
+
+fn check_encoded_len_bounds(codec : Base64, padded : bool, z : i32) -> void {
+  assert(codec.encoded_len(0 + z) == 0, "encoded_len(0)");
+  if padded {
+    assert(codec.encoded_len(1 + z) == 4, "padded encoded_len(1)");
+    assert(codec.encoded_len(2 + z) == 4, "padded encoded_len(2)");
+    assert(codec.encoded_len(3 + z) == 4, "padded encoded_len(3)");
+    assert(codec.encoded_len(4 + z) == 8, "padded encoded_len(4)");
+    assert(codec.encoded_len(1610612733 + z) == 2147483644, "padded max encoded_len");
+  } else {
+    assert(codec.encoded_len(1 + z) == 2, "unpadded encoded_len(1)");
+    assert(codec.encoded_len(2 + z) == 3, "unpadded encoded_len(2)");
+    assert(codec.encoded_len(3 + z) == 4, "unpadded encoded_len(3)");
+    assert(codec.encoded_len(4 + z) == 6, "unpadded encoded_len(4)");
+    assert(codec.encoded_len(1610612733 + z) == 2147483644, "unpadded max-2 encoded_len");
+    assert(codec.encoded_len(1610612734 + z) == 2147483646, "unpadded max-1 encoded_len");
+    assert(codec.encoded_len(1610612735 + z) == 2147483647, "unpadded max encoded_len");
+  }
+}
+
+fn run(n : i32) -> void {
+  let z = if n < 0 { 1 } else { 0 };
+  let mut codecs = Vec<Base64>::new();
+  codecs.push(Base64::standard());
+  codecs.push(Base64::standard_unpadded());
+  codecs.push(Base64::url());
+  codecs.push(Base64::url_unpadded());
+  let mut urls = Vec<bool>::new();
+  urls.push(false);
+  urls.push(false);
+  urls.push(true);
+  urls.push(true);
+  let mut pads = Vec<bool>::new();
+  pads.push(true);
+  pads.push(false);
+  pads.push(true);
+  pads.push(false);
+
+  for i in 0..4 {
+    check_bad_positions(codecs[i], urls[i], pads[i], z);
+  }
+  println!("bad byte positions and sweeps: passed");
+
+  for i in 0..4 {
+    check_other_alphabet(codecs[i], urls[i], pads[i], z);
+  }
+  println!("other alphabet chars: passed");
+
+  for i in 0..4 {
+    check_wrong_lengths(codecs[i], pads[i], z);
+  }
+  println!("wrong lengths: passed");
+
+  for i in 0..4 {
+    check_invalid_padding(codecs[i], pads[i], z);
+  }
+  println!("invalid padding: passed");
+
+  for i in 0..4 {
+    check_nonzero_pad_bits(codecs[i], urls[i], pads[i], z);
+  }
+  println!("non-zero pad bits: passed");
+
+  for i in 0..4 {
+    check_secret_wrong_lengths(codecs[i], pads[i], z);
+  }
+  println!("secret wrong lengths: passed");
+
+  for i in 0..4 {
+    check_encoded_len_bounds(codecs[i], pads[i], z);
+  }
+  println!("encoded_len boundaries: passed");
+}
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  run(args.len());
+  return 0;
+}

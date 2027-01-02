@@ -1,0 +1,73 @@
+//===- a_number_in_a_rank_0_tensor_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A field or an enum payload of type `Tensor<T, []>` holds one value, and a number can give it
+// that value. The number goes into a new buffer, which the struct or the enum owns. Each
+// function prints the values back.
+//
+// - `in_a_struct_literal`: a number, and a variable that holds one, in `Holder { t : .. }`,
+//   for `i32`, `f32` and `i64` fields.
+// - `in_an_assignment`: `g.t = 2` and then `g.t = 3`.
+// - `in_an_enum_payload`: `Slot::Full(2.5)`.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}in_a_struct_literal 41 42 1.5 7{{$}}
+// CHECK: {{^}}in_an_assignment 3{{$}}
+// CHECK: {{^}}in_an_enum_payload 2.5{{$}}
+//===----------------------------------------------------------------------===//
+
+struct Holder {
+  t : Tensor<i32, []>,
+}
+
+struct Mixed {
+  f : Tensor<f32, []>,
+  w : Tensor<i64, []>,
+}
+
+enum Slot {
+  Full(Tensor<f32, []>),
+  Empty,
+}
+
+fn in_a_struct_literal() -> void {
+  let n : i32 = 42;
+  let a = Holder { t : 41 };
+  let b = Holder { t : n };
+  let m = Mixed { f : 1.5, w : 7 };
+  println!("in_a_struct_literal {} {} {} {}", a.t, b.t, m.f, m.w);
+  return;
+}
+
+fn in_an_assignment() -> void {
+  let mut g = Holder { t : 1 };
+  g.t = 2;
+  g.t = 3;
+  println!("in_an_assignment {}", g.t);
+  return;
+}
+
+fn in_an_enum_payload() -> void {
+  let s = Slot::Full(2.5);
+  match s {
+    Slot::Full(x) => {
+      println!("in_an_enum_payload {}", x);
+    }
+    Slot::Empty => {
+      println!("in_an_enum_payload empty");
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  in_a_struct_literal();
+  in_an_assignment();
+  in_an_enum_payload();
+  return 0;
+}

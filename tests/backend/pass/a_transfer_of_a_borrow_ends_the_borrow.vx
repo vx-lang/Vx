@@ -38,9 +38,7 @@ fn main() -> i32 {
   a[0] = 5;
   let back_a = transfer(copy_a, Memory::CPU_DRAM);
 
-  let mut h = Holder {
-    t : Tensor<i32, [4]>::fill(2)
-  };
+  let mut h = Holder { t : Tensor<i32, [4]>::fill(2) };
   let copy_h = transfer(&h.t, Memory::HBM);
   h.t[0] = 6;
   let back_h = transfer(copy_h, Memory::CPU_DRAM);

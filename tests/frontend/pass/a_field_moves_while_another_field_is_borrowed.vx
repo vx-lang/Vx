@@ -23,10 +23,7 @@ fn make() -> S {
   let mut y = Vec<i64>::new();
   y.push(2);
   y.push(3);
-  return S {
-    x : x,
-    y : y
-  };
+  return S { x : x, y : y };
 }
 
 // CHECK: {{^}}another field: 1 2{{$}}

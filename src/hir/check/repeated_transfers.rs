@@ -35,19 +35,23 @@ impl TypeChecker<'_> {
         if self.speculating || loops == 0 || !matches!(self.active_topology, Topology::CPU) {
             return;
         }
-        let Some((variable, text)) = copied_place(source) else {
+        let Some((id, text)) = copied_place(source) else {
             return;
         };
+        let variable = id.name.as_ref();
         let outer_depth = self.borrow.loop_exits[loops - 1].outer_depth;
-        if self.scope_depth_of(variable) >= outer_depth {
+        let Some(local) = self.local_of_use(id) else {
+            return;
+        };
+        if !self.is_a_local_of_the_first_scopes(local, outer_depth) {
             return;
         }
         // A reference from before the loop, for example in a closure, can change the variable.
-        let borrowers = self.borrow.borrowers_of(variable);
-        if borrowers
-            .iter()
-            .any(|n| self.scope_depth_of(n) < outer_depth)
-        {
+        let borrowers = self.borrow.borrowers_of(&self.borrowed_var_of_use(id));
+        if (borrowers.iter()).any(|h| {
+            h.local
+                .is_some_and(|l| self.is_a_local_of_the_first_scopes(l, outer_depth))
+        }) {
             return;
         }
         let transfer = TransferInLoop {
@@ -84,9 +88,9 @@ impl TypeChecker<'_> {
 
 /// The variable that a `transfer` of `source` copies, and the place in it: `v` for `v`, `&v` and
 /// `v.clone()`, and `v.f` for a field.
-fn copied_place(source: &Expr) -> Option<(&str, String)> {
+fn copied_place(source: &Expr) -> Option<(&IdentifierExpr, String)> {
     match source {
-        Expr::Identifier(id) => Some((id.name.as_ref(), id.name.to_string())),
+        Expr::Identifier(id) => Some((id, id.name.to_string())),
         Expr::Borrow(b) if !b.is_mut => copied_place(&b.expr),
         Expr::MethodCall(m) if is_clone(m) => copied_place(&m.base),
         Expr::MemberAccess(m) => {
@@ -106,7 +110,11 @@ fn is_clone(m: &MethodCallExpr) -> bool {
 fn uses(body: &[Statement], name: &str) -> bool {
     let mut used = false;
     crate::syntax::expr::visit_exprs_pruned(body, &mut |e| match e {
-        Expr::Transfer(t) if copied_place(&t.expr).is_some_and(|(v, _)| v == name) => false,
+        Expr::Transfer(t)
+            if copied_place(&t.expr).is_some_and(|(v, _)| v.name.as_ref() == name) =>
+        {
+            false
+        }
         Expr::Identifier(id) => {
             used |= id.name.as_ref() == name;
             true

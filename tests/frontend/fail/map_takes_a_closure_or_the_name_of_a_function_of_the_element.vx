@@ -39,9 +39,7 @@ fn main() -> i32 {
   let _c = t.map(f);
   let v : <4 x f32> = splat(1.0f32);
   // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map builds its result from what its function returns, so the function must return a number or a bool, not Pair
-  let _d = v.map(| x : f32 | Pair {
-    a : x
-  });
+  let _d = v.map(| x : f32 | Pair { a : x });
   // CHECK: Error at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: map takes one argument: a closure or a function
   let _e = v.map();
   return 0;

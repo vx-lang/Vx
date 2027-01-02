@@ -1,0 +1,687 @@
+// RUN: env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s --run < packages/vx_crypto/tests/vectors/gcm.txt 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning --implicit-check-not=FAIL
+//
+// Tests `vx_crypto::gcm` against C2SP/wycheproof `aes_gcm_test.json`, generated vectors across
+// all three AES key sizes and boundary lengths up to 65541 bytes, and tamper/error edge cases.
+// Reads `packages/vx_crypto/tests/vectors/gcm.txt` from standard input.
+//
+// Sources:
+// - NIST SP 800-38D (November 2007), sections 6 and 7.
+// - C2SP/wycheproof `aes_gcm_test.json` at commit cb2308fa39a7451e03405ef4796d62dc9924d82d
+//   (Apache-2.0): all 316 test cases (197 with 96-bit IV, 119 with non-96-bit IV).
+// - `packages/vx_crypto/tests/vectors/gcm.py`, which verified every record with both an
+//   SP 800-38D Algorithm 1 implementation and OpenSSL AESGCM.
+//
+// parity: wycheproof:aes_gcm_test
+// parity: sp800-38d:nonce-96-only
+// parity: sp800-38d:tag-before-plaintext
+//
+// CHECK: wycheproof_96: 197 total (116 valid, 81 invalid), 0 failed
+// CHECK: wycheproof_non96: 119 rejected, 0 failed
+// CHECK: generated_short: 462 passed, 0 failed
+// CHECK: generated_long: 24 passed, 0 failed
+// CHECK: errors_and_edges: 344 passed, 0 failed
+// CHECK: every vector passed
+
+import core::convert;
+import core::ct;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::io;
+import std::root;
+import std::vec;
+import vx_crypto::gcm;
+import vx_pqc::sha2;
+import vx_pqc::sha3;
+
+const GCM_TEST_SPACE : u8 = 32u8;
+const GCM_TEST_NEWLINE : u8 = 10u8;
+const GCM_TEST_DASH : u8 = 45u8;
+
+struct GcmRecords {
+  text : Vec<u8>,
+  at : i32,
+}
+
+fn gcm_test_hex_digit(c : u8) -> u8 {
+  if c >= 97u8 {
+    return c - 87u8;
+  }
+  if c >= 65u8 {
+    return c - 55u8;
+  }
+  return c - 48u8;
+}
+
+impl GcmRecords {
+  fn word(self : &mut GcmRecords) -> (i32, i32) {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] == GCM_TEST_SPACE {
+      self.at = self.at + 1;
+    }
+    let start = self.at;
+    while self.at < n && self.text[self.at] != GCM_TEST_SPACE && self.text[self.at] != GCM_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    return (start, self.at);
+  }
+
+  fn kind(self : &mut GcmRecords) -> u8 {
+    let (start, end) = self.word();
+    if end == start {
+      return 0u8;
+    }
+    return self.text[start];
+  }
+
+  fn skip_word(self : &mut GcmRecords) -> void {
+    let (_s, _e) = self.word();
+  }
+
+  fn bytes(self : &mut GcmRecords) -> Vec<u8> {
+    let (start, end) = self.word();
+    if end - start == 1 && self.text[start] == GCM_TEST_DASH {
+      return Vec<u8>::new();
+    }
+    let mut out = Vec<u8>::with_capacity((end - start) / 2);
+    let mut i = start;
+    while i + 1 < end {
+      out.push(gcm_test_hex_digit(self.text[i]) * 16u8 + gcm_test_hex_digit(self.text[i + 1]));
+      i = i + 2;
+    }
+    return out;
+  }
+
+  fn raw_word_bytes(self : &mut GcmRecords) -> Vec<u8> {
+    let (start, end) = self.word();
+    let mut out = Vec<u8>::with_capacity(end - start);
+    for i in start..end {
+      out.push(self.text[i]);
+    }
+    return out;
+  }
+
+  fn dec_i32(self : &mut GcmRecords) -> i32 {
+    let (start, end) = self.word();
+    let mut v = 0;
+    for i in start..end {
+      v = v * 10 + i32::from(self.text[i] - 48u8);
+    }
+    return v;
+  }
+
+  fn next_line(self : &mut GcmRecords) -> void {
+    let n = self.text.len();
+    while self.at < n && self.text[self.at] != GCM_TEST_NEWLINE {
+      self.at = self.at + 1;
+    }
+    if self.at < n {
+      self.at = self.at + 1;
+    }
+  }
+
+  fn at_end(self : &GcmRecords) -> bool {
+    return self.at >= self.text.len();
+  }
+}
+
+struct GcmTally {
+  passed : i32,
+  failed : i32,
+}
+
+impl GcmTally {
+  fn new() -> GcmTally {
+    return GcmTally { passed : 0, failed : 0 };
+  }
+
+  fn check(self : &mut GcmTally, ok : bool, code : i32) -> void {
+    if ok {
+      self.passed = self.passed + 1;
+    } else {
+      println!("FAIL: check {}", code);
+      self.failed = self.failed + 1;
+    }
+  }
+}
+
+fn gcm_test_to_secret(v : &Vec<u8>) -> SecretBytes {
+  let mut out = Vec<Secret<u8>>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(secret(v[i]));
+  }
+  return SecretBytes::from_vec(out);
+}
+
+fn gcm_test_same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn gcm_test_clone(v : &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(v.len());
+  for i in 0..v.len() {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+fn gcm_test_fill(n : i32, seed : u8) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(n);
+  for i in 0..n {
+    out.push(((i as u8) ^ seed) + 5u8);
+  }
+  return out;
+}
+
+fn gcm_test_err_code(e : GcmError) -> i32 {
+  match e {
+    GcmError::BadKeyLength => {
+      return 1;
+    }
+    GcmError::BadNonceLength => {
+      return 2;
+    }
+    GcmError::TooLong => {
+      return 3;
+    }
+    GcmError::Authentication => {
+      return 4;
+    }
+  }
+}
+
+fn gcm_test_is_new_err(r : Result<AesGcm, GcmError>, want : GcmError) -> bool {
+  match r {
+    Result<AesGcm, GcmError>::Ok(_g) => {
+      return false;
+    }
+    Result<AesGcm, GcmError>::Err(got) => {
+      return gcm_test_err_code(got) == gcm_test_err_code(want);
+    }
+  }
+}
+
+fn gcm_test_is_err(r : Result<Vec<u8>, GcmError>, want : GcmError) -> bool {
+  match r {
+    Result<Vec<u8>, GcmError>::Ok(_v) => {
+      return false;
+    }
+    Result<Vec<u8>, GcmError>::Err(got) => {
+      return gcm_test_err_code(got) == gcm_test_err_code(want);
+    }
+  }
+}
+
+fn gcm_test_is_ok_equal(r : Result<Vec<u8>, GcmError>, want : &Vec<u8>) -> bool {
+  match r {
+    Result<Vec<u8>, GcmError>::Ok(got) => {
+      return gcm_test_same(&got, want);
+    }
+    Result<Vec<u8>, GcmError>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
+fn gcm_test_check_valid(
+  key_raw : &Vec<u8>,
+  iv : &Vec<u8>,
+  ad : &Vec<u8>,
+  pt : &Vec<u8>,
+  want_ct_tag : &Vec<u8>
+) -> bool {
+  let key = gcm_test_to_secret(key_raw);
+  let gcm = match AesGcm::new(&key.slice(0, key.len())) {
+    Result<AesGcm, GcmError>::Ok(g) => {
+      g
+    }
+    Result<AesGcm, GcmError>::Err(_e) => {
+      return false;
+    }
+  };
+  let ivs = iv.slice(0, iv.len());
+  let ads = ad.slice(0, ad.len());
+  let pts = pt.slice(0, pt.len());
+  let cts = want_ct_tag.slice(0, want_ct_tag.len());
+  if !gcm_test_is_ok_equal(gcm.seal(&ivs, &pts, &ads), want_ct_tag) {
+    return false;
+  }
+  return gcm_test_is_ok_equal(gcm.open(&ivs, &cts, &ads), pt);
+}
+
+fn gcm_test_check_long(
+  key_raw : &Vec<u8>,
+  iv : &Vec<u8>,
+  ad : &Vec<u8>,
+  pt_label : &Vec<u8>,
+  pt_len : i32,
+  want_sha256 : &Vec<u8>
+) -> bool {
+  let key = gcm_test_to_secret(key_raw);
+  let gcm = match AesGcm::new(&key.slice(0, key.len())) {
+    Result<AesGcm, GcmError>::Ok(g) => {
+      g
+    }
+    Result<AesGcm, GcmError>::Err(_e) => {
+      return false;
+    }
+  };
+  let pt = shake256(&pt_label.slice(0, pt_label.len()), pt_len);
+  let ivs = iv.slice(0, iv.len());
+  let ads = ad.slice(0, ad.len());
+  let sealed = match gcm.seal(&ivs, &pt.slice(0, pt.len()), &ads) {
+    Result<Vec<u8>, GcmError>::Ok(v) => {
+      v
+    }
+    Result<Vec<u8>, GcmError>::Err(_e) => {
+      return false;
+    }
+  };
+  if sealed.len() != pt_len + GCM_TAG_BYTES {
+    return false;
+  }
+  let digest = sha256(&sealed.slice(0, sealed.len()));
+  if !gcm_test_same(&digest, want_sha256) {
+    return false;
+  }
+  return gcm_test_is_ok_equal(gcm.open(&ivs, &sealed.slice(0, sealed.len()), &ads), &pt);
+}
+
+// Exhaustive tamper checks for one key size (16-byte or 32-byte key):
+// - flip every single bit of the 16-byte tag (128 checks),
+// - flip one ciphertext byte at the start, middle, and end (3 checks),
+// - flip one AD byte (1 check),
+// - append an extra AD byte (1 check),
+// - shorter ciphertexts of length 15 and 0 (2 checks),
+// - nonce of another message (1 check),
+// - flip every byte of the 12-byte nonce (12 checks),
+// - length-block distinction for empty AD vs 1 zero byte AD vs 16 zero byte AD (2 checks),
+// - AD vs ciphertext swap distinction (1 check),
+// - chunk boundary (> 4 KiB) tamper at bytes 4095 and 4096 (2 checks).
+// Total per key: 153 checks.
+fn gcm_test_tamper_for_key(key_len : i32, seed : u8, tally : &mut GcmTally, base_code : i32) -> void {
+  let key = gcm_test_to_secret(&gcm_test_fill(key_len, seed));
+  let gcm = AesGcm::new(&key.slice(0, key_len)).unwrap();
+  let nonce = gcm_test_fill(12, seed ^ 0x11u8);
+  let other_nonce = gcm_test_fill(12, seed ^ 0x99u8);
+  let pt = gcm_test_fill(73, seed ^ 0x22u8);
+  let ad = gcm_test_fill(35, seed ^ 0x33u8);
+  let ns = nonce.slice(0, 12);
+  let ads = ad.slice(0, ad.len());
+
+  let sealed = gcm.seal(&ns, &pt.slice(0, pt.len()), &ads).unwrap();
+  let total = sealed.len();
+  let ct_len = total - GCM_TAG_BYTES;
+
+  // Flip each of the 128 bits of the tag.
+  // parity: sp800-38d:tag-before-plaintext
+  for byte_i in 0..GCM_TAG_BYTES {
+    for bit_i in 0..8 {
+      let mut bad = gcm_test_clone(&sealed);
+      let mask = (1u8) << (bit_i as u8);
+      bad[ct_len + byte_i] = bad[ct_len + byte_i] ^ mask;
+      tally.check(
+        gcm_test_is_err(gcm.open(&ns, &bad.slice(0, total), &ads), GcmError::Authentication),
+        base_code + byte_i * 8 + bit_i
+      );
+    }
+  }
+
+  // Flip one ciphertext byte at start, middle, and end.
+  let mut ct_positions = Vec<i32>::new();
+  ct_positions.push(0);
+  ct_positions.push(ct_len / 2);
+  ct_positions.push(ct_len - 1);
+  for i in 0..3 {
+    let mut bad = gcm_test_clone(&sealed);
+    let pos = ct_positions[i];
+    bad[pos] = bad[pos] ^ 0x80u8;
+    tally.check(
+      gcm_test_is_err(gcm.open(&ns, &bad.slice(0, total), &ads), GcmError::Authentication),
+      base_code + 200 + i
+    );
+  }
+
+  // Flip one AD byte.
+  let mut bad_ad = gcm_test_clone(&ad);
+  bad_ad[17] = bad_ad[17] ^ 0x04u8;
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &sealed.slice(0, total), &bad_ad.slice(0, bad_ad.len())), GcmError::Authentication),
+    base_code + 210
+  );
+
+  // Extra AD byte.
+  let mut long_ad = gcm_test_clone(&ad);
+  long_ad.push(0u8);
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &sealed.slice(0, total), &long_ad.slice(0, long_ad.len())), GcmError::Authentication),
+    base_code + 211
+  );
+
+  // Shorter ciphertexts: 15 bytes and 0 bytes.
+  let ct15 = gcm_test_fill(15, seed ^ 0x44u8);
+  let ct0 = Vec<u8>::new();
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &ct15.slice(0, 15), &ads), GcmError::Authentication),
+    base_code + 220
+  );
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &ct0.slice(0, 0), &ads), GcmError::Authentication),
+    base_code + 221
+  );
+
+  // Nonce of another message.
+  tally.check(
+    gcm_test_is_err(gcm.open(&other_nonce.slice(0, 12), &sealed.slice(0, total), &ads), GcmError::Authentication),
+    base_code + 230
+  );
+
+  // Flip each byte of the 12-byte nonce.
+  for i in 0..12 {
+    let mut bad_n = gcm_test_clone(&nonce);
+    bad_n[i] = bad_n[i] ^ 0x01u8;
+    tally.check(
+      gcm_test_is_err(gcm.open(&bad_n.slice(0, 12), &sealed.slice(0, total), &ads), GcmError::Authentication),
+      base_code + 240 + i
+    );
+  }
+
+  // Length-block check: empty AD vs 1 zero byte vs 16 zero bytes must not verify across each other.
+  let empty = Vec<u8>::new();
+  let mut z1 = Vec<u8>::with_capacity(1);
+  z1.push(0u8);
+  let mut z16 = Vec<u8>::with_capacity(16);
+  for _i in 0..16 {
+    z16.push(0u8);
+  }
+  let s_empty = gcm.seal(&ns, &empty.slice(0, 0), &empty.slice(0, 0)).unwrap();
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &s_empty.slice(0, s_empty.len()), &z1.slice(0, 1)), GcmError::Authentication),
+    base_code + 260
+  );
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &s_empty.slice(0, s_empty.len()), &z16.slice(0, 16)), GcmError::Authentication),
+    base_code + 261
+  );
+
+  // AD vs ciphertext swap: sealing (ad = block, pt = "") must not open with (ad = "", ct = block || tag).
+  let blk = gcm_test_fill(16, seed ^ 0x55u8);
+  let tag_ad = gcm.seal(&ns, &empty.slice(0, 0), &blk.slice(0, 16)).unwrap();
+  let mut fake_ct = gcm_test_clone(&blk);
+  for i in 0..GCM_TAG_BYTES {
+    fake_ct.push(tag_ad[i]);
+  }
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &fake_ct.slice(0, fake_ct.len()), &empty.slice(0, 0)), GcmError::Authentication),
+    base_code + 262
+  );
+
+  // Multi-chunk (> 4096 bytes) tamper at chunk boundary bytes 4095 and 4096.
+  let big_pt = gcm_test_fill(5000, seed ^ 0x77u8);
+  let big_ct = gcm.seal(&ns, &big_pt.slice(0, big_pt.len()), &ads).unwrap();
+  let mut bad_4095 = gcm_test_clone(&big_ct);
+  bad_4095[4095] = bad_4095[4095] ^ 0x01u8;
+  let mut bad_4096 = gcm_test_clone(&big_ct);
+  bad_4096[4096] = bad_4096[4096] ^ 0x01u8;
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &bad_4095.slice(0, bad_4095.len()), &ads), GcmError::Authentication),
+    base_code + 270
+  );
+  tally.check(
+    gcm_test_is_err(gcm.open(&ns, &bad_4096.slice(0, bad_4096.len()), &ads), GcmError::Authentication),
+    base_code + 271
+  );
+}
+
+fn gcm_test_errors_and_edges(tally : &mut GcmTally, runtime_zero : i32) -> void {
+  // Public constants checked with a runtime offset so vxc cannot fold them.
+  tally.check(GCM_NONCE_BYTES + runtime_zero == 12, 9001);
+  tally.check(GCM_TAG_BYTES + runtime_zero == 16, 9002);
+
+  // Bad key lengths: 0, 15, 17, 23, 25, 31, 33, 64 -> BadKeyLength. (8 checks)
+  let mut bad_keys = Vec<i32>::new();
+  bad_keys.push(0);
+  bad_keys.push(15);
+  bad_keys.push(17);
+  bad_keys.push(23);
+  bad_keys.push(25);
+  bad_keys.push(31);
+  bad_keys.push(33);
+  bad_keys.push(64);
+  for i in 0..bad_keys.len() {
+    let kl = bad_keys[i];
+    let k = gcm_test_to_secret(&gcm_test_fill(kl, 0x10u8));
+    tally.check(gcm_test_is_new_err(AesGcm::new(&k.slice(0, kl)), GcmError::BadKeyLength), 9100 + i);
+  }
+
+  // Non-96-bit nonce lengths: 0, 1, 11, 13, 16, 24 -> BadNonceLength for seal and open,
+  // including when ciphertext is shorter than 16 bytes. (18 checks)
+  // parity: sp800-38d:nonce-96-only
+  let k16 = gcm_test_to_secret(&gcm_test_fill(16, 0x20u8));
+  let gcm128 = AesGcm::new(&k16.slice(0, 16)).unwrap();
+  let pt = gcm_test_fill(20, 0x21u8);
+  let ad = gcm_test_fill(10, 0x22u8);
+  let ct_valid_len = gcm_test_fill(36, 0x23u8);
+  let ct_short = Vec<u8>::new();
+
+  let mut bad_nonces = Vec<i32>::new();
+  bad_nonces.push(0);
+  bad_nonces.push(1);
+  bad_nonces.push(11);
+  bad_nonces.push(13);
+  bad_nonces.push(16);
+  bad_nonces.push(24);
+  for i in 0..bad_nonces.len() {
+    let nl = bad_nonces[i];
+    let bn = gcm_test_fill(nl, 0x24u8);
+    let bns = bn.slice(0, nl);
+    tally.check(
+      gcm_test_is_err(gcm128.seal(&bns, &pt.slice(0, pt.len()), &ad.slice(0, ad.len())), GcmError::BadNonceLength),
+      9200 + i
+    );
+    tally.check(
+      gcm_test_is_err(gcm128.open(&bns, &ct_valid_len.slice(0, ct_valid_len.len()), &ad.slice(0, ad.len())), GcmError::BadNonceLength),
+      9210 + i
+    );
+    tally.check(
+      gcm_test_is_err(gcm128.open(&bns, &ct_short.slice(0, 0), &ad.slice(0, ad.len())), GcmError::BadNonceLength),
+      9220 + i
+    );
+  }
+
+  // Tamper and authentication checks for 16-byte key (153 checks) and 32-byte key (153 checks).
+  gcm_test_tamper_for_key(16, 0x31u8, tally, 5000);
+  gcm_test_tamper_for_key(32, 0x67u8, tally, 6000);
+
+  // Additional edge checks on 24-byte key (10 checks): round-trip + tag flip + AD flip + nonce flip + short ct.
+  let k24 = gcm_test_to_secret(&gcm_test_fill(24, 0x81u8));
+  let gcm192 = AesGcm::new(&k24.slice(0, 24)).unwrap();
+  let n192 = gcm_test_fill(12, 0x82u8);
+  let pt192 = gcm_test_fill(45, 0x83u8);
+  let ad192 = gcm_test_fill(21, 0x84u8);
+  let ct192 = gcm192.seal(&n192.slice(0, 12), &pt192.slice(0, 45), &ad192.slice(0, 21)).unwrap();
+  tally.check(
+    gcm_test_is_ok_equal(gcm192.open(&n192.slice(0, 12), &ct192.slice(0, ct192.len()), &ad192.slice(0, 21)), &pt192),
+    7000
+  );
+  let mut bad_t0 = gcm_test_clone(&ct192);
+  bad_t0[45] = bad_t0[45] ^ 0x01u8;
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n192.slice(0, 12), &bad_t0.slice(0, bad_t0.len()), &ad192.slice(0, 21)), GcmError::Authentication),
+    7001
+  );
+  let mut bad_t15 = gcm_test_clone(&ct192);
+  bad_t15[60] = bad_t15[60] ^ 0x80u8;
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n192.slice(0, 12), &bad_t15.slice(0, bad_t15.len()), &ad192.slice(0, 21)), GcmError::Authentication),
+    7002
+  );
+  let mut bad_c = gcm_test_clone(&ct192);
+  bad_c[22] = bad_c[22] ^ 0x02u8;
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n192.slice(0, 12), &bad_c.slice(0, bad_c.len()), &ad192.slice(0, 21)), GcmError::Authentication),
+    7003
+  );
+  let mut bad_a = gcm_test_clone(&ad192);
+  bad_a[0] = bad_a[0] ^ 0x01u8;
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n192.slice(0, 12), &ct192.slice(0, ct192.len()), &bad_a.slice(0, 21)), GcmError::Authentication),
+    7004
+  );
+  let mut bad_n = gcm_test_clone(&n192);
+  bad_n[11] = bad_n[11] ^ 0x01u8;
+  tally.check(
+    gcm_test_is_err(gcm192.open(&bad_n.slice(0, 12), &ct192.slice(0, ct192.len()), &ad192.slice(0, 21)), GcmError::Authentication),
+    7005
+  );
+  let short15 = gcm_test_fill(15, 0x85u8);
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n192.slice(0, 12), &short15.slice(0, 15), &ad192.slice(0, 21)), GcmError::Authentication),
+    7006
+  );
+  let n13 = gcm_test_fill(13, 0x86u8);
+  tally.check(
+    gcm_test_is_err(gcm192.seal(&n13.slice(0, 13), &pt192.slice(0, 45), &ad192.slice(0, 21)), GcmError::BadNonceLength),
+    7007
+  );
+  tally.check(
+    gcm_test_is_err(gcm192.open(&n13.slice(0, 13), &ct192.slice(0, ct192.len()), &ad192.slice(0, 21)), GcmError::BadNonceLength),
+    7008
+  );
+  // Empty plaintext and empty AD with 24-byte key.
+  let empty = Vec<u8>::new();
+  let c0 = gcm192.seal(&n192.slice(0, 12), &empty.slice(0, 0), &empty.slice(0, 0)).unwrap();
+  tally.check(
+    c0.len() == GCM_TAG_BYTES && gcm_test_is_ok_equal(gcm192.open(&n192.slice(0, 12), &c0.slice(0, 16), &empty.slice(0, 0)), &empty),
+    7009
+  );
+}
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut text = Vec<u8>::new();
+  let _read = input.read_to_end(&mut text).unwrap();
+  let runtime_zero = if text.len() > 0 { 0 } else { 1 };
+  let mut r = GcmRecords { text : text, at : 0 };
+
+  let mut wp_96_valid = 0;
+  let mut wp_96_invalid = 0;
+  let mut wp_96_failed = 0;
+  let mut wp_non96_ok = 0;
+  let mut wp_non96_failed = 0;
+  let mut gen_short = GcmTally::new();
+  let mut gen_long = GcmTally::new();
+  let mut idx = 0;
+
+  while !r.at_end() {
+    let kind = r.kind();
+    if kind == 87u8 {
+      // W: Wycheproof aes_gcm_test.json (all 316 test cases).
+      // parity: wycheproof:aes_gcm_test
+      // parity: sp800-38d:nonce-96-only
+      let tc_id = r.dec_i32();
+      let status = r.kind();
+      let key_raw = r.bytes();
+      let iv = r.bytes();
+      let ad = r.bytes();
+      let pt = r.bytes();
+      let ct_tag = r.bytes();
+
+      if status == 86u8 {
+        // V: 96-bit IV, valid.
+        if !gcm_test_check_valid(&key_raw, &iv, &ad, &pt, &ct_tag) {
+          println!("FAIL: wycheproof valid tcId {}", tc_id);
+          wp_96_failed = wp_96_failed + 1;
+        }
+        wp_96_valid = wp_96_valid + 1;
+      } else if status == 73u8 {
+        // I: 96-bit IV, invalid.
+        let key = gcm_test_to_secret(&key_raw);
+        let gcm = AesGcm::new(&key.slice(0, key.len())).unwrap();
+        let ok = gcm_test_is_err(
+          gcm.open(&iv.slice(0, iv.len()), &ct_tag.slice(0, ct_tag.len()), &ad.slice(0, ad.len())),
+          GcmError::Authentication
+        );
+        if !ok {
+          println!("FAIL: wycheproof invalid tcId {}", tc_id);
+          wp_96_failed = wp_96_failed + 1;
+        }
+        wp_96_invalid = wp_96_invalid + 1;
+      } else if status == 78u8 {
+        // N: non-96-bit IV, both seal and open must return BadNonceLength.
+        let key = gcm_test_to_secret(&key_raw);
+        let gcm = AesGcm::new(&key.slice(0, key.len())).unwrap();
+        let seal_err = gcm_test_is_err(
+          gcm.seal(&iv.slice(0, iv.len()), &pt.slice(0, pt.len()), &ad.slice(0, ad.len())),
+          GcmError::BadNonceLength
+        );
+        let open_err = gcm_test_is_err(
+          gcm.open(&iv.slice(0, iv.len()), &ct_tag.slice(0, ct_tag.len()), &ad.slice(0, ad.len())),
+          GcmError::BadNonceLength
+        );
+        if seal_err && open_err {
+          wp_non96_ok = wp_non96_ok + 1;
+        } else {
+          println!("FAIL: wycheproof non96 tcId {}", tc_id);
+          wp_non96_failed = wp_non96_failed + 1;
+        }
+      } else {
+        println!("FAIL: unknown wycheproof status {}", status);
+        return 1;
+      }
+    } else if kind == 71u8 {
+      // G: generated vector with plaintext <= 512 bytes.
+      r.skip_word();
+      let key_raw = r.bytes();
+      let iv = r.bytes();
+      let ad = r.bytes();
+      let pt = r.bytes();
+      let want = r.bytes();
+      gen_short.check(gcm_test_check_valid(&key_raw, &iv, &ad, &pt, &want), 1000 + idx);
+      idx = idx + 1;
+    } else if kind == 76u8 {
+      // L: generated vector with plaintext > 512 bytes (SHAKE-256 input, SHA-256 sealed digest).
+      r.skip_word();
+      let key_raw = r.bytes();
+      let iv = r.bytes();
+      let ad = r.bytes();
+      let pt_label = r.raw_word_bytes();
+      let pt_len = r.dec_i32();
+      let want_sha = r.bytes();
+      gen_long.check(gcm_test_check_long(&key_raw, &iv, &ad, &pt_label, pt_len, &want_sha), 2000 + idx);
+      idx = idx + 1;
+    } else if kind != 35u8 && kind != 0u8 {
+      println!("FAIL: unknown record kind {}", kind);
+      return 1;
+    }
+    r.next_line();
+  }
+
+  let mut edge_tally = GcmTally::new();
+  gcm_test_errors_and_edges(&mut edge_tally, runtime_zero);
+
+  let wp_96_total = wp_96_valid + wp_96_invalid;
+  println!(
+    "wycheproof_96: {} total ({} valid, {} invalid), {} failed",
+    wp_96_total, wp_96_valid, wp_96_invalid, wp_96_failed
+  );
+  println!("wycheproof_non96: {} rejected, {} failed", wp_non96_ok, wp_non96_failed);
+  println!("generated_short: {} passed, {} failed", gen_short.passed, gen_short.failed);
+  println!("generated_long: {} passed, {} failed", gen_long.passed, gen_long.failed);
+  println!("errors_and_edges: {} passed, {} failed", edge_tally.passed, edge_tally.failed);
+
+  let failures = wp_96_failed + wp_non96_failed + gen_short.failed + gen_long.failed + edge_tally.failed;
+  if failures == 0 {
+    println!("every vector passed");
+    return 0;
+  }
+  return 1;
+}

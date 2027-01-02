@@ -1,0 +1,81 @@
+//===- a_reference_from_a_match_on_a_value_that_holds_a_parameter.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 7 8 9 10
+//
+// A `match` on a value copies the references in it into the names of the pattern. Here each
+// value holds a reference to a parameter, so a name can leave the function.
+
+import core::option;
+
+struct Pair {
+  a : i64,
+}
+
+fn from_a_parameter(o : Option<&Pair>, q : &Pair) -> &Pair {
+  match o {
+    Option<&Pair>::Some(r) => {
+      return r;
+    },
+    Option<&Pair>::None() => {}
+  }
+  return q;
+}
+
+fn from_a_local_that_holds_a_parameter(p : &Pair, q : &Pair) -> &Pair {
+  let o = Option<&Pair>::Some(p);
+  match o {
+    Option<&Pair>::Some(r) => {
+      return r;
+    },
+    Option<&Pair>::None() => {}
+  }
+  return q;
+}
+
+fn the_value_of_the_match(p : &Pair, q : &Pair) -> &Pair {
+  let o = Option<&Pair>::Some(p);
+  let r = match o {
+    Option<&Pair>::Some(x) => {
+      x
+    },
+    Option<&Pair>::None() => {
+      q
+    }
+  };
+  return r;
+}
+
+fn kept_in_an_outer_variable(p : &Pair, q : &Pair) -> i64 {
+  let mut kept = q;
+  if p.a > 0 {
+    let o = Option<&Pair>::Some(p);
+    match o {
+      Option<&Pair>::Some(r) => {
+        kept = r;
+      },
+      Option<&Pair>::None() => {}
+    }
+  }
+  return kept.a;
+}
+
+fn main() -> i32 {
+  let zero = Pair { a : 0 };
+  let seven = Pair { a : 7 };
+  let eight = Pair { a : 8 };
+  let nine = Pair { a : 9 };
+  let ten = Pair { a : 10 };
+  let a = from_a_parameter(Option<&Pair>::Some(&seven), &zero);
+  let b = from_a_local_that_holds_a_parameter(&eight, &zero);
+  let c = the_value_of_the_match(&nine, &zero);
+  let d = kept_in_an_outer_variable(&ten, &zero);
+  println!("{} {} {} {}", a.a, b.a, c.a, d);
+  return 0;
+}

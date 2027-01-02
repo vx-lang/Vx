@@ -95,9 +95,7 @@ ensures return >= x + 13i64
 fn field_sum_from_before(n : i64, flag : bool) -> i64
 requires 0i64 < n && n <= 100i64
 {
-  let mut p = Pair {
-    a: n, b: n
-  };
+  let mut p = Pair { a: n, b: n };
   let s = p.a + p.b;
   if flag {
     p.a = 0i64;

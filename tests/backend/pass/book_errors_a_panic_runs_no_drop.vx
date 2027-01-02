@@ -16,7 +16,7 @@
 // CHECK-NEXT: {{^}}drop inner{{$}}
 // CHECK-NEXT: {{^}}before the panic{{$}}
 // CHECK-NEXT: {{^}}panic: stop here{{$}}
-// CHECK-NEXT: {{^}}  at {{.*}}book_errors_a_panic_runs_no_drop.vx:46{{$}}
+// CHECK-NEXT: {{^}}  at {{.*}}book_errors_a_panic_runs_no_drop.vx:42{{$}}
 // CHECK-NOT: drop outer
 
 // ANCHOR: program
@@ -33,13 +33,9 @@ impl Drop for Named {
 }
 
 fn main() -> i32 {
-  let outer = Named {
-    name: "outer"
-  };
+  let outer = Named { name: "outer" };
   if true {
-    let inner = Named {
-      name: "inner"
-    };
+    let inner = Named { name: "inner" };
     println!("made {}", inner.name);
   }
   println!("before the panic");

@@ -111,6 +111,9 @@ partial def convert (fn : Name) (e : VxExpr) (src dst : Expr) : TransM VxExpr :=
   if isDynVal src then return ← fromDyn fn e dst
   -- Before `DynVal`, two types that differ needed no conversion, such as `Bool` and `Decidable p`.
   if !hasDynVal src && !hasDynVal dst then return e
+  if src.isForall || dst.isForall then
+    fail fn s!"it uses a closure of type {src} as a closure of type {dst}. vxlc cannot convert \
+      a closure to another function type yet."
   let (some (si, sargs), some (di, dargs)) := (← inductiveOf? src, ← inductiveOf? dst)
     | throwError s!"vxlc: {fn} uses a value of {src} as a value of {dst}. This is a bug in vxlc."
   unless si.name == di.name do

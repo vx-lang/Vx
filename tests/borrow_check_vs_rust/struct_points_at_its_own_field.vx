@@ -9,16 +9,12 @@ struct R {
 }
 
 fn make_r(x : &i64) -> R {
-  return R {
-    p : x, n : 0i64
-  };
+  return R { p : x, n : 0i64 };
 }
 
 fn main() -> i32 {
   let mut x3 = 2i64;
   let mut q7 = make_r(&x3);
-  q7 = R {
-    p : &q7.n, n : x3
-  };
+  q7 = R { p : &q7.n, n : x3 };
   return 0;
 }

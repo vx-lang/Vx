@@ -19,7 +19,7 @@
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=LOOP
 
 // The stores land straight in the caller's buffer, and the function allocates nothing.
-// BUILT: func.func @built(%[[RET:.*]]: memref<4xi32>) {
+// BUILT: func.func @built(%[[RET:.*]]: memref<4xi32>)
 // BUILT-NOT: memref.alloc
 // BUILT: memref.store %{{.*}}, %[[RET]]
 // BUILT-NOT: memref.alloc
@@ -27,19 +27,19 @@
 
 // A returned *parameter* was never ours to rename, so it copies -- still no allocation, because
 // the source already exists and the destination is the caller's.
-// FORWARD: func.func @forward(%[[RET:.*]]: memref<4xi32>, %[[SRC:.*]]: memref<4xi32>) {
+// FORWARD: func.func @forward(%[[RET:.*]]: memref<4xi32>, %[[SRC:.*]]: memref<4xi32>
 // FORWARD-NOT: memref.alloc
 // FORWARD: memref.copy %[[SRC]], %[[RET]]
 
 // One slot for the call site, hoisted to the entry block: a call in a loop reuses the buffer
 // rather than taking a fresh one per iteration, which would grow the stack until it ran out.
-// Entry-block placement is the claim, so the check is positional -- no branch has been emitted
-// yet when the slot is taken -- rather than a count, which cannot tell the two apart.
+// Entry-block placement is the claim, so the check is positional -- no loop has started yet
+// when the slot is taken -- rather than a count, which cannot tell the two apart.
 // LOOP: func.func @main
-// LOOP-NOT: cf.br
+// LOOP-NOT: {{affine.for|scf.for|cf.br}}
 // LOOP: %[[SLOT:.*]] = memref.alloca() : memref<4xi32>
-// The loop body is a later block, and the call there uses that same buffer.
-// LOOP: cf.br
+// The call in the loop body uses that same buffer.
+// LOOP: {{affine.for|scf.for|cf.br}}
 // LOOP: call @built(%[[SLOT]])
 
 fn built() -> Tensor<i32, [4]> {

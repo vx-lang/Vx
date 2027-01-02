@@ -1,0 +1,22 @@
+// `r` points at the first element of `v`. In `grow(&mut v) + *r`, the left operand runs first and
+// can move the elements to new memory. The right operand then reads through `r`, so the borrow
+// of `r` is still in use while `grow` changes `v`.
+//
+// RUST: E0502
+// VX: E4003
+import std::vec;
+
+fn grow(v : &mut Vec<i64>) -> i64 {
+  for i in 0i64..1000i64 {
+    v.push(i);
+  }
+  return 0i64;
+}
+
+fn main() -> i32 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(7i64);
+  let r = v.get_ref(0);
+  let s = grow(&mut v) + *r;
+  return s as i32;
+}

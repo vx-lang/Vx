@@ -1,0 +1,59 @@
+//===- struct_local_after_an_inlined_call_keeps_one_lifetime.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct local declared after a call must get its stack slot before that call. LLVM inlines
+// `make_buf` at -O2 and duplicates code after the call into both exits; if the slot is after the
+// call, it is duplicated too and the two slots are merged with a phi. The lifetime end then names
+// the phi, not an alloca, and LLVM's verifier rejects the module.
+//
+// The stack slot of `buf` must come before the call to `make_buf`.
+//
+// RUN: vxc %s --legacy-codegen -O2 2>/dev/null | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LLVM
+// CHECK: {{^}}6{{$}}
+// LLVM-LABEL: llvm.func internal @fill
+// LLVM: llvm.alloca %{{.*}} x !llvm.struct<"Vec_i8", (ptr, i32, i32)> : (i32) -> !llvm.ptr
+// LLVM: llvm.call @make_buf
+
+import std::vec;
+
+// Long enough that vxc does not inline it, and LLVM does.
+fn make_buf(n : i32) -> Vec<u8> {
+  let mut cap = n;
+  if cap < 0 {
+    cap = 0;
+  }
+  if cap > 1048576 {
+    cap = 1048576;
+  }
+  if cap > 524288 {
+    cap = 524288;
+  }
+  if cap > 262144 {
+    cap = 262144;
+  }
+  if cap > 131072 {
+    cap = 131072;
+  }
+  if cap > 65536 {
+    cap = 65536;
+  }
+  return Vec<u8>::with_capacity(cap);
+}
+
+fn fill(n : i32) -> i32 {
+  let mut buf = make_buf(n);
+  for _i in 0..n {
+    buf.push(65u8);
+  }
+  return buf.len();
+}
+
+fn main() -> i32 {
+  println!("{}", fill(6));
+  return 0;
+}

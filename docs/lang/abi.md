@@ -160,6 +160,15 @@ wrapper, which Vx exports as `_vx_ciface_vx_npu_kernel_N` (see §4). The capture
 parameters, and memref-backed captures are passed as pointers to their memref
 descriptor structs (consistent with §2).
 
+`N` counts the kernels of one compile from 0. The runtime finds the host copy of a
+kernel by its name, so the name must be unique in the library or program that
+holds it. A program has `main`, and a link has only one program, so its kernels
+are `vx_npu_kernel_N`. In an object (`--action emit-obj`) or LLVM IR
+(`--emit-llvm`) from a file without `main`, the kernels are `vx_npu_kernel_H_N`.
+`H` is 8 hexadecimal digits of a hash of the path of the file, as given to
+`vxc`. So objects from different files link into one library. Other output, such
+as `--emit-ptx` and `--emit-msl`, keeps the name `vx_npu_kernel_N`.
+
 The kernel takes the parameters of its function first, in the order that the
 function declares them. The other captured values come after them, in the order
 of their first use in the region. So an edit to the region body does not change
@@ -489,6 +498,10 @@ message, `%`, `\` and each control character are `%` and two hex digits, so a ne
   no other object file can call it.
   The executable does not export it, so a program's `fn write` does not replace
   libc's `write` for the runtime library.
+- A function of `core` or `std` has internal linkage too, and so does a function that the
+  compiler makes, such as the body of a task or the function of an `mlir!` block. Each object
+  has its own copy of them. So two objects that use the same ones link into one program, and a
+  C function can have the name of one of them, such as `alloc`.
 - An `extern fn` keeps its name and is exported, so a shared library built from
   the program gives it to C. Only a top-level function that is not generic can be
   `extern`. An `extern fn write` replaces libc's `write`, as any exported C

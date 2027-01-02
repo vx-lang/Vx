@@ -1,0 +1,744 @@
+//===- blake2b.vx - Vx Crypto ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// BLAKE2b (RFC 7693) and BLAKE2Xb (BLAKE2X), keyed and unkeyed, streaming and one-shot, with
+// secret internal state.
+//
+// Sources:
+// - RFC 7693, The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC), sections 2
+//   and 3 (the algorithm) and Appendices A and E (test vectors, used by the test program).
+// - Jean-Philippe Aumasson, Samuel Neves, Zooko Wilcox-O'Hearn, Christian Winnerlein, "BLAKE2X"
+//   (blake2.net, blake2x.pdf).
+// Design follows: golang.org/x/crypto at commit 9fdfd382df7f (BSD-3-Clause, Copyright The Go
+// Authors), blake2b/blake2b.go, blake2b/blake2b_generic.go, and blake2b/blake2x.go.
+//
+// The hash state and input buffer hold `Secret` values so vxc forbids branches and indexes that
+// depend on key material or secret messages. `Drop` wipes the state and buffers with `Vec::wipe`.
+// Only `declassify_public_digest` calls `declassify`, and only for unkeyed one-shot hashes of
+// public bytes where no key and no secret input entered the state.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// Length of one BLAKE2b message block in bytes (RFC 7693 section 2.1).
+pub const BLAKE2B_BLOCK_BYTES : i32 = 128;
+
+/// Largest BLAKE2b digest length in bytes (RFC 7693 section 2.1).
+pub const BLAKE2B_MAX_BYTES : i32 = 64;
+
+/// Largest BLAKE2b key length in bytes (RFC 7693 section 2.1).
+pub const BLAKE2B_MAX_KEY_BYTES : i32 = 64;
+
+/// Output length argument for `Blake2Xb::new` and `Blake2Xs::new` when the caller does not know
+/// the total XOF output length in advance (Go's `OutputLengthUnknown`).
+pub const BLAKE2X_UNKNOWN_LENGTH : i32 = 0;
+
+/// Errors returned by BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs operations.
+pub enum Blake2Error {
+  BadSize,
+  BadKeyLength,
+  KeyRequired,
+  Finished,
+  TooLong,
+}
+
+impl Copy for Blake2Error {}
+
+// Standard digest sizes for the one-shot BLAKE2b helpers, in bytes.
+const BLAKE2B_SIZE_512 : i32 = 64;
+const BLAKE2B_SIZE_384 : i32 = 48;
+const BLAKE2B_SIZE_256 : i32 = 32;
+
+// Initialization vector of BLAKE2b (RFC 7693 section 2.6, same as SHA-512).
+const BLAKE2B_IV0 : u64 = 0x6A09E667F3BCC908u64;
+const BLAKE2B_IV1 : u64 = 0xBB67AE8584CAA73Bu64;
+const BLAKE2B_IV2 : u64 = 0x3C6EF372FE94F82Bu64;
+const BLAKE2B_IV3 : u64 = 0xA54FF53A5F1D36F1u64;
+const BLAKE2B_IV4 : u64 = 0x510E527FADE682D1u64;
+const BLAKE2B_IV5 : u64 = 0x9B05688C2B3E6C1Fu64;
+const BLAKE2B_IV6 : u64 = 0x1F83D9ABFB41BD6Bu64;
+const BLAKE2B_IV7 : u64 = 0x5BE0CD19137E2179u64;
+
+// Final-block flag f0 (RFC 7693 section 3.2) and maximum u64 value.
+const BLAKE2B_FINAL_FLAG : u64 = 0xFFFFFFFFFFFFFFFFu64;
+const BLAKE2B_U64_MAX : u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// BLAKE2Xb parameter-block marker for unknown output length (2^32 - 1) and piece limit.
+const BLAKE2B_XOF_MAGIC_UNKNOWN : u32 = 0xFFFFFFFFu32;
+const BLAKE2B_XOF_MAX_PIECES : u64 = 4294967296u64;
+
+/// Largest BLAKE2Xb output length in unknown-length mode, in bytes: 2^32 pieces of 64 bytes
+/// (256 GiB).
+pub const BLAKE2B_XOF_MAX_UNKNOWN_BYTES : u64 = 274877906944u64;
+
+// Eight chaining words of BLAKE2b in registers for the hot compression loop.
+struct B2bState {
+  h0 : Secret<u64>,
+  h1 : Secret<u64>,
+  h2 : Secret<u64>,
+  h3 : Secret<u64>,
+  h4 : Secret<u64>,
+  h5 : Secret<u64>,
+  h6 : Secret<u64>,
+  h7 : Secret<u64>,
+}
+
+impl Copy for B2bState {}
+
+// Sixteen 64-bit message words of one BLAKE2b block.
+struct B2bBlock {
+  m0 : Secret<u64>,
+  m1 : Secret<u64>,
+  m2 : Secret<u64>,
+  m3 : Secret<u64>,
+  m4 : Secret<u64>,
+  m5 : Secret<u64>,
+  m6 : Secret<u64>,
+  m7 : Secret<u64>,
+  m8 : Secret<u64>,
+  m9 : Secret<u64>,
+  m10 : Secret<u64>,
+  m11 : Secret<u64>,
+  m12 : Secret<u64>,
+  m13 : Secret<u64>,
+  m14 : Secret<u64>,
+  m15 : Secret<u64>,
+}
+
+impl Copy for B2bBlock {}
+
+// BLAKE2b mixing function G (RFC 7693 section 3.1) with rotations (32, 24, 16, 63).
+fn b2b_g(
+  a : Secret<u64>,
+  b : Secret<u64>,
+  c : Secret<u64>,
+  d : Secret<u64>,
+  x : Secret<u64>,
+  y : Secret<u64>
+) -> (Secret<u64>, Secret<u64>, Secret<u64>, Secret<u64>) {
+  let a1 = a + b + x;
+  let d1 = (d ^ a1).rotate_right(32u32);
+  let c1 = c + d1;
+  let b1 = (b ^ c1).rotate_right(24u32);
+  let a2 = a1 + b1 + y;
+  let d2 = (d1 ^ a2).rotate_right(16u32);
+  let c2 = c1 + d2;
+  let b2 = (b1 ^ c2).rotate_right(63u32);
+  return (a2, b2, c2, d2);
+}
+
+// One BLAKE2b round: four column mixes and four diagonal mixes on the 16 local work words.
+macro_rules b2b_round {
+  (
+    $v0 : ident , $v1 : ident , $v2 : ident , $v3 : ident ,
+    $v4 : ident , $v5 : ident , $v6 : ident , $v7 : ident ,
+    $v8 : ident , $v9 : ident , $v10 : ident , $v11 : ident ,
+    $v12 : ident , $v13 : ident , $v14 : ident , $v15 : ident ,
+    $m : ident ,
+    $s0 : ident , $s1 : ident , $s2 : ident , $s3 : ident ,
+    $s4 : ident , $s5 : ident , $s6 : ident , $s7 : ident ,
+    $s8 : ident , $s9 : ident , $s10 : ident , $s11 : ident ,
+    $s12 : ident , $s13 : ident , $s14 : ident , $s15 : ident
+  ) => {
+    let (a0, a4, a8, a12) = b2b_g($v0, $v4, $v8, $v12, $m.$s0, $m.$s1);
+    let (a1, a5, a9, a13) = b2b_g($v1, $v5, $v9, $v13, $m.$s2, $m.$s3);
+    let (a2, a6, a10, a14) = b2b_g($v2, $v6, $v10, $v14, $m.$s4, $m.$s5);
+    let (a3, a7, a11, a15) = b2b_g($v3, $v7, $v11, $v15, $m.$s6, $m.$s7);
+    let (b0, b5, b10, b15) = b2b_g(a0, a5, a10, a15, $m.$s8, $m.$s9);
+    let (b1, b6, b11, b12) = b2b_g(a1, a6, a11, a12, $m.$s10, $m.$s11);
+    let (b2, b7, b8, b13) = b2b_g(a2, a7, a8, a13, $m.$s12, $m.$s13);
+    let (b3, b4, b9, b14) = b2b_g(a3, a4, a9, a14, $m.$s14, $m.$s15);
+    $v0 = b0;
+    $v1 = b1;
+    $v2 = b2;
+    $v3 = b3;
+    $v4 = b4;
+    $v5 = b5;
+    $v6 = b6;
+    $v7 = b7;
+    $v8 = b8;
+    $v9 = b9;
+    $v10 = b10;
+    $v11 = b11;
+    $v12 = b12;
+    $v13 = b13;
+    $v14 = b14;
+    $v15 = b15;
+  };
+}
+
+// BLAKE2b compression function F (RFC 7693 section 3.2), keeping the 16 work words in locals.
+fn b2b_compress(st : B2bState, m : B2bBlock, t0 : u64, t1 : u64, f0 : u64) -> B2bState {
+  let mut v0 = st.h0;
+  let mut v1 = st.h1;
+  let mut v2 = st.h2;
+  let mut v3 = st.h3;
+  let mut v4 = st.h4;
+  let mut v5 = st.h5;
+  let mut v6 = st.h6;
+  let mut v7 = st.h7;
+  let mut v8 = secret(BLAKE2B_IV0);
+  let mut v9 = secret(BLAKE2B_IV1);
+  let mut v10 = secret(BLAKE2B_IV2);
+  let mut v11 = secret(BLAKE2B_IV3);
+  let mut v12 = secret(BLAKE2B_IV4 ^ t0);
+  let mut v13 = secret(BLAKE2B_IV5 ^ t1);
+  let mut v14 = secret(BLAKE2B_IV6 ^ f0);
+  let mut v15 = secret(BLAKE2B_IV7);
+
+  // Twelve rounds using the SIGMA schedule of RFC 7693 section 2.7.
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m14, m10, m4, m8, m9, m15, m13, m6, m1, m12, m0, m2, m11, m7, m5, m3);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m11, m8, m12, m0, m5, m2, m15, m13, m10, m14, m3, m6, m7, m1, m9, m4);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m7, m9, m3, m1, m13, m12, m11, m14, m2, m6, m5, m10, m4, m0, m15, m8);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m9, m0, m5, m7, m2, m4, m10, m15, m14, m1, m11, m12, m6, m8, m3, m13);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m2, m12, m6, m10, m0, m11, m8, m3, m4, m13, m7, m5, m15, m14, m1, m9);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m12, m5, m1, m15, m14, m13, m4, m10, m0, m7, m6, m3, m9, m2, m8, m11);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m13, m11, m7, m14, m12, m1, m3, m9, m5, m0, m15, m4, m8, m6, m2, m10);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m6, m15, m14, m9, m11, m3, m0, m8, m12, m2, m13, m7, m1, m4, m10, m5);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m10, m2, m8, m4, m7, m6, m1, m5, m15, m11, m9, m14, m3, m12, m13, m0);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+  b2b_round!(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, m, m14, m10, m4, m8, m9, m15, m13, m6, m1, m12, m0, m2, m11, m7, m5, m3);
+
+  return B2bState {
+    h0 : st.h0 ^ v0 ^ v8,
+    h1 : st.h1 ^ v1 ^ v9,
+    h2 : st.h2 ^ v2 ^ v10,
+    h3 : st.h3 ^ v3 ^ v11,
+    h4 : st.h4 ^ v4 ^ v12,
+    h5 : st.h5 ^ v5 ^ v13,
+    h6 : st.h6 ^ v6 ^ v14,
+    h7 : st.h7 ^ v7 ^ v15,
+  };
+}
+
+// Packs eight bytes in little-endian order into a `Secret<u64>`.
+fn b2b_pack8(b0 : u8, b1 : u8, b2 : u8, b3 : u8, b4 : u8, b5 : u8, b6 : u8, b7 : u8) -> Secret<u64> {
+  let w = u64::from(b0)
+  | (u64::from(b1) << 8u64)
+  | (u64::from(b2) << 16u64)
+  | (u64::from(b3) << 24u64)
+  | (u64::from(b4) << 32u64)
+  | (u64::from(b5) << 40u64)
+  | (u64::from(b6) << 48u64)
+  | (u64::from(b7) << 56u64);
+  return secret(w);
+}
+
+// Loads eight secret bytes from a slice at `off` as a little-endian `Secret<u64>`.
+fn b2b_load_le64_secret(s : &Slice<Secret<u8>>, off : i32) -> Secret<u64> {
+  return s[off].to_u64()
+  | s[off + 1].to_u64().shift_left(8u32)
+  | s[off + 2].to_u64().shift_left(16u32)
+  | s[off + 3].to_u64().shift_left(24u32)
+  | s[off + 4].to_u64().shift_left(32u32)
+  | s[off + 5].to_u64().shift_left(40u32)
+  | s[off + 6].to_u64().shift_left(48u32)
+  | s[off + 7].to_u64().shift_left(56u32);
+}
+
+// Loads one 128-byte block from a public slice starting at `off` with two 64-byte lane loads.
+fn b2b_load_block_public(s : &Slice<u8>, off : i32) -> B2bBlock {
+  let lo = s.lanes64(off);
+  let hi = s.lanes64(off + 64);
+  return B2bBlock {
+    m0 : b2b_pack8(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]),
+    m1 : b2b_pack8(lo[8], lo[9], lo[10], lo[11], lo[12], lo[13], lo[14], lo[15]),
+    m2 : b2b_pack8(lo[16], lo[17], lo[18], lo[19], lo[20], lo[21], lo[22], lo[23]),
+    m3 : b2b_pack8(lo[24], lo[25], lo[26], lo[27], lo[28], lo[29], lo[30], lo[31]),
+    m4 : b2b_pack8(lo[32], lo[33], lo[34], lo[35], lo[36], lo[37], lo[38], lo[39]),
+    m5 : b2b_pack8(lo[40], lo[41], lo[42], lo[43], lo[44], lo[45], lo[46], lo[47]),
+    m6 : b2b_pack8(lo[48], lo[49], lo[50], lo[51], lo[52], lo[53], lo[54], lo[55]),
+    m7 : b2b_pack8(lo[56], lo[57], lo[58], lo[59], lo[60], lo[61], lo[62], lo[63]),
+    m8 : b2b_pack8(hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]),
+    m9 : b2b_pack8(hi[8], hi[9], hi[10], hi[11], hi[12], hi[13], hi[14], hi[15]),
+    m10 : b2b_pack8(hi[16], hi[17], hi[18], hi[19], hi[20], hi[21], hi[22], hi[23]),
+    m11 : b2b_pack8(hi[24], hi[25], hi[26], hi[27], hi[28], hi[29], hi[30], hi[31]),
+    m12 : b2b_pack8(hi[32], hi[33], hi[34], hi[35], hi[36], hi[37], hi[38], hi[39]),
+    m13 : b2b_pack8(hi[40], hi[41], hi[42], hi[43], hi[44], hi[45], hi[46], hi[47]),
+    m14 : b2b_pack8(hi[48], hi[49], hi[50], hi[51], hi[52], hi[53], hi[54], hi[55]),
+    m15 : b2b_pack8(hi[56], hi[57], hi[58], hi[59], hi[60], hi[61], hi[62], hi[63]),
+  };
+}
+
+// Loads one 128-byte block from a secret slice starting at `off`.
+fn b2b_load_block_secret(s : &Slice<Secret<u8>>, off : i32) -> B2bBlock {
+  return B2bBlock {
+    m0 : b2b_load_le64_secret(s, off),
+    m1 : b2b_load_le64_secret(s, off + 8),
+    m2 : b2b_load_le64_secret(s, off + 16),
+    m3 : b2b_load_le64_secret(s, off + 24),
+    m4 : b2b_load_le64_secret(s, off + 32),
+    m5 : b2b_load_le64_secret(s, off + 40),
+    m6 : b2b_load_le64_secret(s, off + 48),
+    m7 : b2b_load_le64_secret(s, off + 56),
+    m8 : b2b_load_le64_secret(s, off + 64),
+    m9 : b2b_load_le64_secret(s, off + 72),
+    m10 : b2b_load_le64_secret(s, off + 80),
+    m11 : b2b_load_le64_secret(s, off + 88),
+    m12 : b2b_load_le64_secret(s, off + 96),
+    m13 : b2b_load_le64_secret(s, off + 104),
+    m14 : b2b_load_le64_secret(s, off + 112),
+    m15 : b2b_load_le64_secret(s, off + 120),
+  };
+}
+
+// Reads the eight chaining words from heap storage into a register struct.
+fn b2b_read_state(h : &Vec<Secret<u64>>) -> B2bState {
+  return B2bState {
+    h0 : h[0],
+    h1 : h[1],
+    h2 : h[2],
+    h3 : h[3],
+    h4 : h[4],
+    h5 : h[5],
+    h6 : h[6],
+    h7 : h[7],
+  };
+}
+
+// Writes the eight chaining words from a register struct back to heap storage.
+fn b2b_write_state(h : &mut Vec<Secret<u64>>, st : B2bState) -> void {
+  h[0] = st.h0;
+  h[1] = st.h1;
+  h[2] = st.h2;
+  h[3] = st.h3;
+  h[4] = st.h4;
+  h[5] = st.h5;
+  h[6] = st.h6;
+  h[7] = st.h7;
+}
+
+// Appends up to eight little-endian bytes of `w` to `out`, stopping at `limit` bytes.
+fn b2b_push_word(out : &mut Vec<Secret<u8>>, w : Secret<u64>, limit : i32) -> void {
+  for b in 0..8 {
+    if out.len() < limit {
+      out.push(w.shift_right((b * 8) as u32).to_u8());
+    }
+  }
+}
+
+// Serializes the first `size` bytes of `st` in little-endian order into `out`.
+fn b2b_write_digest(out : &mut Vec<Secret<u8>>, st : B2bState, size : i32) -> void {
+  b2b_push_word(out, st.h0, size);
+  b2b_push_word(out, st.h1, size);
+  b2b_push_word(out, st.h2, size);
+  b2b_push_word(out, st.h3, size);
+  b2b_push_word(out, st.h4, size);
+  b2b_push_word(out, st.h5, size);
+  b2b_push_word(out, st.h6, size);
+  b2b_push_word(out, st.h7, size);
+}
+
+/// Adds `inc` to the 128-bit counter `(t0, t1)`, carrying from low word `t0` into high word `t1`.
+/// Public so tests can verify the 64-bit low-word carry boundary without hashing 2^64 bytes.
+pub fn blake2b_add_counter(t0 : u64, t1 : u64, inc : u64) -> (u64, u64) {
+  let mut hi = t1;
+  if t0 > BLAKE2B_U64_MAX - inc {
+    hi = hi + 1u64;
+  }
+  return (t0 + inc, hi);
+}
+
+// Turns an unkeyed BLAKE2b digest of public input into plain bytes.
+// No key and no secret input entered this hash, so the digest is public.
+fn b2b_declassify_public_digest(digest : &SecretBytes) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(digest.len());
+  for i in 0..digest.len() {
+    out.push(digest[i].declassify());
+  }
+  return out;
+}
+
+/// Streaming BLAKE2b hash or MAC state (RFC 7693).
+/// The state and block buffer hold secret values and are wiped on `finish` and on `Drop`.
+pub struct Blake2b {
+  h : Vec<Secret<u64>>,
+  buf : Vec<Secret<u8>>,
+  t0 : u64,
+  t1 : u64,
+  size : i32,
+  offset : i32,
+  finished : bool,
+}
+
+impl Drop for Blake2b {
+  fn drop(self : &mut Blake2b) -> void {
+    self.h.wipe();
+    self.buf.wipe();
+  }
+}
+
+impl Blake2b {
+  /// Creates a new BLAKE2b state for `size` (1 to 64) and `key` (0 to 64 bytes).
+  /// An empty key computes an unkeyed hash.
+  pub fn new(size : i32, key : &Slice<Secret<u8>>) -> Result<Blake2b, Blake2Error> {
+    if size < 1 || size > BLAKE2B_MAX_BYTES {
+      return Result<Blake2b, Blake2Error>::Err(Blake2Error::BadSize);
+    }
+    if key.len() > BLAKE2B_MAX_KEY_BYTES {
+      return Result<Blake2b, Blake2Error>::Err(Blake2Error::BadKeyLength);
+    }
+    let param0 = (size as u64)
+    | ((key.len() as u64) << 8u64)
+    | (1u64 << 16u64)
+    | (1u64 << 24u64);
+    let mut h = Vec<Secret<u64>>::with_capacity(8);
+    h.push(secret(BLAKE2B_IV0 ^ param0));
+    h.push(secret(BLAKE2B_IV1));
+    h.push(secret(BLAKE2B_IV2));
+    h.push(secret(BLAKE2B_IV3));
+    h.push(secret(BLAKE2B_IV4));
+    h.push(secret(BLAKE2B_IV5));
+    h.push(secret(BLAKE2B_IV6));
+    h.push(secret(BLAKE2B_IV7));
+
+    let mut buf = Vec<Secret<u8>>::with_capacity(BLAKE2B_BLOCK_BYTES);
+    for _i in 0..BLAKE2B_BLOCK_BYTES {
+      buf.push(secret(0u8));
+    }
+    let mut offset = 0;
+    if key.len() > 0 {
+      for i in 0..key.len() {
+        buf[i] = key[i];
+      }
+      offset = BLAKE2B_BLOCK_BYTES;
+    }
+    return Result<Blake2b, Blake2Error>::Ok(Blake2b {
+      h : h,
+      buf : buf,
+      t0 : 0u64,
+      t1 : 0u64,
+      size : size,
+      offset : offset,
+      finished : false,
+    });
+  }
+
+  /// Absorbs public message bytes into the state. Returns `Finished` after `finish`.
+  pub fn update(self : &mut Blake2b, msg : &Slice<u8>) -> Result<void, Blake2Error> {
+    if self.finished {
+      return Result<void, Blake2Error>::Err(Blake2Error::Finished);
+    }
+    let n = msg.len();
+    if n == 0 {
+      return Result<void, Blake2Error>::Ok();
+    }
+    let mut pos = 0;
+    let mut st = b2b_read_state(&self.h);
+    let mut t0 = self.t0;
+    let mut t1 = self.t1;
+
+    // Fill any pending partial (or key) block, compressing only when more bytes remain after it.
+    if self.offset > 0 {
+      let remaining = BLAKE2B_BLOCK_BYTES - self.offset;
+      if n <= remaining {
+        for i in 0..n {
+          self.buf[self.offset + i] = secret(msg[i]);
+        }
+        self.offset = self.offset + n;
+        return Result<void, Blake2Error>::Ok();
+      }
+      for i in 0..remaining {
+        self.buf[self.offset + i] = secret(msg[i]);
+      }
+      let (nt0, nt1) = blake2b_add_counter(t0, t1, BLAKE2B_BLOCK_BYTES as u64);
+      t0 = nt0;
+      t1 = nt1;
+      let buf_s = self.buf.slice(0, BLAKE2B_BLOCK_BYTES);
+      st = b2b_compress(st, b2b_load_block_secret(&buf_s, 0), t0, t1, 0u64);
+      self.offset = 0;
+      pos = remaining;
+    }
+
+    // Compress whole blocks directly from `msg`, leaving at least one byte for the final block.
+    while n - pos > BLAKE2B_BLOCK_BYTES {
+      let (nt0, nt1) = blake2b_add_counter(t0, t1, BLAKE2B_BLOCK_BYTES as u64);
+      t0 = nt0;
+      t1 = nt1;
+      st = b2b_compress(st, b2b_load_block_public(msg, pos), t0, t1, 0u64);
+      pos = pos + BLAKE2B_BLOCK_BYTES;
+    }
+
+    b2b_write_state(&mut self.h, st);
+    self.t0 = t0;
+    self.t1 = t1;
+
+    let tail = n - pos;
+    for i in 0..tail {
+      self.buf[i] = secret(msg[pos + i]);
+    }
+    self.offset = tail;
+    return Result<void, Blake2Error>::Ok();
+  }
+
+  /// Absorbs secret message bytes into the state without declassifying them.
+  /// Returns `Finished` after `finish`.
+  pub fn update_secret(self : &mut Blake2b, msg : &Slice<Secret<u8>>) -> Result<void, Blake2Error> {
+    if self.finished {
+      return Result<void, Blake2Error>::Err(Blake2Error::Finished);
+    }
+    let n = msg.len();
+    if n == 0 {
+      return Result<void, Blake2Error>::Ok();
+    }
+    let mut pos = 0;
+    let mut st = b2b_read_state(&self.h);
+    let mut t0 = self.t0;
+    let mut t1 = self.t1;
+
+    if self.offset > 0 {
+      let remaining = BLAKE2B_BLOCK_BYTES - self.offset;
+      if n <= remaining {
+        for i in 0..n {
+          self.buf[self.offset + i] = msg[i];
+        }
+        self.offset = self.offset + n;
+        return Result<void, Blake2Error>::Ok();
+      }
+      for i in 0..remaining {
+        self.buf[self.offset + i] = msg[i];
+      }
+      let (nt0, nt1) = blake2b_add_counter(t0, t1, BLAKE2B_BLOCK_BYTES as u64);
+      t0 = nt0;
+      t1 = nt1;
+      let buf_s = self.buf.slice(0, BLAKE2B_BLOCK_BYTES);
+      st = b2b_compress(st, b2b_load_block_secret(&buf_s, 0), t0, t1, 0u64);
+      self.offset = 0;
+      pos = remaining;
+    }
+
+    while n - pos > BLAKE2B_BLOCK_BYTES {
+      let (nt0, nt1) = blake2b_add_counter(t0, t1, BLAKE2B_BLOCK_BYTES as u64);
+      t0 = nt0;
+      t1 = nt1;
+      st = b2b_compress(st, b2b_load_block_secret(msg, pos), t0, t1, 0u64);
+      pos = pos + BLAKE2B_BLOCK_BYTES;
+    }
+
+    b2b_write_state(&mut self.h, st);
+    self.t0 = t0;
+    self.t1 = t1;
+
+    let tail = n - pos;
+    for i in 0..tail {
+      self.buf[i] = msg[pos + i];
+    }
+    self.offset = tail;
+    return Result<void, Blake2Error>::Ok();
+  }
+
+  /// Finalizes the digest and wipes the internal state and buffer.
+  /// A second `finish` or a later `update` returns `Finished`.
+  pub fn finish(self : &mut Blake2b) -> Result<SecretBytes, Blake2Error> {
+    if self.finished {
+      return Result<SecretBytes, Blake2Error>::Err(Blake2Error::Finished);
+    }
+    self.finished = true;
+    for i in self.offset..BLAKE2B_BLOCK_BYTES {
+      self.buf[i] = secret(0u8);
+    }
+    let (t0, t1) = blake2b_add_counter(self.t0, self.t1, self.offset as u64);
+    self.t0 = t0;
+    self.t1 = t1;
+    let buf_s = self.buf.slice(0, BLAKE2B_BLOCK_BYTES);
+    let st = b2b_compress(b2b_read_state(&self.h), b2b_load_block_secret(&buf_s, 0), t0, t1, BLAKE2B_FINAL_FLAG);
+    let mut out = Vec<Secret<u8>>::with_capacity(self.size);
+    b2b_write_digest(&mut out, st, self.size);
+    self.h.wipe();
+    self.buf.wipe();
+    self.offset = 0;
+    return Result<SecretBytes, Blake2Error>::Ok(SecretBytes::from_vec(out));
+  }
+}
+
+/// Computes an unkeyed BLAKE2b digest of `size` bytes (1 to 64) over public `msg`.
+pub fn blake2b_hash(size : i32, msg : &Slice<u8>) -> Result<Vec<u8>, Blake2Error> {
+  let empty = Vec<Secret<u8>>::new();
+  let mut state = Blake2b::new(size, &empty.slice(0, 0))?;
+  state.update(msg)?;
+  let digest = state.finish()?;
+  return Result<Vec<u8>, Blake2Error>::Ok(b2b_declassify_public_digest(&digest));
+}
+
+/// Computes the unkeyed BLAKE2b-512 digest of public `msg`.
+pub fn blake2b_512(msg : &Slice<u8>) -> Vec<u8> {
+  return blake2b_hash(BLAKE2B_SIZE_512, msg).unwrap();
+}
+
+/// Computes the unkeyed BLAKE2b-384 digest of public `msg`.
+pub fn blake2b_384(msg : &Slice<u8>) -> Vec<u8> {
+  return blake2b_hash(BLAKE2B_SIZE_384, msg).unwrap();
+}
+
+/// Computes the unkeyed BLAKE2b-256 digest of public `msg`.
+pub fn blake2b_256(msg : &Slice<u8>) -> Vec<u8> {
+  return blake2b_hash(BLAKE2B_SIZE_256, msg).unwrap();
+}
+
+/// Computes a BLAKE2b MAC of `size` bytes (1 to 64) for `key` (0 to 64 bytes) and `msg`.
+/// An empty key computes an unkeyed hash wrapped in `SecretBytes`.
+pub fn blake2b_mac(size : i32, key : &Slice<Secret<u8>>, msg : &Slice<u8>) -> Result<SecretBytes, Blake2Error> {
+  let mut state = Blake2b::new(size, key)?;
+  state.update(msg)?;
+  return state.finish();
+}
+
+/// BLAKE2Xb extendable output function (XOF), keyed or unkeyed.
+/// Follows `golang.org/x/crypto/blake2b/blake2x.go`. `Drop` wipes the root hash and output buffer.
+pub struct Blake2Xb {
+  root_hash : Blake2b,
+  root : Vec<Secret<u8>>,
+  out_buf : Vec<Secret<u8>>,
+  xof_len : u32,
+  remaining : u64,
+  node_offset : u64,
+  out_pos : i32,
+  out_len : i32,
+  read_mode : bool,
+}
+
+impl Drop for Blake2Xb {
+  fn drop(self : &mut Blake2Xb) -> void {
+    self.root.wipe();
+    self.out_buf.wipe();
+  }
+}
+
+impl Blake2Xb {
+  /// Creates a BLAKE2Xb state for `length` output bytes and `key` (0 to 64 bytes).
+  /// `length == 0` (`BLAKE2X_UNKNOWN_LENGTH`) selects unknown-length mode up to 2^32 pieces
+  /// (256 GiB). `length == 0xFFFFFFFF` returns `TooLong`.
+  pub fn new(length : u32, key : &Slice<Secret<u8>>) -> Result<Blake2Xb, Blake2Error> {
+    if key.len() > BLAKE2B_MAX_KEY_BYTES {
+      return Result<Blake2Xb, Blake2Error>::Err(Blake2Error::BadKeyLength);
+    }
+    if length == BLAKE2B_XOF_MAGIC_UNKNOWN {
+      return Result<Blake2Xb, Blake2Error>::Err(Blake2Error::TooLong);
+    }
+    let mut xof_len = length;
+    let mut remaining = length as u64;
+    if length == (BLAKE2X_UNKNOWN_LENGTH as u32) {
+      xof_len = BLAKE2B_XOF_MAGIC_UNKNOWN;
+      remaining = BLAKE2B_XOF_MAX_UNKNOWN_BYTES;
+    }
+    let mut root_hash = Blake2b::new(BLAKE2B_MAX_BYTES, key)?;
+    // XOF length sits in bytes 12..15 of the root parameter block (upper 32 bits of h[1]).
+    root_hash.h[1] = root_hash.h[1] ^ secret((xof_len as u64) << 32u64);
+    return Result<Blake2Xb, Blake2Error>::Ok(Blake2Xb {
+      root_hash : root_hash,
+      root : Vec<Secret<u8>>::with_capacity(BLAKE2B_MAX_BYTES),
+      out_buf : Vec<Secret<u8>>::with_capacity(BLAKE2B_MAX_BYTES),
+      xof_len : xof_len,
+      remaining : remaining,
+      node_offset : 0u64,
+      out_pos : 0,
+      out_len : 0,
+      read_mode : false,
+    });
+  }
+
+  /// Absorbs public message bytes into the XOF input. Returns `Finished` after `read`.
+  pub fn update(self : &mut Blake2Xb, msg : &Slice<u8>) -> Result<void, Blake2Error> {
+    if self.read_mode {
+      return Result<void, Blake2Error>::Err(Blake2Error::Finished);
+    }
+    return self.root_hash.update(msg);
+  }
+
+  /// Absorbs secret message bytes into the XOF input. Returns `Finished` after `read`.
+  pub fn update_secret(self : &mut Blake2Xb, msg : &Slice<Secret<u8>>) -> Result<void, Blake2Error> {
+    if self.read_mode {
+      return Result<void, Blake2Error>::Err(Blake2Error::Finished);
+    }
+    return self.root_hash.update_secret(msg);
+  }
+
+  // Produces the next output piece (up to 64 bytes) into `self.out_buf`.
+  fn next_block(self : &mut Blake2Xb) -> void {
+    assert(self.node_offset < BLAKE2B_XOF_MAX_PIECES, "Blake2Xb: node_offset exceeded 2^32 pieces");
+    let mut piece_len = BLAKE2B_MAX_BYTES;
+    if self.remaining < (BLAKE2B_MAX_BYTES as u64) {
+      piece_len = self.remaining as i32;
+    }
+    // B2 parameter block: digest_len = piece_len, leaf_len = 64, node_offset, xof_len,
+    // inner_len = 64 (byte 17).
+    let w0 = (piece_len as u64) | ((BLAKE2B_MAX_BYTES as u64) << 32u64);
+    let w1 = self.node_offset | ((self.xof_len as u64) << 32u64);
+    let w2 = (BLAKE2B_MAX_BYTES as u64) << 8u64;
+    let init = B2bState {
+      h0 : secret(BLAKE2B_IV0 ^ w0),
+      h1 : secret(BLAKE2B_IV1 ^ w1),
+      h2 : secret(BLAKE2B_IV2 ^ w2),
+      h3 : secret(BLAKE2B_IV3),
+      h4 : secret(BLAKE2B_IV4),
+      h5 : secret(BLAKE2B_IV5),
+      h6 : secret(BLAKE2B_IV6),
+      h7 : secret(BLAKE2B_IV7),
+    };
+    let zero = secret(0u64);
+    let root_s = self.root.slice(0, BLAKE2B_MAX_BYTES);
+    let block = B2bBlock {
+      m0 : b2b_load_le64_secret(&root_s, 0),
+      m1 : b2b_load_le64_secret(&root_s, 8),
+      m2 : b2b_load_le64_secret(&root_s, 16),
+      m3 : b2b_load_le64_secret(&root_s, 24),
+      m4 : b2b_load_le64_secret(&root_s, 32),
+      m5 : b2b_load_le64_secret(&root_s, 40),
+      m6 : b2b_load_le64_secret(&root_s, 48),
+      m7 : b2b_load_le64_secret(&root_s, 56),
+      m8 : zero,
+      m9 : zero,
+      m10 : zero,
+      m11 : zero,
+      m12 : zero,
+      m13 : zero,
+      m14 : zero,
+      m15 : zero,
+    };
+    let out_state = b2b_compress(init, block, BLAKE2B_MAX_BYTES as u64, 0u64, BLAKE2B_FINAL_FLAG);
+    self.out_buf.clear();
+    b2b_write_digest(&mut self.out_buf, out_state, piece_len);
+    self.node_offset = self.node_offset + 1u64;
+    self.out_pos = 0;
+    self.out_len = piece_len;
+  }
+
+  /// Reads `n` bytes of XOF output.
+  /// Returns `BadSize` when `n < 0`, and `TooLong` when `n` exceeds the remaining output limit.
+  pub fn read(self : &mut Blake2Xb, n : i32) -> Result<SecretBytes, Blake2Error> {
+    if n < 0 {
+      return Result<SecretBytes, Blake2Error>::Err(Blake2Error::BadSize);
+    }
+    if (n as u64) > self.remaining {
+      return Result<SecretBytes, Blake2Error>::Err(Blake2Error::TooLong);
+    }
+    if !self.read_mode {
+      let root_bytes = self.root_hash.finish()?;
+      for i in 0..BLAKE2B_MAX_BYTES {
+        self.root.push(root_bytes[i]);
+      }
+      self.read_mode = true;
+    }
+    let mut out = Vec<Secret<u8>>::with_capacity(n);
+    while out.len() < n {
+      if self.out_pos == self.out_len {
+        self.next_block();
+      }
+      out.push(self.out_buf[self.out_pos]);
+      self.out_pos = self.out_pos + 1;
+      self.remaining = self.remaining - 1u64;
+    }
+    return Result<SecretBytes, Blake2Error>::Ok(SecretBytes::from_vec(out));
+  }
+}

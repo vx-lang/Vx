@@ -161,7 +161,7 @@ fn open_a_folder(_path: &[u8]) -> std::io::Result<std::fs::File> {
 /// be non-null, aligned and writable.
 #[no_mangle]
 pub unsafe extern "C" fn vx_folder_open_file(
-    folder: *mut std::ffi::c_void,
+    folder: *const std::ffi::c_void,
     c_name: *const std::ffi::c_char,
     want_folder: i32,
     out: *mut *mut std::ffi::c_void,

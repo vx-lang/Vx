@@ -23,9 +23,7 @@ fn two_references(c : bool) -> i64 {
   if c {
     *r = 5;
   }
-  let p = P {
-    f: 7
-  };
+  let p = P { f: 7 };
   let r = &p.f;
   return x + *r;
 }

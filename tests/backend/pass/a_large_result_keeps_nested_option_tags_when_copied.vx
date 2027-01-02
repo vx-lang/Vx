@@ -37,11 +37,19 @@ fn fail(n: u64, column_set: bool) -> Result<u64, BigError> {
   if n > 2u64 {
     if column_set {
       return Result<u64, BigError>::Err(BigError {
-        kind: 3, offset: n, column: Option<i32>::Some(5), page: Option<i32>::None(), reason: "set"
+        kind: 3,
+        offset: n,
+        column: Option<i32>::Some(5),
+        page: Option<i32>::None(),
+        reason: "set"
       });
     }
     return Result<u64, BigError>::Err(BigError {
-      kind: 2, offset: n, column: Option<i32>::None(), page: Option<i32>::Some(7), reason: "end"
+      kind: 2,
+      offset: n,
+      column: Option<i32>::None(),
+      page: Option<i32>::Some(7),
+      reason: "end"
     });
   }
   return Result<u64, BigError>::Ok(n);

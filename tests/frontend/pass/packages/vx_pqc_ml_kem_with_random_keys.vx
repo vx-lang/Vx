@@ -15,6 +15,7 @@
 import core::ct;
 import core::option;
 import core::slice;
+import std::ct_bytes;
 import std::entropy;
 import std::root;
 import std::vec;
@@ -33,7 +34,7 @@ fn same(a : &Vec<u8>, b : &Vec<u8>) -> bool {
 }
 
 // The values of secret bytes, to compare two secrets.
-fn values(v : &Vec<Secret<u8>>) -> Vec<u8> {
+fn values(v : &SecretBytes) -> Vec<u8> {
   let mut out = Vec<u8>::with_capacity(v.len());
   for i in 0..v.len() {
     out.push(v[i].declassify());
@@ -45,7 +46,7 @@ fn all(v : &Vec<u8>) -> Slice<u8> {
   return v.slice(0, v.len());
 }
 
-fn all_secret(v : &Vec<Secret<u8>>) -> Slice<Secret<u8>> {
+fn all_secret(v : &SecretBytes) -> Slice<Secret<u8>> {
   return v.slice(0, v.len());
 }
 
@@ -74,10 +75,7 @@ fn check(set : i32, p : &MlKem, entropy : &Entropy) -> void {
   too_large.set(1, ek[1] | 15u8);
   let short = c.slice(0, c.len() - 1);
   // The hash of `ek` starts 32 bytes before the end of the 32 bytes of z.
-  let mut changed_hash = Vec<Secret<u8>>::with_capacity(dk.len());
-  for i in 0..dk.len() {
-    changed_hash.push(dk[i]);
-  }
+  let mut changed_hash = SecretBytes::from_slice(&all_secret(&dk));
   let at = dk.len() - 64;
   changed_hash.set(at, dk[at] ^ secret(1u8));
   print_name(set);

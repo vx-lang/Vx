@@ -43,6 +43,10 @@ def translateProgram : TransM Vxlc.IR.Module := do
     let some decl ← getDecl? n
       | throwError s!"vxlc: {n} has no compiled form. This is a bug in vxlc."
     lowerFn decl
+  declareClosures
+  unless (← get).queue.isEmpty do
+    throwError "vxlc: the closure enums need a function that vxlc did not translate. This is a bug \
+      in vxlc."
   declareDynVal
   let st ← get
   let before (a b : Nat × String) : Bool := a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
@@ -52,6 +56,8 @@ def translateProgram : TransM Vxlc.IR.Module := do
   let imports ← modules.toList.mapM fun m => do return [← ident "lean_core", ← ident m]
   let imports := imports ++ (← trusted.toList.mapM fun m => do
     return [← ident "lean_trusted", ← ident m])
+  let mem := [← ident "core", ← ident "mem"]
+  let imports := if st.dropUsed then imports ++ [mem] else imports
   return { imports, items := items.toList }
 
 /-- The directory of the Lean toolchain that vxlc was built with. `LEAN_SYSROOT` can name it.
@@ -75,7 +81,8 @@ def findOwnSysroot : IO System.FilePath := do
 
 /-- Run Lean's frontend on `file`, and translate the program in it. Lean's messages, such as
 errors in the file, go to standard output, as `lean` writes them. -/
-unsafe def translateFile (file : System.FilePath) : IO Vxlc.IR.Module := do
+unsafe def translateFile (file : System.FilePath) (countAllocations : Bool := false) :
+    IO Vxlc.IR.Module := do
   initSearchPath (← findOwnSysroot)
   enableInitializersExecution
   let input ← IO.FS.readFile file
@@ -83,7 +90,7 @@ unsafe def translateFile (file : System.FilePath) : IO Vxlc.IR.Module := do
     | throw <| IO.userError s!"vxlc: Lean found errors in {file}"
   let ctx : Core.Context := { fileName := file.toString, fileMap := default }
   let act : CoreM Vxlc.IR.Module := do
-    let (m, _) ← translateProgram.run {}
+    let (m, _) ← translateProgram.run { countAllocations }
     return m
   match ← (act.run ctx { env }).toBaseIO with
   | .ok (m, _) => return m

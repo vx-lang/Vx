@@ -1,0 +1,110 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: func.func @main
+//
+// After `let r = &x;`, no code can change `x` while `r` lives. So the prover reads `*r` as `x`,
+// and `r[i]` as `x[i]`. Then the facts about `x` prove each `ensures` below, with no warning.
+// `contracts_that_read_through_a_reference_that_do_not_hold.vx` has the proofs that it must
+// refuse.
+
+struct Point {
+  x : i64,
+  y : i64,
+}
+
+fn _twice(x : i64) -> i64
+ensures return == x + x {
+  return x + x;
+}
+
+fn _a_read_in_a_let() -> i64
+ensures return == 3i64 {
+  let x = 3i64;
+  let r = &x;
+  let v = *r;
+  return v;
+}
+
+fn _a_read_as_an_argument() -> i64
+ensures return == 6i64 {
+  let x = 3i64;
+  let r = &x;
+  return _twice(*r);
+}
+
+fn _an_element(t : Tensor<i64, [4]>) -> i64
+ensures return == 9i64 {
+  let mut u = t;
+  u[0] = 3i64;
+  let r = &u[0];
+  let d = _twice(*r);
+  return u[0] + d;
+}
+
+fn _an_element_at_a_variable(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let k = 1i32;
+  u[k] = 3i64;
+  let r = &u[k];
+  return *r;
+}
+
+fn _an_element_of_the_tensor_behind_a_reference(t : Tensor<i64, [4]>) -> i64
+ensures return == 9i64 {
+  let mut u = t;
+  u[0] = 3i64;
+  let r = &u;
+  let d = _twice(r[0]);
+  return u[0] + d;
+}
+
+fn _an_element_of_a_row(t : Tensor<i64, [2, 2]>) -> i64
+requires t[0][1] == 3i64
+ensures return == 3i64 {
+  let r = &t[0];
+  return r[1];
+}
+
+fn _a_field(p : Point) -> i64
+requires p.x == 3i64
+ensures return == 3i64 {
+  let r = &p.x;
+  return *r;
+}
+
+// The second `x` hides the first, and `r` still points at the first.
+fn _a_variable_with_the_name_of_an_earlier_one() -> i64
+ensures return == 3i64 {
+  let x = 3i64;
+  let r = &x;
+  if x > 0i64 {
+    let x = 5i64;
+    let _y = x;
+    return *r;
+  }
+  return 3i64;
+}
+
+fn _a_change_after_the_last_use() -> i64
+ensures return == 10i64 {
+  let mut x = 3i64;
+  let r = &x;
+  let v = *r;
+  x = 7i64;
+  return v + x;
+}
+
+fn _a_pointer_that_no_code_writes_through(t : Tensor<i64, [4]>) -> i64
+ensures return == 3i64 {
+  let mut u = t;
+  let p = u.as_mut_ptr();
+  u[0] = 3i64;
+  let r = &u[0];
+  let _q = p;
+  return *r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

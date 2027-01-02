@@ -55,13 +55,10 @@ fn a_tuple() -> void {
   println!("{} {}", a[1], k);
 }
 
-// CHECK: Error[E4007] {{.*}}:[[@LINE+5]]:{{[0-9]+}}: `t` is moved while it is borrowed, and the borrow is used after the move
+// CHECK: Error[E4007] {{.*}}:[[@LINE+3]]:{{[0-9]+}}: `t` is moved while it is borrowed, and the borrow is used after the move
 fn a_struct_literal() -> void {
   let mut t = Tensor<i32, [2048]>::fill(5);
-  let mut h = Holder {
-    r : &mut t,
-    k : consume(t)
-  };
+  let mut h = Holder { r : &mut t, k : consume(t) };
   h.r[0] = 7;
   println!("{} {}", h.r[1], h.k);
 }
@@ -95,15 +92,10 @@ fn a_write_of_an_element_in_a_later_part() -> void {
 
 // A read of `v.x2` in the same literal does not end the borrow in `r`, so a later move of `v`
 // is still an error.
-// CHECK: Error[E4007] {{.*}}:[[@LINE+9]]:{{[0-9]+}}: `v` is moved while it is borrowed, and the borrow is used after the move
+// CHECK: Error[E4007] {{.*}}:[[@LINE+4]]:{{[0-9]+}}: `v` is moved while it is borrowed, and the borrow is used after the move
 fn a_move_after_the_let() -> void {
-  let v = Pair {
-    x0 : 1,
-    x2 : true
-  };
-  let s = Seen {
-    r : &v, b : v.x2
-  };
+  let v = Pair { x0 : 1, x2 : true };
+  let s = Seen { r : &v, b : v.x2 };
   let n = take(v);
   println!("{} {}", s.r.x0, n);
 }

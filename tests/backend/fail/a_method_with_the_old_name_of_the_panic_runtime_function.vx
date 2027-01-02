@@ -25,9 +25,7 @@ impl vx {
 }
 
 fn main() -> i32 {
-  let v = vx {
-    n : 6
-  };
+  let v = vx { n : 6 };
   println!("{}", v.panic_at(1));
   panic("stop here");
 }

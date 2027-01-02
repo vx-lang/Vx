@@ -26,16 +26,12 @@ without invariant {
 
 fn make_raw(n : i32) -> Counter
 without invariant {
-  return Counter {
-    n : n, cap : 0i32
-  };
+  return Counter { n : n, cap : 0i32 };
 }
 
 fn make_raw_in_a_variable(n : i32) -> Counter
 without invariant {
-  let mut d = Counter {
-    n : 0i32, cap : 0i32
-  };
+  let mut d = Counter { n : 0i32, cap : 0i32 };
   d.n = n;
   return d;
 }

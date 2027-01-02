@@ -50,27 +50,21 @@ requires index <= limit {
 }
 
 fn no_argument_reads_the_variable() -> i32 {
-  let mut c = Counter {
-    n: 8
-  };
+  let mut c = Counter { n: 8 };
   let mut other = 0;
   let index = first(halve(&mut c), 0, &mut other);
   return consume_index(read(&c), index);
 }
 
 fn later_argument_reads_the_variable() -> i32 {
-  let mut c = Counter {
-    n: 8
-  };
+  let mut c = Counter { n: 8 };
   let mut other = 0;
   let index = first(halve(&mut c), read(&c), &mut other);
   return consume_index(read(&c), index);
 }
 
 fn two_arguments_call_a_method_that_reads() -> i32 {
-  let mut c = Counter {
-    n: 8
-  };
+  let mut c = Counter { n: 8 };
   c.n = 9;
   let index = first_of_two(c.get(), c.get());
   return consume_index(c.get(), index);
@@ -87,9 +81,7 @@ fn two_arguments_call_a_method_on_a_mut_reference(c : &mut Counter) -> i32 {
 }
 
 fn main() -> i32 {
-  let mut c = Counter {
-    n: 8
-  };
+  let mut c = Counter { n: 8 };
   return no_argument_reads_the_variable() + later_argument_reads_the_variable()
   + two_arguments_call_a_method_that_reads() + two_arguments_read_through_a_mut_reference(&mut c)
   + two_arguments_call_a_method_on_a_mut_reference(&mut c);

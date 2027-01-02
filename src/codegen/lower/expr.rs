@@ -527,11 +527,15 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         {
             let mut root = &**expr;
             let mut indices = 0;
+            let mut a_range = false;
             while let Expr::IndexAccess(ix) = root {
                 root = &ix.base;
                 indices += 1;
+                a_range |= matches!(&*ix.index, Expr::Range(_));
             }
+            // `&a[0..3]` has one index for each dimension of `a`, but it is a view, not an element.
             let element_of_a_tensor = indices > 0
+                && !a_range
                 && matches!(root, Expr::Identifier(_))
                 && match gen.infer_ast_type(root) {
                     Some(syntax::Type::Tensor(_, dims, _)) => dims.len() == indices,
@@ -781,7 +785,7 @@ fn lower_comptime_block<'c>(
 
 /// The pointee AST type of a pointer/borrow/ref (`*mut i32` -> `i32`), for recovering a dereference's
 /// loaded type. `None` for a non-pointer. (#242)
-fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
+pub(super) fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
     match ty {
         syntax::Type::Pointer(inner, ..)
         | syntax::Type::Borrow { inner, .. }
@@ -872,12 +876,18 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
             return Ok((ptr_val, ptr_ty, block));
         }
 
+        // A raw pointer to a tensor points at the tensor's descriptor, as `p[0]` reads it.
+        let rank = buffer_rank(inner_ty);
+        let slot_ty = rank.map_or(inner_ty, |rank| gen.tensor_descriptor_ty(rank));
         let load_op = OperationBuilder::new("llvm.load", gen.loc())
             .add_operands(&[ptr_val])
-            .add_results(&[inner_ty])
+            .add_results(&[slot_ty])
             .build()?;
-        let load_ref = block.append_operation(load_op);
-        Ok((load_ref.result(0)?.into(), inner_ty, block))
+        let loaded: Value = block.append_operation(load_op).result(0)?.into();
+        if rank.is_some() {
+            return Ok((memref_of(gen, &block, loaded, inner_ty)?, inner_ty, block));
+        }
+        Ok((loaded, inner_ty, block))
     }
 }
 
@@ -2167,7 +2177,7 @@ fn lower_task_block<'c>(
                     ))
                 })
                 .collect();
-            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts)
+            let exits = crate::hir::flatten::has_tasks_exit(&this.stmts, this.ret.as_deref())
                 || leaves_the_block(&this.stmts, false)
                 || leaves_the_block(&tail, false);
             let needs_exits = exits || this.fails_as.is_some();
@@ -4196,6 +4206,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         let FunctionCallExpr {
             owner_type_args: _,
             name,
+            local,
             args,
             type_args,
             by_the_compiler,
@@ -4808,10 +4819,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         }
 
         // A local that holds a function pointer hides a function of the same name, as it does in
-        // the checker.
-        let local_fn = gen.value_named(name).is_some()
+        // the checker. The numbering pass gives the call the ID of that local.
+        let callee_value = local.and_then(|l| gen.env.get(&l).copied());
+        let callee_type = local.and_then(|l| gen.ast_env.get(&l));
+        let local_fn = callee_value.is_some()
             && matches!(
-                gen.ast_type_named(name),
+                callee_type,
                 Some(syntax::Type::Function(..) | syntax::Type::Closure(..))
             );
         if let (false, Some((ret_ty, arg_tys))) = (local_fn, gen.functions.get(name).cloned()) {
@@ -4837,9 +4850,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 .add_attributes(&[(Identifier::new(gen.context, "callee"), name_attr.into())]);
             let reference = gen.returns_reference(name);
             finish_call(gen, current_b, builder, ret_ty, ret_slot, reference)
-        } else if let Some((ptr_val, func_ty)) = gen.value_named(name) {
+        } else if let Some((ptr_val, func_ty)) = callee_value {
+            let callee_type = local.and_then(|l| gen.ast_env.get(&l)).cloned();
             let is_closure = func_ty == closure_pair_ty(gen);
-            let params = match gen.ast_type_named(name) {
+            let params = match &callee_type {
                 Some(syntax::Type::Function(params, ..) | syntax::Type::Closure(params, _)) => {
                     params.clone()
                 }
@@ -4850,7 +4864,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             let (actual_func_ty, ret_ty, reference, slotted) = if func_ty == gen.ptr_ty
                 || is_closure
             {
-                let ret = match gen.ast_type_named(name) {
+                let ret = match &callee_type {
                     Some(syntax::Type::Function(_, ret, _)) if !is_closure => ret.as_ref().clone(),
                     Some(syntax::Type::Closure(_, ret)) if is_closure => ret.as_ref().clone(),
                     _ => panic!("Missing signature for function pointer '{}'", name),
@@ -5151,6 +5165,7 @@ impl<'c> LowerToMelior<'c> for MethodCallExpr {
             &Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: method_name.clone(),
+                local: None,
                 type_args: None,
                 args: new_args,
                 span: *span,
@@ -5495,6 +5510,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         gen.expected_type = outer_expected;
         let (mut match_val, mut match_ty, block) = scrutinee?;
         let mut matched_reference = None;
+        // The reference itself, when the scrutinee is one. A name arm gets it.
+        let mut scrutinee_address = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
@@ -5506,6 +5523,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                 if self.binds_references {
                     matched_reference = Some((match_val, subject_ty.clone()));
                 }
+                scrutinee_address = Some(match_val);
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5602,6 +5620,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_address,
             scrutinee_ty.as_ref(),
             block,
             merge_block,
@@ -5923,6 +5942,12 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
             let slots = enum_payload_slots(struct_ty);
+            let declared = gen
+                .enums
+                .get(enum_name)
+                .and_then(|def| def.iter().find(|v| *v.0 == **variant_name))
+                .and_then(|v| v.1.clone())
+                .unwrap_or_default();
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let inferred_ty = gen.infer_ast_type(payload_expr);
                 let rank = inferred_ty.as_ref().and_then(|ty| {
@@ -5931,9 +5956,18 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         _ => None,
                     }
                 });
+                // A number for a rank-0 tensor payload has the rank of the declared type.
+                let rank = rank.or(match declared.get(i) {
+                    Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() => Some(0),
+                    _ => None,
+                });
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
                 block = next;
+                // A `void` value holds nothing, and its slot takes nothing.
+                if payload_val_ty == gen.none_ty {
+                    continue;
+                }
                 // A memref that goes in a slot for a descriptor is a tensor whose type the
                 // expression does not show, such as `unsafe { Distinct(t) }`.
                 let rank = rank.or_else(|| {
@@ -6028,6 +6062,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
         let new_call = Expr::FunctionCall(FunctionCallExpr {
             owner_type_args: None,
             name: format!("Vec_{}::new", type_suffix).into(),
+            local: None,
             args: vec![],
             type_args: None,
             span: self.span,
@@ -6077,6 +6112,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
             let push_call = Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
                 name: format!("Vec_{}::push", type_suffix).into(),
+                local: None,
                 args: vec![
                     Expr::Borrow(BorrowExpr {
                         expr: Box::new(Expr::Identifier(IdentifierExpr {
@@ -6233,58 +6269,58 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                 continue;
             }
 
-            let mut arg_ty = arg_ty;
             let mut arg_val = arg_val;
-            // A reference to a `String`, such as `&s` or `v.get_ref(0)`, is a pointer to it.
-            // The `String` is read through it, and printed as below.
-            let string_ty =
-                melior::ir::Type::parse(gen.context, r#"!llvm.struct<"String", (ptr)>"#)
-                    .ok_or_else(|| LowerError::from("the type of a String".to_string()))?;
-            let to_a_string = matches!(gen.infer_ast_type(arg),
-                Some(syntax::Type::Borrow { inner, .. })
-                    if matches!(&*inner, syntax::Type::Struct(n, _) if n.as_ref() == "String"));
-            if arg_ty == gen.ptr_ty && to_a_string {
-                let ty = string_ty;
-                arg_val = block
-                    .append_operation(
-                        OperationBuilder::new("llvm.load", gen.loc())
-                            .add_operands(&[arg_val])
-                            .add_results(&[ty])
-                            .build()?,
-                    )
-                    .result(0)?
-                    .into();
-                arg_ty = string_ty;
+            // A `String` prints its bytes: the `data` and `len` fields of its `bytes`, a
+            // `Vec<u8>`. A reference to a `String`, such as `&s` or `v.get_ref(0)`, is a pointer
+            // to it, and the `String` is read through it.
+            let string_ast_ty = match gen.infer_ast_type(arg) {
+                Some(syntax::Type::Borrow { inner, .. }) => Some(*inner),
+                Some(t) => Some(t),
+                None => None,
             }
-            if arg_ty == string_ty {
-                // A `String` prints through a NUL-terminated copy of its contents, freed after.
-                let handle = block
-                    .append_operation(
-                        OperationBuilder::new("llvm.extractvalue", gen.loc())
-                            .add_operands(&[arg_val])
-                            .add_results(&[gen.ptr_ty])
-                            .add_attributes(&[(
-                                Identifier::new(gen.context, "position"),
-                                Attribute::parse(gen.context, "array<i64: 0>").unwrap(),
-                            )])
-                            .build()?,
-                    )
-                    .result(0)?
-                    .into();
-                let c_str = super::call_runtime_fn(
-                    gen,
-                    block,
-                    "vx_string_as_c_str",
-                    &[(handle, gen.ptr_ty)],
-                    gen.ptr_ty,
-                )?;
+            .filter(|t| matches!(t, syntax::Type::Struct(n, _) if n.as_ref() == "String"));
+            if let Some(string_ast_ty) = string_ast_ty {
+                let string_ty = gen.lower_type(&string_ast_ty)?;
+                if arg_ty == gen.ptr_ty {
+                    arg_val = block
+                        .append_operation(
+                            OperationBuilder::new("llvm.load", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[string_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into();
+                } else if arg_ty != string_ty {
+                    return Err(LowerError::from(format!(
+                        "print expected a String, not a value of type {arg_ty}"
+                    )));
+                }
+                let field = |position: &str, ty: Type<'c>| -> Result<Value<'c, 'c>, LowerError> {
+                    Ok(block
+                        .append_operation(
+                            OperationBuilder::new("llvm.extractvalue", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[ty])
+                                .add_attributes(&[(
+                                    Identifier::new(gen.context, "position"),
+                                    Attribute::parse(gen.context, position).ok_or_else(|| {
+                                        LowerError::from("a field position of a String".to_string())
+                                    })?,
+                                )])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into())
+                };
+                let data = field("array<i64: 0, 0>", gen.ptr_ty)?;
+                let len = field("array<i64: 0, 1>", gen.i32_ty)?;
                 let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
-                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, ptr_ty)], i32_ty)?;
                 super::call_runtime_fn(
                     gen,
                     block,
-                    "vx_string_free_c_str",
-                    &[(c_str, ptr_ty)],
+                    "vx_print_bytes",
+                    &[(data, ptr_ty), (len, i32_ty)],
                     i32_ty,
                 )?;
                 continue;
@@ -7170,6 +7206,15 @@ pub(crate) fn tensor_into_field<'c>(
     // descriptor itself.
     let mut val = load_tensor_slot(gen, block, val, &mut val_ty)?;
     let mut field_ty = field_ty;
+    // A number for a rank-0 tensor goes into a new buffer of one value, as in a `let`. The
+    // struct or the enum owns the buffer. An enum payload gives the number's type as `field_ty`.
+    if rank == 0 && (val_ty.is_integer() || is_float_arith(val_ty)) {
+        let number_ty = val_ty;
+        (val, val_ty) = in_rank_zero_tensor(gen, block, val)?;
+        if field_ty == number_ty {
+            field_ty = val_ty;
+        }
+    }
     load_tensor_slot_ty(&mut field_ty);
     if MemRefType::try_from(val_ty).is_ok_and(|m| m.layout().is_strided_layout()) {
         let plain_ty = contiguous_view_as_plain(val_ty)
@@ -7567,6 +7612,9 @@ fn lower_mixed_tensor_operation<'c>(
     };
     let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
         .ok_or_else(|| "an iterator type that does not parse".to_string())?;
+    if elem == Some(&syntax::ElementType::USize) {
+        crate::codegen::lower::check_usize_elements(gen, &block, op, lhs, rhs, rank)?;
+    }
     let generic = OperationBuilder::new("linalg.generic", gen.loc())
         .add_operands(&[lhs, rhs, out])
         .add_attributes(&[

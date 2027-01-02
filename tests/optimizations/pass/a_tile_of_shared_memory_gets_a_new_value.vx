@@ -1,0 +1,118 @@
+//===- a_tile_of_shared_memory_gets_a_new_value.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let mut` tile of shared memory in a GPU region gets a new value: from another tile, from a
+// sum in a loop, and from a matmul. The old value is a buffer of the region, so the compiler
+// drops it, and the pass that lowers the drops must find that buffer. The tile is in shared
+// memory and its variable is not, so the variable holds the tile through a cast from one memory
+// space to the other. The pass used to stop at that cast and refused the drop with "vx.drop of a
+// buffer this function does not own". The regions run on the CPU here, so the test needs no GPU.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}moved 2 2{{$}}
+// CHECK-NEXT: {{^}}summed 3 3{{$}}
+// CHECK-NEXT: {{^}}multiplied 2 2{{$}}
+
+// A tile of shared memory gets a new value: moved from another tile.
+fn moved(out : &mut Tensor<f32, [16, 8], Memory::HBM>, x : &Tensor<f32, [16, 8], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let mut a = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    let mut b = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    for i in 0..16 {
+      for j in 0..8 {
+        a[i][j] = 0.0;
+        b[i][j] = x[i][j] + 1.0;
+      }
+    }
+    a = b;
+    for i in 0..16 {
+      for j in 0..8 {
+        out[i][j] = a[i][j];
+      }
+    }
+  }
+  return;
+}
+
+// A tile of shared memory gets a new value: a sum, three times in a loop.
+fn summed(out : &mut Tensor<f32, [16, 8], Memory::HBM>, x : &Tensor<f32, [16, 8], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let mut acc = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    let mut b = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    for i in 0..16 {
+      for j in 0..8 {
+        acc[i][j] = 0.0;
+        b[i][j] = x[i][j];
+      }
+    }
+    for k in 0..3 {
+      acc = &acc + &b;
+    }
+    for i in 0..16 {
+      for j in 0..8 {
+        out[i][j] = acc[i][j];
+      }
+    }
+  }
+  return;
+}
+
+// A tile of shared memory gets a new value: a matmul.
+fn multiplied(out : &mut Tensor<f32, [16, 8], Memory::HBM>, x : &Tensor<f32, [16, 8], Memory::HBM>, w : &Tensor<f32, [8, 8], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    let mut acc = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    let mut b = unsafe { Tensor<f32, [16, 8], Memory::SMEM>::uninit() };
+    let mut m = unsafe { Tensor<f32, [8, 8], Memory::SMEM>::uninit() };
+    for i in 0..16 {
+      for j in 0..8 {
+        acc[i][j] = 0.0;
+        b[i][j] = x[i][j];
+      }
+    }
+    for i in 0..8 {
+      for j in 0..8 {
+        m[i][j] = w[i][j];
+      }
+    }
+    acc = &b @ &m;
+    for i in 0..16 {
+      for j in 0..8 {
+        out[i][j] = acc[i][j];
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut hx = Tensor<f32>([16, 8]);
+  let mut hw = Tensor<f32>([8, 8]);
+  for i in 0..16 {
+    for j in 0..8 {
+      hx[i][j] = 1.0;
+    }
+  }
+  for i in 0..8 {
+    for j in 0..8 {
+      hw[i][j] = if i == j { 2.0 } else { 0.0 };
+    }
+  }
+  let x = transfer(hx, Memory::HBM);
+  let w = transfer(hw, Memory::HBM);
+  let mut out = transfer(Tensor<f32>([16, 8]), Memory::HBM);
+  moved(&mut out, &x);
+  let o1 = transfer(&out, Memory::CPU_DRAM);
+  println!("moved {} {}", o1[0][0], o1[15][7]);
+  summed(&mut out, &x);
+  let o2 = transfer(&out, Memory::CPU_DRAM);
+  println!("summed {} {}", o2[0][0], o2[15][7]);
+  multiplied(&mut out, &x, &w);
+  let o3 = transfer(&out, Memory::CPU_DRAM);
+  println!("multiplied {} {}", o3[0][0], o3[15][7]);
+  return 0;
+}
