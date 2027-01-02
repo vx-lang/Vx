@@ -1,0 +1,53 @@
+//===- rc_drops_its_value_once.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The drop of the last `Rc` drops the value in it, once. No drop before it drops the value. When
+// `into_inner` moves the value out, its new owner drops it, also once.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// CHECK: {{^}}the clones share 7, count 2{{$}}
+// CHECK: {{^}}one owner is left, count 1{{$}}
+// CHECK: {{^}}dropped 7{{$}}
+// CHECK: {{^}}after the last drop{{$}}
+// CHECK: {{^}}into_inner moves out 8{{$}}
+// CHECK: {{^}}dropped 8{{$}}
+// CHECK: {{^}}end{{$}}
+
+import std::rc;
+
+struct Noisy {
+  id : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+fn main() -> i32 {
+  let a = Rc<Noisy>::new(Noisy { id : 7 });
+  let b = a.clone();
+  println!("the clones share {}, count {}", b.get().id, b.strong_count());
+  drop(a);
+  println!("one owner is left, count {}", b.strong_count());
+  drop(b);
+  println!("after the last drop");
+
+  let c = Rc<Noisy>::new(Noisy { id : 8 });
+  match c.into_inner() {
+    Option<Noisy>::Some(v) => {
+      println!("into_inner moves out {}", v.id);
+    }
+    Option<Noisy>::None => {
+      return 2;
+    }
+  }
+  println!("end");
+  return 0;
+}

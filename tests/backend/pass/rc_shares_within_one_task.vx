@@ -1,0 +1,74 @@
+//===- rc_shares_within_one_task.vx - Vx Compiler ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One task shares an `Rc` through clones. The count follows the clones, and `try_unwrap` and
+// `into_inner` give the value only to the last owner.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}value 21, count 1{{$}}
+// CHECK: {{^}}clone 21, count 2{{$}}
+// CHECK: {{^}}same true{{$}}
+// CHECK: {{^}}same false{{$}}
+// CHECK: {{^}}try_unwrap with 2 owners gives the Rc back, count 2{{$}}
+// CHECK: {{^}}into_inner of the first of 2 owners gives none{{$}}
+// CHECK: {{^}}into_inner of the last owner gives 21{{$}}
+// CHECK: {{^}}try_unwrap of one owner gives 7{{$}}
+
+import std::rc;
+
+// The `Rc` that `try_unwrap` gives back when `a` has another owner.
+fn not_the_only_owner(a : Rc<i64>) -> Rc<i64> {
+  match a.try_unwrap() {
+    Result<i64, Rc<i64>>::Ok(_v) => {
+      panic("try_unwrap gave the value while another owner exists");
+    }
+    Result<i64, Rc<i64>>::Err(back) => {
+      return back;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let a = Rc<i64>::new(21);
+  println!("value {}, count {}", *a.get(), a.strong_count());
+  let b = a.clone();
+  println!("clone {}, count {}", *b.get(), b.strong_count());
+  println!("same {}", a.ptr_eq(&b));
+  let other = Rc<i64>::new(21);
+  println!("same {}", a.ptr_eq(&other));
+
+  let back = not_the_only_owner(a);
+  println!("try_unwrap with 2 owners gives the Rc back, count {}", back.strong_count());
+  match back.into_inner() {
+    Option<i64>::Some(_v) => {
+      return 2;
+    }
+    Option<i64>::None => {
+      println!("into_inner of the first of 2 owners gives none");
+    }
+  }
+  match b.into_inner() {
+    Option<i64>::Some(v) => {
+      println!("into_inner of the last owner gives {}", v);
+    }
+    Option<i64>::None => {
+      return 3;
+    }
+  }
+
+  let c = Rc<i64>::new(7);
+  match c.try_unwrap() {
+    Result<i64, Rc<i64>>::Ok(v) => {
+      println!("try_unwrap of one owner gives {}", v);
+    }
+    Result<i64, Rc<i64>>::Err(_back) => {
+      return 4;
+    }
+  }
+  return 0;
+}

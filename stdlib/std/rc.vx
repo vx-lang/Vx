@@ -1,0 +1,171 @@
+//===- rc.vx - Vx Standard Library ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `Rc` shares one value inside one task, and frees it when the last `Rc` goes away. It works
+// as Rust's `Rc` does.
+//
+// Use an `Rc` when several variables in one task share a value, for example a tree with shared
+// subtrees or a persistent map. An `Arc` is for values that cross tasks, and its count uses
+// atomics. A clone adds 1 to the count of an `Rc`, and a drop subtracts 1. These operations use
+// plain memory accesses and no atomics. The count is a plain integer, so an `Rc` is neither `Send`
+// nor `Sync`.
+//
+// The clones share one block on the heap: the count in bytes 0 to 7, and the value from byte 16.
+// Bytes 8 to 15 stay unused for a future `Weak` count.
+//===----------------------------------------------------------------------===//
+import core::cell;
+import core::clone;
+import core::marker;
+import core::mem;
+import core::option;
+import core::ptr;
+import core::result;
+import std::alloc;
+
+/// A value that one task shares, with a count of its owners. A clone shares the value, and the
+/// drop of the last clone drops the value.
+pub struct Rc<T> {
+  // The count, at the start of the block. The cell lets a clone or a drop change it through `&`.
+  // The value is 16 bytes after it.
+  count : *mut SharedCell<i64>,
+  value : PhantomData<T>,
+}
+
+// An `Rc` holds a raw pointer, so the compiler derives neither `Send` nor `Sync` for it. A task
+// cannot take or borrow an `Rc`.
+
+// An `Rc<&i64>` holds a reference, although its field is a raw pointer.
+unsafe impl<T : Owned> Owned for Rc<T> {}
+
+/// The byte where the value starts in the block. It keeps a value aligned to 16 bytes or less.
+pub fn core_rc_value_offset() -> i64 {
+  return 16;
+}
+
+/// The most owners an `Rc` can have. A count past it stops the program, as in Rust.
+pub fn core_rc_max_count() -> i64 {
+  return 4611686018427387904;
+}
+
+/// The value in the block that starts with `count`.
+fn core_rc_value<T>(count : *mut SharedCell<i64>) -> *mut T {
+  let block : *mut i8 = count;
+  let value : *mut T = offset_mut(block, core_rc_value_offset());
+  return value;
+}
+
+/// The count in the cell that starts the block.
+fn core_rc_count(count : *mut SharedCell<i64>) -> *mut i64 {
+  return unsafe { (&*count).get() };
+}
+
+impl<T>
+Rc<T> {
+  /// Move `v` to the heap, with a count of 1. Stops the program when there is no memory.
+  pub fn new(v : T) -> Rc<T> {
+    let count : *mut SharedCell<i64> = alloc(core_rc_value_offset() + sizeof<T>(), 16);
+    if is_null_mut(count) {
+      panic("Rc: out of memory");
+    }
+    let value : *mut T = core_rc_value(count);
+    unsafe { *count = SharedCell<i64>::new(1); *value = v; }
+    return Rc<T> {
+      count : count,
+      value : PhantomData<T> {}
+    };
+  }
+
+  /// The shared value.
+  pub fn get(self : &Rc<T>) -> &T {
+    let value : *const T = core_rc_value<T>(self.count);
+    return unsafe { &*value };
+  }
+
+  /// The number of `Rc`s that share the value.
+  pub fn strong_count(self : &Rc<T>) -> i64 {
+    return unsafe { *core_rc_count(self.count) };
+  }
+
+  /// Whether `self` and `other` share one value.
+  pub fn ptr_eq(self : &Rc<T>, other : &Rc<T>) -> bool {
+    return eq(self.count as *const SharedCell<i64>, other.count as *const SharedCell<i64>);
+  }
+
+  /// The value, when `self` is its only owner. Otherwise `self` comes back in `Err`.
+  pub fn try_unwrap(self : Rc<T>) -> Result<T, Rc<T>> {
+    let count = self.count;
+    let only = unsafe { *core_rc_count(count) };
+    if only != 1 {
+      return Result<T, Rc<T>>::Err(self);
+    }
+    unsafe { *core_rc_count(count) = 0; }
+    return Result<T, Rc<T>>::Ok(core_rc_take(self));
+  }
+
+  /// The value, when this is the last `Rc` that shares it. Otherwise drops `self` and gives
+  /// `None`.
+  pub fn into_inner(self : Rc<T>) -> Option<T> {
+    let count = self.count;
+    let before = unsafe {
+      let before = *core_rc_count(count);
+      *core_rc_count(count) = before - 1;
+      before
+    };
+    if before != 1 {
+      forget(self);
+      return Option<T>::None;
+    }
+    return Option<T>::Some(core_rc_take(self));
+  }
+}
+
+/// Move the value out of `a`, free the block, and forget `a`. The caller has the only access.
+pub fn core_rc_take<T>(a : Rc<T>) -> T {
+  let count = a.count;
+  let value_at : *mut T = core_rc_value(count);
+  let value : T = unsafe { read(value_at as *const T) };
+  let block : *mut i8 = count;
+  unsafe { dealloc(block, 16) };
+  forget(a);
+  return value;
+}
+
+impl<T> Clone for Rc<T> {
+  /// Another `Rc` that shares the value. Adds 1 to the count.
+  fn clone(self : &Rc<T>) -> Rc<T> {
+    let count = self.count;
+    let before = unsafe { *core_rc_count(count) };
+    if before >= core_rc_max_count() {
+      panic("Rc: too many clones");
+    }
+    unsafe { *core_rc_count(count) = before + 1; }
+    return Rc<T> {
+      count : count,
+      value : PhantomData<T> {}
+    };
+  }
+}
+
+impl<T> Drop for Rc<T> {
+  /// Takes 1 from the count. The drop that takes it to 0 drops the value and frees the block.
+  fn drop(self : &mut Rc<T>) -> void {
+    let count = self.count;
+    let before = unsafe {
+      let before = *core_rc_count(count);
+      *core_rc_count(count) = before - 1;
+      before
+    };
+    if before != 1 {
+      return;
+    }
+    let value_at : *mut T = core_rc_value(count);
+    let value : T = unsafe { read(value_at as *const T) };
+    drop(value);
+    let block : *mut i8 = count;
+    unsafe { dealloc(block, 16) };
+  }
+}
