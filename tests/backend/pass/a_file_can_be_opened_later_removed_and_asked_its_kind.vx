@@ -14,7 +14,7 @@
 // RUN: vxc %s -- %t 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}before the open: old{{$}}
 // CHECK-NEXT: {{^}}after the open: new!{{$}}
-// CHECK-NEXT: {{^}}the file is Regular, the folder is Folder, /dev/null is Other{{$}}
+// CHECK-NEXT: {{^}}the file is Regular, the directory is Dir, /dev/null is Other{{$}}
 // CHECK-NEXT: {{^}}a link to a file is Regular{{$}}
 // CHECK-NEXT: {{^}}a path with no file: NotFound{{$}}
 // CHECK-NEXT: {{^}}remove: removed, and then the kind is NotFound{{$}}
@@ -31,8 +31,8 @@ fn text(s : *const i8) -> String {
   return unsafe { String::from_c_str(s) };
 }
 
-fn join(folder : &String, name : *const i8) -> String {
-  let mut bytes = folder.to_bytes();
+fn join(dir : &String, name : *const i8) -> String {
+  let mut bytes = dir.to_bytes();
   bytes.push(47u8);
   let mut i = 0i64;
   while unsafe { name[i] } != 0i8 {
@@ -63,8 +63,8 @@ fn kind_name(r : Result<FileKind, FileError>) -> *const i8 {
         FileKind::Regular => {
           return "Regular";
         }
-        FileKind::Folder => {
-          return "Folder";
+        FileKind::Dir => {
+          return "Dir";
         }
         FileKind::Other => {
           return "Other";
@@ -102,8 +102,8 @@ fn main(root : Root, args : Vec<String>) -> i32 {
   if args.len() < 2 {
     return 0;
   }
-  let folder = args.get_ref(1);
-  let path = join(folder, "out.txt");
+  let dir = args.get_ref(1);
+  let path = join(dir, "out.txt");
   let mut old = File::open(&root.files, &path, OpenMode::Write).unwrap();
   let _w = old.write(&text("old").to_bytes());
 
@@ -113,11 +113,11 @@ fn main(root : Root, args : Vec<String>) -> i32 {
   println!("after the open: {}", contents(&root.files, &path));
 
   let file = kind_name(file_kind(&root.files, &path));
-  let dir = kind_name(file_kind(&root.files, folder));
+  let dir_kind = kind_name(file_kind(&root.files, dir));
   let null = kind_name(file_kind(&root.files, &text("/dev/null")));
-  println!("the file is {}, the folder is {}, /dev/null is {}", file, dir, null);
-  println!("a link to a file is {}", kind_name(file_kind(&root.files, &join(folder, "link"))));
-  println!("a path with no file: {}", kind_name(file_kind(&root.files, &join(folder, "none"))));
+  println!("the file is {}, the directory is {}, /dev/null is {}", file, dir_kind, null);
+  println!("a link to a file is {}", kind_name(file_kind(&root.files, &join(dir, "link"))));
+  println!("a path with no file: {}", kind_name(file_kind(&root.files, &join(dir, "none"))));
 
   match remove_file(&root.files, &path) {
     Result::Ok(_r) => {

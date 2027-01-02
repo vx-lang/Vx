@@ -1,21 +1,21 @@
-//===- a_file_time_can_be_read_and_set_and_a_folder_made.vx - Vx Compiler -*- Vx -*-===//
+//===- a_file_time_can_be_read_and_set_and_a_directory_made.vx - Vx Compiler -*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `create_folder` makes one folder with mode 0750. A second call for the same path gives
-// `AlreadyExists`, and a path whose parent folder is missing gives `NotFound`.
+// `create_dir` makes one directory with mode 0750. A second call for the same path gives
+// `AlreadyExists`, and a path whose parent directory is missing gives `NotFound`.
 // `set_modified_time` sets the time when a file changed, and `modified_time` reads it back, in
 // seconds since 1970. Each call takes the file right, a `&Files`.
 //
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: umask 022 && vxc %s -- %t 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: ls -ld %t/new | cut -c1-10 | FileCheck %s --check-prefix=MODE
-// CHECK: {{^}}make the folder: made, and it is a Folder{{$}}
+// CHECK: {{^}}make the directory: made, and it is a Dir{{$}}
 // CHECK-NEXT: {{^}}make it again: AlreadyExists{{$}}
-// CHECK-NEXT: {{^}}make a folder in a missing folder: NotFound{{$}}
+// CHECK-NEXT: {{^}}make a directory in a missing directory: NotFound{{$}}
 // CHECK-NEXT: {{^}}the time after the set: 1000000000{{$}}
 // CHECK-NEXT: {{^}}the time of a missing file: NotFound{{$}}
 // MODE: {{^}}drwxr-x---{{$}}
@@ -30,8 +30,8 @@ fn text(s : *const i8) -> String {
   return unsafe { String::from_c_str(s) };
 }
 
-fn join(folder : &String, name : *const i8) -> String {
-  let mut bytes = folder.to_bytes();
+fn join(dir : &String, name : *const i8) -> String {
+  let mut bytes = dir.to_bytes();
   bytes.push(47u8);
   let mut i = 0i64;
   while unsafe { name[i] } != 0i8 {
@@ -70,11 +70,11 @@ fn kind_name(r : Result<FileKind, FileError>) -> *const i8 {
   match r {
     Result::Ok(k) => {
       match k {
-        FileKind::Folder => {
-          return "Folder";
+        FileKind::Dir => {
+          return "Dir";
         }
         _ => {
-          return "file that is not a folder";
+          return "file that is not a directory";
         }
       }
     }
@@ -89,20 +89,20 @@ fn main(root : Root, args : Vec<String>) -> i32 {
   if args.len() < 2 {
     return 0;
   }
-  let folder = args.get_ref(1);
-  let new = join(folder, "new");
-  let first = made(create_folder(&root.files, &new));
-  println!("make the folder: {}, and it is a {}", first, kind_name(file_kind(&root.files, &new)));
-  println!("make it again: {}", made(create_folder(&root.files, &new)));
-  let deep = join(&join(folder, "missing"), "inner");
-  println!("make a folder in a missing folder: {}", made(create_folder(&root.files, &deep)));
+  let dir = args.get_ref(1);
+  let new = join(dir, "new");
+  let first = made(create_dir(&root.files, &new));
+  println!("make the directory: {}, and it is a {}", first, kind_name(file_kind(&root.files, &new)));
+  println!("make it again: {}", made(create_dir(&root.files, &new)));
+  let deep = join(&join(dir, "missing"), "inner");
+  println!("make a directory in a missing directory: {}", made(create_dir(&root.files, &deep)));
 
   let path = join(&new, "file.txt");
   let mut file = File::open(&root.files, &path, OpenMode::Write).unwrap();
   let _w = file.write(&text("x").to_bytes());
   let _s = set_modified_time(&root.files, &path, 1000000000i64).unwrap();
   println!("the time after the set: {}", modified_time(&root.files, &path).unwrap());
-  match modified_time(&root.files, &join(folder, "none")) {
+  match modified_time(&root.files, &join(dir, "none")) {
     Result::Ok(t) => {
       println!("the time of a missing file: {}", t);
     }

@@ -1,0 +1,43 @@
+//===- the_dir_right_cannot_be_forged.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A `Dir` is the right to read the files of one directory. Only `std::fs` can make one, from a
+// `&Files` or from a wider `Dir`. Code in another file cannot:
+// - copy a `Dir` with an `impl Copy` (E3066, and E3031 because a `Dir` has a `Drop` impl),
+// - make a `Dir` from a raw pointer (E5007),
+// - read or change the handle of a `Dir` or a `File`, which is private (E5007),
+// - use a `&Dir` as the right to open any file (E3003).
+import std::fs;
+import std::string;
+
+impl Copy for Dir {}
+
+fn forged(handle : *mut i8) -> Dir {
+  return Dir { dir : handle };
+}
+
+fn moved(d : &mut Dir, f : &mut File) -> void {
+  d.dir = f.ptr;
+}
+
+fn widened(d : &Dir, path : &String) -> i32 {
+  let _file = File::open(d, path, OpenMode::Read());
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E3031] at {{.*}}.vx:19:1: 'Dir' cannot be `Copy`: it has a `Drop` impl, and the drop of a `Copy` value does not run
+// CHECK: Error[E3066] at {{.*}}.vx:19:1: `impl Copy for Dir` is in `the_dir_right_cannot_be_forged.vx`, and `fs.vx` declares `Dir`
+// CHECK: Error[E5007] at {{.*}}.vx:22:10: this struct literal sets the field `dir` of `Dir`. The field is private in `fs.vx`, so only code in `fs.vx` can change it
+// CHECK: Error[E5007] at {{.*}}.vx:26:5: the field `dir` of `Dir` is private in `fs.vx`, so only code in `fs.vx` can use it
+// CHECK: Error[E5007] at {{.*}}.vx:26:13: the field `ptr` of `File` is private in `fs.vx`, so only code in `fs.vx` can use it
+// CHECK: Error[E3003] at {{.*}}.vx:30:15: Type mismatch in argument 1 for function 'File::open'. Expected &Files, got &Dir

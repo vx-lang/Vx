@@ -55,8 +55,8 @@ fn report_error(call : *const i8, e : FileError) -> void {
     FileError::AlreadyExists => {
       println!("{}: AlreadyExists", call);
     }
-    FileError::NotInFolder => {
-      println!("{}: NotInFolder", call);
+    FileError::NotInDir => {
+      println!("{}: NotInDir", call);
     }
     FileError::InvalidInput => {
       println!("{}: InvalidInput", call);
