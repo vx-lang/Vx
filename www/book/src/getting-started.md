@@ -40,12 +40,12 @@ manager.
 
 Vx lowers through MLIR, and shells out to `mlir-translate`, `opt`, `llc` and `clang` from LLVM
 when it compiles. From v0.0.3, the Linux toolchains include these, so there is nothing to install
-on Linux. On macOS you install LLVM yourself: LLVM 22 for v0.0.7 and earlier, and LLVM 23 for a
+on Linux. On macOS you install LLVM yourself: LLVM 22 for v0.0.8 and earlier, and LLVM 23 for a
 later version. The version matters — the MLIR C API changes between major releases, so no other
 version will work.
 
 ```bash
-# macOS, for v0.0.7 and earlier
+# macOS, for v0.0.8 and earlier
 brew install llvm@22
 
 # macOS, for a later version

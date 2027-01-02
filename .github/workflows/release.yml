@@ -3,9 +3,9 @@ name: Release toolchains
 # Builds the downloadable toolchains and attaches them to a GitHub release.
 #
 # Triggered by pushing a tag:  git tag v0.0.1 && git push origin v0.0.1
-# To build a tag again with this file:  gh workflow run release.yml --ref main -f version=v0.0.8
-# This file needs LLVM 23. Build v0.0.7 or an earlier tag with the file of that tag:
-#   gh workflow run release.yml --ref v0.0.7 -f version=v0.0.7
+# To build a tag again with this file:  gh workflow run release.yml --ref main -f version=v0.0.9
+# This file needs LLVM 23. Build v0.0.8 or an earlier tag with the file of that tag:
+#   gh workflow run release.yml --ref v0.0.8 -f version=v0.0.8
 #
 # Artifacts are published on GitHub Releases rather than on the website, because release assets
 # are served without bandwidth charges -- which matters when each one is a few hundred megabytes.

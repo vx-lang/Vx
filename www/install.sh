@@ -7,7 +7,7 @@
 # under ~/.vx. Nothing is installed outside that directory and no command needs root.
 #
 # The Linux toolchains carry the LLVM they need. On macOS the toolchain needs LLVM 23 on the
-# system, or LLVM 22 up to v0.0.7. Every platform needs the z3 binary for --verify-seams. This
+# system, or LLVM 22 up to v0.0.8. Every platform needs the z3 binary for --verify-seams. This
 # script does not install them for you -- a script piped into a shell should not be quietly running
 # a package manager. It checks for them, and if they are missing it prints the exact command to run.
 #
@@ -292,10 +292,10 @@ resolve_version() {
     Published releases are listed at https://github.com/${REPO}/releases"
 }
 
-# The releases up to v0.0.7 were built with LLVM 22.
+# The releases up to v0.0.8 were built with LLVM 22.
 set_llvm_major() {
     case "$VERSION" in
-        v0.0.[1-7]) LLVM_MAJOR="22" ;;
+        v0.0.[1-8]) LLVM_MAJOR="22" ;;
     esac
 }
 

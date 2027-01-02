@@ -100,7 +100,7 @@ ______________________________________________________________________
 curl -fsSL https://vxlang.org/install.sh | sh
 ```
 
-The Linux toolchains include LLVM. On macOS, install LLVM first: `brew install llvm@22` for v0.0.7, and `brew install llvm@23` for a later version. [Getting started](https://vxlang.org/docs/getting-started.html) lists the other tools that a program can need, such as `z3`.
+The Linux toolchains include LLVM. On macOS, install LLVM first: `brew install llvm@22` for v0.0.8, and `brew install llvm@23` for a later version. [Getting started](https://vxlang.org/docs/getting-started.html) lists the other tools that a program can need, such as `z3`.
 
 ### Prerequisites to build from source
 
