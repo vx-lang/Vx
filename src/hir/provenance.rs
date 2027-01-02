@@ -451,6 +451,16 @@ impl<'d> Decls<'d> {
     /// counts as one that cannot. `seen` holds the types that the walk is in, so a recursive
     /// type ends.
     pub(crate) fn can_hold_a_borrow(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        self.can_hold_a_borrow_in(ty, seen, Self::parts)
+    }
+
+    /// `can_hold_a_borrow`, where `parts` gives the types of the parts of a type.
+    fn can_hold_a_borrow_in(
+        &self,
+        ty: &Type,
+        seen: &mut Vec<Type>,
+        parts: fn(&Self, &Type) -> Option<Vec<Type>>,
+    ) -> bool {
         if holds_nothing(ty) || seen.contains(ty) {
             return false;
         }
@@ -462,13 +472,13 @@ impl<'d> Decls<'d> {
             | Type::Verified(inner)
             | Type::Distinct(inner)
             | Type::DisjointRanges(inner)
-            | Type::Pinned(inner, _) => self.can_hold_a_borrow(inner, seen),
+            | Type::Pinned(inner, _) => self.can_hold_a_borrow_in(inner, seen, parts),
             Type::Struct(name, _) if name.as_ref() == "void" => false,
             Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => {
                 seen.push(ty.clone());
-                let can = self
-                    .parts(ty)
-                    .is_none_or(|parts| parts.iter().any(|t| self.can_hold_a_borrow(t, seen)));
+                let can = parts(self, ty).is_none_or(|types| {
+                    (types.iter()).any(|t| self.can_hold_a_borrow_in(t, seen, parts))
+                });
                 seen.pop();
                 can
             }
@@ -510,6 +520,20 @@ impl<'d> Decls<'d> {
         Some(types.into_iter().map(|t| t.substitute(&mapping)).collect())
     }
 
+    /// The parts of `ty`, where a `PhantomData<T>` has a `T`. A handle such as `Arc<T>` reaches its
+    /// value through a raw pointer, and only its `PhantomData` field tells which type that is.
+    fn parts_with_phantom(&self, ty: &Type) -> Option<Vec<Type>> {
+        match ty {
+            Type::GenericInstance(_, args)
+                if Self::type_name(ty).and_then(|n| n.rsplit("::").next())
+                    == Some("PhantomData") =>
+            {
+                Some(args.clone())
+            }
+            _ => self.parts(ty),
+        }
+    }
+
     /// Whether a call given a value of type `ty` can store a reference where the value points:
     /// through a `&mut` or a raw pointer to memory that can hold one, at any depth of the value.
     /// A `&` gives no write, unless what it points at holds a `SharedCell`.
@@ -530,13 +554,13 @@ impl<'d> Decls<'d> {
                 !holds_nothing(inner)
             }
             _ => self
-                .parts(ty)
+                .parts_with_phantom(ty)
                 .is_none_or(|parts| parts.iter().any(|t| self.can_store_through(t, depth + 1))),
         }
     }
 
-    /// Whether a value of type `ty` holds a `SharedCell`, through which code can write behind a
-    /// `&`. It is Rust's `UnsafeCell`.
+    /// Whether a value of type `ty` holds a `SharedCell<U>` where a `U` can hold a reference, so
+    /// that code can store one behind a `&`. A `SharedCell` is Rust's `UnsafeCell`.
     fn holds_shared_cell(&self, ty: &Type, depth: usize) -> bool {
         if holds_nothing(ty) {
             return false;
@@ -549,10 +573,15 @@ impl<'d> Decls<'d> {
                 self.holds_shared_cell(inner, depth + 1)
             }
             _ if Self::type_name(ty).and_then(|n| n.rsplit("::").next()) == Some("SharedCell") => {
-                true
+                let Type::GenericInstance(_, args) = ty else {
+                    return true;
+                };
+                (args.iter()).any(|t| {
+                    self.can_hold_a_borrow_in(t, &mut Vec::new(), Self::parts_with_phantom)
+                })
             }
             _ => self
-                .parts(ty)
+                .parts_with_phantom(ty)
                 .is_none_or(|parts| parts.iter().any(|t| self.holds_shared_cell(t, depth + 1))),
         }
     }
@@ -1443,6 +1472,36 @@ mod tests {
 
     fn from(into: u32, held: u32) -> ReturnProvenance {
         ReturnProvenance::FromParams { into, held }
+    }
+
+    #[test]
+    fn a_store_behind_a_shared_reference_needs_a_cell_that_can_hold_a_reference() {
+        let decls = "struct SharedCell<T> { v : T } struct PhantomData<T> {}
+            struct Cell<T> { v : SharedCell<T> } struct Lock<T> { n : SharedCell<i64>, v : Cell<T> }
+            struct Slice<T> { ptr : *const T, borrows : PhantomData<&T> }
+            struct Handle<T> { p : *const i64, shares : PhantomData<T> }
+            struct Counted { n : SharedCell<i64>, r : &i64 } struct Vec<T> { data : *mut T }";
+        for (ty, stores) in [
+            ("&SharedCell<i64>", false),
+            ("&SharedCell<&i64>", true),
+            ("&Handle<Cell<&i64>>", true),
+            ("&Handle<Cell<i64>>", false),
+            ("Handle<&Cell<&i64>>", true),
+            ("&Lock<Slice<i64>>", true),
+            ("&Lock<Vec<i64>>", false),
+            ("&Handle<&Vec<i64>>", false),
+            ("&Counted", false),
+        ] {
+            let program = parse(&format!("{decls} fn f(x : {ty}) -> void {{}}"));
+            let walk = Decls::new(&program.structs, &program.enums);
+            let x = &program.functions[0].params[0].1;
+            assert_eq!(walk.can_store_through(x, 0), stores, "{ty}");
+        }
+        // The borrow check of a call asks another question: does a `Slice` hold a borrow?
+        let program = parse(&format!("{decls} fn f(x : Slice<i64>) -> void {{}}"));
+        let walk = Decls::new(&program.structs, &program.enums);
+        let x = &program.functions[0].params[0].1;
+        assert!(!walk.can_hold_a_borrow(x, &mut Vec::new()));
     }
 
     #[test]

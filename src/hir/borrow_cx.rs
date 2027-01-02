@@ -910,22 +910,25 @@ impl BorrowCx {
 
     /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
     /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
-    /// `holder_of` gives the holder of a borrowed variable.
+    /// `holder_of` gives the holder of a borrowed variable. A `&` borrow counts too when `has_cell`
+    /// says that code can store a reference in the variable behind a `&`, as in a `SharedCell<&i64>`.
     pub(crate) fn mut_borrowed_by(
         &self,
         borrower: &StoreHolder,
         holder_of: impl Fn(&BorrowedVar) -> StoreHolder,
+        has_cell: impl Fn(&BorrowedVar) -> bool,
     ) -> Vec<StoreHolder> {
         let holder = Holder {
             name: borrower.name.to_string(),
             local: borrower.local,
         };
-        let borrows_base =
-            |records: &[BorrowRecord]| records.iter().any(|r| r.is_mut && r.is_held_by(&holder));
+        let borrows_base = |base: &BorrowedVar, records: &[BorrowRecord]| {
+            (records.iter()).any(|r| r.is_held_by(&holder) && (r.is_mut || has_cell(base)))
+        };
         let mut found: Vec<_> = self
             .active_borrows
             .iter()
-            .filter(|(_, records)| borrows_base(records))
+            .filter(|(base, records)| borrows_base(base, records))
             .filter_map(|(base, _)| match self.shadow_of(base) {
                 Some(shadow) => shadow.holder.clone(),
                 None => Some(holder_of(base)),
