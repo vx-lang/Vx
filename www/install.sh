@@ -1,10 +1,13 @@
 #!/bin/sh
-# Vx toolchain installer.
+# Vx toolchain installer, and vxup.
 #
 #   curl -fsSL https://vxlang.org/install.sh | sh
 #
 # Downloads a prebuilt Vx toolchain, checks it against its published SHA-256, and unpacks it
 # under ~/.vx. Nothing is installed outside that directory and no command needs root.
+#
+# The installer also copies this script to ~/.vx/bin/vxup. Under that name, the script installs
+# more toolchains and chooses the default one. `vxup help` lists its commands.
 #
 # The Linux toolchains carry the LLVM they need. On macOS the toolchain needs LLVM 22 on the
 # system, and every platform needs the z3 binary for --verify-seams. This script does not install
@@ -25,6 +28,9 @@
 set -eu
 
 REPO="vx-lang/Vx"
+# Where the installer copies vxup from under `curl | sh`, because a script read from a pipe has no
+# file to copy.
+INSTALLER_URL="https://vxlang.org/install.sh"
 LLVM_MAJOR="22"
 # The CUDA toolchain opens the CUDA runtime and cuBLAS of the first of these major versions that
 # the machine has (runtime/cuda_dispatch.cpp).
@@ -327,7 +333,9 @@ verify_checksum() {
 
 # ---------------------------------------------------------------- install ---
 
-do_install() {
+# Download VERSION, check it and unpack it into VX_HOME/toolchains/VERSION. This does not change
+# the default toolchain.
+install_toolchain() {
     ARCHIVE="vx-${VERSION}-${TARGET}.tar.gz"
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
@@ -381,16 +389,52 @@ do_install() {
 VX_LLVM_BIN="${LLVM_BIN}"
 EOF
     fi
+}
 
-    ln -sfn "$DEST" "${VX_HOME}/current"
+# Point VX_HOME/current at the installed toolchain $1, and link its tools into VX_HOME/bin.
+make_default() {
+    ln -sfn "${VX_HOME}/toolchains/$1" "${VX_HOME}/current"
+    link_tools
+}
 
+# Give VX_HOME/bin a link for each tool of the default toolchain, and delete each link to a tool
+# that the default toolchain does not have. vxup is a copy, not a link, so it stays.
+link_tools() {
     mkdir -p "${VX_HOME}/bin"
-    for tool in vxc vx-format vx-opt vx-analyzer; do
-        [ -e "${DEST}/bin/${tool}" ] || continue
+    for path in "${VX_HOME}/current/bin/"*; do
+        tool=$(basename "$path")
+        [ -f "$path" ] && [ "$tool" != vxup ] || continue
         ln -sfn "${VX_HOME}/current/bin/${tool}" "${VX_HOME}/bin/${tool}"
+    done
+    for link in "${VX_HOME}/bin/"*; do
+        [ -L "$link" ] && [ ! -e "$link" ] || continue
+        case "$(readlink "$link")" in
+            "${VX_HOME}/current/bin/"*) rm -f "$link" ;;
+        esac
     done
 }
 
+# Copy this script to VX_HOME/bin/vxup. Under `curl | sh`, download it again from INSTALLER_URL.
+install_vxup() {
+    if [ -f "$0" ] && grep -q '^vxup_main()' "$0"; then
+        cp "$0" "$TMP/vxup"
+    elif ! $DOWNLOAD "$INSTALLER_URL" > "$TMP/vxup" 2>/dev/null; then
+        warn "could not download ${INSTALLER_URL}, so vxup is not installed. Run the installer again."
+        return 0
+    fi
+    # An installer from before vxup has no vxup commands. Under the name vxup, it would install
+    # Vx again each time it runs.
+    if ! grep -q '^vxup_main()' "$TMP/vxup"; then
+        warn "${INSTALLER_URL} has no vxup commands, so vxup is not installed."
+        return 0
+    fi
+    chmod 755 "$TMP/vxup"
+    mkdir -p "${VX_HOME}/bin"
+    mv -f "$TMP/vxup" "${VX_HOME}/bin/vxup"
+    say "    ${GRN}ok${R}  vxup is in ${VX_HOME}/bin"
+}
+
+# Compile and run a test program with the vxc at $1.
 verify_install() {
     step "Verifying the install"
 
@@ -410,7 +454,7 @@ EOF
     #
     # Match the line vxc prints on stdout, "exited with code: 42". The error text is worded
     # "exited with NON-ZERO code: 42" and does not contain that substring, so the two stay apart.
-    out=$("${VX_HOME}/bin/vxc" --run "$TMP/hello.vx" 2>&1) || true
+    out=$("$1" --run "$TMP/hello.vx" 2>&1) || true
 
     case "$out" in
         *"exited with code: 42"*) say "    ${GRN}ok${R}  compiled and ran a test program" ;;
@@ -464,6 +508,9 @@ print_next_steps() {
     say ""
     say "    ${B}vxc --run hello.vx${R}      compile and run a program"
     say "    ${B}vxc --help${R}              all options"
+    if [ -x "${VX_HOME}/bin/vxup" ]; then
+        say "    ${B}vxup help${R}               install other versions, and choose the default"
+    fi
     say ""
     say "  Getting started:  ${B}https://vxlang.org/docs/getting-started.html${R}"
     say "  Language tour:    ${B}https://vxlang.org/docs/tour.html${R}"
@@ -485,9 +532,144 @@ main() {
     detect_platform
     check_prereqs
     resolve_version
-    do_install
-    verify_install
+    install_toolchain
+    make_default "$VERSION"
+    install_vxup
+    verify_install "${VX_HOME}/bin/vxc"
     print_next_steps
 }
 
-main "$@"
+# -------------------------------------------------------------------- vxup ---
+
+vxup_usage() {
+    say "vxup installs Vx toolchains, and chooses the default one."
+    say ""
+    say "Usage:"
+    say "    vxup list                  show the installed toolchains, and mark the default"
+    say "    vxup install [<version>]   install a release (with no version: the latest)"
+    say "    vxup default [<version>]   make an installed toolchain the default, or show the default"
+    say "    vxup uninstall <version>   delete an installed toolchain"
+    say "    vxup help                  show this help"
+    say ""
+    say "The toolchains are in ${VX_HOME}/toolchains, and ${VX_HOME}/current points at the default."
+    say "Set VX_HOME to use a folder other than ~/.vx."
+}
+
+# The version that VX_HOME/current points at. Nothing when there is no default.
+default_version() {
+    if [ -L "${VX_HOME}/current" ] && [ -d "${VX_HOME}/current/" ]; then
+        basename "$(readlink "${VX_HOME}/current")"
+    fi
+}
+
+# The folder name of the toolchain for the version $1: v0.0.8 for 0.0.8. vxup deletes folders by
+# this name, so it refuses a name with a slash or a leading dot.
+toolchain_name() {
+    case "$1" in
+        ''|.*|*/*) die "'$1' is not a Vx version, such as v0.0.8" ;;
+        [0-9]*) printf 'v%s\n' "$1" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+vxup_list() {
+    [ $# -eq 0 ] || die "usage: vxup list"
+    names=""
+    for path in "${VX_HOME}/toolchains/"*/; do
+        [ -d "$path" ] || continue
+        names="${names}$(basename "$path")
+"
+    done
+    if [ -z "$names" ]; then
+        say "${VX_HOME}/toolchains has no toolchain. Install the latest release with: vxup install"
+        return 0
+    fi
+    default=$(default_version)
+    # By version number, so that v0.0.10 comes after v0.0.9.
+    printf '%s' "$names" | sort -t. -k1.2,1n -k2,2n -k3,3n | while read -r name; do
+        if [ "$name" = "$default" ]; then
+            say "${name} (default)"
+        else
+            say "$name"
+        fi
+    done
+}
+
+vxup_install() {
+    [ $# -le 1 ] || die "usage: vxup install [<version>]"
+    case "${1:-}" in
+        '') ;;
+        latest) VX_VERSION="" ;;
+        *) VX_VERSION=$(toolchain_name "$1") || exit 1 ;;
+    esac
+
+    need_cmd uname
+    need_cmd tar
+    need_cmd mktemp
+    setup_downloader
+    detect_platform
+    check_prereqs
+    resolve_version
+    install_toolchain
+    verify_install "${DEST}/bin/vxc"
+
+    # The first toolchain becomes the default. A new copy of the default toolchain stays the default.
+    default=$(default_version)
+    if [ -z "$default" ] || [ "$default" = "$VERSION" ]; then
+        make_default "$VERSION"
+        say "Installed Vx ${VERSION}. It is the default toolchain."
+    else
+        say "Installed Vx ${VERSION}. The default toolchain is still ${default}."
+        say "To make ${VERSION} the default: vxup default ${VERSION}"
+    fi
+}
+
+vxup_default() {
+    if [ $# -eq 0 ]; then
+        default=$(default_version)
+        [ -n "$default" ] || die "there is no default toolchain. Choose one with: vxup default <version>"
+        say "$default"
+        return 0
+    fi
+    [ $# -eq 1 ] || die "usage: vxup default [<version>]"
+    name=$(toolchain_name "$1") || exit 1
+    [ -d "${VX_HOME}/toolchains/${name}" ] \
+        || die "${VX_HOME}/toolchains has no ${name}. Install it with: vxup install ${name}"
+    make_default "$name"
+    say "The default toolchain is now ${name}."
+}
+
+vxup_uninstall() {
+    [ $# -eq 1 ] || die "usage: vxup uninstall <version>"
+    name=$(toolchain_name "$1") || exit 1
+    [ -d "${VX_HOME}/toolchains/${name}" ] || die "${VX_HOME}/toolchains has no ${name}."
+    if [ "$name" = "$(default_version)" ]; then
+        die "${name} is the default toolchain, so vxup does not delete it.
+    Make another toolchain the default first: vxup default <version>"
+    fi
+    rm -rf "${VX_HOME}/toolchains/${name}"
+    say "Deleted ${name}."
+}
+
+vxup_main() {
+    cmd="${1:-help}"
+    [ $# -eq 0 ] || shift
+    case "$cmd" in
+        list) vxup_list "$@" ;;
+        install) vxup_install "$@" ;;
+        default) vxup_default "$@" ;;
+        uninstall) vxup_uninstall "$@" ;;
+        help|-h|--help) vxup_usage ;;
+        *)
+            vxup_usage >&2
+            die "vxup has no command '${cmd}'"
+            ;;
+    esac
+}
+
+# Under the name vxup, the script manages the installed toolchains. Under another name, such as
+# `sh` under `curl | sh`, it installs Vx.
+case "$(basename -- "$0")" in
+    vxup) vxup_main "$@" ;;
+    *) main "$@" ;;
+esac
