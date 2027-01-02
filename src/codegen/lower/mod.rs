@@ -798,7 +798,7 @@ pub(crate) fn int_constant<'c>(
                 .add_results(&[elem])
                 .add_attributes(&[(
                     Identifier::new(gen.context, "value"),
-                    IntegerAttribute::new(elem, value).into(),
+                    integer_constant(gen.context, elem, &value.to_string()),
                 )])
                 .build()?,
         )
