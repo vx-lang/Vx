@@ -1,0 +1,15 @@
+// RUN: vxc --audit --package vx_crypto=packages/vx_crypto --package vx_pqc=packages/vx_pqc %s > %t.audit 2>&1
+// RUN: awk '/\/aes.vx:.*declassify/ { n++ } END { print n + 0 }' %t.audit | FileCheck %s --check-prefix=AES
+//
+// Counts `declassify` calls in `packages/vx_crypto/aes.vx` via `vxc --audit`.
+// Sources: NIST FIPS 197 (updated May 9, 2023) and NIST SP 800-38D (November 2007); design
+// follows `vx_crypto_ed25519_declassify_count.vx`.
+//
+// A new `declassify` anywhere in `aes.vx` fails this test even when outputs stay right.
+//
+// AES: {{^0$}}
+import vx_crypto::aes;
+
+fn main() -> i32 {
+  return 0;
+}

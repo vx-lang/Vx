@@ -1,0 +1,665 @@
+//===- aes.vx - Vx Crypto -------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// AES-128, AES-192, and AES-256 forward block cipher and CTR32 keystream on bit planes.
+//
+// Only the forward cipher is provided. GCM, CTR, CMAC, and SIV use only the forward cipher, so
+// there is no inverse cipher.
+//
+// Sources:
+// - NIST FIPS 197 (updated May 9, 2023), sections 3.4, 5.1, and 5.2 (the AES forward cipher and
+//   key expansion for 128-, 192-, and 256-bit keys).
+// - NIST SP 800-38D (November 2007), section 6.2 (`inc32`) and section 6.5 (GCTR counter blocks).
+// - J. Boyar and R. Peralta, "A New Combinational Logic Minimization Technique with Applications
+//   to Cryptology" (SEA 2010), for the 115-gate bit-plane AES S-box circuit.
+//
+// Every key byte, round key plane, input block, and output block stays in `Secret` values so vxc
+// refuses secret-dependent branches, indexes, and shifts (E8101). This module contains no
+// `declassify` and no `unsafe`. Round keys live in one pre-sized `Vec<Secret<u64>>` that never
+// grows and is wiped in `Drop`. Key expansion wipes its temporary byte vector before returning.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import core::ct;
+import core::marker;
+import core::num;
+import core::option;
+import core::result;
+import core::slice;
+import std::ct_bytes;
+import std::vec;
+
+/// Length of one AES block in bytes (FIPS 197 section 3.1).
+pub const AES_BLOCK_BYTES : i32 = 16;
+
+// Accepted AES key lengths in bytes (FIPS 197 Table 3).
+const AES_KEY128_BYTES : i32 = 16;
+const AES_KEY192_BYTES : i32 = 24;
+const AES_KEY256_BYTES : i32 = 32;
+
+// Length of the counter block prefix for `ctr32_keystream` (SP 800-38D section 7.1).
+const AES_CTR_PREFIX_BYTES : i32 = 12;
+
+// Number of blocks processed together in one 64-bit bit-plane batch, and planes per round key.
+const AES_BATCH_BLOCKS : i32 = 4;
+const AES_PLANES_PER_ROUND : i32 = 8;
+
+// Round constants Rcon[1..10] high bytes (FIPS 197 section 5.2, Table 5).
+const AES_RCON : Tensor<u8, [10]> = [
+  0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1Bu8, 0x36u8
+];
+
+// Bit-plane masks for 8x8 word transpose, ShiftRows, and MixColumns.
+const AES_MASK_TRANSPOSE_1 : u64 = 0x5555555555555555u64;
+const AES_MASK_TRANSPOSE_2 : u64 = 0x3333333333333333u64;
+const AES_MASK_TRANSPOSE_4 : u64 = 0x0F0F0F0F0F0F0F0Fu64;
+
+const AES_MASK_ROW0 : u64 = 0x1111111111111111u64;
+const AES_MASK_ROW1_LO : u64 = 0x2220222022202220u64;
+const AES_MASK_ROW1_HI : u64 = 0x0002000200020002u64;
+const AES_MASK_ROW2_LO : u64 = 0x4400440044004400u64;
+const AES_MASK_ROW2_HI : u64 = 0x0044004400440044u64;
+const AES_MASK_ROW3_LO : u64 = 0x8000800080008000u64;
+const AES_MASK_ROW3_HI : u64 = 0x0888088808880888u64;
+
+const AES_MASK_NIB_HI3 : u64 = 0xEEEEEEEEEEEEEEEEu64;
+const AES_MASK_NIB_LO1 : u64 = 0x1111111111111111u64;
+const AES_MASK_NIB_HI2 : u64 = 0xCCCCCCCCCCCCCCCCu64;
+const AES_MASK_NIB_LO2 : u64 = 0x3333333333333333u64;
+
+/// Errors returned by AES operations.
+pub enum AesError {
+  BadKeyLength,
+  BadInputLength,
+}
+
+impl Copy for AesError {}
+
+// Eight 64-bit bit planes holding four 16-byte AES blocks.
+// Bit `16 * b + k` of `q_i` is bit `i` (LSB = 0) of byte `k` (row `k % 4`, column `k / 4`) of
+// block `b` (`0 <= b < 4`, `0 <= k < 16`).
+struct AesPlanes {
+  q0 : Secret<u64>,
+  q1 : Secret<u64>,
+  q2 : Secret<u64>,
+  q3 : Secret<u64>,
+  q4 : Secret<u64>,
+  q5 : Secret<u64>,
+  q6 : Secret<u64>,
+  q7 : Secret<u64>,
+}
+
+impl Copy for AesPlanes {}
+
+// Swaps bit groups between `a` and `b` at shift `sh` under `mask`.
+fn aes_swapmove(a : Secret<u64>, b : Secret<u64>, mask : u64, sh : u32) -> (Secret<u64>, Secret<u64>) {
+  let t = (a.shift_right(sh) ^ b) & secret(mask);
+  return (a ^ t.shift_left(sh), b ^ t);
+}
+
+// Self-inverse 3-stage bit transpose across 8 words.
+// Before packing, word `j` (`0..7`) holds byte `8 * m + j` in byte lane `m` (`0..7`).
+// After packing, word `i` (`0..7`) holds bit `i` of byte `8 * m + j` at bit position `8 * m + j`.
+fn aes_transpose8(p : AesPlanes) -> AesPlanes {
+  let (a0, a1) = aes_swapmove(p.q0, p.q1, AES_MASK_TRANSPOSE_1, 1u32);
+  let (a2, a3) = aes_swapmove(p.q2, p.q3, AES_MASK_TRANSPOSE_1, 1u32);
+  let (a4, a5) = aes_swapmove(p.q4, p.q5, AES_MASK_TRANSPOSE_1, 1u32);
+  let (a6, a7) = aes_swapmove(p.q6, p.q7, AES_MASK_TRANSPOSE_1, 1u32);
+
+  let (b0, b2) = aes_swapmove(a0, a2, AES_MASK_TRANSPOSE_2, 2u32);
+  let (b1, b3) = aes_swapmove(a1, a3, AES_MASK_TRANSPOSE_2, 2u32);
+  let (b4, b6) = aes_swapmove(a4, a6, AES_MASK_TRANSPOSE_2, 2u32);
+  let (b5, b7) = aes_swapmove(a5, a7, AES_MASK_TRANSPOSE_2, 2u32);
+
+  let (c0, c4) = aes_swapmove(b0, b4, AES_MASK_TRANSPOSE_4, 4u32);
+  let (c1, c5) = aes_swapmove(b1, b5, AES_MASK_TRANSPOSE_4, 4u32);
+  let (c2, c6) = aes_swapmove(b2, b6, AES_MASK_TRANSPOSE_4, 4u32);
+  let (c3, c7) = aes_swapmove(b3, b7, AES_MASK_TRANSPOSE_4, 4u32);
+
+  return AesPlanes {
+    q0 : c0,
+    q1 : c1,
+    q2 : c2,
+    q3 : c3,
+    q4 : c4,
+    q5 : c5,
+    q6 : c6,
+    q7 : c7,
+  };
+}
+
+// Applies the AES S-box to all 64 bytes in `p` using the Boyar-Peralta (SEA 2010) 115-gate
+// bit-plane circuit. In the paper's notation, input `x0` and output `s0` are bit 7 (MSB), and
+// `x7` and `s7` are bit 0 (LSB).
+fn aes_sub_bytes(p : AesPlanes) -> AesPlanes {
+  let x0 = p.q7;
+  let x1 = p.q6;
+  let x2 = p.q5;
+  let x3 = p.q4;
+  let x4 = p.q3;
+  let x5 = p.q2;
+  let x6 = p.q1;
+  let x7 = p.q0;
+
+  // Top linear transformation.
+  let y14 = x3 ^ x5;
+  let y13 = x0 ^ x6;
+  let y9 = x0 ^ x3;
+  let y8 = x0 ^ x5;
+  let t0 = x1 ^ x2;
+  let y1 = t0 ^ x7;
+  let y4 = y1 ^ x3;
+  let y12 = y13 ^ y14;
+  let y2 = y1 ^ x0;
+  let y5 = y1 ^ x6;
+  let y3 = y5 ^ y8;
+  let t1 = x4 ^ y12;
+  let y15 = t1 ^ x5;
+  let y20 = t1 ^ x1;
+  let y6 = y15 ^ x7;
+  let y10 = y15 ^ t0;
+  let y11 = y20 ^ y9;
+  let y7 = x7 ^ y11;
+  let y17 = y10 ^ y11;
+  let y19 = y10 ^ y8;
+  let y16 = t0 ^ y11;
+  let y21 = y13 ^ y16;
+  let y18 = x0 ^ y16;
+
+  // Middle non-linear transformation (GF(2^4) inversion in normal basis).
+  let t2 = y12 & y15;
+  let t3 = y3 & y6;
+  let t4 = t3 ^ t2;
+  let t5 = y4 & x7;
+  let t6 = t5 ^ t2;
+  let t7 = y13 & y16;
+  let t8 = y5 & y1;
+  let t9 = t8 ^ t7;
+  let t10 = y2 & y7;
+  let t11 = t10 ^ t7;
+  let t12 = y9 & y11;
+  let t13 = y14 & y17;
+  let t14 = t13 ^ t12;
+  let t15 = y8 & y10;
+  let t16 = t15 ^ t12;
+  let t17 = t4 ^ t14;
+  let t18 = t6 ^ t16;
+  let t19 = t9 ^ t14;
+  let t20 = t11 ^ t16;
+  let t21 = t17 ^ y20;
+  let t22 = t18 ^ y19;
+  let t23 = t19 ^ y21;
+  let t24 = t20 ^ y18;
+  let t25 = t21 ^ t22;
+  let t26 = t21 & t23;
+  let t27 = t24 ^ t26;
+  let t28 = t25 & t27;
+  let t29 = t28 ^ t22;
+  let t30 = t23 ^ t24;
+  let t31 = t22 ^ t26;
+  let t32 = t31 & t30;
+  let t33 = t32 ^ t24;
+  let t34 = t23 ^ t33;
+  let t35 = t27 ^ t33;
+  let t36 = t24 & t35;
+  let t37 = t36 ^ t34;
+  let t38 = t27 ^ t36;
+  let t39 = t29 & t38;
+  let t40 = t25 ^ t39;
+  let t41 = t40 ^ t37;
+  let t42 = t29 ^ t33;
+  let t43 = t29 ^ t40;
+  let t44 = t33 ^ t37;
+  let t45 = t42 ^ t41;
+  let z0 = t44 & y15;
+  let z1 = t37 & y6;
+  let z2 = t33 & x7;
+  let z3 = t43 & y16;
+  let z4 = t40 & y1;
+  let z5 = t29 & y7;
+  let z6 = t42 & y11;
+  let z7 = t45 & y17;
+  let z8 = t41 & y10;
+  let z9 = t44 & y12;
+  let z10 = t37 & y3;
+  let z11 = t33 & y4;
+  let z12 = t43 & y13;
+  let z13 = t40 & y5;
+  let z14 = t29 & y2;
+  let z15 = t42 & y9;
+  let z16 = t45 & y14;
+  let z17 = t41 & y8;
+
+  // Bottom linear transformation and affine constant 0x63 (inverts bits s1, s2, s6, s7).
+  let t46 = z15 ^ z16;
+  let t47 = z10 ^ z11;
+  let t48 = z5 ^ z13;
+  let t49 = z9 ^ z10;
+  let t50 = z2 ^ z12;
+  let t51 = z2 ^ z5;
+  let t52 = z7 ^ z8;
+  let t53 = z0 ^ z3;
+  let t54 = z6 ^ z7;
+  let t55 = z16 ^ z17;
+  let t56 = z12 ^ t48;
+  let t57 = t50 ^ t53;
+  let t58 = z4 ^ t46;
+  let t59 = z3 ^ t54;
+  let t60 = t46 ^ t57;
+  let t61 = z14 ^ t57;
+  let t62 = t52 ^ t58;
+  let t63 = t49 ^ t58;
+  let t64 = z4 ^ t59;
+  let t65 = t61 ^ t62;
+  let t66 = z1 ^ t63;
+  let s0 = t59 ^ t63;
+  let s6 = !(t56 ^ t62);
+  let s7 = !(t48 ^ t60);
+  let t67 = t64 ^ t65;
+  let s3 = t53 ^ t66;
+  let s4 = t51 ^ t66;
+  let s5 = t47 ^ t65;
+  let s1 = !(t64 ^ s3);
+  let s2 = !(t55 ^ t67);
+
+  return AesPlanes {
+    q0 : s7,
+    q1 : s6,
+    q2 : s5,
+    q3 : s4,
+    q4 : s3,
+    q5 : s2,
+    q6 : s1,
+    q7 : s0,
+  };
+}
+
+// Applies ShiftRows (FIPS 197 section 5.1.2) to one bit plane, in each 16-bit group (one block).
+fn aes_shift_rows_plane(x : Secret<u64>) -> Secret<u64> {
+  let r0 = x & secret(AES_MASK_ROW0);
+  let r1 = (x & secret(AES_MASK_ROW1_LO)).shift_right(4u32)
+  | (x & secret(AES_MASK_ROW1_HI)).shift_left(12u32);
+  let r2 = (x & secret(AES_MASK_ROW2_LO)).shift_right(8u32)
+  | (x & secret(AES_MASK_ROW2_HI)).shift_left(8u32);
+  let r3 = (x & secret(AES_MASK_ROW3_LO)).shift_right(12u32)
+  | (x & secret(AES_MASK_ROW3_HI)).shift_left(4u32);
+  return r0 | r1 | r2 | r3;
+}
+
+// Applies ShiftRows to all eight bit planes.
+fn aes_shift_rows(p : AesPlanes) -> AesPlanes {
+  return AesPlanes {
+    q0 : aes_shift_rows_plane(p.q0),
+    q1 : aes_shift_rows_plane(p.q1),
+    q2 : aes_shift_rows_plane(p.q2),
+    q3 : aes_shift_rows_plane(p.q3),
+    q4 : aes_shift_rows_plane(p.q4),
+    q5 : aes_shift_rows_plane(p.q5),
+    q6 : aes_shift_rows_plane(p.q6),
+    q7 : aes_shift_rows_plane(p.q7),
+  };
+}
+
+// Rotates each 4-bit column nibble down by 1 row: row r gets row (r + 1) mod 4.
+fn aes_rot_nibble1(x : Secret<u64>) -> Secret<u64> {
+  return (x & secret(AES_MASK_NIB_HI3)).shift_right(1u32)
+  | (x & secret(AES_MASK_NIB_LO1)).shift_left(3u32);
+}
+
+// Rotates each 4-bit column nibble by 2 rows: row r gets row (r + 2) mod 4.
+fn aes_rot_nibble2(x : Secret<u64>) -> Secret<u64> {
+  return (x & secret(AES_MASK_NIB_HI2)).shift_right(2u32)
+  | (x & secret(AES_MASK_NIB_LO2)).shift_left(2u32);
+}
+
+// Applies MixColumns (FIPS 197 section 5.1.3) to all eight bit planes:
+// s'(r) = 2 * (s(r) ^ s(r + 1)) ^ s(r + 1) ^ (s(r + 2) ^ s(r + 3)).
+fn aes_mix_columns(p : AesPlanes) -> AesPlanes {
+  let b0 = aes_rot_nibble1(p.q0);
+  let b1 = aes_rot_nibble1(p.q1);
+  let b2 = aes_rot_nibble1(p.q2);
+  let b3 = aes_rot_nibble1(p.q3);
+  let b4 = aes_rot_nibble1(p.q4);
+  let b5 = aes_rot_nibble1(p.q5);
+  let b6 = aes_rot_nibble1(p.q6);
+  let b7 = aes_rot_nibble1(p.q7);
+
+  let t0 = p.q0 ^ b0;
+  let t1 = p.q1 ^ b1;
+  let t2 = p.q2 ^ b2;
+  let t3 = p.q3 ^ b3;
+  let t4 = p.q4 ^ b4;
+  let t5 = p.q5 ^ b5;
+  let t6 = p.q6 ^ b6;
+  let t7 = p.q7 ^ b7;
+
+  return AesPlanes {
+    q0 : t7 ^ b0 ^ aes_rot_nibble2(t0),
+    q1 : (t0 ^ t7) ^ b1 ^ aes_rot_nibble2(t1),
+    q2 : t1 ^ b2 ^ aes_rot_nibble2(t2),
+    q3 : (t2 ^ t7) ^ b3 ^ aes_rot_nibble2(t3),
+    q4 : (t3 ^ t7) ^ b4 ^ aes_rot_nibble2(t4),
+    q5 : t4 ^ b5 ^ aes_rot_nibble2(t5),
+    q6 : t5 ^ b6 ^ aes_rot_nibble2(t6),
+    q7 : t6 ^ b7 ^ aes_rot_nibble2(t7),
+  };
+}
+
+// XORs the 8 round-key planes at `base` into `p` (FIPS 197 section 5.1.4).
+fn aes_add_round_key(p : AesPlanes, rk : &Vec<Secret<u64>>, base : i32) -> AesPlanes {
+  return AesPlanes {
+    q0 : p.q0 ^ rk[base],
+    q1 : p.q1 ^ rk[base + 1],
+    q2 : p.q2 ^ rk[base + 2],
+    q3 : p.q3 ^ rk[base + 3],
+    q4 : p.q4 ^ rk[base + 4],
+    q5 : p.q5 ^ rk[base + 5],
+    q6 : p.q6 ^ rk[base + 6],
+    q7 : p.q7 ^ rk[base + 7],
+  };
+}
+
+// Runs the AES forward cipher (FIPS 197 Algorithm 1) on a 4-block bit-plane batch.
+fn aes_encrypt_planes(p : AesPlanes, rk : &Vec<Secret<u64>>, rounds : i32) -> AesPlanes {
+  let mut s = aes_add_round_key(p, rk, 0);
+  for r in 1..rounds {
+    s = aes_sub_bytes(s);
+    s = aes_shift_rows(s);
+    s = aes_mix_columns(s);
+    s = aes_add_round_key(s, rk, r * AES_PLANES_PER_ROUND);
+  }
+  s = aes_sub_bytes(s);
+  s = aes_shift_rows(s);
+  return aes_add_round_key(s, rk, rounds * AES_PLANES_PER_ROUND);
+}
+
+// Packs `take` blocks (`1 <= take <= 4`) from `input[off .. off + 16 * take]` into bit planes.
+// Unused block positions in the 4-block batch are zero.
+fn aes_pack_blocks(input : &Slice<Secret<u8>>, off : i32, take : i32) -> AesPlanes {
+  let z = secret(0u64);
+  let mut w0 = z;
+  let mut w1 = z;
+  let mut w2 = z;
+  let mut w3 = z;
+  let mut w4 = z;
+  let mut w5 = z;
+  let mut w6 = z;
+  let mut w7 = z;
+  let lanes = take * 2;
+  for m in 0..lanes {
+    let sh = (m * 8) as u32;
+    let base = off + m * 8;
+    w0 = w0 | input[base].to_u64().shift_left(sh);
+    w1 = w1 | input[base + 1].to_u64().shift_left(sh);
+    w2 = w2 | input[base + 2].to_u64().shift_left(sh);
+    w3 = w3 | input[base + 3].to_u64().shift_left(sh);
+    w4 = w4 | input[base + 4].to_u64().shift_left(sh);
+    w5 = w5 | input[base + 5].to_u64().shift_left(sh);
+    w6 = w6 | input[base + 6].to_u64().shift_left(sh);
+    w7 = w7 | input[base + 7].to_u64().shift_left(sh);
+  }
+  return aes_transpose8(AesPlanes {
+    q0 : w0,
+    q1 : w1,
+    q2 : w2,
+    q3 : w3,
+    q4 : w4,
+    q5 : w5,
+    q6 : w6,
+    q7 : w7,
+  });
+}
+
+// Unpacks `take` blocks (`1 <= take <= 4`) from bit planes and appends `16 * take` bytes to `out`.
+fn aes_unpack_blocks(out : &mut Vec<Secret<u8>>, p : AesPlanes, take : i32) -> void {
+  let w = aes_transpose8(p);
+  let lanes = take * 2;
+  for m in 0..lanes {
+    let sh = (m * 8) as u32;
+    out.push(w.q0.shift_right(sh).to_u8());
+    out.push(w.q1.shift_right(sh).to_u8());
+    out.push(w.q2.shift_right(sh).to_u8());
+    out.push(w.q3.shift_right(sh).to_u8());
+    out.push(w.q4.shift_right(sh).to_u8());
+    out.push(w.q5.shift_right(sh).to_u8());
+    out.push(w.q6.shift_right(sh).to_u8());
+    out.push(w.q7.shift_right(sh).to_u8());
+  }
+}
+
+// Applies SUBWORD() (FIPS 197 section 5.2) to four secret bytes using the bit-plane S-box.
+fn aes_sub_word(
+  b0 : Secret<u8>, b1 : Secret<u8>, b2 : Secret<u8>, b3 : Secret<u8>
+) -> (Secret<u8>, Secret<u8>, Secret<u8>, Secret<u8>) {
+  let z = secret(0u64);
+  let p = aes_transpose8(AesPlanes {
+    q0 : b0.to_u64(),
+    q1 : b1.to_u64(),
+    q2 : b2.to_u64(),
+    q3 : b3.to_u64(),
+    q4 : z,
+    q5 : z,
+    q6 : z,
+    q7 : z,
+  });
+  let s = aes_sub_bytes(p);
+  let w = aes_transpose8(s);
+  return (w.q0.to_u8(), w.q1.to_u8(), w.q2.to_u8(), w.q3.to_u8());
+}
+
+// Replicates bytes `w[base + j]` and `w[base + 8 + j]` across all four 16-bit block lanes.
+fn aes_splat_rk_word(w : &Vec<Secret<u8>>, base : i32, j : i32) -> Secret<u64> {
+  let pair = w[base + j].to_u64() | w[base + 8 + j].to_u64().shift_left(8u32);
+  return pair | pair.shift_left(16u32) | pair.shift_left(32u32) | pair.shift_left(48u32);
+}
+
+// Replicates one public byte into byte lanes 0, 2, 4, and 6 of a `u64`.
+fn aes_splat_even_lanes(b : u8) -> u64 {
+  let v = u64::from(b);
+  return v | (v << 16u64) | (v << 32u64) | (v << 48u64);
+}
+
+// Replicates two public bytes into even lanes (0,2,4,6) and odd lanes (1,3,5,7) of a `u64`.
+fn aes_splat_pair_lanes(even_b : u8, odd_b : u8) -> u64 {
+  let pair = u64::from(even_b) | (u64::from(odd_b) << 8u64);
+  return pair | (pair << 16u64) | (pair << 32u64) | (pair << 48u64);
+}
+
+// Packs byte `shift` of four big-endian 32-bit counters into odd lanes 1, 3, 5, and 7 of a `u64`.
+fn aes_pack_ctr_byte(c0 : u32, c1 : u32, c2 : u32, c3 : u32, sh : u32) -> u64 {
+  let b0 = u64::from((c0 >> sh) as u8) << 8u64;
+  let b1 = u64::from((c1 >> sh) as u8) << 24u64;
+  let b2 = u64::from((c2 >> sh) as u8) << 40u64;
+  let b3 = u64::from((c3 >> sh) as u8) << 56u64;
+  return b0 | b1 | b2 | b3;
+}
+
+/// Expanded AES-128, AES-192, or AES-256 forward cipher key schedule.
+///
+/// Round keys are stored as 64-bit bit planes replicated across four block lanes. `Drop` wipes
+/// the round-key buffer.
+pub struct Aes {
+  planes : Vec<Secret<u64>>,
+  rounds : i32,
+}
+
+impl Drop for Aes {
+  fn drop(self : &mut Aes) -> void {
+    self.planes.wipe();
+  }
+}
+
+impl Aes {
+  /// AES-128, AES-192, or AES-256 from a 16-, 24-, or 32-byte key (FIPS 197 section 5.2).
+  /// Any other key length returns `AesError::BadKeyLength`.
+  pub fn new(key : &Slice<Secret<u8>>) -> Result<Aes, AesError> {
+    let key_len = key.len();
+    let nk = if key_len == AES_KEY128_BYTES {
+      4
+    } else if key_len == AES_KEY192_BYTES {
+      6
+    } else if key_len == AES_KEY256_BYTES {
+      8
+    } else {
+      return Result<Aes, AesError>::Err(AesError::BadKeyLength);
+    };
+    let nr = nk + 6;
+    let num_round_keys = nr + 1;
+    let total_words = 4 * num_round_keys;
+
+    // Expand key words in a pre-sized buffer so it never reallocates, and wipe it before return.
+    let mut w = Vec<Secret<u8>>::with_capacity(num_round_keys * AES_BLOCK_BYTES);
+    for i in 0..key_len {
+      w.push(key[i]);
+    }
+    for i in nk..total_words {
+      let prev = (i - 1) * 4;
+      let mut t0 = w[prev];
+      let mut t1 = w[prev + 1];
+      let mut t2 = w[prev + 2];
+      let mut t3 = w[prev + 3];
+      if i % nk == 0 {
+        let (s0, s1, s2, s3) = aes_sub_word(t1, t2, t3, t0);
+        t0 = s0 ^ secret(AES_RCON[i / nk - 1]);
+        t1 = s1;
+        t2 = s2;
+        t3 = s3;
+      } else if nk > 6 && i % nk == 4 {
+        let (s0, s1, s2, s3) = aes_sub_word(t0, t1, t2, t3);
+        t0 = s0;
+        t1 = s1;
+        t2 = s2;
+        t3 = s3;
+      }
+      let earlier = (i - nk) * 4;
+      w.push(w[earlier] ^ t0);
+      w.push(w[earlier + 1] ^ t1);
+      w.push(w[earlier + 2] ^ t2);
+      w.push(w[earlier + 3] ^ t3);
+    }
+    // A vector that grows frees its old buffer with no wipe. Each secret vector here keeps the
+    // capacity that it was made with.
+    assert(
+      w.capacity() == num_round_keys * AES_BLOCK_BYTES,
+      "Aes::new: the key expansion buffer grew"
+    );
+
+    let mut planes = Vec<Secret<u64>>::with_capacity(num_round_keys * AES_PLANES_PER_ROUND);
+    for r in 0..num_round_keys {
+      let base = r * AES_BLOCK_BYTES;
+      let rk = aes_transpose8(AesPlanes {
+        q0 : aes_splat_rk_word(&w, base, 0),
+        q1 : aes_splat_rk_word(&w, base, 1),
+        q2 : aes_splat_rk_word(&w, base, 2),
+        q3 : aes_splat_rk_word(&w, base, 3),
+        q4 : aes_splat_rk_word(&w, base, 4),
+        q5 : aes_splat_rk_word(&w, base, 5),
+        q6 : aes_splat_rk_word(&w, base, 6),
+        q7 : aes_splat_rk_word(&w, base, 7),
+      });
+      planes.push(rk.q0);
+      planes.push(rk.q1);
+      planes.push(rk.q2);
+      planes.push(rk.q3);
+      planes.push(rk.q4);
+      planes.push(rk.q5);
+      planes.push(rk.q6);
+      planes.push(rk.q7);
+    }
+    assert(
+      planes.capacity() == num_round_keys * AES_PLANES_PER_ROUND,
+      "Aes::new: the round key buffer grew"
+    );
+    w.wipe();
+    return Result<Aes, AesError>::Ok(Aes { planes : planes, rounds : nr });
+  }
+
+  /// Runs the FIPS 197 forward cipher on each 16-byte block of `input`.
+  ///
+  /// Returns `AesError::BadInputLength` if `input.len()` is not a multiple of 16.
+  /// An empty input returns an empty `SecretBytes`.
+  pub fn encrypt_blocks(self : &Aes, input : &Slice<Secret<u8>>) -> Result<SecretBytes, AesError> {
+    let n = input.len();
+    if n % AES_BLOCK_BYTES != 0 {
+      return Result<SecretBytes, AesError>::Err(AesError::BadInputLength);
+    }
+    let mut out = Vec<Secret<u8>>::with_capacity(n);
+    let total_blocks = n / AES_BLOCK_BYTES;
+    let mut done = 0;
+    while done < total_blocks {
+      let rem = total_blocks - done;
+      let take = if rem < AES_BATCH_BLOCKS { rem } else { AES_BATCH_BLOCKS };
+      let packed = aes_pack_blocks(input, done * AES_BLOCK_BYTES, take);
+      let enc = aes_encrypt_planes(packed, &self.planes, self.rounds);
+      aes_unpack_blocks(&mut out, enc, take);
+      done = done + take;
+    }
+    assert(out.capacity() == n, "encrypt_blocks: the output buffer grew");
+    return Result<SecretBytes, AesError>::Ok(SecretBytes::from_vec(out));
+  }
+
+  /// Produces `n_blocks` 16-byte keystream blocks: block `i` is the forward cipher of
+  /// `prefix || be32(counter + i)`, where addition wraps modulo 2^32 (`inc32` of SP 800-38D).
+  ///
+  /// Returns `AesError::BadInputLength` if `prefix.len() != 12`, `n_blocks < 0`, or
+  /// `n_blocks * 16` exceeds `i32` range.
+  pub fn ctr32_keystream(
+    self : &Aes,
+    prefix : &Slice<u8>,
+    counter : u32,
+    n_blocks : i32
+  ) -> Result<SecretBytes, AesError> {
+    if prefix.len() != AES_CTR_PREFIX_BYTES || n_blocks < 0 {
+      return Result<SecretBytes, AesError>::Err(AesError::BadInputLength);
+    }
+    let out_bytes = match n_blocks.checked_mul(AES_BLOCK_BYTES) {
+      Option<i32>::Some(n) => {
+        n
+      }
+      Option<i32>::None() => {
+        return Result<SecretBytes, AesError>::Err(AesError::BadInputLength);
+      }
+    };
+    let mut out = Vec<Secret<u8>>::with_capacity(out_bytes);
+
+    let p0 = aes_splat_pair_lanes(prefix[0], prefix[8]);
+    let p1 = aes_splat_pair_lanes(prefix[1], prefix[9]);
+    let p2 = aes_splat_pair_lanes(prefix[2], prefix[10]);
+    let p3 = aes_splat_pair_lanes(prefix[3], prefix[11]);
+    let p4 = aes_splat_even_lanes(prefix[4]);
+    let p5 = aes_splat_even_lanes(prefix[5]);
+    let p6 = aes_splat_even_lanes(prefix[6]);
+    let p7 = aes_splat_even_lanes(prefix[7]);
+
+    let mut ctr = counter;
+    let mut done = 0;
+    while done < n_blocks {
+      let rem = n_blocks - done;
+      let take = if rem < AES_BATCH_BLOCKS { rem } else { AES_BATCH_BLOCKS };
+      let c0 = ctr;
+      let c1 = ctr.wrapping_add(1u32);
+      let c2 = ctr.wrapping_add(2u32);
+      let c3 = ctr.wrapping_add(3u32);
+      let packed = aes_transpose8(AesPlanes {
+        q0 : secret(p0),
+        q1 : secret(p1),
+        q2 : secret(p2),
+        q3 : secret(p3),
+        q4 : secret(p4 | aes_pack_ctr_byte(c0, c1, c2, c3, 24u32)),
+        q5 : secret(p5 | aes_pack_ctr_byte(c0, c1, c2, c3, 16u32)),
+        q6 : secret(p6 | aes_pack_ctr_byte(c0, c1, c2, c3, 8u32)),
+        q7 : secret(p7 | aes_pack_ctr_byte(c0, c1, c2, c3, 0u32)),
+      });
+      let enc = aes_encrypt_planes(packed, &self.planes, self.rounds);
+      aes_unpack_blocks(&mut out, enc, take);
+      ctr = ctr.wrapping_add(take as u32);
+      done = done + take;
+    }
+    assert(out.capacity() == out_bytes, "ctr32_keystream: the output buffer grew");
+    return Result<SecretBytes, AesError>::Ok(SecretBytes::from_vec(out));
+  }
+}

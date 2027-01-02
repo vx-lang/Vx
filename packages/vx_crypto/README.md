@@ -1,8 +1,8 @@
 # vx_crypto
 
 CPU cryptography in Vx. The package gives ChaCha20, XChaCha20, HChaCha20, Poly1305,
-ChaCha20-Poly1305, and XChaCha20-Poly1305. It also gives HMAC, HKDF, PBKDF2, scrypt, the
-BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions, and Ed25519 signatures.
+ChaCha20-Poly1305, XChaCha20-Poly1305, AES, and AES-GCM. It also gives HMAC, HKDF, PBKDF2, scrypt,
+the BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions, Ed25519 signatures, and Bech32.
 
 ## Modules
 
@@ -11,6 +11,8 @@ BLAKE2b, BLAKE2s, BLAKE2Xb, and BLAKE2Xs hash functions, and Ed25519 signatures.
 | `chacha20.vx` | ChaCha20 and XChaCha20 stream ciphers, the ChaCha20 block function, and HChaCha20 | RFC 8439 sections 2.1 to 2.4, draft-irtf-cfrg-xchacha-03 sections 2.2 and 2.3 |
 | `poly1305.vx` | Poly1305 one-time message authentication code, one-shot and streaming | RFC 8439 section 2.5 |
 | `aead.vx` | ChaCha20-Poly1305 and XChaCha20-Poly1305 authenticated encryption with associated data | RFC 8439 sections 2.6 and 2.8, draft-irtf-cfrg-xchacha-03 section 2.3 |
+| `aes.vx` | AES-128, AES-192, and AES-256 forward block cipher and CTR32 keystream on bit planes | NIST FIPS 197 sections 3.4, 5.1, and 5.2, NIST SP 800-38D sections 6.2 and 6.5 |
+| `gcm.vx` | AES-128-GCM, AES-192-GCM, and AES-256-GCM authenticated encryption with associated data | NIST SP 800-38D sections 6 and 7 |
 | `hmac.vx` | HMAC with SHA-224, SHA-256, SHA-384, and SHA-512, one-shot and streaming, plus constant-time byte compare | RFC 2104 section 2, FIPS 198-1 section 4 |
 | `hkdf.vx` | HKDF-Extract, HKDF-Expand, one-shot HKDF, and streaming `HkdfReader` | RFC 5869 sections 2.2 and 2.3 |
 | `pbkdf2.vx` | PBKDF2 with HMAC-SHA-2 | RFC 8018 section 5.2 |
@@ -221,6 +223,39 @@ fiat's proof does not cover does not compile.
 | `bech32_encode_secret` | `pub fn bech32_encode_secret(variant : Bech32Variant, hrp : &String, data : &Slice<Secret<u8>>) -> Result<SecretBytes, Bech32Error>` | Encodes secret bytes in constant time with no `declassify`, in the case of `hrp` |
 | `bech32_decode_secret` | `pub fn bech32_decode_secret(variant : Bech32Variant, hrp : &String, text : &Slice<Secret<u8>>) -> Result<SecretBytes, Bech32Error>` | Decodes a secret string in constant time for expected `variant` and `hrp` (either case), wiping the output buffer on error |
 
+### `vx_crypto::aes`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `AES_BLOCK_BYTES` | `pub const AES_BLOCK_BYTES : i32 = 16` | AES block length in bytes (FIPS 197 section 3.1) |
+| `AesError` | `pub enum AesError { BadKeyLength, BadInputLength }` | Errors from key setup, block encryption, and CTR32 keystream generation |
+| `Aes::new` | `pub fn new(key : &Slice<Secret<u8>>) -> Result<Aes, AesError>` | Expands a 16-, 24-, or 32-byte key into 4-block bit-plane round keys |
+| `Aes::encrypt_blocks` | `pub fn encrypt_blocks(self : &Aes, input : &Slice<Secret<u8>>) -> Result<SecretBytes, AesError>` | Runs the FIPS 197 forward cipher on each 16-byte block of `input` |
+| `Aes::ctr32_keystream` | `pub fn ctr32_keystream(self : &Aes, prefix : &Slice<u8>, counter : u32, n_blocks : i32) -> Result<SecretBytes, AesError>` | Produces `n_blocks` blocks of `CIPH_K(prefix \|\| be32(counter + i))` with 32-bit wrap (`inc32`) |
+
+Only the forward cipher is provided. GCM, CTR, CMAC, and SIV need only the forward cipher, so there
+is no inverse cipher.
+
+### `vx_crypto::gcm`
+
+| Item | Signature | Description |
+| --- | --- | --- |
+| `GCM_NONCE_BYTES` | `pub const GCM_NONCE_BYTES : i32 = 12` | AES-GCM nonce length in bytes (96 bits) |
+| `GCM_TAG_BYTES` | `pub const GCM_TAG_BYTES : i32 = 16` | AES-GCM authentication tag length in bytes (128 bits) |
+| `GcmError` | `pub enum GcmError { BadKeyLength, BadNonceLength, TooLong, Authentication }` | Errors from key setup, `seal`, and `open` |
+| `AesGcm::new` | `pub fn new(key : &Slice<Secret<u8>>) -> Result<AesGcm, GcmError>` | Builds an AES-GCM state for a 16-, 24-, or 32-byte key and derives the GHASH subkey `H` |
+| `AesGcm::seal` | `pub fn seal(self : &AesGcm, nonce : &Slice<u8>, plaintext : &Slice<u8>, ad : &Slice<u8>) -> Result<Vec<u8>, GcmError>` | Encrypts `plaintext` and authenticates `ad` and the ciphertext, returning ciphertext followed by the 16-byte tag |
+| `AesGcm::open` | `pub fn open(self : &AesGcm, nonce : &Slice<u8>, ciphertext : &Slice<u8>, ad : &Slice<u8>) -> Result<Vec<u8>, GcmError>` | Verifies the 16-byte tag in constant time before decrypting and returning plaintext |
+
+GHASH multiplies with integer multiplies on masked bits. This is constant time only where an
+integer multiply takes the same time for all inputs: x86-64 cores do, Arm promises it only with
+the DIT bit set, and RISC-V only with the Zkt extension.
+
+`AesGcm` accepts only a 12-byte (96-bit) nonce and a 16-byte (128-bit) tag. Nonces of other lengths
+return `BadNonceLength` because hashing variable-length nonces through GHASH is rare and has a
+weaker security bound. The caller must never reuse a nonce with the same key: nonce reuse reveals
+the XOR of plaintexts and lets an attacker recover `H` and forge authentication tags.
+
 ## Sealing and opening a message
 
 Give `vxc` the folder of the package with `--package`:
@@ -360,6 +395,11 @@ uses SHA-512 from `vx_pqc`.
     the HRP, separator, character-set, case, checksum, and padding checks, to return either
     `Ok(SecretBytes)` or `Err(Bech32Error::Invalid)` after wiping the output buffer.
     `bech32_encode_secret` calls no `declassify`.
+  - `aes.vx`: zero calls.
+  - `gcm.vx`: three calls: `gcm_xor_keystream` (XOR of secret keystream with caller data, used by
+    `seal` and `open`), `AesGcm::seal` (the 16 public tag bytes appended to the ciphertext), and
+    `AesGcm::open` (the final `Choice` of the constant-time tag comparison, before decrypting any
+    plaintext byte).
 - **scrypt addressing and memory limit.** Because scrypt indexes memory by data-dependent
   addresses, a co-located process on the same machine can mount a cache attack against it. The
   password and salt only enter constant-time PBKDF2. `SCRYPT_MAX_MEMORY_BYTES` (1 GiB) bounds both
@@ -387,6 +427,12 @@ uses SHA-512 from `vx_pqc`.
   temporary buffers of signing. The `Drop` of a `Sha512` state of `vx_pqc` wipes the seed, the
   prefix and the nonce digest, and its `compress` wipes its schedule. The `Point` and `Fe` copies on
   the stack are not wiped.
+  `Aes::drop` wipes its bit-plane round-key vector and `AesGcm::drop` wipes its hash subkey `H`.
+  `Aes::new`, `AesGcm::new`, and `gcm_compute_tag` pre-size every secret vector with
+  `Vec::with_capacity` so secret buffers never reallocate without a wipe, and wipe temporary secret
+  buffers before returning. An assert in `aes.vx` checks that each secret vector kept its
+  capacity. `vx_crypto_aes_gcm_secrets_are_wiped.vx` checks these wipes and allocations in
+  unoptimized LLVM IR.
 - **Ed25519 constant time.** Signing multiplies the base point with signed 4-bit digits and picks
   each table entry with a `Choice` over all 8 entries. An IR test checks that this path calls no
   `declassify`. Another test counts the `declassify` calls in each Ed25519 module, so a new
@@ -422,6 +468,11 @@ The Vx code in `packages/vx_crypto` is under the Apache License v2.0 with LLVM E
 | `C2SP/CCTV` (`ed25519/ed25519vectors.json`) | `b88c4b206254` | BSD-3-Clause | 914 edge-case vectors and the list of low-order encodings |
 | `draft-irtf-cfrg-ristretto255-decaf448-00` | Appendix A.4 | IETF Trust | `SqrtRatio` test vectors, through Go's `TestSqrtRatio` |
 | `C2SP/wycheproof` (KDF suites) | `cb2308fa39a7` | Apache-2.0 | Test vectors in `hmac_sha256_test.json` (174 cases), `hmac_sha512_test.json` (174 cases), `hkdf_sha256_test.json` (86 cases), `hkdf_sha512_test.json` (83 cases), `pbkdf2_hmacsha256_test.json` (60 cases), and `pbkdf2_hmacsha512_test.json` (58 cases) |
+| NIST FIPS 197, *Advanced Encryption Standard (AES)* | Updated May 9, 2023 | Public domain (NIST) | AES forward cipher and key expansion (`aes.vx`), Appendix A/B and standard vectors in `aes.txt` |
+| J. Boyar and R. Peralta, *A New Combinational Logic Minimization Technique with Applications to Cryptology* | SEA 2010 | Circuit formula only, no code copied | 115-gate bit-plane AES S-box in `aes.vx` |
+| NIST SP 800-38D, *Recommendation for Block Cipher Modes of Operation: Galois/Counter Mode (GCM) and GMAC* | November 2007 | Public domain (NIST) | `inc32` and GCTR in `aes.vx`, GF(2^128) multiplication, GHASH, and GCM in `gcm.vx` and `gcm.txt` |
+| T. Pornin, BearSSL | GHASH with integer multiplies | Technique only, no code copied | Constant-time 4-mask 32-bit carry-less multiplication in `gcm.vx` |
+| `C2SP/wycheproof` (`aes_gcm_test.json`) | `cb2308fa39a7` | Apache-2.0 | Test vectors in `gcm.txt` (all 316 cases: 197 with 96-bit IV, 119 with non-96-bit IV) |
 
 ## Tests
 
@@ -453,6 +504,12 @@ their vector files and generators are in [`packages/vx_crypto/tests/vectors/`](t
 | `ed25519.vx` | LLVM IR check that the private key and signing wipe their secrets | `vx_crypto_ed25519_wipes_its_state.vx` |
 | `field25519.vx`, `scalar25519.vx`, `edwards25519.vx`, `ed25519.vx` | The number of `declassify` calls that `vxc --audit` lists in each module: 0, 1, 1, and 6 | `vx_crypto_ed25519_declassify_count.vx` |
 | `scrypt.vx` (1 GiB limits) | 2 OpenSSL-generated 1 GiB limit vectors (`log_n = 1, r = 1, p = 2^23` and `log_n = 1, r = 2^22, p = 1`) | `vx_crypto_scrypt_at_its_memory_limit.vx` |
+| `aes.vx` | FIPS 197 Appendix B and standard 128-/192-/256-bit vectors, exhaustive 1024-block S-box sweep across all 64 batch positions per key size, 36 random ECB vectors, 216 CTR32 keystream vectors including 32-bit wrap, and error/batch-equivalence checks | `vx_crypto_aes.vx` |
+| `aes.vx` | Pins the `declassify` count of `aes.vx` in `vxc --audit` at 0 | `vx_crypto_aes_declassify_count.vx` |
+| `gcm.vx` | All 316 Wycheproof `aes_gcm_test.json` cases (197 with 96-bit IV, 119 non-96-bit IV rejected as `BadNonceLength`), 486 generated OpenSSL-checked vectors across all three key sizes up to 65541 bytes, and bit-level tag/ciphertext/AD/nonce tamper checks | `vx_crypto_gcm.vx` |
+| `gcm.vx` | Pins the `declassify` count of `gcm.vx` in `vxc --audit` at 3 | `vx_crypto_gcm_declassify_count.vx` |
+| `gcm.vx` (length block) | One OpenSSL vector with 2^29 + 7 bytes of associated data, so byte 4 of the bit length is set | `vx_crypto_gcm_with_512_mib_of_associated_data.vx` |
+| `aes.vx`, `gcm.vx` | LLVM IR check that `Aes::drop` and `AesGcm::drop` wipe their secret vectors, `Aes::new`, `AesGcm::new`, and `gcm_compute_tag` use `Vec::with_capacity` and never `Vec::new`, `AesGcm::open` checks the tag before calling `gcm_xor_keystream`, and the keystream comes in pieces of at most 4 KiB | `vx_crypto_aes_gcm_secrets_are_wiped.vx` |
 
 Run each vector test from the repository root:
 
@@ -465,6 +522,14 @@ env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto
 
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   tests/frontend/pass/packages/vx_crypto_aead.vx --run < packages/vx_crypto/tests/vectors/aead.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_aes.vx --run < packages/vx_crypto/tests/vectors/aes.txt
+
+env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
+  --package vx_pqc=packages/vx_pqc \
+  tests/frontend/pass/packages/vx_crypto_gcm.vx --run < packages/vx_crypto/tests/vectors/gcm.txt
 
 env VX_NO_AST_FALLBACK=1 vxc -O2 --no-trusted-code vx_crypto --package vx_crypto=packages/vx_crypto \
   --package vx_pqc=packages/vx_pqc \
@@ -552,6 +617,8 @@ To regenerate the vector files from local upstream checkouts without network acc
 python3 -I packages/vx_crypto/tests/vectors/chacha20.py > packages/vx_crypto/tests/vectors/chacha20.txt
 python3 -I packages/vx_crypto/tests/vectors/poly1305.py > packages/vx_crypto/tests/vectors/poly1305.txt
 python3 -I packages/vx_crypto/tests/vectors/aead.py /path/to/wycheproof > packages/vx_crypto/tests/vectors/aead.txt
+python3 -I packages/vx_crypto/tests/vectors/aes.py > packages/vx_crypto/tests/vectors/aes.txt
+python3 -I packages/vx_crypto/tests/vectors/gcm.py /path/to/wycheproof > packages/vx_crypto/tests/vectors/gcm.txt
 python3 -I packages/vx_crypto/tests/vectors/hmac.py /path/to/rfc4231.txt /path/to/wycheproof > packages/vx_crypto/tests/vectors/hmac.txt
 python3 -I packages/vx_crypto/tests/vectors/hkdf.py /path/to/wycheproof > packages/vx_crypto/tests/vectors/hkdf.txt
 python3 -I packages/vx_crypto/tests/vectors/scrypt.py /path/to/rfc7914.txt /path/to/wycheproof > packages/vx_crypto/tests/vectors/scrypt.txt
@@ -565,5 +632,5 @@ python3 -I packages/vx_crypto/tests/vectors/edwards25519_tables.py  # prints the
 python3 -I packages/vx_crypto/tests/vectors/ed25519.py --upstream /path/to/upstream --check-openssl > packages/vx_crypto/tests/vectors/ed25519.txt
 ```
 
-`chacha20.py`, `poly1305.py`, `aead.py`, `hmac.py`, `hkdf.py` and `scrypt.py` need the Python
-package `cryptography`, which computes the outputs of the vectors of this project with OpenSSL.
+`chacha20.py`, `poly1305.py`, `aead.py`, `aes.py`, `gcm.py`, `hmac.py`, `hkdf.py`, and `scrypt.py`
+need the Python package `cryptography`, which cross-checks the vectors with OpenSSL.
