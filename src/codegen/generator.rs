@@ -758,89 +758,125 @@ impl<'c> MeliorGenerator<'c> {
         one_value_memref_element(*ty).is_some_and(|elem| !is_any_memref(elem))
     }
 
-    /// Adapt a closure-literal environment struct (`Closure_N`, the by-value capture record) to a
-    /// nominal stdlib closure struct (`Closure0/1/2/3<Args.., Ret>`, laid out `{env: *mut i8, func}`).
-    /// A closure passed where an API takes a `ClosureK` (e.g. `VecIter::map`'s `f: Closure1<T,NewItem>`)
-    /// reaches codegen as a `Closure_N` value; the two share the `{ptr, ptr}` shape but not the
-    /// fields, so we materialize `{env: &spilled_env, func: &Closure_N_call}` here. Returns `None`
-    /// when the pair isn't a `Closure_N` -> `ClosureK` adaptation, so the caller falls back to its
-    /// normal coercion. See `check_closure_expr` (produces `Closure_N`) and closure.vx (`ClosureK`).
+    /// The type of a closure value, such as a `|i32| -> i32` variable: `{env, func}` as two
+    /// opaque pointers.
+    pub(crate) fn closure_pair_ty(&self) -> Type<'c> {
+        melior::dialect::llvm::r#type::r#struct(self.context, &[self.ptr_ty, self.ptr_ty], false)
+    }
+
+    /// Reads `(env, func)` from a closure value (`closure_pair_ty`).
+    pub(crate) fn split_closure_pair(
+        &self,
+        block: &melior::ir::Block<'c>,
+        pair: Value<'c, 'c>,
+    ) -> Result<(Value<'c, 'c>, Value<'c, 'c>), crate::codegen::lower::LowerError> {
+        let extract = |position: i64| -> Result<Value<'c, 'c>, crate::codegen::lower::LowerError> {
+            let op = melior::ir::operation::OperationBuilder::new("llvm.extractvalue", self.loc())
+                .add_operands(&[pair])
+                .add_attributes(&[(
+                    melior::ir::Identifier::new(self.context, "position"),
+                    melior::ir::attribute::DenseI64ArrayAttribute::new(self.context, &[position])
+                        .into(),
+                )])
+                .add_results(&[self.ptr_ty])
+                .build()?;
+            Ok(block.append_operation(op).result(0)?.into())
+        };
+        Ok((extract(0)?, extract(1)?))
+    }
+
+    /// Converts a closure to a `Closure0`..`Closure3` struct of `core::ops`, which holds
+    /// `{env, func}`. The source is one of two things:
+    /// - A closure value (`closure_pair_ty`), which holds `{env, func}` in the same order.
+    /// - A closure literal (`Closure_N`), the struct of its captures. It goes in a stack slot, and
+    ///   `env` is the address of the slot.
+    ///
+    /// Returns `None` for any other types, so the caller runs its normal conversion.
     pub(crate) fn adapt_closure_to_nominal(
         &mut self,
         block: &melior::ir::Block<'c>,
-        env_val: Value<'c, 'c>,
-        env_ty: Type<'c>,
+        val: Value<'c, 'c>,
+        from_ty: Type<'c>,
         target_ty: Type<'c>,
     ) -> Result<Option<Value<'c, 'c>>, crate::codegen::lower::LowerError> {
-        // Source must be a generated closure-env struct; target a nominal ClosureK (digit after
-        // "Closure"). Both are `!llvm.struct<"NAME", (...)>`.
-        let env_name = match llvm_struct_name(env_ty) {
-            Some(n) if n.starts_with("Closure_") => n,
-            _ => return Ok(None),
-        };
         let is_nominal_closure = llvm_struct_name(target_ty)
             .map(|n| {
                 n.starts_with("Closure")
                     && n[7..].chars().next().is_some_and(|c| c.is_ascii_digit())
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && llvm_struct_fields(target_ty) == [self.ptr_ty, self.ptr_ty];
         if !is_nominal_closure {
             return Ok(None);
         }
 
-        // The closure's call function: `Closure_N_call(_env, args..) -> ret`.
-        let call_fn_name = format!("{}_call", env_name);
-        let (ret_ty, arg_types) = self
-            .functions
-            .get(call_fn_name.as_str())
-            .cloned()
-            .ok_or_else(|| format!("closure call fn {} not found", call_fn_name))?;
-        let (ret, args) = self.abi_signature(&call_fn_name, ret_ty, &arg_types);
-        let fn_ty = melior::ir::r#type::FunctionType::new(self.context, &args, ret.as_slice());
-        let const_op = melior::ir::operation::OperationBuilder::new("func.constant", self.loc())
-            .add_attributes(&[(
-                melior::ir::Identifier::new(self.context, "value"),
-                melior::ir::attribute::FlatSymbolRefAttribute::new(self.context, &call_fn_name)
-                    .into(),
-            )])
-            .add_results(&[fn_ty.into()])
-            .build()?;
-        let fn_val: Value = block.append_operation(const_op).result(0)?.into();
-        // Function value -> opaque ptr for storage in the struct's `func` field.
-        let ptr_ty = self.ptr_ty;
-        let fn_ptr_op = melior::ir::operation::OperationBuilder::new(
-            "builtin.unrealized_conversion_cast",
-            self.loc(),
-        )
-        .add_operands(&[fn_val])
-        .add_results(&[ptr_ty])
-        .build()?;
-        let fn_ptr: Value = block.append_operation(fn_ptr_op).result(0)?.into();
-
-        // Spill the env struct to a stack slot and take its address (the captures live there).
-        let i32_ty = self.i32_ty;
-        let one_op = melior::ir::operation::OperationBuilder::new("llvm.mlir.constant", self.loc())
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                melior::ir::Identifier::new(self.context, "value"),
-                melior::ir::attribute::IntegerAttribute::new(i32_ty, 1).into(),
-            )])
-            .build()?;
-        let one: Value = block.append_operation(one_op).result(0)?.into();
-        let alloca_op = melior::ir::operation::OperationBuilder::new("llvm.alloca", self.loc())
-            .add_operands(&[one])
+        let (env_ptr, fn_ptr) = if from_ty == self.closure_pair_ty() {
+            self.split_closure_pair(block, val)?
+        } else if let Some(env_name) =
+            llvm_struct_name(from_ty).filter(|n| n.starts_with("Closure_"))
+        {
+            // The closure's call function: `Closure_N_call(_env, args..) -> ret`.
+            let call_fn_name = format!("{}_call", env_name);
+            let (ret_ty, arg_types) = self
+                .functions
+                .get(call_fn_name.as_str())
+                .cloned()
+                .ok_or_else(|| format!("closure call fn {} not found", call_fn_name))?;
+            let (ret, args) = self.abi_signature(&call_fn_name, ret_ty, &arg_types);
+            let fn_ty = melior::ir::r#type::FunctionType::new(self.context, &args, ret.as_slice());
+            let const_op =
+                melior::ir::operation::OperationBuilder::new("func.constant", self.loc())
+                    .add_attributes(&[(
+                        melior::ir::Identifier::new(self.context, "value"),
+                        melior::ir::attribute::FlatSymbolRefAttribute::new(
+                            self.context,
+                            &call_fn_name,
+                        )
+                        .into(),
+                    )])
+                    .add_results(&[fn_ty.into()])
+                    .build()?;
+            let fn_val: Value = block.append_operation(const_op).result(0)?.into();
+            // Function value -> opaque ptr for storage in the struct's `func` field.
+            let ptr_ty = self.ptr_ty;
+            let fn_ptr_op = melior::ir::operation::OperationBuilder::new(
+                "builtin.unrealized_conversion_cast",
+                self.loc(),
+            )
+            .add_operands(&[fn_val])
             .add_results(&[ptr_ty])
-            .add_attributes(&[(
-                melior::ir::Identifier::new(self.context, "elem_type"),
-                melior::ir::attribute::TypeAttribute::new(env_ty).into(),
-            )])
             .build()?;
-        let env_ptr: Value = block.append_operation(alloca_op).result(0)?.into();
-        block.append_operation(
-            melior::ir::operation::OperationBuilder::new("llvm.store", self.loc())
-                .add_operands(&[env_val, env_ptr])
-                .build()?,
-        );
+            let fn_ptr: Value = block.append_operation(fn_ptr_op).result(0)?.into();
+
+            // Spill the env struct to a stack slot and take its address (the captures live there).
+            let i32_ty = self.i32_ty;
+            let one_op =
+                melior::ir::operation::OperationBuilder::new("llvm.mlir.constant", self.loc())
+                    .add_results(&[i32_ty])
+                    .add_attributes(&[(
+                        melior::ir::Identifier::new(self.context, "value"),
+                        melior::ir::attribute::IntegerAttribute::new(i32_ty, 1).into(),
+                    )])
+                    .build()?;
+            let one: Value = block.append_operation(one_op).result(0)?.into();
+            let alloca_op = melior::ir::operation::OperationBuilder::new("llvm.alloca", self.loc())
+                .add_operands(&[one])
+                .add_results(&[ptr_ty])
+                .add_attributes(&[(
+                    melior::ir::Identifier::new(self.context, "elem_type"),
+                    melior::ir::attribute::TypeAttribute::new(from_ty).into(),
+                )])
+                .build()?;
+            let env_ptr: Value = block.append_operation(alloca_op).result(0)?.into();
+            block.append_operation(
+                melior::ir::operation::OperationBuilder::new("llvm.store", self.loc())
+                    .add_operands(&[val, env_ptr])
+                    .build()?,
+            );
+            (env_ptr, fn_ptr)
+        } else {
+            return Ok(None);
+        };
 
         // Build the nominal `{env, func}` struct: field 0 = env ptr, field 1 = func ptr.
         let undef_op = melior::ir::operation::OperationBuilder::new("llvm.mlir.undef", self.loc())
@@ -876,7 +912,7 @@ impl<'c> MeliorGenerator<'c> {
         if from_ty == to_ty {
             return Ok(val);
         }
-        // A closure literal given where a `ClosureK` is expected, as in a `return` or an assignment.
+        // A closure given where a `ClosureK` is expected, as in a `return` or an assignment.
         if let Some(adapted) = self.adapt_closure_to_nominal(block, val, from_ty, to_ty)? {
             return Ok(adapted);
         }
@@ -3457,11 +3493,7 @@ impl<'c> MeliorGenerator<'c> {
                 Ok(self.i32_ty)
             }
             syntax::Type::Function(..) => Ok(self.ptr_ty),
-            syntax::Type::Closure(_, _) => Ok(melior::dialect::llvm::r#type::r#struct(
-                self.context,
-                &[self.ptr_ty, self.ptr_ty],
-                false,
-            )),
+            syntax::Type::Closure(_, _) => Ok(self.closure_pair_ty()),
             syntax::Type::Module(..) => Ok(self.none_ty),
             syntax::Type::Const(expr) => Err(LowerError::from(format!(
                 "cannot lower a const generic argument to an MLIR type: {:?}",
