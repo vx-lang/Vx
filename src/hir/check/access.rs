@@ -1234,7 +1234,17 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.skip_borrow_check = true;
                 let old_field_base = self.checking_field_base;
                 self.checking_field_base = Self::extract_base_and_path(obj).is_some();
-                let obj_ty = self.check_expr_type_flag(obj, false);
+                // A block gives its value away, as for `&`: `(if c { a } else { b }).x` moves `a`
+                // or `b`, and the statement drops that value at its end. So `made()?.x` reads
+                // the value before its drop. A `?` is a `match` once it is checked.
+                let is_a_question_mark =
+                    matches!(&**obj, Expr::UnaryOp(u) if u.op == crate::syntax::UnaryOp::Try);
+                let takes_a_block_value = (Self::is_a_block_value(obj) || is_a_question_mark)
+                    && !matches!(self.check_expr_type_probe(obj), Type::Tensor(..));
+                let obj_ty = self.check_expr_type_flag(obj, takes_a_block_value);
+                if takes_a_block_value {
+                    self.drops_note_borrowed_value(obj, &obj_ty);
+                }
                 self.checking_field_base = old_field_base;
                 self.borrow.skip_borrow_check = old_skip;
                 self.note_a_field_of_a_secret(&obj_ty, member.as_ref(), ma_span);

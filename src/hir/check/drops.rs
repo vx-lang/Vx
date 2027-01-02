@@ -511,8 +511,8 @@ pub(crate) struct DropFrames {
     /// For each call being checked, the moves of its arguments. They happen when the call runs,
     /// so a `?` in a later argument returns while the value is still there to drop.
     calls: Vec<CallMoves>,
-    /// The type of each `if`, `match` or `unsafe` block whose value `&` borrows and that has
-    /// something to drop, by its position. Its statement drops it at the end.
+    /// The type of each `if`, `match` or `unsafe` block whose value `&` borrows or a field read
+    /// reads, and that has something to drop, by its position. Its statement drops it at the end.
     borrowed_block_values: HashMap<Span, Type>,
 }
 
@@ -3541,8 +3541,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `&` borrows `e`, of type `ty`. When `e` is the value of a block with something to drop,
-    /// its statement drops it at the end. A generic function is checked once per type, so each
+    /// `&` borrows `e`, of type `ty`, or a field read reads it. When `e` is the value of a block
+    /// with something to drop, its statement drops it at the end. A generic function is checked once per type, so each
     /// check replaces what the one before it noted.
     pub(crate) fn drops_note_borrowed_value(&mut self, e: &Expr, ty: &Type) {
         let span = e.span();

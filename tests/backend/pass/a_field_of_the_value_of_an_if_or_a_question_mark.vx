@@ -1,0 +1,74 @@
+//===- a_field_of_the_value_of_an_if_or_a_question_mark.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `made(4)?.id` and `(if c { noisy(1) } else { noisy(2) }).id` read a field of a value that
+// nothing names. The statement drops that value once, at its end, after the read. This holds
+// in a `let` and in `println!`. `gone N` is the drop of the `Noisy` with the id N. A `String`
+// field is still there when `println!` prints it.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=gone
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=gone
+// CHECK: {{^}}id 4{{$}}
+// CHECK-NEXT: {{^}}gone 4{{$}}
+// CHECK-NEXT: {{^}}after a print of a question mark{{$}}
+// CHECK-NEXT: {{^}}gone 3{{$}}
+// CHECK-NEXT: {{^}}after a let of a question mark 3{{$}}
+// CHECK-NEXT: {{^}}gone 1{{$}}
+// CHECK-NEXT: {{^}}after a let of an if 1{{$}}
+// CHECK-NEXT: {{^}}id 5{{$}}
+// CHECK-NEXT: {{^}}gone 5{{$}}
+// CHECK-NEXT: {{^}}after a print of an if{{$}}
+// CHECK-NEXT: {{^}}name a long name that lives on the heap{{$}}
+
+import core::result;
+import std::string;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("gone {}", self.id);
+  }
+}
+
+fn made(id : i32) -> Result<Noisy, i32> {
+  return Result<Noisy, i32>::Ok(Noisy { id : id });
+}
+
+struct Named {
+  name : String,
+}
+
+fn named() -> Result<Named, i32> {
+  return Result<Named, i32>::Ok(Named {
+    name : String::from_literal("a long name that lives on the heap")
+  });
+}
+
+fn noisy(id : i32) -> Noisy {
+  return Noisy { id : id };
+}
+
+fn f(c : bool) -> Result<i32, i32> {
+  println!("id {}", made(4)?.id);
+  println!("after a print of a question mark");
+  let k = made(3)?.id;
+  println!("after a let of a question mark {}", k);
+  let a = (if c { noisy(1) } else { noisy(2) }).id;
+  println!("after a let of an if {}", a);
+  println!("id {}", (if c { noisy(5) } else { noisy(6) }).id);
+  println!("after a print of an if");
+  println!("name {}", named()?.name);
+  return Result<i32, i32>::Ok(k);
+}
+
+fn main() -> i32 {
+  let _r = f(true);
+  return 0;
+}
