@@ -493,44 +493,40 @@ Everything here is under {LICENSE_NAME} ({LICENSE_URL}).
 
 # The newest release, and what in it changes code written for an older Vx, which an agent may
 # know from its training data. docs/releasing.md says to update this with every release.
-RELEASE = "v0.0.7"
+RELEASE = "v0.0.8"
 RELEASE_CHANGES = [
     (
-        "Float to integer casts saturate",
-        "docs/quick-reference.html#types",
-        "`x as i32` on a float out of range gives the nearest `i32`, and NaN gives 0, as in"
-        " Rust. `x as usize` stops the program for NaN and for a value out of range.",
+        "Private by default",
+        "docs/for-rust-programmers.html#modules-and-items",
+        "a struct, enum, trait, constant or field with no visibility level is private to its"
+        " file (E5005, E5007). Write `pub` or `pkg` for one that another file names. A method"
+        " of a trait impl has the visibility level of its trait.",
     ),
     (
-        "Shifts take the amount modulo the width",
-        "docs/quick-reference.html#statements-and-expressions",
-        "`x << n` and `x >> n` shift by `n` modulo the bit width of `x`, as Rust release"
-        " builds do. Before, an amount at or above the width gave no defined value.",
+        "vxc checks tensor indexes",
+        "docs/tooling.html#actions",
+        "vxc checks each tensor index while the program runs, and an index out of range stops"
+        " the program. `-fno-bounds-checks` turns the checks off. A GPU kernel has no index"
+        " check.",
     ),
     (
-        "A `match` on a number needs a `_` arm",
-        "docs/control-flow.html#match",
-        "a `match` on a number with no `_` arm cannot end a function or give a value"
-        " (E3020, E3028). Add a `_` arm.",
+        "`main` has three forms",
+        "docs/first-program.html#what-main-can-take",
+        "`main` takes nothing, a `Root`, or a `Root` and `args : Vec<String>`. A `main` with"
+        " other parameters is an error.",
     ),
     (
-        "A suffix keeps its type",
-        "docs/quick-reference.html#types",
-        "a number literal with a suffix keeps its type as an argument. `5u64` for an `i8`"
-        " parameter is error E3003. Write `5i8` or `5`.",
+        "Raw pointers keep `*const`",
+        "docs/unsafe-and-ffi.html#raw-pointers",
+        "`Vec::as_mut_ptr` takes `&mut self`, and `Vec::as_ptr` gives a `*const T`. A cast from"
+        " `*const T` to `*mut T` needs `unsafe` (E5002). Through a `&` borrow, a `*mut` field"
+        " reads as `*const`.",
     ),
     (
         "More borrow errors",
-        "docs/ownership.html#owning-and-borrowing",
-        "an argument that moves the receiver of its call is E4007. An argument that assigns or"
-        " changes what its call still uses is E4009, E4003 or E4004. So are two `&mut v[i]` of"
-        " one `Vec` at once.",
-    ),
-    (
-        "New error variants",
-        "docs/files-input-time.html#files",
-        "`FileError::AlreadyExists`, `NetError::CannotBind` and `NetError::CannotBindDevice`"
-        " are new. A `match` that names each variant of these enums needs a new arm.",
+        "docs/ownership.html#the-rules-the-checker-enforces",
+        "the borrow checker refuses more programs that could read freed memory. For example, an"
+        " argument cannot change the receiver of its call, as in `v[0].add(grow(&mut v))`.",
     ),
     (
         "Build each `.vxlib` again",

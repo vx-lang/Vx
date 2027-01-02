@@ -177,6 +177,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/for_loop_range_bound_shadowed_by_loop_variable_unrolls.vx", // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
+        "optimizations/pass/a_tile_of_shared_memory_gets_a_new_value.vx",     // needs --machine
         "optimizations/pass/block_matmul.vx",                                 // needs --machine
         "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
         "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine
@@ -299,6 +300,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "frontend/pass/packages/vx_crypto_field25519.vx",  // needs --package
         "frontend/pass/packages/vx_crypto_hkdf.vx",        // needs --package
         "frontend/pass/packages/vx_crypto_hmac.vx",        // needs --package
+        "frontend/pass/packages/vx_crypto_hmac_wipes_its_key_block_and_hash_states.vx", // needs --package
         "frontend/pass/packages/vx_crypto_poly1305.vx",    // needs --package
         "frontend/pass/packages/vx_crypto_poly1305_wipes_its_state.vx", // needs --package
         "frontend/pass/packages/vx_crypto_scalar25519.vx", // needs --package
@@ -354,6 +356,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/apple_gpu_dead_subgroup_barriers_are_elided.vx",
         // needs --machine
+        "optimizations/pass/apple_gpu_kernel_that_makes_a_struct_or_a_tuple.vx",
+        // needs --machine
         "optimizations/pass/apple_gpu_negative_stride_shared_view_is_not_split.vx",
         // needs --machine and split-file
         "optimizations/pass/apple_gpu_usize_multiplication_in_metal_shading_language.vx",
@@ -366,6 +370,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_bulk_hash_table_search_wraps_around_the_end_of_the_table.vx",
         // needs --machine
         "optimizations/pass/the_cpu_workers_share_the_blocks_of_an_across_loop.vx",
+        // needs --machine
+        "optimizations/pass/vx_host_order_sets_the_order_of_the_blocks.vx",
         // needs --machine
         "optimizations/pass/the_cpu_copy_of_an_apple_gpu_kernel_flushes_subnormals.vx",
         // needs --machine

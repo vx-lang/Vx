@@ -1,0 +1,31 @@
+//===- vx_host_order_stops_on_a_kernel_it_cannot_order.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The barrier makes this loop nest a kernel of 4 blocks of 8 threads. Its CPU copy runs all the
+// blocks in one call, in ascending order, so it cannot follow `VX_HOST_ORDER`. With an order,
+// the program stops and names the kernel, and a test that compares two orders cannot pass with
+// no change of order. With no order, the program runs.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s 2>&1 | FileCheck %s --check-prefix=RUNS
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_ORDER=descending not vxc %s 2>&1 | FileCheck %s --check-prefix=STOPS --implicit-check-not="0 31"
+// RUNS: {{^}}0 31{{$}}
+// STOPS: [Vx] FATAL: VX_HOST_ORDER is set, but vx_npu_kernel_0 (from main at {{.*}}vx_host_order_stops_on_a_kernel_it_cannot_order.vx:20) cannot run its blocks in another order.
+
+fn main() -> i32 {
+  let mut o = transfer(Tensor<f32, [4, 8]>::fill(0.0), Memory::GPU_HBM);
+  spawn on(Topology::GPU) {
+    for r in 0..4 {
+      for t in 0..8 {
+        o[r][t] = (r * 8 + t) as f32;
+      }
+      barrier();
+    }
+  }
+  let back = transfer(o, Memory::CPU_DRAM);
+  println!("{} {}", back[0][0], back[3][7]);
+  return 0;
+}

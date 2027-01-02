@@ -24,8 +24,26 @@ env:
   VX_VERSION_WITH_COMMIT: 1
 
 jobs:
+  # The two Linux jobs need an LLVM built on Ubuntu 22.04. This job makes sure that the cache has
+  # it before they start, so a cache miss builds LLVM once, not once in each job.
+  # release-llvm-cache.yml keeps this LLVM in the cache of main, where a run for a tag finds it.
+  llvm:
+    if: ${{ github.repository == 'vx-lang/Vx' }}
+    name: Build LLVM if the cache does not have it
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+
+      - uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
   build:
     if: ${{ github.repository == 'vx-lang/Vx' }}
+    needs: llvm
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -85,12 +103,15 @@ jobs:
           toolchain: 1.99.1
 
       # mlir-sys remembers where LLVM was when it was built, so a new LLVM needs a new cache.
+      # A run for a tag cannot restore the cache of another tag, so no later release could use
+      # what this run saves. The cache of the repository holds only 10 GB, so the run saves nothing.
       - uses: Swatinem/rust-cache@v2
         with:
           key: llvm-${{ hashFiles('scripts/provision/build_llvm.sh') }}
+          save-if: false
 
       # On Linux, Vx is built against its own LLVM, and the toolchain ships it. This runner is
-      # older than the one CI uses, so it has its own entry in the cache.
+      # older than the one CI uses, so it has its own entry in the cache. The llvm job put it there.
       - name: Build LLVM if the cache does not have it (Linux)
         if: runner.os == 'Linux'
         uses: ./.github/actions/build-own-llvm

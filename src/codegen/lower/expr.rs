@@ -785,7 +785,7 @@ fn lower_comptime_block<'c>(
 
 /// The pointee AST type of a pointer/borrow/ref (`*mut i32` -> `i32`), for recovering a dereference's
 /// loaded type. `None` for a non-pointer. (#242)
-fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
+pub(super) fn deref_pointee_type(ty: &syntax::Type) -> Option<syntax::Type> {
     match ty {
         syntax::Type::Pointer(inner, ..)
         | syntax::Type::Borrow { inner, .. }
@@ -5504,6 +5504,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         gen.expected_type = outer_expected;
         let (mut match_val, mut match_ty, block) = scrutinee?;
         let mut matched_reference = None;
+        // The reference itself, when the scrutinee is one. A name arm gets it.
+        let mut scrutinee_address = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
@@ -5515,6 +5517,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                 if self.binds_references {
                     matched_reference = Some((match_val, subject_ty.clone()));
                 }
+                scrutinee_address = Some(match_val);
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5611,6 +5614,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_address,
             scrutinee_ty.as_ref(),
             block,
             merge_block,
@@ -5943,6 +5947,10 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
                 block = next;
+                // A `void` value holds nothing, and its slot takes nothing.
+                if payload_val_ty == gen.none_ty {
+                    continue;
+                }
                 // A memref that goes in a slot for a descriptor is a tensor whose type the
                 // expression does not show, such as `unsafe { Distinct(t) }`.
                 let rank = rank.or_else(|| {

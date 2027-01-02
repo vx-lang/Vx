@@ -1144,6 +1144,7 @@ pub fn generate_match_chain<'c>(
     match_val: melior::ir::Value<'c, 'c>,
     _match_ty: melior::ir::Type<'c>,
     matched_reference: Option<&MatchedReference<'c>>,
+    scrutinee_address: Option<melior::ir::Value<'c, 'c>>,
     scrutinee_ty: Option<&syntax::Type>,
     block: melior::ir::BlockRef<'c, 'c>,
     merge_block: melior::ir::BlockRef<'c, 'c>,
@@ -1191,9 +1192,18 @@ pub fn generate_match_chain<'c>(
         return Ok(block);
     }
     // A name arm (`other => ..`) matches every value, like `_`, and gives the value that name.
+    // Through a reference, the name is the reference, as in Rust, not the value it points at.
     if let Pattern::Identifier(name, local) = &arm.pattern {
         let local = gen.declare(name, *local);
-        gen.env.insert(local, (match_val, _match_ty));
+        match (scrutinee_address, scrutinee_ty) {
+            (Some(address), Some(ty @ syntax::Type::Borrow { .. })) => {
+                gen.env.insert(local, (address, gen.ptr_ty));
+                gen.ast_env.insert(local, ty.clone());
+            }
+            _ => {
+                gen.env.insert(local, (match_val, _match_ty));
+            }
+        }
         lower_match_arm_body(gen, &arm.body, block, merge_block, value_ty)?;
         gen.close_blocks_to(depth);
         return Ok(block);
@@ -1509,6 +1519,7 @@ pub fn generate_match_chain<'c>(
         match_val,
         _match_ty,
         matched_reference,
+        scrutinee_address,
         scrutinee_ty,
         else_block,
         merge_block,

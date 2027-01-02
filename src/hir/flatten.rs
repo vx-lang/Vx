@@ -1625,6 +1625,20 @@ impl<'r> Lowerer<'r> {
         self.ast_types.get(&self.local_of(id)?)
     }
 
+    /// The type of a function that the program uses as a value, as in `let f = twice;` or an arm
+    /// of a `match` that gives `twice`. `None` when `id` is a variable or not a function.
+    fn fn_value_type(&self, id: &IdentifierExpr) -> Option<Type> {
+        if id.local.is_some() {
+            return None;
+        }
+        let sig = self.registry.fn_sigs.get(id.name.as_ref())?;
+        Some(Type::Function(
+            sig.params.clone(),
+            Box::new(sig.ret_ty.clone()),
+            sig.is_unsafe,
+        ))
+    }
+
     /// The type of the local that a call of a local calls.
     fn ast_type_of_call(&self, fc: &crate::syntax::FunctionCallExpr) -> Option<&Type> {
         self.ast_types.get(&fc.local?)
@@ -2831,11 +2845,13 @@ impl<'r> Lowerer<'r> {
                 if let Some(ty) = locals.lookup_lowered(&id.name, id.local) {
                     return ty.cloned();
                 }
-                match self.binding_of(id)? {
-                    Binding::Reg(v) => Some(v.ty.clone()),
-                    Binding::Slot { ty, .. } => Some(ty.clone()),
+                match self.binding_of(id) {
+                    Some(Binding::Reg(v)) => Some(v.ty.clone()),
+                    Some(Binding::Slot { ty, .. }) => Some(ty.clone()),
                     // A place read as a value has no value type here — decline the inference. (#275)
-                    Binding::Place { .. } => None,
+                    Some(Binding::Place { .. }) => None,
+                    // A function used as a value is a pointer to it, as `lower_func_const` gives it.
+                    None => self.fn_value_type(id).map(|_| LoweredTy::Ptr),
                 }
             }
             // A bare array literal is a rank-1 tensor of scalar elements, and a nested
@@ -3191,7 +3207,9 @@ impl<'r> Lowerer<'r> {
                 if let Some(ty) = locals.lookup_ast(&id.name, id.local) {
                     return ty.cloned();
                 }
-                self.ast_type_of(id).cloned()
+                self.ast_type_of(id)
+                    .cloned()
+                    .or_else(|| self.fn_value_type(id))
             }
             Expr::StringLiteral(_) => Some(Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I8)),
@@ -3751,14 +3769,19 @@ impl<'r> Lowerer<'r> {
             return self.lower_data_match(m, deref_to_pointee(&enum_ty), result);
         }
         let mut subj = self.lower_expr(&m.expr)?;
+        let subject_ty = self.infer_ast_type(&m.expr);
         // A reference to an enum with no payloads (`match self` with `self : &Op`) points to its
         // `i32` tag. Load the tag, as `*self` would.
         let through_a_reference = matches!(
-            self.infer_ast_type(&m.expr),
+            subject_ty,
             Some(Type::Borrow { ref inner, .. } | Type::Ref(ref inner, _) | Type::Pointer(ref inner, ..))
                 if matches!(lowered_ty(inner, self.registry), Some(LoweredTy::Scalar(ElementType::I32)))
         );
-        if matches!(subj.ty, LoweredTy::Ptr) && through_a_reference {
+        let loads_the_tag = matches!(subj.ty, LoweredTy::Ptr) && through_a_reference;
+        // The type of the subject that a name arm binds, so that `p.y` in the arm finds `p`'s
+        // struct. A loaded tag is not the reference any more.
+        let name_ty = if loads_the_tag { None } else { subject_ty };
+        if loads_the_tag {
             let zero =
                 self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0);
             subj = self.emit_typed(
@@ -3892,7 +3915,7 @@ impl<'r> Lowerer<'r> {
                 }
                 // An identifier arm is the default with the subject bound under the name.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, None);
+                    let local = self.declare(name, *local, name_ty.clone());
                     self.scope.insert(local, Binding::Reg(subj.clone()));
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
@@ -4186,16 +4209,29 @@ impl<'r> Lowerer<'r> {
                     break;
                 }
                 // The default with the subject under the name. The checker writes one for a `_`
-                // that must drop the payloads that the other arms did not take.
+                // that must drop the payloads that the other arms did not take. Through a
+                // reference, the name is the reference, as in Rust: `slot` is its pointer.
                 crate::syntax::Pattern::Identifier(name, local) => {
-                    let local = self.declare(name, *local, Some(enum_ty.clone()));
-                    self.scope.insert(
-                        local,
-                        Binding::Slot {
-                            reg: slot,
-                            ty: LoweredTy::Aggregate(gid),
-                        },
-                    );
+                    match self.infer_ast_type(&m.expr) {
+                        Some(reference @ Type::Borrow { .. }) => {
+                            let local = self.declare(name, *local, Some(reference));
+                            let pointer = Val {
+                                reg: slot,
+                                ty: LoweredTy::Ptr,
+                            };
+                            self.scope.insert(local, Binding::Reg(pointer));
+                        }
+                        _ => {
+                            let local = self.declare(name, *local, Some(enum_ty.clone()));
+                            self.scope.insert(
+                                local,
+                                Binding::Slot {
+                                    reg: slot,
+                                    ty: LoweredTy::Aggregate(gid),
+                                },
+                            );
+                        }
+                    }
                     self.lower_match_arm(&arm.body, result)?;
                     if !self.block_terminated() {
                         self.emit_effect(Opcode::Br, Register(0), Register(0), merge as u64);
@@ -8330,12 +8366,17 @@ impl<'r> Lowerer<'r> {
             let access = encode_field_index(field_index);
             let nested =
                 matches!(field.ty, FieldTy::Nominal(n) if !self.registry.is_payload_free_enum(n));
-            // A local or a call gives the struct as a value, and a construction gives its slot,
-            // which is loaded below. Other shapes, such as an `if` used as a value, may give a
-            // slot too, so they decline.
+            // A local, a call or a field read gives the struct as a value. So does an `if` or a
+            // `match`, `?` among them: each loads its value from its result slot. A construction
+            // gives its slot, which is loaded below. Other shapes decline.
             let gives_value = matches!(
                 rhs,
-                Expr::Identifier(_) | Expr::FunctionCall(_) | Expr::MethodCall(_)
+                Expr::Identifier(_)
+                    | Expr::FunctionCall(_)
+                    | Expr::MethodCall(_)
+                    | Expr::MemberAccess(_)
+                    | Expr::If(_)
+                    | Expr::Match(_)
             );
             if nested && !construction_tail(rhs) && !gives_value {
                 return Err(Decline::TypeNotModelled {
@@ -8575,25 +8616,8 @@ impl<'r> Lowerer<'r> {
                         what: "a let whose value never finishes",
                     });
                 }
-                let fn_value_ty = match &l.expr {
-                    // `let f = probe;`: a function used as a value has the function's type.
-                    Expr::Identifier(id) if self.binding_of(id).is_none() => {
-                        self.registry.fn_sigs.get(id.name.as_ref()).map(|sig| {
-                            Type::Function(
-                                sig.params.clone(),
-                                Box::new(sig.ret_ty.clone()),
-                                sig.is_unsafe,
-                            )
-                        })
-                    }
-                    _ => None,
-                };
                 // Update `self.ast_types` after lowering `l.expr` so the initializer sees any outer binding.
-                let let_ast_ty = l
-                    .ty_ann
-                    .clone()
-                    .or_else(|| self.infer_ast_type(&l.expr))
-                    .or(fn_value_ty);
+                let let_ast_ty = l.ty_ann.clone().or_else(|| self.infer_ast_type(&l.expr));
                 // `let r = &<lvalue>` the escape analysis realized as a place (§5): bind `r` to the
                 // borrowed *place expression* itself, so `*r` re-lowers it (a bare local reads directly
                 // — Example A; a field access `FieldLoad`s — Example B/C) and no address is
@@ -8959,8 +8983,10 @@ impl<'r> Lowerer<'r> {
                     self.emit_effect(Opcode::FieldStore, base_reg, combined.reg, access);
                     return Ok(());
                 }
-                // Save the base and index registers so the read and write share one evaluation.
-                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_)) {
+                // Evaluate the place once, so that the read and the write use one address: the
+                // base and index of `v[i]`, or the reference that `f()` gives in `*f()`.
+                let indexed_place = if matches!(&a.lhs, Expr::IndexAccess(_) | Expr::Dereference(_))
+                {
                     Some(self.lower_place(&a.lhs)?)
                 } else {
                     None

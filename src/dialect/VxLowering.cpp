@@ -87,10 +87,12 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
@@ -1159,6 +1161,24 @@ static std::string sourceLineOf(Operation *op) {
   return file.empty() ? std::to_string(line) : (file + ":" + Twine(line)).str();
 }
 
+/// The start of the name of each kernel in `module`. The runtime finds the host
+/// copy of a kernel by its name, so the name must be unique in the library or
+/// program that the object goes into. A module with `main` is a program, and a
+/// link has only one program, so its kernels are `vx_npu_kernel_N`. The kernels
+/// of any other object add a hash of the path of its file. A kernel that
+/// `--emit-ptx` or `--emit-msl` writes keeps the short name.
+static std::string kernelNamePrefix(ModuleOp module) {
+  std::string prefix = "vx_npu_kernel_";
+  auto source = module->getAttrOfType<StringAttr>("vx.source");
+  if (!source || module.lookupSymbol("main") ||
+      module->hasAttr("vx.export_kernels"))
+    return prefix;
+  uint32_t hash = static_cast<uint32_t>(llvm::xxh3_64bits(source.getValue()));
+  llvm::raw_string_ostream(prefix)
+      << llvm::format_hex_no_prefix(hash, 8) << '_';
+  return prefix;
+}
+
 struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
   using OpRewritePattern<SpawnOp>::OpRewritePattern;
 
@@ -1397,7 +1417,7 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
     auto funcType = rewriter.getFunctionType(argTypes, resultTypes);
     static std::atomic<int> kernelIdx{0};
     std::string funcName =
-        "vx_npu_kernel_" + std::to_string(kernelIdx.fetch_add(1));
+        kernelNamePrefix(module) + std::to_string(kernelIdx.fetch_add(1));
     auto kernelOp = rewriter.create<vx::KernelOp>(op.getLoc(), funcName,
                                                   funcType, topology);
     // What the kernel may assume about each buffer it takes: a parameter of
@@ -8083,6 +8103,10 @@ static BufferOrigin originOf(Value v, llvm::SmallPtrSetImpl<void *> &seen,
     return BufferOrigin::Heap;
   if (isa<memref::AllocaOp, memref::GetGlobalOp>(def))
     return BufferOrigin::NotFreed;
+  // The same buffer seen from another memory space, as a tensor of shared
+  // memory is in the cell of a `let mut` in a device region.
+  if (auto cast = dyn_cast<memref::MemorySpaceCastOp>(def))
+    return originOf(cast.getSource(), seen, topology);
   // A view, also one built over memory from elsewhere (`tensor_view_2d`) or
   // read out of a struct field, both of which reach a memref through a cast.
   if (isa<ViewLikeOpInterface, UnrealizedConversionCastOp>(def))
@@ -17998,6 +18022,17 @@ struct OrderRelaxedReadsPass
 // shared runtime library too, so `print`, which calls `write`, called the
 // program's function instead. A private function, marked `vx.private`, gets
 // internal linkage: no other object file can call it. `main` keeps its C name.
+//
+// Each object has its own copy of the functions of `core` and `std` that it
+// uses, marked `vx.object_local`, and of the functions that the compiler
+// makes with private symbol visibility, such as the body of a task. Each
+// compile numbers the second kind from 0. So both get internal linkage too:
+// two objects that have them link into one program, and a C function can
+// have the name of one. They also go into `llvm.compiler.used`. LLVM then
+// optimizes them as it did while they were global: it does not inline a large
+// one into its only caller just because that call is its last use. The
+// standard library relies on this, for example to keep `vec_grow` out of
+// `Vec::push`.
 // Each kernel entry point `_mlir_ciface_<kernel>`, which the dispatch runtime
 // looks up by name, stays exported as `_vx_ciface_<kernel>`, so every symbol
 // Vx exports starts with `_vx_`. Functions in an `extern` block are
@@ -18019,6 +18054,7 @@ struct HideProgramSymbolsPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
     llvm::SmallVector<LLVM::LLVMFuncOp> entryPoints;
+    llvm::SmallVector<LLVM::LLVMFuncOp> objectLocal;
     module.walk([&](LLVM::LLVMFuncOp func) {
       llvm::StringRef name = func.getSymName();
       if (func.isExternal() || name == "main")
@@ -18031,6 +18067,14 @@ struct HideProgramSymbolsPass
         return;
       if (func->removeAttr("vx.private")) {
         func.setLinkage(LLVM::Linkage::Internal);
+        return;
+      }
+      bool marked = bool(func->removeAttr("vx.object_local"));
+      if ((marked || func.isPrivate()) &&
+          func->getParentOp() == module.getOperation() &&
+          func.getLinkage() == LLVM::Linkage::External) {
+        func.setLinkage(LLVM::Linkage::Internal);
+        objectLocal.push_back(func);
         return;
       }
       // LLVM requires default visibility for locally linked definitions.
@@ -18052,6 +18096,32 @@ struct HideProgramSymbolsPass
       }
       func.setSymName(exported);
     }
+    if (!objectLocal.empty())
+      keepAsIfUsedOutside(module, objectLocal);
+  }
+
+  // Lists `functions` in `llvm.compiler.used`, which the module has no other
+  // use for.
+  static void keepAsIfUsedOutside(ModuleOp module,
+                                  llvm::ArrayRef<LLVM::LLVMFuncOp> functions) {
+    assert(!module.lookupSymbol("llvm.compiler.used") &&
+           "the module already has llvm.compiler.used");
+    MLIRContext *ctx = module.getContext();
+    Location loc = module.getLoc();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto arrayTy = LLVM::LLVMArrayType::get(ptrTy, functions.size());
+    OpBuilder b = OpBuilder::atBlockEnd(module.getBody());
+    auto used = LLVM::GlobalOp::create(b, loc, arrayTy, /*isConstant=*/false,
+                                       LLVM::Linkage::Appending,
+                                       "llvm.compiler.used", Attribute());
+    used.setSection(llvm::StringRef("llvm.metadata"));
+    b.setInsertionPointToStart(b.createBlock(&used.getInitializerRegion()));
+    Value array = LLVM::PoisonOp::create(b, loc, arrayTy);
+    for (auto [i, func] : llvm::enumerate(functions)) {
+      Value address = LLVM::AddressOfOp::create(b, loc, func);
+      array = LLVM::InsertValueOp::create(b, loc, array, address, i);
+    }
+    LLVM::ReturnOp::create(b, loc, array);
   }
 };
 

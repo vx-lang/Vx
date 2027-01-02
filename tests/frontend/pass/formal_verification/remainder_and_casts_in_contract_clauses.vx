@@ -129,28 +129,28 @@ fn main() -> i32 {
 // CHECK:     %0 = call @"u64::From$u64$from"(%arg0) : (i64) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"u64::From$u64$from"(%arg0: i64) -> i64 {
+// CHECK:   func.func @"u64::From$u64$from"(%arg0: i64) -> i64 attributes {vx.object_local} {
 // CHECK:     return %arg0 : i64
 // CHECK:   }
 // CHECK:   func.func @_from_usize_to_u64(%arg0: i64) -> i64 attributes {vx.private} {
 // CHECK:     %0 = call @"u64::From$usize$from"(%arg0) : (i64) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"u64::From$usize$from"(%arg0: i64) -> i64 {
+// CHECK:   func.func @"u64::From$usize$from"(%arg0: i64) -> i64 attributes {vx.object_local} {
 // CHECK:     return %arg0 : i64
 // CHECK:   }
 // CHECK:   func.func @_from_usize_to_i64(%arg0: i64) -> i64 attributes {vx.private} {
 // CHECK:     %0 = call @"i64::From$usize$from"(%arg0) : (i64) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"i64::From$usize$from"(%arg0: i64) -> i64 {
+// CHECK:   func.func @"i64::From$usize$from"(%arg0: i64) -> i64 attributes {vx.object_local} {
 // CHECK:     return %arg0 : i64
 // CHECK:   }
 // CHECK:   func.func @_from_u32_to_usize(%arg0: i32) -> i64 attributes {vx.private} {
 // CHECK:     %0 = call @"usize::From$u32$from"(%arg0) : (i32) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"usize::From$u32$from"(%arg0: i32) -> i64 {
+// CHECK:   func.func @"usize::From$u32$from"(%arg0: i32) -> i64 attributes {vx.object_local} {
 // CHECK:     %0 = arith.extui %arg0 : i32 to i64
 // CHECK:     return %0 : i64
 // CHECK:   }
@@ -158,7 +158,7 @@ fn main() -> i32 {
 // CHECK:     %0 = call @"i64::From$u32$from"(%arg0) : (i32) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"i64::From$u32$from"(%arg0: i32) -> i64 {
+// CHECK:   func.func @"i64::From$u32$from"(%arg0: i32) -> i64 attributes {vx.object_local} {
 // CHECK:     %0 = arith.extui %arg0 : i32 to i64
 // CHECK:     return %0 : i64
 // CHECK:   }
@@ -166,7 +166,7 @@ fn main() -> i32 {
 // CHECK:     %0 = call @"u64::From$u32$from"(%arg0) : (i32) -> i64
 // CHECK:     return %0 : i64
 // CHECK:   }
-// CHECK:   func.func @"u64::From$u32$from"(%arg0: i32) -> i64 {
+// CHECK:   func.func @"u64::From$u32$from"(%arg0: i32) -> i64 attributes {vx.object_local} {
 // CHECK:     %0 = arith.extui %arg0 : i32 to i64
 // CHECK:     return %0 : i64
 // CHECK:   }

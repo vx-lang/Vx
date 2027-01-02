@@ -2,42 +2,34 @@
 # Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 # See LICENSE for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-"""Builds packages/vx_crypto/tests/vectors/chacha20.txt from golang.org/x/crypto
-and the RFC 8439 / draft-irtf-cfrg-xchacha-03 test vectors.
+"""Writes packages/vx_crypto/tests/vectors/chacha20.txt, the test vectors that
+tests/frontend/pass/packages/vx_crypto_chacha20.vx reads.
 
-Usage: python3 -I chacha20.py <go-crypto-folder>
+Usage: python3 -I chacha20.py > chacha20.txt
 
-<go-crypto-folder> is a checkout of golang.org/x/crypto at commit 9fdfd382df7f
-containing chacha20/vectors_test.go and chacha20/chacha_test.go.
+The script needs the Python package `cryptography`, which computes ChaCha20 with OpenSSL.
+
+The file has the examples of RFC 8439 and draft-irtf-cfrg-xchacha-03, and vectors that this
+project made. For a vector of this project, SHAKE-256 of a label gives the key, the nonce, the
+counter and the message, and OpenSSL gives the output. The script computes each output again with
+the plain Python ChaCha20 below. It stops when the two differ, or when an example of the RFC or
+the draft gives another output.
 
 Record format (one record per line, decimal integers, lowercase hex bytes, "-" for empty):
-
   Q <id> <a> <b> <c> <d> <in_words_hex> <out_words_hex>
     Quarter round test on a vector of big-endian 32-bit hex words (4 or 16 words).
-
   B <id> <key_hex> <nonce_hex> <counter> <block_hex>
-    ChaCha20 block function test (RFC 8439 section 2.3.2 and Appendix A.1).
-
+    ChaCha20 block function test.
   E <id> <key_hex> <nonce_hex> <counter> <plaintext_hex> <ciphertext_hex>
-    RFC 8439 ChaCha20 encryption test with an explicit initial counter (12-byte nonce,
-    section 2.4.2 and Appendix A.2).
-
+    ChaCha20 encryption with a 12-byte nonce, from the block <counter> on.
   X <id> <key_hex> <nonce_hex> <counter> <plaintext_hex> <ciphertext_hex>
-    XChaCha20 encryption test with an explicit initial counter (24-byte nonce,
-    draft-irtf-cfrg-xchacha-03 Appendix A.2.2).
-
+    XChaCha20 encryption with a 24-byte nonce, from the block <counter> on.
   H <id> <key_hex> <nonce_hex> <out_hex>
-    HChaCha20 test (draft-irtf-cfrg-xchacha-03 section 2.2.1 and Go TestHChaCha20).
+    HChaCha20 test.
 
-  G <id> <key_hex> <nonce_hex> <input_hex> <output_hex>
-    Go golang.org/x/crypto/chacha20 testVectors ChaCha20 entry (12-byte nonce, counter 0).
-
-  Y <id> <key_hex> <nonce_hex> <input_hex> <output_hex>
-    Go golang.org/x/crypto/chacha20 testVectors XChaCha20 entry (24-byte nonce, counter 0).
+An id starts with rfc8439:, xchacha: or vx:. vx: marks a vector of this project.
 """
-
-import os
-import re
+import hashlib
 import sys
 
 
@@ -297,7 +289,7 @@ XCHACHA_ENC_VECTORS = [
     ),
 ]
 
-# draft-irtf-cfrg-xchacha-03 section 2.2.1 and golang.org/x/crypto/chacha20 TestHChaCha20.
+# draft-irtf-cfrg-xchacha-03 section 2.2.1: HChaCha20 test vector.
 HCHACHA20_VECTORS = [
     (
         "xchacha:2.2.1",
@@ -308,22 +300,122 @@ HCHACHA20_VECTORS = [
 ]
 
 
-def parse_go_vectors(path):
-    with open(path, "r", encoding="utf-8") as f:
-        text = f.read()
-    # Match each struct literal in var testVectors = [...]testCase{ ... }.
-    entry_re = re.compile(
-        r'\{\s*(?://[^\n]*\n\s*)*'
-        r'nonce:\s*"([0-9a-fA-F]*)"\s*,\s*'
-        r'key:\s*"([0-9a-fA-F]*)"\s*,\s*'
-        r'input:\s*"([0-9a-fA-F]*)"\s*,\s*'
-        r'output:\s*"([0-9a-fA-F]*)"\s*,?\s*\}',
-        re.MULTILINE,
-    )
-    vectors = entry_re.findall(text)
-    if len(vectors) != 82:
-        sys.exit(f"expected 82 Go testVectors in {path}, found {len(vectors)}")
-    return vectors
+MASK = 0xFFFFFFFF
+SIGMA = (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
+
+
+def rotl(v, n):
+    return ((v << n) | (v >> (32 - n))) & MASK
+
+
+def quarter_round(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & MASK
+    s[d] = rotl(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & MASK
+    s[b] = rotl(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) & MASK
+    s[d] = rotl(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & MASK
+    s[b] = rotl(s[b] ^ s[c], 7)
+
+
+def words(b):
+    return [int.from_bytes(b[i:i + 4], "little") for i in range(0, len(b), 4)]
+
+
+def rounds(s):
+    for _ in range(10):
+        quarter_round(s, 0, 4, 8, 12)
+        quarter_round(s, 1, 5, 9, 13)
+        quarter_round(s, 2, 6, 10, 14)
+        quarter_round(s, 3, 7, 11, 15)
+        quarter_round(s, 0, 5, 10, 15)
+        quarter_round(s, 1, 6, 11, 12)
+        quarter_round(s, 2, 7, 8, 13)
+        quarter_round(s, 3, 4, 9, 14)
+
+
+def block(key, nonce, counter):
+    """The ChaCha20 block function of RFC 8439 section 2.3."""
+    start = list(SIGMA) + words(key) + [counter] + words(nonce)
+    s = list(start)
+    rounds(s)
+    return b"".join(((x + y) & MASK).to_bytes(4, "little") for x, y in zip(s, start))
+
+
+def hchacha20(key, nonce16):
+    """HChaCha20 of draft-irtf-cfrg-xchacha-03 section 2.2."""
+    s = list(SIGMA) + words(key) + words(nonce16)
+    rounds(s)
+    return b"".join(x.to_bytes(4, "little") for x in s[0:4] + s[12:16])
+
+
+def python_xor(key, nonce, counter, data):
+    """ChaCha20 with a 12-byte nonce, or XChaCha20 with a 24-byte nonce."""
+    if len(nonce) == 24:
+        key, nonce = hchacha20(key, nonce[:16]), bytes(4) + nonce[16:]
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        stream = block(key, nonce, counter + i // 64)
+        out += bytes(x ^ y for x, y in zip(data[i:i + 64], stream))
+    return bytes(out)
+
+
+def openssl_xor(key, nonce, counter, data):
+    """The same as python_xor, with the ChaCha20 of OpenSSL. Only HChaCha20 is Python."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+    if len(nonce) == 24:
+        key, nonce = hchacha20(key, nonce[:16]), bytes(4) + nonce[16:]
+    enc = Cipher(algorithms.ChaCha20(key, counter.to_bytes(4, "little") + nonce), mode=None).encryptor()
+    return enc.update(data) + enc.finalize()
+
+
+def xor_both(key, nonce, counter, data):
+    """The output of OpenSSL, after a check that the Python ChaCha20 gives the same."""
+    assert counter + (len(data) + 63) // 64 <= 1 << 32, "the vector needs a block past 2^32 - 1"
+    got = openssl_xor(key, nonce, counter, data)
+    if got != python_xor(key, nonce, counter, data):
+        sys.exit(f"OpenSSL and the Python ChaCha20 differ for counter {counter}, {len(data)} bytes")
+    return got
+
+
+def shake(label, n):
+    return hashlib.shake_256(("vx_crypto chacha20 " + label).encode()).digest(n)
+
+
+# The message lengths of the vectors of this project. They cover the lengths just below, at and
+# above a multiple of 64 bytes (one block) and of 256 bytes (the four blocks of the main loop).
+CHACHA_LENGTHS = [
+    0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 191, 192, 193,
+    255, 256, 257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 449, 511, 512, 513, 575, 576,
+    577, 700, 767, 768, 769, 1000, 1023, 1024, 1025, 1100,
+]
+XCHACHA_LENGTHS = [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1000, 1025]
+
+
+def counter_for(index, label, length):
+    """Block counter 0 for a third of the vectors, a small counter for a third, and a counter
+    near 2^32 - 1 for the rest. Such a vector ends at most 2 blocks before the last block."""
+    blocks = (length + 63) // 64
+    pick = int.from_bytes(shake(label + " counter", 4), "little")
+    if index % 3 == 0:
+        return 0
+    if index % 3 == 1:
+        return pick % 1000
+    return min(MASK, (1 << 32) - blocks - pick % 3)
+
+
+def made_vectors(kind, lengths, nonce_bytes):
+    out = []
+    for i, n in enumerate(lengths):
+        label = f"{kind} {i}"
+        key = shake(label + " key", 32)
+        nonce = shake(label + " nonce", nonce_bytes)
+        counter = counter_for(i, label, n)
+        msg = shake(label + " message", n)
+        out.append((f"vx:{i + 1}", key.hex(), nonce.hex(), counter, msg.hex(), xor_both(key, nonce, counter, msg).hex()))
+    return out
 
 
 def fmt_hex(h):
@@ -331,11 +423,24 @@ def fmt_hex(h):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 1:
         sys.exit(__doc__)
-    go_dir = sys.argv[1]
-    vectors_path = os.path.join(go_dir, "chacha20", "vectors_test.go")
-    go_vectors = parse_go_vectors(vectors_path)
+
+    # Each example of the RFC and of the draft must give its output in both ChaCha20 versions.
+    for vid, a, b, c, d, inp, out in (RFC8439_2_1_1, RFC8439_2_2_1):
+        s = [int(inp[i:i + 8], 16) for i in range(0, len(inp), 8)]
+        quarter_round(s, a, b, c, d)
+        assert "".join(f"{x:08x}" for x in s) == out, vid
+    for vid, key, nonce, ctr, blk in RFC8439_BLOCK_VECTORS:
+        assert block(bytes.fromhex(key), bytes.fromhex(nonce), ctr).hex() == blk, vid
+        assert xor_both(bytes.fromhex(key), bytes.fromhex(nonce), ctr, bytes(64)).hex() == blk, vid
+    for vid, key, nonce, ctr, pt, ct in RFC8439_ENC_VECTORS + XCHACHA_ENC_VECTORS:
+        assert xor_both(bytes.fromhex(key), bytes.fromhex(nonce), ctr, bytes.fromhex(pt)).hex() == ct, vid
+    for vid, key, nonce, out in HCHACHA20_VECTORS:
+        assert hchacha20(bytes.fromhex(key), bytes.fromhex(nonce)).hex() == out, vid
+
+    # The last block that a 32-bit counter reaches, for the tests at the end of the key stream.
+    last = ("vx:last", "00" * 32, "00" * 12, MASK, xor_both(bytes(32), bytes(12), MASK, bytes(64)).hex())
 
     lines = [
         "# Test vectors for packages/vx_crypto/chacha20.vx.",
@@ -345,36 +450,24 @@ def main():
         "# - RFC 8439, ChaCha20 and Poly1305 for IETF Protocols, sections 2.1.1, 2.2.1,",
         "#   2.3.2, 2.4.2, Appendix A.1, and Appendix A.2 (IETF Trust).",
         "# - draft-irtf-cfrg-xchacha-03, section 2.2.1 and Appendix A.2.2 (IETF Trust).",
-        "# - golang.org/x/crypto at commit 9fdfd382df7f, chacha20/vectors_test.go and",
-        "#   chacha20/chacha_test.go.",
-        "#   Copyright 2016 The Go Authors (BSD-3-Clause)",
-        "#   Copyright 2018 The Go Authors (BSD-3-Clause)",
+        "# - vx: vectors of this project. SHAKE-256 gives the inputs, and OpenSSL the outputs.",
     ]
 
     for rec in (RFC8439_2_1_1, RFC8439_2_2_1):
         vid, a, b, c, d, inp, out = rec
         lines.append(f"Q {vid} {a} {b} {c} {d} {fmt_hex(inp)} {fmt_hex(out)}")
 
-    for vid, key, nonce, ctr, blk in RFC8439_BLOCK_VECTORS:
+    for vid, key, nonce, ctr, blk in RFC8439_BLOCK_VECTORS + [last]:
         lines.append(f"B {vid} {fmt_hex(key)} {fmt_hex(nonce)} {ctr} {fmt_hex(blk)}")
 
-    for vid, key, nonce, ctr, pt, ct in RFC8439_ENC_VECTORS:
+    for vid, key, nonce, ctr, pt, ct in RFC8439_ENC_VECTORS + made_vectors("chacha20", CHACHA_LENGTHS, 12):
         lines.append(f"E {vid} {fmt_hex(key)} {fmt_hex(nonce)} {ctr} {fmt_hex(pt)} {fmt_hex(ct)}")
 
-    for vid, key, nonce, ctr, pt, ct in XCHACHA_ENC_VECTORS:
+    for vid, key, nonce, ctr, pt, ct in XCHACHA_ENC_VECTORS + made_vectors("xchacha20", XCHACHA_LENGTHS, 24):
         lines.append(f"X {vid} {fmt_hex(key)} {fmt_hex(nonce)} {ctr} {fmt_hex(pt)} {fmt_hex(ct)}")
 
     for vid, key, nonce, out in HCHACHA20_VECTORS:
         lines.append(f"H {vid} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(out)}")
-
-    for idx, (nonce, key, inp, out) in enumerate(go_vectors):
-        if len(nonce) == 24:
-            rec_kind = "G"
-        elif len(nonce) == 48:
-            rec_kind = "Y"
-        else:
-            sys.exit(f"unexpected Go nonce hex length {len(nonce)} at go:{idx}")
-        lines.append(f"{rec_kind} go:{idx} {fmt_hex(key)} {fmt_hex(nonce)} {fmt_hex(inp)} {fmt_hex(out)}")
 
     print("\n".join(lines))
 

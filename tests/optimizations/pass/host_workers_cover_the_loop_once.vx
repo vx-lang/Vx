@@ -38,6 +38,9 @@
 // the whole change rests on, where chunk is the whole trip and the loop is
 // exactly the serial one this path ran before.
 //
+// `VX_HOST_ORDER` runs each pass alone, in the order that it gives. Its RUN lines check that
+// each order runs each pass once.
+//
 // 67 rows of 8, so the total is the sum of 0..535.
 //
 // Flat path only. The legacy AST codegen emits none of the markers the split
@@ -49,6 +52,8 @@
 // RUN: env VX_HOST_THREADS=5 vxc %s 2>/dev/null | FileCheck %s
 // RUN: env VX_HOST_THREADS=8 vxc %s 2>/dev/null | FileCheck %s
 // RUN: env VX_HOST_THREADS=67 vxc %s 2>/dev/null | FileCheck %s
+// RUN: env VX_HOST_ORDER=descending vxc %s 2>/dev/null | FileCheck %s
+// RUN: env VX_HOST_ORDER=seeded:5 vxc %s 2>/dev/null | FileCheck %s
 // CHECK: 143380
 
 fn probe() -> f32 {

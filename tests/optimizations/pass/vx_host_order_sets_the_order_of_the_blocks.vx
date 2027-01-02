@@ -1,0 +1,44 @@
+//===- vx_host_order_sets_the_order_of_the_blocks.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// With no GPU, the CPU copy of a kernel runs its blocks in the order that `VX_HOST_ORDER` gives.
+// Each block takes the next slot from an atomic counter and writes its number there, so `order`
+// lists the blocks in the order they ran. `seeded:1` gives 0 6 2 7 1 3 4 5 on each machine.
+//
+// Each block also adds a number to `total` with an atomic add: block 1 adds 2^24, and the others
+// add 1. An f32 cannot hold 2^24 + 1, so each 1 added after 2^24 rounds away, and the sum depends
+// on the order. A GPU can give any of these sums, and a test can run all three orders to find
+// this.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_ORDER=ascending vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --check-prefix=UP --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_ORDER=descending vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --check-prefix=DOWN --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_ORDER=seeded:1 vxc %s --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --check-prefix=SEEDED --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= VX_HOST_ORDER=seeded:1 vxc %s --legacy-codegen --host default --machine fleet/h100-sxm.vx --run 2>&1 | FileCheck %s --check-prefix=SEEDED --implicit-check-not=Error
+// UP: {{^}}order 0 1 2 3 4 5 6 7 total 16777216{{$}}
+// DOWN: {{^}}order 7 6 5 4 3 2 1 0 total 16777224{{$}}
+// SEEDED: {{^}}order 0 6 2 7 1 3 4 5 total 16777220{{$}}
+import core::sync::atomic;
+
+fn main() -> i32 {
+  let count = transfer(Tensor<u32, [1]>::fill(0u32), Memory::HBM);
+  let mut order = transfer(Tensor<i32, [8]>::fill(-1), Memory::HBM);
+  let total = transfer(Tensor<f32, [1]>::fill(0.0), Memory::HBM);
+  spawn on(Topology::Device) {
+    for b in 0..8 across blocks {
+      for l in 0..1 across lanes {
+        let at : u32 = atomic_fetch_add_u32(&count, 0, 1u32, AtomicOrdering::Relaxed);
+        order[at as i64] = b + l;
+        let add = if b == 1 { 16777216.0 } else { 1.0 };
+        let _t = atomic_fetch_add_f32(&total, 0, add, AtomicOrdering::Relaxed);
+      }
+    }
+  }
+  let o = transfer(order, Memory::CPU_DRAM);
+  let t = transfer(total, Memory::CPU_DRAM);
+  println!("order {} {} {} {} {} {} {} {} total {}", o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], t[0]);
+  return 0;
+}

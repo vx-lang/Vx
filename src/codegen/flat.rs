@@ -3292,7 +3292,7 @@ pub fn emit_function_mlir(
     // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
     // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
     // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
-    // That pass gives a function with `vx.private` internal linkage.
+    // That pass gives a function with `vx.private` or `vx.object_local` internal linkage.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
         attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
@@ -3304,6 +3304,9 @@ pub fn emit_function_mlir(
     }
     if crate::codegen::generator::is_file_private(func) {
         attrs.push("vx.private".to_string());
+    }
+    if crate::codegen::generator::is_object_local(func) {
+        attrs.push("vx.object_local".to_string());
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
