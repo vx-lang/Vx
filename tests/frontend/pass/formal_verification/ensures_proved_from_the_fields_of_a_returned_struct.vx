@@ -53,20 +53,12 @@ impl Copy for Tagged {}
 
 fn make() -> Pair
 ensures return.a == 1i32 && return.inner.n == 3i32 {
-  return Pair {
-    a : 1i32, inner : Inner {
-      n : 3i32
-    }
-  };
+  return Pair { a : 1i32, inner : Inner { n : 3i32 } };
 }
 
 fn a_variable() -> Pair
 ensures return.a == 1i32 {
-  let p = Pair {
-    a : 1i32, inner : Inner {
-      n : 3i32
-    }
-  };
+  let p = Pair { a : 1i32, inner : Inner { n : 3i32 } };
   return p;
 }
 
@@ -101,17 +93,13 @@ ensures return.inner.n == 3i32 {
 
 fn a_generic_struct() -> Wrapper<i32>
 ensures return.value == 5i32 {
-  let w = Wrapper<i32> {
-    value : 5i32
-  };
+  let w = Wrapper<i32> { value : 5i32 };
   return w;
 }
 
 fn a_bool_field() -> Mixed
 ensures return.count == 7i64 {
-  let m = Mixed {
-    enabled : true, count : 7i64
-  };
+  let m = Mixed { enabled : true, count : 7i64 };
   return m;
 }
 
@@ -126,9 +114,7 @@ ensures return == 1i32 {
 
 fn main() -> i32 {
   let t = Tagged {
-    cell : Cell {
-      row : 1i32, col : 2i32
-    },
+    cell : Cell { row : 1i32, col : 2i32 },
     tag : 3i32
   };
   println!(

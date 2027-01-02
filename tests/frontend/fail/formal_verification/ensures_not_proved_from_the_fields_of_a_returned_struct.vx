@@ -28,9 +28,9 @@ struct Pair {
 fn make() -> Pair
 ensures return.a == 1i32 && return.b == 2i32 && return.inner.n == 3i32 {
   return Pair {
-    a : 1i32, b : 2i32, inner : Inner {
-      n : 3i32
-    }
+    a : 1i32,
+    b : 2i32,
+    inner : Inner { n : 3i32 }
   };
 }
 
@@ -60,9 +60,9 @@ ensures return.a == 9i32 {
   let p = make();
   let q = same(p);
   let p = Pair {
-    a : 9i32, b : 9i32, inner : Inner {
-      n : 9i32
-    }
+    a : 9i32,
+    b : 9i32,
+    inner : Inner { n : 9i32 }
   };
   return q;
 }
